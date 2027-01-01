@@ -108,17 +108,27 @@ kernels for CUDA were quicker, so they are used there (`gpu/kernels/README.md` h
 
 Measured on an RTX 4070 Ti at 1920x1080 and 256 samples, without the denoiser, against Blender 5.3.1 (Cycles with OptiX) on the same card. Blender got
 the same triangles with the same camera, sun and number of bounces, but its own sky, and plain colours where Bleedner draws wood and brick. In
-seconds, from the finished scene to the picture; Blender's has the writing of the file in it. One run each:
+seconds, from the finished scene to the picture, the middle of three runs; Blender's has the writing of the file in it, one run each:
 
-| Scene | Triangles | Bleedner | Blender |
-|---|---|---|---|
-| `examples/roblox/house` | 1,320 | 1.5 | 3.1 |
-| `examples/roblox/crate` | 988 | 1.7 | 3.0 |
-| `examples/roblox/stair_tower` | 1,112 | 1.6 | 3.1 |
-| 900 clay balls and one of glass | 864,972 | 3.8 | 3.6 |
-| 3,600 of them | 3,456,972 | 4.2 | 3.9 |
+| Scene | Triangles | Bleedner 1.1.0 | now | Blender |
+|---|---|---|---|---|
+| `examples/roblox/house` | 1,320 | 1.59 | 1.44 | 3.1 |
+| `examples/roblox/crate` | 988 | 1.66 | 1.45 | 3.0 |
+| `examples/roblox/stair_tower` | 1,112 | 1.51 | 1.30 | 3.1 |
+| 900 clay balls and one of glass | 864,972 | 4.47 | 3.64 | 3.6 |
+| 3,600 of them | 3,456,972 | 5.46 | 3.96 | 3.9 |
 
-So Bleedner is about twice as quick in small scenes and a little slower in large ones.
+So Bleedner is about twice as quick in small scenes and as quick in large ones.
+
+With the denoiser the samples go where the noise is from 48 on ([SAMPLING.md](SAMPLING.md)), which works on this card too. At 1920x1080, the
+middle of three runs, and how far each picture is from one of 2,048 samples:
+
+| Scene | 47 samples, even | 48 samples, where the noise is |
+|---|---|---|
+| house | 295 ms, 51.9 dB | 270 ms, 54.2 dB |
+| crate | 292 ms, 51.8 dB | 174 ms, 52.4 dB |
+| stair_tower | 270 ms, 46.4 dB | 187 ms, 47.8 dB |
+| 900 clay balls | 717 ms, 45.8 dB | 512 ms, 46.3 dB |
 
 ## Macs
 

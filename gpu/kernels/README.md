@@ -80,19 +80,24 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
   for OptiX, which has the trees and the walks. Everything else still runs by CUDA, from the set `last`. Nothing is from NVIDIA's
   headers: what OptiX takes is written as words, by our own code, here and in `src/gpu_optix.blood`.
 
-  Time of tracing at 1920x1080 and 64 samples, in ms, on an RTX 4070 Ti that did nothing else. The grids are of clay balls with one
-  of glass, the large scene has pictures and is 1800x1200:
+  Time of tracing at 1920x1080 and 64 samples, in ms, on an RTX 4070 Ti that did nothing else, the middle of three runs (of the last three
+  scenes: two). The grids are of clay balls with one of glass, the large scene has pictures and is 1800x1200:
 
-  | Scene | Triangles | CUDA before | CUDA, shadow rays as one walk | OptiX |
+  | Scene | Triangles | CUDA in 1.1.0 | CUDA | OptiX |
   |---|---|---|---|---|
-  | house | 1,320 | 400 | 390 | 783 |
-  | grid of 10 by 10 | 96,972 | 354 | 357 | 602 |
-  | grid of 30 by 30 | 864,972 | 1117 | 1117 | 941 |
-  | large scene | 2,228,167 | 6495 | 5490 | 4018 |
-  | grid of 60 by 60 | 3,456,972 | 1345 | 1335 | 1034 |
+  | house | 1,320 | 402 | 364 | 724 |
+  | crate | 988 | 416 | 366 | 1246 |
+  | stair_tower | 1,112 | 379 | 325 | 720 |
+  | grid of 10 by 10 | 96,972 | 351 | 338 | 558 |
+  | grid of 30 by 30 | 864,972 | 1118 | 1097 | 903 |
+  | large scene | 2,228,167 | 4885 | 4006 | 3118 |
+  | grid of 60 by 60 | 3,456,972 | 1348 | 1316 | 969 |
 
   So Bleedner takes OptiX from 400,000 triangles on, somewhere between the second grid and the third. In small trees a walk costs next to
   nothing (to walk every near ray twice took 2 % longer), and the time goes to lanes that wait for each other.
+
+  The card says which triangle a ray meets; how far off it is `tree_true` counts as the other cards do, as for Apple's: on a plain of 20 km
+  (`tests/gpu/scenes/wide.pipe`) the plain shaded itself before, 15 dB from the CPU's picture, now 58. It also made the grids 8 % faster.
 
   Not for fur and weather. At 1920x1080 and 32 samples (the last 64), in ms, one run each:
 
@@ -110,6 +115,11 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
 
   Tried and left out: the step of a path copied into the loop (1.6 to 2 times as long: the lanes never meet again), more functions that
   are called (the same within 7 %), rays sorted before they are shaded (`optixReorder`; 2.5 times as long in the house, 1.2 in the large scene).
+
+- **NVIDIA's instructions for curves** (`gpu/include/metal_stdlib`): 2^x, log2, sin and cos are instructions there, and the series that the other
+  cards evaluate took longer: with the instructions the three small scenes take 5 to 13 % less. NVIDIA documents them to 2 units in the last place for
+  2^x, 2^-22 for log2 and 2^-20.4 for sin and cos within a turn, so an angle is brought there first. A shadow ray in the set `inline`, which is for
+  scenes without glass, no longer carries the arithmetic of glass: with it that set was 2 % slower than with the walk from surface to surface.
 
 - **Queues** (`-DBLEEDNER_STREAM`, with `-DBLEEDNER_RAYS` or without; `stream/`): the path tracer in pieces, for scenes with strands. One kernel walks
   all rays of a round, one shades what they met, one walks the ways to lights, and between them the paths lie in memory. In fur

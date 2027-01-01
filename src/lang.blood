@@ -1024,6 +1024,8 @@ pub struct Scene {
     pub clips: Vec<Clip>,
     /// Metres a second that a ready-made motion of this clip covers.
     pub speed: f64,
+    /// From splats(): the files, which are among `Interp.assets`.
+    pub splats: Vec<bleedner.splat.Placed>,
 }
 
 /// A motion with a name, from clips(): how long it is, and whether it repeats. Among the frames of all
@@ -1067,6 +1069,7 @@ pub fn Scene.new() -> Scene  {
         tex: Vec.new(),
         clips: Vec.new(),
         speed: (0.0),
+        splats: Vec.new(),
         last: "",
         lights: Vec.new(),
         camera: Camera {
@@ -5248,7 +5251,7 @@ fn Interp.op(mut interp: Interp, name: str, mut a: Args) -> Result<Value, str> n
         return .Ok(mesh_val(m));
     }
     let more = std.mem.replace(mut interp.more, false);
-    let k = pick(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo snow rain fog wind load import");
+    let k = pick(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo snow rain fog wind load import splats");
     // All but the booleans and join() may change more than a part.
     interp.timed = interp.timed || k > 5 && k != 12;
     match k {
@@ -5354,6 +5357,25 @@ fn Interp.op(mut interp: Interp, name: str, mut a: Args) -> Result<Value, str> n
                 }
             }
         }
+         39 => {
+            let line = interp.line;
+            let idx = loaded("splats", mut a, interp.assets, mut interp.missing_assets, line)?;
+            let by = bleedner.math.Mat.scale(bleedner.math.V3.splat(a.num(99, "scale", (1.0))));
+            if a.boolean(99, "yup", false) {
+                by = bleedner.math.Mat.rot_x(bleedner.math.deg(90.0)).mul(by);
+            }
+            by = bleedner.math.Mat.euler_deg(a.vec3(99, "rot", bleedner.math.V3.zero())).mul(by);
+            by = bleedner.math.Mat.translate(a.vec3(99, "at", bleedner.math.V3.zero())).mul(by);
+            if !(by.det() > (1e-30) && by.det() < (1e30)) {
+                return .Err(bleedner.text.st("splats: scale= is a number above 0"));
+            }
+            if idx is .Some(i) {
+                if interp.assets[i].cloud is .Some(c) {
+                    interp.scene.splats.push(bleedner.splat.place(interp.assets[i].path, c, by));
+                }
+            }
+            .Ok(Value.None)
+        }
          9 | 10 => {
             let u = a.word(0, "unit", "m");
             interp.scene.units = known_unit(u)?;
@@ -5362,7 +5384,7 @@ fn Interp.op(mut interp: Interp, name: str, mut a: Args) -> Result<Value, str> n
          37 | 38 => {
             // With parts=true: all of the file, in its unit.
             let line = interp.line;
-            match loaded(mut a, interp.assets, mut interp.missing_assets, line)? {
+            match loaded("load", mut a, interp.assets, mut interp.missing_assets, line)? {
                 .Some(idx) => {
                     let f = interp.assets[idx];
                     let from_s = if f.unit.is_empty() { "mm" } else { f.unit.clone() };
@@ -8450,7 +8472,7 @@ fn primitive(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut miss
             }
             let up = a.boolean(99, "yup", false);
             let part = a.word(99, "part", "");
-            match loaded(mut a, assets, mut missing, line)? {
+            match loaded("load", mut a, assets, mut missing, line)? {
                 .Some(idx) => {
                     let m = bleedner.read.Loaded.mesh(assets[idx], part);
                     if !part.is_empty() && m.faces.is_empty() {
@@ -8490,7 +8512,7 @@ fn primitive(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut miss
 
 /// The file that load() names, or None if it is still to be read, which `missing` then says.
 @inline(never)
-fn loaded(mut a: Args, assets: Vec<bleedner.read.Loaded>, mut missing: Vec<(str, u64)>, line: u64) -> Result<Option<u64>, str> {
+fn loaded(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut missing: Vec<(str, u64)>, line: u64) -> Result<Option<u64>, str> {
     let pv: Option<Value> = match a.kw("path") {
         .Some(v) => .Some(v),
         .None => match a.kw("file") {
@@ -8501,11 +8523,15 @@ fn loaded(mut a: Args, assets: Vec<bleedner.read.Loaded>, mut missing: Vec<(str,
     let path = match pv {
         .Some(Value.Str(s)) => bleedner.text.st(s),
         .Some(Value.Sym(s)) => bleedner.text.st(s),
-        _ => return .Err(bleedner.text.st("load: missing path string")),
+        _ => return .Err(bleedner.text.cat2(name.clone(), ": missing path string")),
     };
     let i = 0u64;
     while i < assets.len() {
         if assets[i].how == 0 && bleedner.text.is(assets[i].path, path) {
+            // A file has parts or splats, and each is for one of the two.
+            if assets[i].cloud.is_some() != bleedner.text.is(name, "splats") {
+                return .Err(bleedner.text.cat3(name.clone(), if assets[i].cloud.is_some() { ": this file has splats, use splats(): " } else { ": this file has a mesh, use load(): " }, path));
+            }
             return .Ok(.Some(i));
         }
         i += 1;

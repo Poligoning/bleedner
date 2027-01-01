@@ -3811,22 +3811,31 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
     let film = (!card || rs.fast || sum.keep) && (rs.frames > 1.0 || !(last && moment == 0))
     let made = std.mem.replace(mut sum.made, .None) ?? Made.new()
     let first = made.meet(parts, film, sc, unit)
+    // What is only drawn needs no tree, but how far off the parts are for splats is looked up in one.
+    let tree = if rs.fast && sc.splats.is_empty() { 0u64 } else { threads }
     let lo = bleedner.math.V3.splat(1e300)
     let hi = bleedner.math.V3.splat(-1e300)
     // Those that stand still, then those that move.
     for pass in first..(if film { 2u64 } else { 1u64 }) {
         made.fill(parts, pass, film, sc, unit, mut lo, mut hi)
         // A card has a tree of its own. This one is then just for measuring the light and for a photo's focus.
-        if !card || (rs.photo && sc.camera.focus <= 0.0 && rs.frames <= 1.0) || (held.gain <= 0.0 && rs.meter && (rs.tonemap <= 2 || rs.tonemap >= 6)) {
-            made.bvh.build_on(made.still[2], false, if rs.fast { 0u64 } else { threads }, solid(made.mats))
+        if !card || !sc.splats.is_empty() || (rs.photo && sc.camera.focus <= 0.0 && rs.frames <= 1.0) || (held.gain <= 0.0 && rs.meter && (rs.tonemap <= 2 || rs.tonemap >= 6)) {
+            made.bvh.build_on(made.still[2], false, tree, solid(made.mats))
         }
         made.settle(pass)
     }
     let mats = made.looks(film)
     differ(mut mats, made.like, made.bvh.rank)
     if made.bvh.tris.is_empty() {
-        lo = bleedner.math.V3.splat(-1.0)
-        hi = bleedner.math.V3.splat(1.0)
+        // Without parts it is the splats that are looked at.
+        for s in sc.splats {
+            lo = lo.min(s.lo)
+            hi = hi.max(s.hi)
+        }
+        if sc.splats.is_empty() {
+            lo = bleedner.math.V3.splat(-1.0)
+            hi = bleedner.math.V3.splat(1.0)
+        }
     }
     // The ground, and flakes and drops, have the last ones.
     let plain: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3) = (bleedner.math.V3.zero(), 1.0, bleedner.math.AXES[0], bleedner.math.AXES[2])
@@ -4003,7 +4012,11 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
     if (sight == 0 || made.sight != sight) && sc.furry() {
         // The others make room first.
         ctx.hair = Bvh.none()
-        grow(mut ctx, cam, if rs.fast { 0u64 } else { threads }, held.strands, mut hair)
+        grow(mut ctx, cam, tree, held.strands, mut hair)
+    }
+    if last && !sc.splats.is_empty() {
+        sum.far = depths(ctx, cam, w, h, threads)
+        sum.eye = .Some(cam.clone())
     }
     let glow = order(ctx, GLOW)
     for k in glow {
@@ -4196,6 +4209,27 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
     let stats = bleedner.text.cat22("render ", w, "x", hh, fast_label, " spp=", spp2, " bounces=", bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", bleedner.text.fixed(t_bvh, 1), "ms trace=", bleedner.text.fixed(t_trace - t_bvh, 1), "ms denoise=", bleedner.text.fixed(t_dn - t_trace, 1), "ms")
     held.shared = (t_dn - t_bvh) * 0.001
     .Ok(Image { w, h: hh, rgb, a, stats })
+}
+
+/// How far in front of the camera the first thing is that is seen through the middle of each pixel, without the lens.
+@inline(never)
+fn depths(c: Ctx, cam: Cam, w: u64, h: u64, threads: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = bleedner.math.filled(w * h, std.f32.INFINITY)
+    let each = portion(h, threads)
+    std.tasks.par_for_chunks_mut(mut out, each * w) { (i: u64, mut some: [f32]) -> () =>
+        let st: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+        let surf = Surf.none()
+        for k in 0..some.len() {
+            let px = ((k % w).to_f64() + 0.5) / w.to_f64() * 2.0 - 1.0
+            let py = 1.0 - ((i * each + k / w).to_f64() + 0.5) / h.to_f64() * 2.0
+            let rd = cam.ray(px, py, w.to_f64() / h.to_f64())
+            let t = intersect_scene(c, rd.0, rd.1, 1e30, mut st, mut surf)
+            if t > 0.0 {
+                some[k] = (t * rd.1.dot(cam.fwd)).to_f32()
+            }
+        }
+    }
+    out
 }
 
 /// The error of a card. If nobody asked for one, the CPU does the rest.
@@ -4596,10 +4630,13 @@ pub struct Past {
     pub gpu: bleedner.gpu_film.Kept,
     pub rows: Vec<Vec<f32>>,
     pub made: Option<Made>,
+    /// For a scene with splats: where it was seen from, and how far in front of that the first part is in each pixel.
+    pub eye: Option<Cam>,
+    pub far: Vec<f32>,
 }
 
 pub fn Past.new() -> Past {
-    Past { card: false, keep: false, only: false, easel: Easel.new(), shades: Shades.new(), gpu: bleedner.gpu_film.Kept.new(), rows: Vec.new(), made: .None }
+    Past { card: false, keep: false, only: false, easel: Easel.new(), shades: Shades.new(), gpu: bleedner.gpu_film.Kept.new(), rows: Vec.new(), made: .None, eye: .None, far: Vec.new() }
 }
 
 /// The parts of a scene ready to render, for the next picture of a film to use what is the same: a number for each part (see

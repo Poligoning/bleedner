@@ -1171,7 +1171,7 @@ fn render_image(mut sc: bleedner.lang.Scene, o: Opts, mut sum: bleedner.render.P
             fi += 1
         }
     }
-    if empty && last {
+    if empty && last && sc.splats.is_empty() {
         for k in 0..which.len() {
             take_back(mut sc.parts[which[k]].1, mut all[k])
         }
@@ -1190,6 +1190,27 @@ fn render_image(mut sc: bleedner.lang.Scene, o: Opts, mut sum: bleedner.render.P
         held.gain = 0.0
     }
     .Ok(img)
+}
+
+/// Puts the splats of the scene over `img`, which `sum` knows where it was seen from.
+@inline(never)
+fn splats_over(it: bleedner.lang.Interp, mut sum: bleedner.render.Past, open: bool, mut img: bleedner.render.Image) needs { std.tasks.Tasks } {
+    let .Some(cam) = sum.eye.take() else { return }
+    let far = std.mem.take(mut sum.far)
+    let t = std.perf.now_ns()
+    let sc = it.scene
+    let near = 0.01 / (bleedner.export.unit_mm(sc.units) * 0.001)
+    let which: Vec<(u64, bleedner.math.Mat)> = Vec.new()
+    for p in sc.splats {
+        let i = 0u64
+        while i < it.assets.len() && !(it.assets[i].how == 0 && it.assets[i].path == p.path) {
+            i += 1
+        }
+        which.push((i, p.by))
+    }
+    let some = bleedner.splat.layer(it.assets, which, cam, img.w, img.h, near, far, std.num.max(sc.render.threads, 1u64))
+    bleedner.splat.over(mut img, some, open)
+    bleedner.text.put3(mut img.stats, " splats=", bleedner.text.fixed(since_ms(t), 1), "ms")
 }
 
 /// Renders frame `k` of `n` (evaluating the script again for it when there are several). `sum` has what the one before was made from.
@@ -1251,7 +1272,15 @@ fn picture(mut it: bleedner.lang.Interp, src: str, o: Opts, k: u64, n: u64, fps:
             }
         }
         j += 1
+        // Splats go over the parts alone, without ground and backdrop.
+        let open = it.scene.render.transparent
+        let some = !it.scene.splats.is_empty()
+        it.scene.render.transparent = open || some
         let img = render_image(mut it.scene, o, mut sum, j - 1, j == moments, mut it.held)?
+        it.scene.render.transparent = open
+        if some && j == moments {
+            splats_over(it, mut sum, open, mut img)
+        }
         if j == moments {
             it.held.alone = (std.perf.now_ns() - t).to_f64() / 1000000000.0 - it.held.shared
             return .Ok(img)
@@ -2518,6 +2547,12 @@ fn load_file(path: str) -> Result<bleedner.read.Loaded, str> needs { std.tasks.T
     let m = bleedner.mesh.Mesh.new()
     if k == 0 || k == 1 {
         load_mesh(data, k == 0, mut all, mut m)
+    } else if k == 2 && bleedner.splat.is_cloud(data) {
+        match bleedner.splat.read(data) {
+            .Ok(c) => { all.cloud = .Some(move c) }
+            .Err(e) => return .Err(bleedner.text.cat2(all.path.clone(), e)),
+        }
+        return .Ok(all)
     } else if k == 2 || k == 3 {
         bleedner.read.ply(data, mut all, mut m)
     } else if k == 4 {
@@ -3029,6 +3064,9 @@ fn run_all(mut o: Opts) -> Result<(), str> needs { bleedner.gpu.Gpu, std.tasks.T
 @inline(never)
 fn inspect(path: str, json: bool) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } {
     let f = load_file(path)?
+    if f.cloud.is_some() {
+        return .Err(bleedner.text.cat2(path.clone(), ": it has splats and no mesh: splats() in a script shows them"))
+    }
     let one = f.parts.len() == 1 && kind(path, READS) < 4
     let out = if json { "{\"ok\":true,\"parts\":{" } else { "" }
     let i = 0u64

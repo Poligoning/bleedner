@@ -4,7 +4,9 @@
 // machine with neither starts and renders as ever. HIP was made after CUDA, so every call used here takes the same
 // arguments in both, but for making a card current and for how an error is named. CUDA has not been tried here.
 //
-// This is the only file with addresses in it. Memory that C keeps an address of is C's own (aligned_alloc), never
+// On a Mac there is Metal in their place: gpu_metal.blood says to it what this file asks of a card (`Driver.metal`).
+//
+// These two are the only files with addresses in them. Memory that C keeps an address of is C's own (aligned_alloc), never
 // Blood's, and every length that goes to a driver is that of the list it goes with.
 
 namespace bleedner.gpu
@@ -54,6 +56,8 @@ pub shareable service Gpu {
     fn ready() -> Result<(), str>
     /// What is known of the kernels in use, for a report.
     fn kernels() -> str
+    /// On Windows its version and the processor, for a report, and the user's folder for short-lived files. Else nothing.
+    fn machine() -> (str, str)
     /// The last call. If a card was used it ends the program at once: the maker's library would tidy up for some ms what goes
     /// with the program anyway, or wait for a card that hangs.
     fn leave(code: u8)
@@ -95,6 +99,9 @@ fn settings() -> Settings needs { C, Card } {
 }
 
 priv fn variable(name: std.ffi.CStr) -> Option<str> needs { C, Card } {
+    if std.os.target() is .Windows {
+        return bleedner.windows.variable(name)
+    }
     let f = own(c"getenv")
     let p = if f == 0 { 0u64 } else { Card.env(f, name) }
     if p == 0 { .None } else { .Some(text_at(p, 4096)) }
@@ -116,6 +123,9 @@ pub shareable extern service C {
     fn fill(to: u64, @ptr from: [u8], bytes: std.ffi.CSize) -> u64 = "memcpy"
     fn fill_words(to: u64, @ptr from: [u32], bytes: std.ffi.CSize) -> u64 = "memcpy"
     fn fetch(@ptr mut to: [u8], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    // For windows.blood, and linked there only.
+    fn exported(lib: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
 }
 
 /// The functions of a driver, by their addresses.
@@ -137,6 +147,33 @@ pub shareable extern service Card {
     fn env(fp: u64, name: std.ffi.CStr) -> u64
     @indirect
     fn read_link(fp: u64, path: std.ffi.CStr, @ptr mut to: [u8], bytes: std.ffi.CSize) -> i64
+    // Of Windows, by their own names in windows.blood.
+    @indirect
+    fn full_path(fp: u64, @ptr name: [u16], n: u32, @ptr mut to: [u16], part: u64) -> u32
+    @indirect
+    fn errors(fp: u64, how: u32) -> u32
+    @indirect
+    fn variable(fp: u64, @ptr name: [u16], @ptr mut to: [u16], n: u32) -> u32
+    @indirect
+    fn program(fp: u64, module: u64, @ptr mut to: [u16], n: u32) -> u32
+    @indirect
+    fn pages(fp: u64, at: u64, bytes: std.ffi.CSize, how: u32, access: u32) -> u64
+    @indirect
+    fn unpage(fp: u64, at: u64, bytes: std.ffi.CSize, how: u32) -> i32
+    @indirect
+    fn timer(fp: u64, safety: u64, name: u64, how: u32, access: u32) -> u64
+    @indirect
+    fn set_timer(fp: u64, timer: u64, @ptr due: [i64], period: i32, done: u64, arg: u64, wake: i32) -> i32
+    @indirect
+    fn wait_for(fp: u64, what: u64, ms: u32) -> u32
+    @indirect
+    fn close(fp: u64, what: u64) -> i32
+    @indirect
+    fn sleep(fp: u64, ms: u32)
+    @indirect
+    fn terminate(fp: u64, process: u64, code: u32) -> i32
+    @indirect
+    fn version(fp: u64, @ptr mut to: [u32]) -> i32
     // Of a driver.
     @indirect
     fn plain(fp: u64) -> i32
@@ -189,24 +226,72 @@ pub shareable extern service Card {
     fn word(fp: u64, code: i32) -> u64
     @indirect
     fn word_to(fp: u64, code: i32, mut p: u64) -> i32
+    // Of a Mac: where the program is, and the one function that sends messages to objects, in the ways it is called.
+    @indirect
+    fn mac_program(fp: u64, @ptr mut to: [u8], mut bytes: u32) -> i32
+    @indirect
+    fn made(fp: u64) -> u64
+    @indirect
+    fn say(fp: u64, to: u64, message: u64, a: u64, b: u64, c: u64, d: u64) -> u64
+    @indirect
+    fn say_bytes(fp: u64, to: u64, message: u64, @ptr a: [u8], b: u64, c: u64) -> u64
+    @indirect
+    fn say_words(fp: u64, to: u64, message: u64, @ptr a: [u64], b: u64) -> u64
+    @indirect
+    fn say_back(fp: u64, to: u64, message: u64, @ptr mut a: [u64]) -> u64
+    @indirect
+    fn say_error(fp: u64, to: u64, message: u64, a: u64, b: u64, mut c: u64) -> u64
+    @indirect
+    fn say_time(fp: u64, to: u64, message: u64) -> f64
+    @indirect
+    fn say_sizes(fp: u64, to: u64, message: u64, @ptr a: [u64], @ptr b: [u64])
 }
 
 priv fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
 
-/// A function of C, by its name. 0 as the library means all that the program has loaded.
-priv fn own(name: std.ffi.CStr) -> u64 needs { C } { C.symbol(OWN, name) }
+/// A function of C, by its name, or 0. Windows has other ways: see windows.blood.
+priv fn own(name: std.ffi.CStr) -> u64 needs { C } { if std.os.target() is .Windows { 0u64 } else { C.symbol(OWN, name) } }
 
 /// What stands for the program itself where a library is asked for: RTLD_DEFAULT, which is -2 on macOS.
 const OWN: u64 = if std.os.target() is .MacOs { std.u64.MAX - 1 } else { 0u64 }
 
+/// Waits about so many microseconds.
+fn nap(us: u32) needs { C, Card } {
+    if std.os.target() is .Windows {
+        bleedner.windows.pause(us.to_u64())
+    } else {
+        let _ = Card.pause(own(c"usleep"), us)
+    }
+}
+
+/// Ends the program without the libraries tidying up.
+pub fn end(code: u8) needs { C, Card } {
+    if std.os.target() is .Windows {
+        bleedner.windows.leave(code)
+    } else {
+        Card.leave(own(c"_exit"), code.to_i32())
+    }
+}
+
 /// Memory of C's, or 0.
 priv fn room(align: u64, bytes: u64) -> u64 needs { C, Card } {
+    if std.os.target() is .Windows {
+        return bleedner.windows.room(bytes)
+    }
     let f = own(c"aligned_alloc")
     if f == 0 { 0 } else { Card.room(f, size(align), size(bytes)) }
 }
 
+/// What `room` gave.
+priv fn give_back(p: u64) needs { C, Card } {
+    if std.os.target() is .Windows { bleedner.windows.give_back(p) } else { C.free(p) }
+}
+
 /// The library of this name, or 0.
 priv fn open(name: str) -> u64 needs { C, Card } {
+    if std.os.target() is .Windows {
+        return bleedner.windows.library(name)
+    }
     let f = own(c"dlopen")
     if f == 0 {
         return 0
@@ -217,19 +302,34 @@ priv fn open(name: str) -> u64 needs { C, Card } {
 }
 
 /// The address of a function, or 0.
-priv fn find(lib: u64, name: str) -> u64 needs { C } {
+pub fn find(lib: u64, name: str) -> u64 needs { C } {
     provide { std.mem.Arena } {
-        try { C.symbol(lib, std.ffi.CStr.from_str(name)?) } catch { std.Malformed { .. } => 0u64 }
+        try {
+            let n = std.ffi.CStr.from_str(name)?
+            if std.os.target() is .Windows { C.exported(lib, n) } else { C.symbol(lib, n) }
+        } catch { std.Malformed { .. } => 0u64 }
     }
 }
 
 /// The text that C keeps at `p`, up to `most` bytes.
 priv fn text_at(p: u64, most: u64) -> str needs { C, Card } {
-    let f = own(c"strnlen")
-    if p == 0 || f == 0 {
+    if p == 0 {
         return ""
     }
-    let n = Card.length(f, p, size(most)).to_u64()
+    let n = 0u64
+    if std.os.target() is .Windows {
+        let one = [0u8]
+        while n < most {
+            let _ = C.fetch(mut one, p + n, size(1))
+            if one[0] == 0u8 {
+                break
+            }
+            n += 1
+        }
+    } else {
+        let f = own(c"strnlen")
+        n = if f == 0 { 0u64 } else { Card.length(f, p, size(most)).to_u64() }
+    }
     let b: Vec<u8> = bleedner.math.filled(n, 0u8)
     if n > 0 {
         let _ = C.fetch(mut b, p, size(n))
@@ -248,7 +348,7 @@ priv fn text(b: [u8]) -> str {
 
 // ---- The kernels.
 
-const KERNELS: [str; 12] = ["bleedner_trace", "bleedner_prepare", "bleedner_paint", "bleedner_filter", "bleedner_resolve", "bleedner_bloom_start", "bleedner_bloom_pass", "bleedner_finish", "bleedner_moment", "bleedner_flakes", "bleedner_strew", "bleedner_fall"]
+const KERNELS: [str; 16] = ["bleedner_trace", "bleedner_prepare", "bleedner_paint", "bleedner_filter", "bleedner_resolve", "bleedner_bloom_start", "bleedner_bloom_pass", "bleedner_finish", "bleedner_moment", "bleedner_flakes", "bleedner_strew", "bleedner_fall", "bleedner_need", "bleedner_soften", "bleedner_deal", "bleedner_gather"]
 const TRACE: u64 = 0
 const PREPARE: u64 = 1
 const PAINT: u64 = 2
@@ -262,6 +362,11 @@ const MOMENTS: u64 = 8
 const FLAKES: u64 = 9
 const STREW: u64 = 10
 const FALL: u64 = 11
+/// The sets without strands have these: what each pixel needs of the other samples, that smoothed, how they are dealt out, and their sums.
+const NEED: u64 = 12
+const SOFTEN: u64 = 13
+const DEAL: u64 = 14
+const GATHER: u64 = 15
 
 /// The plain set, that with the strands of fur, one for NVIDIA cards and simple scenes with the step of a path
 /// inlined into its loop, that with fur and weather, and the plain one for `--better`.
@@ -320,8 +425,8 @@ priv fn part(file: [u8], at: u64) -> Option<Vec<u8>> {
 /// Which kernels belong to this program: the same number as `ABI` in gpu/build.py. It goes up whenever what the host hands over
 /// changes, and also whenever the kernels' pictures do, so that card and CPU never differ without a message because of an old file.
 /// 2: lists of rounded edges, and the tables of `--better`. 3: light through clear glass. 4: a shadow by one walk, and a denoiser
-/// that keeps textures.
-priv const ABI: u64 = 6
+/// that keeps textures. 7: the lists of triangles and things of `--fast`. 8: two passes, the second where the noise is.
+priv const ABI: u64 = 8
 
 /// The code of a set for one kind of card, as gfx1036 or gfx90a:sramecc+:xnack-, or ptx: see gpu/build.py for the file.
 /// With it, whether it walks trees with four children a node.
@@ -367,7 +472,7 @@ fn code_of(file: [u8], set: str, kind: str) -> Result<(Vec<u8>, bool), str> {
         if code.len() != full || full < 64 {
             return .Err(broken)
         }
-        if name != "ptx" {
+        if name != "ptx" && name != "apple" {
             // In the head of the code, and in its note about the target.
             code[48] = (le(file, at + 16) & 255).to_u8()
             let key = b"amdgcn-amd-amdhsa--"
@@ -386,7 +491,7 @@ fn code_of(file: [u8], set: str, kind: str) -> Result<(Vec<u8>, bool), str> {
             return .Err(broken)
         }
         // Neither driver is told how long the code is.
-        let whole = if name == "ptx" {
+        let whole = if name == "ptx" || name == "apple" {
             code[full - 1] == 0u8
         } else {
             code[0..4].starts_with(b"\x7fELF") && std.bytes.load_u64_le(code, 40) <= full && std.bytes.load_u64_le(code, 40) + std.bytes.load_u16_le(code, 58).to_u64() * std.bytes.load_u16_le(code, 60).to_u64() <= full
@@ -396,7 +501,7 @@ fn code_of(file: [u8], set: str, kind: str) -> Result<(Vec<u8>, bool), str> {
     if name.is_empty() {
         return .Err("the driver does not say what kind of card it is")
     }
-    .Err(if name == "ptx" { "bleedner-gpu.kernels has no kernels for NVIDIA cards" } else { "this kind of AMD card ($name) has no kernels in bleedner-gpu.kernels" })
+    .Err(if name == "ptx" { "bleedner-gpu.kernels has no kernels for NVIDIA cards" } else if name == "apple" { "bleedner-gpu.kernels has no kernels for Macs" } else { "this kind of AMD card ($name) has no kernels in bleedner-gpu.kernels" })
 }
 
 priv fn length_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -406,14 +511,30 @@ priv fn length_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError
     n
 }
 
+/// Where this program is on a Mac, past any links, and how long that is.
+priv fn place_of(mut b: Vec<u8>) -> i64 needs { C, Card } {
+    let f = own(c"_NSGetExecutablePath")
+    let real = own(c"realpath")
+    let n = b.len().to_u32()
+    if f == 0 || real == 0 || Card.mac_program(f, mut b, mut n) != 0 {
+        return 0
+    }
+    let path = text(b)
+    let most = size(b.len())
+    let there = provide { std.mem.Arena } {
+        try { Card.read_link(real, std.ffi.CStr.from_str(path)?, mut b, most) } catch { std.Malformed { .. } => 0i64 }
+    }
+    if there == 0 { 0 } else { text(b).len().to_i64() }
+}
+
 /// The file of the kernels: beside the program, or where BLEEDNER_GPU_KERNELS says.
 priv fn kernel_file(e: Settings) -> Result<Vec<u8>, str> needs { C, Card, std.sys.Fs } {
     let path = match e.kernels {
         .Some(p) => p.clone(),
-        .None => {
+        .None => if std.os.target() is .Windows { bleedner.text.cat2(bleedner.windows.folder(), FILE.clone()) } else {
             let b: Vec<u8> = bleedner.math.filled(4096, 0u8)
             let f = own(c"readlink")
-            let n = if f == 0 { 0i64 } else { Card.read_link(f, c"/proc/self/exe", mut b, size(4096)) }
+            let n = if MAC { place_of(mut b) } else if f == 0 { 0i64 } else { Card.read_link(f, c"/proc/self/exe", mut b, size(4096)) }
             let cut = if n < 0 { 0u64 } else { std.num.min(n.to_u64(), 4096) }
             while cut > 0 && b[cut - 1] != 47u8 {
                 cut -= 1
@@ -450,6 +571,51 @@ struct Driver {
     wait: u64,
     /// Whether the card is done, without waiting for it, or 0.
     query: u64,
+    /// On a Mac this has the card, and all of the above is 0.
+    metal: Metal,
+}
+
+priv fn Driver.apple(d: Driver) -> bool { d.metal.device != 0 }
+
+/// The driver of a Mac's card.
+priv fn Driver.of(m: Metal) -> Driver {
+    Driver { cuda: false, lib: 0, count: 0, name: 0, memory: 0, attribute: 0, version: 0, function: 0, alloc: 0, free: 0, upload: 0, download: 0, launch: 0, wait: 0, query: 0, metal: m }
+}
+
+/// Whether the card is still at work.
+fn Driver.busy(d: Driver) -> bool needs { C, Card } {
+    // 600 is "not ready" in both.
+    if d.apple() { d.metal.busy() } else { d.query != 0 && Card.one(d.query, 0) == 600 }
+}
+
+/// Waits for the end of all launches, which is there already if the card is not `busy`. Gives how many ms they took by the
+/// clock of the card, or 0 if the driver does not say.
+fn Driver.finish(d: Driver, what: str) -> Result<f64, str> needs { C, Card } {
+    if d.apple() {
+        return match d.metal.ended() {
+            .Ok(n) => .Ok(n),
+            .Err(e) => .Err("$what: $e"),
+        }
+    }
+    d.ok(Card.plain(d.wait), what)?
+    .Ok(0.0)
+}
+
+/// The error with what it is about before it.
+priv fn named(r: Result<(), str>, what: str) -> Result<(), str> {
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("$what: $e"),
+    }
+}
+
+/// Frees memory on the card.
+fn Driver.give(d: Driver, p: u64) needs { C, Card } {
+    if d.apple() {
+        d.metal.free(p)
+    } else {
+        let _ = Card.one(d.free, p)
+    }
 }
 
 priv fn entry(lib: u64, name: str) -> Result<u64, str> needs { C } {
@@ -466,6 +632,11 @@ fn Driver.open(cuda: bool, e: Settings) -> Result<Driver, str> needs { C, Card }
         ["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so.5", "/opt/rocm/lib/libamdhip64.so", "libamdhip64.so"]
     }
     let last = names[names.len() - 1].clone()
+    if std.os.target() is .Windows {
+        // Both makers' drivers put them into the folder of the system. AMD's have had the 7 alone since May 2026, the 6 before.
+        names = if cuda { ["nvcuda.dll"] } else { ["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"] }
+        last = names[0].clone()
+    }
     // For the checks: another library in place of both.
     if e.library is .Some(other) {
         names = [other.clone()]
@@ -477,7 +648,7 @@ fn Driver.open(cuda: bool, e: Settings) -> Result<Driver, str> needs { C, Card }
         }
     }
     if lib == 0 {
-        let from = if cuda { "NVIDIA's driver" } else { "ROCm" }
+        let from = if cuda { "NVIDIA's driver" } else if std.os.target() is .Windows { "AMD's driver, Adrenalin" } else { "ROCm" }
         return .Err("$maker: no $last on this machine (it comes with $from)")
     }
     let start = entry(lib, if cuda { "cuInit" } else { "hipInit" })?
@@ -497,6 +668,7 @@ fn Driver.open(cuda: bool, e: Settings) -> Result<Driver, str> needs { C, Card }
         launch: entry(lib, if cuda { "cuLaunchKernel" } else { "hipModuleLaunchKernel" })?,
         wait: entry(lib, if cuda { "cuCtxSynchronize" } else { "hipDeviceSynchronize" })?,
         query: find(lib, if cuda { "cuStreamQuery" } else { "hipStreamQuery" }),
+        metal: NO_METAL,
     }
     match d.ok(Card.start(start, 0), "the driver did not start") {
         .Ok(_) => .Ok(d),
@@ -537,6 +709,9 @@ fn Driver.ok(d: Driver, code: i32, what: str) -> Result<(), str> needs { C, Card
 
 /// The free memory of the card in use and all of it, or 0 if the driver does not say.
 priv fn Driver.memory_left(d: Driver) -> (u64, u64) needs { C, Card } {
+    if d.apple() {
+        return d.metal.left()
+    }
     let f = find(d.lib, if d.cuda { "cuMemGetInfo_v2" } else { "hipMemGetInfo" })
     let free = 0u64
     let all = 0u64
@@ -554,6 +729,9 @@ fn Driver.free_memory(d: Driver) -> str needs { C, Card } {
 
 /// Makes card `id` the one the calls of this thread go to.
 fn Driver.select(d: Driver, id: i32) -> Result<(), str> needs { C, Card } {
+    if d.apple() {
+        return .Ok(())
+    }
     if !d.cuda {
         let f = entry(d.lib, "hipSetDevice")?
         return d.ok(Card.select(f, id), "cannot use the card")
@@ -569,10 +747,13 @@ fn Driver.select(d: Driver, id: i32) -> Result<(), str> needs { C, Card } {
     d.ok(Card.one(set, ctx), "cannot use the card")
 }
 
-/// AMD's name for the kind of card, as gfx1100.
+/// AMD's name for the kind of card, as gfx1100, or apple.
 fn Driver.kind(d: Driver, id: i32) -> str needs { C, Card } {
     if d.cuda {
         return ""
+    }
+    if d.apple() {
+        return "apple"
     }
     let f = find(d.lib, "hipGetDevicePropertiesR0600")
     if f == 0 {
@@ -597,7 +778,7 @@ fn Driver.kind(d: Driver, id: i32) -> str needs { C, Card } {
 @derive(Copy)
 struct Kernels {
     /// Each of them; 0 for a set that is not loaded.
-    each: [u64; 12],
+    each: [u64; 16],
     /// Whether they walk trees with four children a node.
     wide: bool,
     /// Where they count the rays that they gave up, as their walk had no end, or 0 if they do not.
@@ -606,14 +787,20 @@ struct Kernels {
     queues: [u64; 4],
 }
 
-priv const NONE: Kernels = Kernels { each: [0u64; 12], wide: false, stopped: 0, queues: [0u64; 4] }
+/// How many times as long as for a launch to wait for macOS to compile a text or a kernel, in ms for a second of it.
+priv const COMPILE: f64 = 3000.0
+
+priv const NONE: Kernels = Kernels { each: [0u64; 16], wide: false, stopped: 0, queues: [0u64; 4] }
 
 /// In this order in `Kernels.queues`.
 const QUEUES: [str; 4] = ["bleedner_stream_start", "bleedner_stream_near", "bleedner_stream_shade", "bleedner_stream_dark"]
 
 /// Has the card take a set of kernels: its module, and whether they walk trees with four children a node.
-fn Driver.module(d: Driver, id: i32, set: str, e: Settings) -> Result<(u64, bool), str> needs { C, Card, std.sys.Fs } {
+fn Driver.module(d: Driver, id: i32, set: str, e: Settings) -> Result<(u64, bool), str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
     let (code, wide) = code_of(kernel_file(e)?, set, if d.cuda { "ptx" } else { d.kind(id) })?
+    if d.apple() {
+        return .Ok((d.metal.library(code, e.patience * COMPILE)?, wide))
+    }
     let load = entry(d.lib, if d.cuda { "cuModuleLoadDataEx" } else { "hipModuleLoadData" })?
     // The runtime reads the code in place, for as long as the module lives, and wants it on a page of its own.
     let at = room(4096, (code.len() + 4096) / 4096 * 4096)
@@ -634,7 +821,7 @@ fn Driver.module(d: Driver, id: i32, set: str, e: Settings) -> Result<(u64, bool
         let values: [u64; 2] = [to, 8192]
         let e = Card.compile(load, mut module, at, 2, keys, values)
         let _ = C.fetch(mut log, to, size(8192))
-        C.free(to)
+        give_back(to)
         if d.ok(e, "the driver did not take the kernels") is .Err(m) {
             return .Err(bleedner.text.cat3(m, "\n", text(log)))
         }
@@ -645,11 +832,18 @@ fn Driver.module(d: Driver, id: i32, set: str, e: Settings) -> Result<(u64, bool
 }
 
 /// The same, and finds each of them.
-fn Driver.load(d: Driver, id: i32, set: u64, e: Settings) -> Result<Kernels, str> needs { C, Card, std.sys.Fs } {
+fn Driver.load(d: Driver, id: i32, set: u64, e: Settings) -> Result<Kernels, str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
     let (module, wide) = d.module(id, SETS[set], e)?
-    let found: [u64; 12] = [0u64; 12]
-    for i in 0..(if set == AIR { 12u64 } else { FLAKES }) {
+    let found: [u64; 16] = [0u64; 16]
+    for i in 0u64..16 {
+        if i >= NEED && (set == FUR || set == AIR || d.apple()) || i >= FLAKES && i < NEED && set != AIR {
+            continue
+        }
         let name = if i > 0 { KERNELS[i] } else if set == FUR { "bleedner_trace_fur" } else if set == AIR { "bleedner_trace_air" } else { KERNELS[0] }
+        if d.apple() {
+            found[i] = d.metal.kernel(module, name, e.patience * COMPILE)?
+            continue
+        }
         let f = 0u64
         let code = provide { std.mem.Arena } {
             try { Card.function(d.function, mut f, module, std.ffi.CStr.from_str(name)?) } catch { std.Malformed { .. } => 1i32 }
@@ -669,7 +863,7 @@ fn Driver.load(d: Driver, id: i32, set: u64, e: Settings) -> Result<Kernels, str
         return .Err("the kernels for this card are not for the tree that their file names: bleedner-gpu.kernels is of another version of Bleedner")
     }
     let queues: [u64; 4] = [0u64; 4]
-    if set == FUR || set == AIR {
+    if (set == FUR || set == AIR) && !d.apple() {
         for i in 0..4 {
             let f = 0u64
             let name = bleedner.text.cat2(QUEUES[i].clone(), if set == FUR { "_fur" } else { "_air" })
@@ -712,6 +906,23 @@ priv fn without(s: str, start: str) -> str {
 fn cards(e: Settings) -> (Vec<Found>, Vec<str>) needs { C, Card } {
     let found: Vec<Found> = Vec.new()
     let why: Vec<str> = Vec.new()
+    if MAC {
+        match Metal.find() {
+            .Ok((m, name, detail, rays)) => found.push(Found {
+                number: 0,
+                driver: Driver.of(m),
+                id: 0,
+                name: "Apple ${without(name, "Apple ")}",
+                detail,
+                score: if rays { 1.0 } else { 0.5 },
+                // It draws the screen too, so no launch may be longer than usual.
+                busy: bleedner.math.fmin(if e.slice > 0.0 { e.slice } else { SLICE }, SLICE) / 1000.0,
+                recent: true,
+            }),
+            .Err(w) => why.push(w),
+        }
+        return (found, why)
+    }
     // The stand-in is one library with both sets of calls: BLEEDNER_GPU_API picks the set.
     for cuda in [true, false] {
         if e.library.is_some() && cuda == e.hip {
@@ -783,6 +994,8 @@ struct State {
     said: bool,
     /// Whether it was said that a scene goes without `--better` on the card.
     plain: bool,
+    /// The same for `--adaptive`.
+    even: bool,
     gpu: Option<Loaded>,
     /// Whether another thread starts the card, and what `Early` has is still to be taken over.
     due: bool,
@@ -807,6 +1020,16 @@ fn Early.start(mut q: Early, e: Settings, drawn: bool) needs { C, Card, std.sys.
     }
     let .Ok(found) = pick(.None, e) else { return }
     let g = Loaded.new(found[0], e)
+    if MAC {
+        // Here the CPU draws.
+        if !drawn && found[0].score >= 1.0 {
+            match g.ready(PLAIN, e) {
+                .Ok(_) => { q.gpu = .Some(move g) },
+                .Err(w) => { q.refused = .Some((0u64, without(w, "${found[0].name}: "))) },
+            }
+        }
+        return
+    }
     let d = g.card.driver
     let r = if drawn { g.set_up(e) } else { d.select(g.card.id) }
     if r is .Err(w) {
@@ -837,7 +1060,7 @@ fn State.settle(mut s: State, early: view std.sync.Mutex<Early>) {
 }
 
 fn State.new() -> std.sync.Mutex<State> {
-    std.sync.Mutex.new(State { settings: .None, asked: false, number: .None, never: false, said: false, plain: false, gpu: .None, due: false, refused: .None })
+    std.sync.Mutex.new(State { settings: .None, asked: false, number: .None, never: false, said: false, plain: false, even: false, gpu: .None, due: false, refused: .None })
 }
 
 fn State.known(mut s: State) -> Settings needs { C, Card } {
@@ -981,6 +1204,12 @@ fn list(e: Settings) -> str needs { C, Card } {
 /// Makes the card current for this thread and has it take this set of kernels.
 fn Loaded.ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
     let start = std.perf.now_ns()
+    if g.card.driver.apple() && g.card.driver.metal.queue == 0 {
+        match g.card.driver.metal.started() {
+            .Ok(m) => { g.card.driver.metal = m },
+            .Err(e) => return .Err("${g.card.name}: $e"),
+        }
+    }
     let d = g.card.driver
     if d.select(g.card.id) is .Err(e) {
         return .Err("${g.card.name}: $e")
@@ -1012,6 +1241,12 @@ priv fn tell(what: str, start: u64) needs { std.sys.Stdio } {
 // ---- Memory on the card.
 
 fn Driver.room(d: Driver, bytes: u64, what: str) -> Result<u64, str> needs { C, Card } {
+    if d.apple() {
+        return match d.metal.room(std.num.max(bytes, 256)) {
+            .Ok(p) => .Ok(p),
+            .Err(e) => .Err(bleedner.text.cat6("the card has no room for ", what.clone(), ", ", bleedner.text.fixed(bytes.to_f64() / 1e6, 1), " MB", e)),
+        }
+    }
     let p = 0u64
     let code = Card.alloc(d.alloc, mut p, size(std.num.max(bytes, 256)))
     if code != 0 {
@@ -1044,9 +1279,13 @@ priv fn Loaded.room(mut g: Loaded, i: u64, bytes: u64, what: str) -> Result<u64,
     .Ok(p)
 }
 
-fn Loaded.free(mut g: Loaded, i: u64) needs { Card } {
+fn Loaded.free(mut g: Loaded, i: u64) needs { C, Card } {
     if g.slots[i].p != 0 && !g.dead {
-        let _ = Card.one(g.card.driver.free, g.slots[i].p)
+        if i == S_NODES && g.card.driver.apple() {
+            g.card.driver.metal.fell()
+        } else {
+            g.card.driver.give(g.slots[i].p)
+        }
     }
     g.slots[i].p = 0
     g.slots[i].bytes = 0
@@ -1090,7 +1329,11 @@ fn Loaded.send(mut g: Loaded, to: u64, words: [u32], what: str) -> Result<(), st
             // The buffer is used again.
             g.finished(what)?
         } else {
-            d.ok(Card.upload(d.upload, to + i * 4, words[i..i + n], size(n * 4)), what)?
+            if d.apple() {
+                named(d.metal.write(to + i * 4, words[i..i + n]), what)?
+            } else {
+                d.ok(Card.upload(d.upload, to + i * 4, words[i..i + n], size(n * 4)), what)?
+            }
         }
         i += n
     }
@@ -1109,7 +1352,11 @@ fn Loaded.bring(mut g: Loaded, mut to: [u8], from: u64, what: str) -> Result<(),
             d.ok(Card.download_at(d.download, p, from + i, size(n)), what)?
             let _ = C.fetch(mut to[i..i + n], p, size(n))
         } else {
-            d.ok(Card.download(d.download, mut to[i..i + n], from + i, size(n)), what)?
+            if d.apple() {
+                named(d.metal.fetch(mut to[i..i + n], from + i), what)?
+            } else {
+                d.ok(Card.download(d.download, mut to[i..i + n], from + i, size(n)), what)?
+            }
         }
         i += n
     }
@@ -1127,6 +1374,18 @@ priv fn Loaded.put(mut g: Loaded, i: u64, words: [u32], what: str) -> Result<u64
     let p = g.room(i, words.len() * 4, what)?
     g.send(p, words, what)?
     .Ok(p)
+}
+
+/// Has Metal build the tree over the corners that are on the card, and waits for it.
+priv fn Loaded.grow(mut g: Loaded, triangles: u64, what: str) -> Result<(), str> needs { C, Card } {
+    let d = g.card.driver
+    g.free(S_NODES)
+    match d.metal.tree(g.slots[S_INPUTS].p, triangles) {
+        .Ok(p) => { g.slots[S_NODES].p = p },
+        .Err(e) => return .Err("$what: $e"),
+    }
+    g.slots[S_NODES].used = true
+    g.finished(what)
 }
 
 /// Uploads the nodes of a tree, as the kernels in use want them.
@@ -1153,10 +1412,10 @@ priv fn Loaded.renew(mut g: Loaded, i: u64, move words: Vec<u32>, what: str) -> 
 }
 
 /// Frees the sums of a lane.
-priv fn Loaded.forget(mut g: Loaded, lane: u64) needs { Card } {
+priv fn Loaded.forget(mut g: Loaded, lane: u64) needs { C, Card } {
     for k in 0..2 {
         if g.lanes[lane].sums[k] != 0 && !g.dead {
-            let _ = Card.one(g.card.driver.free, g.lanes[lane].sums[k])
+            g.card.driver.give(g.lanes[lane].sums[k])
         }
         g.lanes[lane].sums[k] = 0
     }
@@ -1196,7 +1455,7 @@ priv fn set4(mut j: [u32; 124], at: u64, a: u64, b: u64, c: u64, d: u64) {
 /// The picture, its sums and its images on the card.
 struct Work {
     driver: Driver,
-    kernels: [u64; 12],
+    kernels: [u64; 16],
     stopped: u64,
     queues: [u64; 4],
     /// C's memory for the job.
@@ -1206,8 +1465,10 @@ struct Work {
     /// How long to wait for a launch, in ms, before the card counts as lost, and whether it is.
     patience: f64,
     dead: bool,
+    /// How many ms the card was at work by its own clock since the last launch began, or 0 if it does not say.
+    card: f64,
     /// Of each kernel how often it ran, how long in all and at most, in ms.
-    spent: [(u64, f64, f64); 12],
+    spent: [(u64, f64, f64); 16],
 }
 
 /// Runs a kernel over the size in the job. A launch is kept to a fraction of a second, or a card that also draws the
@@ -1218,7 +1479,7 @@ fn Work.run(mut r: Work, kernel: u64, job: [u32; 124], wait: bool) -> Result<(),
     let x = (j[SIZE].to_u64() + 7) / 8
     let high = (j[SIZE + 1].to_u64() + 7) / 8
     // The first pixel row of those that trace is in the job already, the others start at the top.
-    let most = if kernel == TRACE { std.num.max(high, 1) } else { std.num.max(32768 / x, 1) }
+    let most = if kernel == TRACE { std.num.max(high, 1) } else { std.num.max((if d.apple() { 8192u64 } else { 32768u64 }) / x, 1) }
     let first = 0u64
     while first < high {
         let t = std.perf.now_ns()
@@ -1226,12 +1487,17 @@ fn Work.run(mut r: Work, kernel: u64, job: [u32; 124], wait: bool) -> Result<(),
             j[BATCH + 3] = (first * 8).to_u32()
         }
         let _ = C.fill_words(r.at, j, size(JOB * 4))
-        let args: [u64; 1] = [r.at]
-        d.ok(Card.launch(d.launch, r.kernels[kernel], x.to_u32(), std.num.min(most, high - first).to_u32(), 1, 64, 1, 1, 0, 0, args, 0), KERNELS[kernel])?
+        r.card = 0.0
+        if d.apple() {
+            named(d.metal.launch(r.kernels[kernel], x, std.num.min(most, high - first), r.at, JOB * 4), KERNELS[kernel])?
+        } else {
+            let args: [u64; 1] = [r.at]
+            d.ok(Card.launch(d.launch, r.kernels[kernel], x.to_u32(), std.num.min(most, high - first).to_u32(), 1, 64, 1, 1, 0, 0, args, 0), KERNELS[kernel])?
+        }
         if wait || r.told || r.busy < 0.4 {
             r.wait(KERNELS[kernel])?
         }
-        let took = ms(t)
+        let took = if r.card > 0.0 { r.card } else { ms(t) }
         let (n, all, longest) = r.spent[kernel]
         r.spent[kernel] = (n + 1, all + took, bleedner.math.fmax(longest, took))
         first += most
@@ -1295,7 +1561,8 @@ priv fn Work.piece(mut r: Work, mut j: [u32; 124], w: u64, first: u64, batch: u6
     j[SIZE + 1] = rows.to_u32()
     let t = std.perf.now_ns()
     r.run(TRACE, j, true)?
-    .Ok(ms(t) / 1000.0)
+    // While others use the computer too, the card's own clock says more of the next launch.
+    .Ok((if r.card > 0.0 { r.card } else { ms(t) }) / 1000.0)
 }
 
 /// Whether queues are quicker for a scene with strands. Every round of them costs three launches, however few rays it has,
@@ -1459,18 +1726,18 @@ priv fn Work.groups(mut r: Work, i: u64, j: [u32; 124], n: u64) -> Result<f64, s
 priv fn Work.wait(mut r: Work, what: str) -> Result<(), str> needs { C, Card } {
     let d = r.driver
     let t = std.perf.now_ns()
-    // 600 is "not ready" in both.
-    while d.query != 0 && Card.one(d.query, 0) == 600 {
+    while d.busy() {
         let took = ms(t)
         if took > r.patience {
             r.dead = true
             return .Err(bleedner.text.cat4(what.clone(), ": the card has not answered for ", bleedner.text.fixed(took / 1000.0, 0), " s"))
         }
         if took > 0.1 {
-            let _ = Card.pause(own(c"usleep"), 50)
+            nap(50)
         }
     }
-    d.ok(Card.plain(d.wait), what)
+    r.card += d.finish(what)?
+    .Ok(())
 }
 
 /// What the first samples teach: their counters and what comes of them.
@@ -1515,8 +1782,11 @@ fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.T
     if p.plain && !std.mem.replace(mut s.plain, true) {
         std.sys.Stdio.eprintln("note: on the card, fur and weather are rendered without --better")
     }
+    if p.adaptive && (MAC || !p.spread) && !std.mem.replace(mut s.even, true) {
+        std.sys.Stdio.eprintln("note: on the card, --adaptive does nothing for fur and weather, without the denoiser, and on Macs")
+    }
     // The trees are built elsewhere: each has to be that of these lists.
-    if triangles > 0 && tree.nodes.is_empty() || tree.nodes.len() % 16 != 0 || tree.order.len() != triangles * 12 || pieces > 0 && extra.hair.nodes.is_empty() || extra.hair.nodes.len() % 16 != 0 || extra.hair.pieces.len() != pieces * 8 || extra.hair.looks.len() != pieces * 4 {
+    if !MAC && (triangles > 0 && tree.nodes.is_empty() || tree.nodes.len() % 16 != 0 || tree.order.len() != triangles * 12 || pieces > 0 && extra.hair.nodes.is_empty() || extra.hair.nodes.len() % 16 != 0 || extra.hair.pieces.len() != pieces * 8 || extra.hair.looks.len() != pieces * 4) {
         return .Err("a tree that is not that of the scene")
     }
     if air > 0 && !p.blobs[11].is_empty() {
@@ -1543,6 +1813,9 @@ fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.T
         for card in pick(s.number, e)? {
             let set = set_for(card, air > 0, !p.blobs[9].is_empty(), p.better, clear, triangles)
             let g = Loaded.new(card, e)
+            if MAC && card.score < 1.0 && !s.asked {
+                return .Err("${card.name}: it has no hardware for rays, so the CPU may be as fast. --gpu uses it all the same.")
+            }
             let r: Result<(), str> = if s.refused is .Some(w) && w.0 == card.number { .Err("${card.name}: ${w.1}") } else { g.ready(set, e) }
             match r {
                 .Ok(_) => {
@@ -1599,7 +1872,7 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
     let start = std.perf.now_ns()
     g.ready(set, e)?
     let d = g.card.driver
-    let r = Work { driver: d, kernels: g.kernels[set].each, stopped: g.kernels[set].stopped, queues: g.kernels[set].queues, at: g.job, busy: g.card.busy, told: e.told, patience: e.patience * 1000.0, dead: false, spent: [(0u64, 0.0, 0.0); 12] }
+    let r = Work { driver: d, kernels: g.kernels[set].each, stopped: g.kernels[set].stopped, queues: g.kernels[set].queues, at: g.job, busy: g.card.busy, told: e.told, patience: e.patience * 1000.0, dead: false, card: 0.0, spent: [(0u64, 0.0, 0.0); 16] }
     // A previous moment may have had weather even if this one has none.
     r.kernels[FALL] = g.kernels[AIR].each[FALL]
     let j: [u32; 124] = [0u32; 124]
@@ -1625,7 +1898,11 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
         let fresh = g.renew(S_INPUTS + i, std.mem.take(mut p.blobs[i + 1]), WHAT[i])?
         put64(mut j, INPUTS + i * 2, g.slots[S_INPUTS + i].p)
         // The same corners have the same tree.
-        if i == 0 && (fresh || g.wide != wide || g.slots[S_NODES].p == 0 || g.slots[S_CORNERS].p == 0) {
+        if i == 0 && d.apple() {
+            if fresh || g.slots[S_NODES].p == 0 {
+                g.grow(p.blobs[0][27].to_u64(), "the tree")?
+            }
+        } else if i == 0 && (fresh || g.wide != wide || g.slots[S_NODES].p == 0 || g.slots[S_CORNERS].p == 0) {
             // Should one of these fail, `frame` frees the corners too.
             let _ = g.put_tree(S_NODES, tree.nodes, wide, "the tree")?
             g.wide = wide
@@ -1680,7 +1957,7 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
         r.queues = [0u64; 4]
     }
     // From here on only the card is at work. If it hangs, nothing more is asked of it.
-    let done = r.work(mut g, mut j, falls, previous, flakes, p.settings, p.denoise, lane, moment, last, ms(start), teach, p.sky)
+    let done = r.work(mut g, mut j, falls, previous, flakes, p.settings, p.denoise, lane, moment, last, ms(start), teach, p.sky, p.spread && !MAC && moment == 0 && last && p.blobs[0][22] > (if p.adaptive { 4u32 } else { 47 }))
     g.dead = g.dead || r.dead
     done
 }
@@ -1699,7 +1976,7 @@ fn Work.passes(mut r: Work, job: [u32; 124], first: u64, samples: u64, move befo
     // while they fit together. A piece is meant to take two thirds of the time that a launch may, as samples differ.
     let aim = busy * 0.65
     let pieces = move before
-    let budget = (if busy < 0.4 { 262144u64 } else { 1048576u64 }) * 6 / std.num.max(bounces, 6)
+    let budget = (if r.driver.apple() { 65536u64 } else if busy < 0.4 { 262144u64 } else { 1048576u64 }) * 6 / std.num.max(bounces, 6)
     let batch = std.num.min(std.num.min(std.num.max(budget / count, 1), 64), samples - first)
     if !pieces.is_empty() {
         batch = std.num.min(fitting(pieces, aim), samples - first)
@@ -1735,6 +2012,109 @@ fn Work.passes(mut r: Work, job: [u32; 124], first: u64, samples: u64, move befo
     .Ok(move pieces)
 }
 
+/// How many portions are traced before their sums are added up, 64 bytes each: more than the 64 pixels of a tile can have.
+priv const PORTIONS: u64 = 0x10_0000
+priv const PORTION: u64 = 4
+/// The numbers of `Needs` there, 8 bytes each.
+priv const NEEDS: u64 = 4098
+
+/// Traces what is left after the first `some` samples of each pixel where there is noise: gpu/kernels/gpu/uneven.h says how. `took` ms
+/// those took. False if all pixels should rather get the same, which is not done yet then.
+fn Work.spread(mut r: Work, mut g: Loaded, job: [u32; 124], some: u64, took: f64) -> Result<bool, str> needs { C, Card, std.sys.Stdio } {
+    let j = job
+    let start = std.perf.now_ns()
+    let d = r.driver
+    let w = j[20].to_u64()
+    let h = j[21].to_u64()
+    let spp = j[22].to_u64()
+    let count = w * h
+    let tiles = ((w + 7) / 8) * ((h + 7) / 8)
+    j[SIZE] = w.to_u32()
+    j[SIZE + 1] = h.to_u32()
+    // The images of the denoiser, which are not in use yet: two of them, lists for each pixel and for each tile, and the sums.
+    let what = "the second pass"
+    let without = g.room(S_IMAGES, count * 16, what)?
+    let need = g.room(S_IMAGES + 1, std.num.max(count * 16, count * 8 + tiles * 256), what)?
+    let lists = g.room(S_IMAGES + 3, std.num.max(count * 16, 65536 + tiles * 4), what)?
+    let sums = g.room(S_IMAGES + 4, std.num.max(count * 16, PORTIONS * 64), what)?
+    let soft = need + count * 4
+    let within = need + count * 8
+    g.send(lists, bleedner.math.filled32(NEEDS * 2, 0u32), what)?
+    set4(mut j, BATCH, some, 0, 0, 0)
+    r.step(mut j, NEED, [without, need, lists, 0], 0, 0, true)?
+    r.step(mut j, SOFTEN, [without, need, lists, soft], 0, 0, true)?
+    let b: Vec<u8> = bleedner.math.filled(NEEDS * 8, 0u8)
+    g.bring(mut b, lists, what)?
+    let bins: Vec<u64> = bleedner.math.room<u64>(4096)
+    for i in 0u64..4096 {
+        bins.push(std.bytes.load_u64_le(b, 16 + i * 8))
+    }
+    let noise = std.bytes.load_u64_le(b, 8).to_f64() / 65536.0 / count.to_f64()
+    let .Some((others, least)) = bleedner.render.gpu_others(std.bytes.load_u64_le(b, 0).to_f64() / 65536.0, count, spp, noise) else {
+        if r.told {
+            std.sys.Stdio.eprintln(bleedner.text.cat3("gpu: noise ", bleedner.text.fixed(noise, 2), ", in specks: the same samples for all"))
+        }
+        return .Ok(false)
+    }
+    let by = bleedner.render.gpu_scale(bins, spp, others, least).to_f32()
+    r.step(mut j, DEAL, [soft, within, lists, 0], by.to_bits().to_u64(), least.to_f32().to_bits().to_u64(), true)?
+    // Where the portions of each tile begin.
+    let many: Vec<u8> = bleedner.math.filled(tiles * 4, 0u8)
+    g.bring(mut many, lists, what)?
+    let first: Vec<u32> = bleedner.math.room<u32>(tiles + 1)
+    let all = 0u64
+    for t in 0..tiles {
+        first.push(all.to_u32())
+        let n = le(many, t * 4)
+        // What the card has counted is the size of the next launches, so it is not taken on trust.
+        if n > spp * 128 || all + n > 0x7fff_ffff {
+            return .Err("the card has miscounted the samples of the picture")
+        }
+        all += n
+    }
+    first.push(all.to_u32())
+    g.send(lists, first, what)?
+    for i in 0..3 {
+        put64(mut j, IMAGES + i * 2, [lists, within, sums][i])
+    }
+    // So many groups at once as take a tenth of the time that a launch may, if they are three times as hard as the mean of the picture.
+    let each = took / (count * some).to_f64() * (64 * PORTION * 3).to_f64()
+    let groups = std.num.max((r.busy * 100.0 / bleedner.math.fmax(each, 1e-6)).to_u64(), 1)
+    let t0 = 0u64
+    while t0 < tiles {
+        // As many whole tiles as there is room for their sums.
+        let t1 = t0 + 1
+        while t1 < tiles && first[t1 + 1].to_u64() - first[t0].to_u64() <= PORTIONS {
+            t1 += 1
+        }
+        let from = first[t0].to_u64()
+        let end = first[t1].to_u64()
+        j[KNOBS] = from.to_u32()
+        let at = from
+        while at < end {
+            let n = std.num.min(groups, (end - at + 63) / 64)
+            set4(mut j, BATCH, at, PORTION, some, end)
+            j[SIZE] = (n * 8).to_u32()
+            j[SIZE + 1] = 8
+            let t = std.perf.now_ns()
+            r.run(TRACE, j, true)?
+            let took = bleedner.math.fmax(ms(t), 1e-3)
+            // A third of the time that it may take, as the next may be harder.
+            groups = std.num.max(std.num.min(groups * 2, (r.busy * 330.0 * n.to_f64() / took).to_u64()), 1)
+            at += n * 64
+        }
+        set4(mut j, BATCH, t0, 0, some, 0)
+        j[SIZE] = ((t1 - t0) * 8).to_u32()
+        j[SIZE + 1] = 8
+        r.run(GATHER, j, true)?
+        t0 = t1
+    }
+    if r.told {
+        std.sys.Stdio.eprintln(bleedner.text.cat8("gpu: noise ", bleedner.text.fixed(noise, 2), ", ", bleedner.text.fixed(some.to_f64() + (all * PORTION).to_f64() / count.to_f64(), 1), " samples a pixel, spread by noise, ", bleedner.text.fixed(ms(start), 1), " ms after the first ", some))
+    }
+    .Ok(true)
+}
+
 /// How many samples of all these pieces fit into one launch.
 priv fn fitting(pieces: Vec<Piece>, aim: f64) -> u64 {
     let all = 0.0
@@ -1744,7 +2124,7 @@ priv fn fitting(pieces: Vec<Piece>, aim: f64) -> u64 {
     std.num.max(bleedner.math.fmin(aim / bleedner.math.fmax(all, 1e-9), 64.0).to_u64(), 1)
 }
 
-fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], previous: u64, flakes: u64, settings: [f32; 4], denoised: bool, lane: u64, moment: u64, last: bool, build: f64, teach: u64, sky: Vec<f64>) -> Result<Picture, str> needs { C, Card, std.sys.Stdio } {
+fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], previous: u64, flakes: u64, settings: [f32; 4], denoised: bool, lane: u64, moment: u64, last: bool, build: f64, teach: u64, sky: Vec<f64>, two: bool) -> Result<Picture, str> needs { C, Card, std.sys.Stdio } {
     let d = r.driver
     let told = r.told
     let w = j[20].to_u64()
@@ -1752,12 +2132,13 @@ fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], pre
     let samples = j[22].to_u64()
     let bounces = j[23].to_u64()
     let count = w * h
+    let spread = two
     let start = std.perf.now_ns()
     if r.queues[0] == 0 || !r.queued(mut g, j)? {
         let pieces: Vec<Piece> = Vec.new()
         let some = 0u64
         if teach > 0 {
-            some = bleedner.render.teachers(samples)
+            some = if spread { bleedner.render.gpu_first(samples) } else { bleedner.render.teachers(samples) }
             let at = (j[INPUTS + 14].to_u64() | (j[INPUTS + 15].to_u64() << 32)) + teach
             g.send(at, bleedner.math.filled32(bleedner.render.TAUGHT * 2, 0u32), "the lessons of the first samples")?
             j[MODE] = std.f32.to_bits(2.0f32)
@@ -1774,7 +2155,16 @@ fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], pre
                 std.sys.Stdio.eprintln(bleedner.text.cat6("gpu: ", some, if learnt.is_empty() { " samples had nothing to teach, " } else { " samples have taught the others, " }, bleedner.text.fixed(ms(t), 1), " ms", ""))
             }
         }
-        let _ = r.passes(j, some, samples, move pieces)?
+        if spread {
+            if some == 0 {
+                some = bleedner.render.gpu_first(samples)
+                pieces = r.passes(j, 0, some, move pieces)?
+            }
+            spread = r.spread(mut g, j, some, ms(start))?
+        }
+        if !spread {
+            let _ = r.passes(j, some, samples, move pieces)?
+        }
     }
     j[SIZE] = w.to_u32()
     j[SIZE + 1] = h.to_u32()
@@ -1853,7 +2243,7 @@ fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], pre
     g.bring(mut done.rgba, out, "the picture did not come back")?
     done.finish_ms = ms(start)
     if told {
-        for i in 0u64..12 {
+        for i in 0u64..16 {
             let (n, all, longest) = r.spent[i]
             if n > 0 {
                 std.sys.Stdio.eprintln(bleedner.text.cat9("gpu: ", KERNELS[i].clone(), " ran ", n, " times, ", bleedner.text.fixed(all, 1), " ms, the longest ", bleedner.text.fixed(longest, 1), " ms"))
@@ -1900,6 +2290,9 @@ pub layer Gpu.Live: Gpu needs { C, Card, std.sys.Fs, std.sys.Stdio } {
     }
 
     fn wide_steps() {
+        if std.os.target() is .Windows {
+            return
+        }
         let f = own(c"mallopt")
         if f != 0 {
             // M_MMAP_THRESHOLD, 32 MB, the most it takes, and M_TRIM_THRESHOLD: they do not grow with use once one is set. M_TOP_PAD, 64 MB.
@@ -1961,7 +2354,7 @@ pub layer Gpu.Live: Gpu needs { C, Card, std.sys.Fs, std.sys.Stdio } {
     }
 
     fn rest() {
-        let _ = Card.pause(own(c"usleep"), 5000)
+        nap(5000)
     }
 
     fn note(why: str) {
@@ -1988,6 +2381,15 @@ pub layer Gpu.Live: Gpu needs { C, Card, std.sys.Fs, std.sys.Stdio } {
 
     fn kernels() -> str {
         state.with { mut s => about(mut s) }
+    }
+
+    fn machine() -> (str, str) {
+        if std.os.target() is .Windows {
+            let cpu = variable(c"PROCESSOR_IDENTIFIER") ?? "a processor without a name"
+            ("windows ${bleedner.windows.version()}, $cpu", variable(c"TEMP") ?? ".")
+        } else {
+            ("", "")
+        }
     }
 
     fn give_up(why: str) {
@@ -2017,7 +2419,7 @@ pub layer Gpu.Live: Gpu needs { C, Card, std.sys.Fs, std.sys.Stdio } {
             true
         }
         if used {
-            Card.leave(own(c"_exit"), code.to_i32())
+            end(code)
         }
     }
 }

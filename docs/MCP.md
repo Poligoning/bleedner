@@ -35,9 +35,13 @@ Most other programs take this in their settings:
 
 Then ask for what you want: "make a wooden market stall for Roblox, 12 studs wide, and show me pictures from two sides".
 
+What the guide, warnings and errors say is put in terms of these tools: `guide with topic materials`, `raise collide`. What only
+the command line has is left out of the guide, but for the topic `cli`.
+
 ## What it cannot do
 
-- It writes only into its folder, also by way of links, and only model files, pictures and `.pipe` scripts. Scripts can load models
+- It writes only into its folder, also by way of links, and only model files, pictures and `.pipe` scripts. Baked
+  textures of Roblox exports also go to Bleedner's own cache, as from the command line (`BLEEDNER_CACHE=off` turns that off). Scripts can load models
   and pictures from elsewhere, if you can read them.
 - Each call is a run of its own with a limit: 60 seconds for a check, 300 for a traced picture or an export.
 - It does not put anything into Roblox Studio: you import the file, and run the `.luau` in the command bar ([ROBLOX.md](ROBLOX.md)).

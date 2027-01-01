@@ -64,7 +64,12 @@ pub const D_METER: u64 = 11
 pub const D_BRIGHT: u64 = 12
 pub const D_BLUR: u64 = 13
 pub const D_FINISH: u64 = 14
-const DRAWS: [str; 15] = ["draw_1_clear", "draw_2_sort", "draw_3_pixels", "draw_4_maps", "draw_5_small", "draw_6_note", "draw_7_box", "draw_8_net", "draw_9_paint", "draw_keep_", "draw_count_", "draw_meter_", "draw_bright_", "draw_blur_", "draw_finish_"]
+pub const D_THINGS: u64 = 15
+pub const D_ALONE: u64 = 16
+pub const D_JOIN: u64 = 17
+pub const D_WHOLE: u64 = 18
+const DRAWS: [str; 19] = ["draw_1_clear", "draw_2_sort", "draw_3_pixels", "draw_4_maps", "draw_5_small", "draw_6_note", "draw_7_box", "draw_8_net", "draw_9_paint", "draw_keep_", "draw_count_", "draw_meter_", "draw_bright_", "draw_blur_", "draw_finish_",
+    "draw_things_", "draw_alone_", "draw_join_", "draw_whole_"]
 
 /// The places of a job of the drawing, and its words.
 const SHEETS: u64 = 24
@@ -84,7 +89,7 @@ struct Sheet {
 
 /// The kernels of the drawing on a card, and for each lane its places.
 struct Easel {
-    kernels: [u64; 15],
+    kernels: [u64; 19],
     job: u64,
     sheets: Vec<Vec<Sheet>>,
     /// Which lanes are in the middle of a picture.
@@ -93,7 +98,7 @@ struct Easel {
     turns: u64,
 }
 
-fn Easel.new() -> Easel { Easel { kernels: [0u64; 15], job: 0, sheets: Vec.new(), open: Vec.new(), turns: 0 } }
+fn Easel.new() -> Easel { Easel { kernels: [0u64; 19], job: 0, sheets: Vec.new(), open: Vec.new(), turns: 0 } }
 
 /// The error of a card that is full only as long as other pictures are being drawn: after a `Gpu.rest` it may have room.
 pub const BUSY: str = "the card is full of other pictures"
@@ -102,9 +107,9 @@ pub const BUSY: str = "the card is full of other pictures"
 pub const LOST: str = "the card no longer has the scene"
 
 /// The kernels of the drawing.
-priv fn Driver.load_draws(d: Driver, id: i32, e: Settings) -> Result<[u64; 15], str> needs { C, Card, std.sys.Fs } {
+priv fn Driver.load_draws(d: Driver, id: i32, e: Settings) -> Result<[u64; 19], str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
     let (module, _) = d.module(id, "draw", e)?
-    let found: [u64; 15] = [0u64; 15]
+    let found: [u64; 19] = [0u64; 19]
     for i in 0..DRAWS.len() {
         let f = 0u64
         let code = provide { std.mem.Arena } {
@@ -118,7 +123,7 @@ priv fn Driver.load_draws(d: Driver, id: i32, e: Settings) -> Result<[u64; 15], 
 
 /// Frees what no picture in work has: the lists of the path tracer that are not marked, and those of the lanes that are not
 /// in the middle of a drawing, but for `lane`. Whether there was any.
-fn Loaded.spare(mut g: Loaded, lane: u64) -> bool needs { Card } {
+fn Loaded.spare(mut g: Loaded, lane: u64) -> bool needs { C, Card } {
     let more = false
     for k in 0..SLOTS {
         if !g.slots[k].used && g.slots[k].p != 0 {
@@ -239,17 +244,18 @@ fn Loaded.finished(mut g: Loaded, what: str) -> Result<(), str> needs { C, Card 
     let d = g.card.driver
     let t = std.perf.now_ns()
     // 600 is "not ready".
-    while d.query != 0 && Card.one(d.query, 0) == 600 {
+    while d.busy() {
         let took = ms(t)
         if took > g.patience * 1000.0 {
             g.dead = true
             return .Err(bleedner.text.cat4(what.clone(), ": the card has not answered for ", bleedner.text.fixed(took / 1000.0, 0), " s"))
         }
         if took > 0.1 {
-            let _ = Card.pause(own(c"usleep"), 50)
+            nap(50)
         }
     }
-    d.ok(Card.plain(d.wait), what)
+    let _ = d.finish(what)?
+    .Ok(())
 }
 
 priv fn Loaded.draw(mut g: Loaded, move p: Plan, lane: u64, e: Settings) -> Result<Drawn, str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
@@ -495,6 +501,9 @@ struct Sketch { config: Vec<u32>, level: f64, device: str, clear: bool }
 
 /// Why `--fast` cannot draw this scene on a card, if so.
 fn gpu_draw_why(sc: bleedner.lang.Scene) -> Option<str> {
+    if bleedner.gpu.MAC {
+        return .Some("--fast draws on the CPU only on a Mac")
+    }
     if sc.furry() {
         return .Some("--fast draws fur on the CPU only")
     }
@@ -553,8 +562,8 @@ fn put_view(v: View, what: u32, points: bool, mut tiles: u64, mut row: u64, mut 
         to.push(maps[k])
     }
     to.push(first.to_u32())
-    // One more for what is in many of them.
-    tiles += ((v.w + 7) / 8) * ((v.h + 7) / 8) + 1
+    // And one for each block of 8 by 8 of them, for what is in many.
+    tiles += ((v.w + 7) / 8) * ((v.h + 7) / 8) + ((v.w + 63) / 64) * ((v.h + 63) / 64)
 }
 
 /// The numbers and lists of a stage for the kernels: `Stage` in draw.cpp.
@@ -604,7 +613,7 @@ fn sorting(kept: Easel, a: u64, n: u64, tiles: u64, points: u64, ntris: u64, mut
     p.rooms.push((G_HEADS, tiles * 4))
     p.rooms.push((G_NODES, kept.nodes * 8))
     p.rooms.push((G_SETUPS, kept.setups * 80))
-    p.rooms.push((G_COUNT, 16))
+    p.rooms.push((G_COUNT, 20))
     let r = run_list(bleedner.gpu.D_CLEAR, std.num.max(tiles, points))
     r.knob[6] = tiles.to_u32()
     r.knob[7] = points.to_u32()
@@ -943,6 +952,16 @@ fn gpu_sketch_once(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h
         p.runs.push(n)
         let q = run_of(bleedner.gpu.D_PAINT, (w + 7) / 8, (h + 7) / 8)
         q.knob[2] = layer.to_u32()
+        q.knob[7] = pixels.to_u32()
+        p.runs.push(q)
+        // All but the first thing of each pixel, in lists of as many as there are pixels.
+        for k in [bleedner.gpu.D_THINGS, bleedner.gpu.D_ALONE, bleedner.gpu.D_JOIN] {
+            let t = run_list(k, pixels)
+            t.knob[2] = layer.to_u32()
+            t.knob[7] = pixels.to_u32()
+            p.runs.push(t)
+        }
+        q.kernel = bleedner.gpu.D_WHOLE
         p.runs.push(q)
     }
     if metered {

@@ -14,4 +14,4 @@ struct Kernel {
 extern "C" const Kernel standin_draw[] = {
     ONE(draw_1_clear), ONE(draw_2_sort), ONE(draw_3_pixels), ONE(draw_4_maps), ONE(draw_5_small), ONE(draw_6_note), ONE(draw_7_box),
     ONE(draw_8_net), ONE(draw_9_paint), ONE(draw_keep_), ONE(draw_count_), ONE(draw_meter_), ONE(draw_bright_), ONE(draw_blur_),
-    ONE(draw_finish_), {nullptr, 0, nullptr}};
+    ONE(draw_finish_), ONE(draw_things_), ONE(draw_alone_), ONE(draw_join_), ONE(draw_whole_), {nullptr, 0, nullptr}};

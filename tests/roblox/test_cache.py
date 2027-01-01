@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """The baked pictures that eval --roblox keeps on disk: run with BLEEDNER=binary. Needs nothing but Python. Each test has a
 folder of its own; the user's is never touched."""
-import concurrent.futures, os, pathlib, re, shutil, stat, struct, subprocess, tempfile, unittest, zlib
+import concurrent.futures, os, pathlib, re, shutil, stat, struct, subprocess, sys, tempfile, time, unittest, zlib
 BLEEDNER = os.path.realpath(os.environ['BLEEDNER']) if 'BLEEDNER' in os.environ else shutil.which('bleedner')
 SRC = pathlib.Path(__file__).resolve().parents[2] / 'src'
 HEAD = b'bleedner-baked1\n'
 LIMIT = 512 << 20
+# Elsewhere a program knows only its path, and keeps nothing in the first seconds after it was put there.
+LINUX = sys.platform.startswith('linux')
+EXE = '.exe' if BLEEDNER and BLEEDNER.endswith('.exe') else ''
 # A part whose pictures are kept raw for a shared sheet, one with UVs of its own (kept as PNGs), one with a glow, and one without pictures.
 SCRIPT = '''units("stud")
 small = box(2, 2, 2) | move(0, 0, 1) | mat("wood", color="#a8763e")
@@ -13,6 +16,10 @@ large = box(16, 1, 9) | unwrap() | move(0, 8, 5) | mat("brick", bump=1)
 lit = box(6, 6, 9) | move(20, 0, 5) | mat("windows", lit=0.5, emissive=(1, 0.8, 0.5))
 plain = box(1, 1, 1) | move(-5, 0, 1) | mat(color="#808080")
 '''
+
+
+def setUpModule():
+    if not LINUX: time.sleep(max(0, min(11, os.stat(BLEEDNER).st_ctime + 11 - time.time())))
 
 
 def png(path, color, n=16):
@@ -44,6 +51,20 @@ class Cache(unittest.TestCase):
         r = subprocess.run([binary or BLEEDNER, 'eval', '--roblox', '--out', 'a.glb', *more, 'a.pipe'], cwd=d, env=s.env(**env), capture_output=True, text=True, timeout=120)
         s.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return (d / 'a.glb').read_bytes(), (d / 'a.luau').read_bytes(), re.sub(r'[\d.]+ ?m?s\b', '', r.stdout), r.stderr
+
+    def another(s, name, text):
+        """The program with one other byte in a text of it, as another build would be."""
+        raw = pathlib.Path(BLEEDNER).read_bytes(); at = raw.index(b'removed '); p = s.dir / (name + EXE)
+        p.write_bytes(raw[:at] + text + raw[at + 1:]); p.chmod(0o755)
+        # A Mac runs nothing whose signature is wrong.
+        if sys.platform == 'darwin': subprocess.run(['codesign', '-s', '-', '-f', p], check=True, capture_output=True)
+        return p
+
+    def settle(s):
+        if not LINUX: time.sleep(11)
+
+    def seals(s):
+        return {f.read_bytes()[24:56] for f in s.files()}
 
     def files(s):
         return sorted(s.kept.glob('*')) if s.kept.is_dir() else []
@@ -146,15 +167,37 @@ class Cache(unittest.TestCase):
         s.assertEqual(s.used(script), 1); s.assertEqual(s.export(script), want)
 
     def test_another_program(s):
-        """The same program with one more byte at its end, or one other byte in a text of it, takes nothing from the first."""
+        """The same program with one other byte takes nothing from the first."""
         want = s.export(); before = {f: f.read_bytes() for f in s.files()}
-        raw = pathlib.Path(BLEEDNER).read_bytes(); at = raw.index(b'removed ')
-        for name, d in (('longer', raw + b'\0'), ('other', raw[:at] + b'R' + raw[at + 1:])):
-            p = s.dir / name; p.write_bytes(d); p.chmod(0o755)
+        programs = [(n, s.another(n, t)) for n, t in (('one', b'R'), ('two', b'S'))]; s.settle()
+        for name, p in programs:
             s.assertEqual(s.export(binary=str(p)), want)
             now = {f: f.read_bytes() for f in s.files()}
             s.assertEqual(set(now), set(before)); s.assertTrue(all(now[f][24:56] != before[f][24:56] for f in now), name)
             s.assertEqual({f: d[56:] for f, d in now.items()}, {f: d[56:] for f, d in before.items()})
+
+    def test_a_program_that_is_replaced_while_it_runs(s):
+        """Its pictures may not count as those of the one that has its place now."""
+        want = s.export(); old = s.another('here', b'R'); new = s.another('new', b'S'); s.settle()
+        sealed = []
+        for p in (old, new):
+            shutil.rmtree(s.kept); s.assertEqual(s.export(binary=p), want); sealed.append(s.seals()); s.assertEqual(len(s.files()), 3)
+        for how in ('moved', 'written'):
+            shutil.rmtree(s.kept, ignore_errors=True); d = s.dir / how; d.mkdir(); here = d / ('here' + EXE); other = d / ('new' + EXE); shutil.copy(old, here); shutil.copy(new, other); s.settle()
+            # It waits for its script, and has long looked where it is.
+            r = subprocess.Popen([here, 'eval', '--roblox', '--texture', '64', '--out', 'a.glb', '-'], cwd=d, env=s.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(1)
+            here.rename(d / ('away' + EXE))
+            if how == 'moved': other.rename(here)
+            else: shutil.copy(other, here)
+            r.communicate(SCRIPT, timeout=60); s.assertEqual(r.returncode, 0)
+            s.assertEqual((d / 'a.glb').read_bytes(), want[0]); s.assertFalse(s.seals() & sealed[1])
+            s.assertEqual(s.seals(), sealed[0] if LINUX else set())
+
+    @unittest.skipIf(LINUX, 'there the running file itself can be read')
+    def test_a_program_that_was_just_put_there(s):
+        want = s.export(SCRIPT, '--no-cache'); p = s.another('fresh', b'R'); s.assertEqual(s.export(binary=p), want); s.assertEqual(s.files(), [])
+        s.settle(); s.assertEqual(s.export(binary=p), want); s.assertEqual(len(s.files()), 3)
 
     def test_the_key_names_every_field(s):
         """A new field of a material, a mesh or a photo has to be in keep.blood. (Without it the program does not compile either.)"""
@@ -176,7 +219,8 @@ class Cache(unittest.TestCase):
         try:
             s.export(HOME=str(home)); s.export(HOME=str(home), XDG_CACHE_HOME=str(home / 'xdg')); s.export(HOME=str(s.dir / 'h2'), XDG_CACHE_HOME='not/whole')
         finally: os.umask(old)
-        for d in (home / '.cache/bleedner', home / 'xdg/bleedner', s.dir / 'h2/.cache/bleedner'):
+        all = (home / '.cache/bleedner', home / 'xdg/bleedner', s.dir / 'h2/.cache/bleedner') if LINUX else (home / 'Library/Caches/bleedner', s.dir / 'h2/Library/Caches/bleedner')
+        for d in all:
             s.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700); s.assertEqual(stat.S_IMODE(d.parent.stat().st_mode), 0o700)
             s.assertEqual([stat.S_IMODE(f.stat().st_mode) for f in d.iterdir()], [0o600] * 3)
 

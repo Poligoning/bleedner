@@ -267,24 +267,72 @@ fn Room.leave(r: Room) needs { std.sys.Fs } {
     let _ = gone.is_ok()
 }
 
-/// Whether `p`, which has no links in it, is `dir` or in it.
-fn within(p: str, dir: str) -> bool { p == dir || dir == "/" || p.starts_with(bleedner.text.cat2(dir.clone(), "/")) }
+/// Whether `p`, which has no links in it, is `dir` or in it. Windows has \ between folders, and / too.
+fn within(p: str, dir: str) -> bool { p == dir || std.path.is_under_in(std.path.host_flavor(), p, dir) }
+
+/// Whether Windows might take a name on this way for another one, or for no file at all. `a.glb:b` is a hidden part of a.glb. A dot or a
+/// space at the end is left out, so that `.. ` may be the folder above. NUL, CON, COM1 and their like are devices in every folder,
+/// before Windows 11 also with an ending.
+fn odd(way: str) -> bool {
+    for part in way.replace("\\", "/").split("/") {
+        if part.is_empty() {
+            continue
+        }
+        let last = part.byte(part.len() - 1)
+        if last == '.' || last == ' ' {
+            return true
+        }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if c < 32u8 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+                return true
+            }
+        }
+        let name = std.text.ascii_lower_str(part[0..bleedner.text.find(part, ".", 0) ?? part.len()].trim())
+        for d in ["nul", "con", "prn", "aux", "conin$$", "conout$$", "clock$$"] {
+            if name == d {
+                return true
+            }
+        }
+        // One digit after it, of which Windows also knows three that are written high.
+        if name.starts_with("com") || name.starts_with("lpt") {
+            let n = name[3..name.len()].clone()
+            if n.len() == 1 && n.byte(0) >= '0' && n.byte(0) <= '9' || n == "¹" || n == "²" || n == "³" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "names that Windows takes for something else" {
+    for s in ["\\a.glb", "\\a b\\c.d.glb", "\\console.glb", "\\com10.glb", "\\null\\ж.glb", "\\.a.glb", "\\comet.glb"] {
+        assert !odd(s)
+    }
+    for s in ["\\a.glb:b", "\\a:b\\c.glb", "\\a.glb.", "\\a.glb ", "\\.. \\c.glb", "\\...\\c.glb", "\\NUL", "\\nul.glb", "\\x\\CON .glb", "\\aux\\c.glb", "\\COM1.glb", "\\lpt².glb", "\\CONOUT$$", "\\a?.glb"] {
+        assert odd(s)
+    }
+}
 
 /// The whole path of `p`, which has to lie in the folder, also by the links on the way; the file itself need not be there.
 fn Server.place(s: Server, p: str) -> Result<str, str> needs { std.sys.Fs } {
-    let whole = std.path.normalize(std.path.join(s.dir, p))
+    let os = std.path.host_flavor()
+    let whole = std.path.normalize_in(os, std.path.join_in(os, s.dir, p))
     let out = bleedner.text.cat5("'", p.clone(), "' is not in the folder of this server, ", s.dir.clone(), "")
     if p.is_empty() || p.contains("\0") || !within(whole, s.dir) || whole == s.dir {
         return .Err(out)
     }
-    let leaf = std.path.file_name(whole) catch { std.NotFound => return .Err(out) }
-    let above = std.path.parent(whole) catch { std.NotFound => return .Err(out) }
+    let leaf = std.path.file_name_in(os, whole) catch { std.NotFound => return .Err(out) }
+    let above = std.path.parent_in(os, whole) catch { std.NotFound => return .Err(out) }
+    if os is .Windows && odd(whole[std.num.min(s.dir.len(), whole.len())..whole.len()]) {
+        return .Err(bleedner.text.cat3("'", p.clone(), "' has a name that Windows takes for something else"))
+    }
     let real: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(above)? }
     let .Ok(real) = real else { return .Err(bleedner.text.cat3("the folder of '", p.clone(), "' is not there")) }
     if !within(real, s.dir) {
         return .Err(out)
     }
-    let path = std.path.join(real, leaf)
+    let path = std.path.join_in(os, real, leaf)
     // What is there already may itself be a link to somewhere else, or to nowhere.
     let there: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(path)? }
     if there is .Ok(st) {
@@ -330,6 +378,31 @@ fn Server.script(s: Server, g: Given) -> Result<str, str> needs { std.sys.Fs } {
     .Ok(t)
 }
 
+/// A line of this program for one who has the tools and not the command line.
+fn told(l: str) -> str {
+    if l.contains("bleedner spec") {
+        return l.replace("rig|sculta|cli|all", "rig|sculta").replace("`bleedner spec materials`", "guide with topic materials").replace("`bleedner spec`", "guide").replace("bleedner spec ", "guide with topic ")
+    }
+    if l.contains("roblox: ") && l.contains(" --") {
+        return l.replace(" and --studs", "").replace("add --roblox-decimate or ", "").replace(", or try --share-meshes", "").replace(" --collide", " collide").replace(" --texture", " texture")
+    }
+    l.clone()
+}
+
+/// The guide without what is about the command line.
+fn guide(text: str) -> str {
+    let out = ""
+    for l in text.lines() {
+        if l.starts_with("Check: bleedner eval") {
+            out.push("check tells of each part: F faces, WT=ok closed, pieces if not 1, g genus if not 0, vol, bbox\n")
+        } else if !l.starts_with(" --") && !l.starts_with(" Look: -q") && !l.starts_with(" User wants it fast") && !l.starts_with("bleedner eval --roblox") && !l.starts_with(" Any of these but") {
+            out.push(l)
+            out.push("\n")
+        }
+    }
+    out
+}
+
 /// Runs this program with `args` in the folder: what it said, and whether all went well.
 fn Server.run(s: Server, args: Vec<str>, seconds: u64, room: str) -> (str, bool) needs { std.sys.Process } {
     let cmd = std.sys.command(s.program)
@@ -351,6 +424,7 @@ fn Server.run(s: Server, args: Vec<str>, seconds: u64, room: str) -> (str, bool)
         if l.is_empty() || l.starts_with("wrote ") && !room.is_empty() && l.contains(room) {
             continue
         }
+        let l = told(l)
         if out.len() + l.len() > REPORT {
             out.push("... and more\n")
             break
@@ -379,10 +453,10 @@ fn Server.call(s: Server, name: str, given: str, known: [str]) -> Result<Answer,
             return .Err("topic is a word, such as kit")
         }
         if !topic.is_empty() {
-            args.push(topic)
+            args.push(topic.clone())
         }
         let (text, well) = s.run(args, QUICK, "")
-        return .Ok(Answer { text, bad: !well, image: Vec.new() })
+        return .Ok(Answer { text: if topic == "cli" || topic == "all" { text } else { guide(text) }, bad: !well, image: Vec.new() })
     }
     if name == "inspect" {
         let .Some(f) = g.text("file")? else { return .Err("inspect needs file") }
@@ -409,10 +483,14 @@ fn Server.work(s: Server, name: str, g: Given, script: str, room: str) -> Result
     } else if name == "render" {
         args.push("render")
         if g.text("view")? is .Some(v) {
-            // The program itself knows which there are.
+            if v != "iso" && v != "front" && v != "back" && v != "left" && v != "right" && v != "top" {
+                return .Err("view must be iso, front, back, left, right, or top")
+            }
             args.push("--view")
             args.push(v)
         }
+        args.push("--frames")
+        args.push("1")
         let w = g.whole("width", 64, WIDEST)? ?? 768
         let h = g.whole("height", 64, WIDEST)? ?? 576
         args.push("--size")

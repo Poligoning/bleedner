@@ -2,7 +2,7 @@
 
 namespace bleedner
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     provide { std.Unsafe } {
         provide { std.tasks.PoolTasks, bleedner.gpu.C, bleedner.gpu.Card, bleedner.view.Sdl, bleedner.gpu.Gpu.Live } {
             let args = std.os.args()

@@ -570,15 +570,20 @@ pub fn inflate(b: [u8], size: u64) -> Vec<u8> {
     out
 }
 
+/// The most pixels of a picture that is read, 128 million: a small file can claim any number, and each takes memory.
+pub const MOST: u64 = 1u64 << 27
+
 /// Whether `b` starts as a picture that `decode_png` knows.
 @inline(never)
 pub fn is_png(b: [u8]) -> bool {
     if byte(b, 0) == 255 {
         return bleedner.jpeg.is_jpeg(b)
     }
+    let w = be(b, 16)
+    let h = be(b, 20)
     let depth = byte(b, 24)
     let kind = byte(b, 25)
-    b.starts_with(b"\x89PNG") && (depth == 8 || depth == 16) && (kind == 0 || kind >= 2 && kind <= 4 || kind == 6) && byte(b, 28) == 0
+    b.starts_with(b"\x89PNG") && w > 0 && h > 0 && w * h <= MOST && (depth == 8 || depth == 16) && (kind == 0 || kind >= 2 && kind <= 4 || kind == 6) && byte(b, 28) == 0
 }
 
 /// A JPEG, or a PNG picture of 8 or 16 bits a channel, not interlaced. `srgb` turns its values
@@ -595,6 +600,9 @@ pub fn decode_png(b: [u8], srgb: bool, mut im: bleedner.mesh.Img) -> bool needs 
 
 @overflow(wrap)
 priv fn png(b: [u8], srgb: bool, mut im: bleedner.mesh.Img) {
+    if !is_png(b) {
+        return
+    }
     let w = be(b, 16)
     let h = be(b, 20)
     let kind = byte(b, 25)

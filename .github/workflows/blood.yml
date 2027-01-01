@@ -1,44 +1,245 @@
+# Builds the programs, makes the packages and tries each on a real machine of its kind. A tag v1.2.3 also makes a draft of a
+# release, which a person looks at and publishes: release/GITHUB.md. What each step does is in scripts that run anywhere.
+#
+# Pull requests of strangers run this too. So: no secrets, `pull_request` and never `pull_request_target`, the right to read and
+# nothing else but for the job `draft`, which runs for tags only and takes no code from here. Actions are named by commit, tools have
+# checksums (release/fetch.sh). All machines are the ones that are free for public repositories.
 name: blood
 on:
   push:
-    branches: [main]
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
+  # By hand: everything but the draft, with the kernels for graphics cards.
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A newer push makes the older run needless. A release is never cut off.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+defaults:
+  run:
+    shell: bash
 env:
-  BLOOD_VERSION: "0.0.22"
+  BLEEDNER_CACHE: "off"
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-      - name: Install Clang
+          persist-credentials: false
+      - name: The tag is the version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python3 release/pack.py --tag "$GITHUB_REF_NAME"
+      - name: Fetch Blood and Clang
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang
-          clang --version | head -1
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
-        run: |
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
-          sh install.sh --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Check and test the Blood project
+          release/fetch.sh blood "$RUNNER_TEMP/blood"
+          release/fetch.sh llvm "$RUNNER_TEMP/llvm"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=$RUNNER_TEMP/llvm/bin/clang" >> "$GITHUB_ENV"
+      - name: Check
         run: |
           blood check
           blood test
-      - name: Build release binary
-        run: blood build --release --lto=full bleedner.main -o "$RUNNER_TEMP/bleedner"
-      - name: Smoke test
+      - name: Build
+        run: release/build.sh "$RUNNER_TEMP/made/bleedner"
+      - name: It runs on systems from 2021 on
         run: |
-          "$RUNNER_TEMP/bleedner" version
-          printf 'p = box(1, 1, 1)\n' | "$RUNNER_TEMP/bleedner" eval --json - | grep -q '"watertight":true'
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
+          newest=$(objdump -T "$RUNNER_TEMP/made/bleedner" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 1)
+          echo "needs $newest"
+          [ "$(printf '%s\n' "$newest" GLIBC_2.34 | sort -V | tail -n 1)" = GLIBC_2.34 ]
+      - name: Test
+        run: |
+          export BLEEDNER="$RUNNER_TEMP/made/bleedner"
+          for t in mcp/test_mcp model/test_bevel model/test_load render/test_edges roblox/test_cache roblox/test_core roblox/test_kit; do
+            echo "::group::$t"
+            python3 "tests/$t.py"
+            echo "::endgroup::"
+          done
+      - name: Make what the other systems are compared with
+        run: BLEEDNER="$RUNNER_TEMP/made/bleedner" python3 tests/package/test_package.py --make "$RUNNER_TEMP/made/reference"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bleedner-linux-x86_64
-          path: ${{ runner.temp }}/bleedner
+          name: made-linux
+          path: ${{ runner.temp }}/made
+          if-no-files-found: error
+          retention-days: 3
+
+  macos:
+    # The oldest system that the program is for.
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch Blood
+        run: |
+          release/fetch.sh blood "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          mkdir "$RUNNER_TEMP/made"
+          blood build --release --lto=full bleedner.main -o "$RUNNER_TEMP/made/bleedner"
+      - name: Test
+        run: |
+          export BLEEDNER="$RUNNER_TEMP/made/bleedner"
+          for t in mcp/test_mcp model/test_bevel model/test_load render/test_edges roblox/test_core; do
+            echo "::group::$t"
+            python3 "tests/$t.py"
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: made-macos
+          path: ${{ runner.temp }}/made
+          if-no-files-found: error
+          retention-days: 3
+
+  # The Windows program is made on Linux, as the one of 1.0.0 was. It is tried in Windows by the job `try`.
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch Blood, Clang and llvm-mingw
+        run: |
+          release/fetch.sh blood "$RUNNER_TEMP/blood"
+          release/fetch.sh llvm "$RUNNER_TEMP/llvm"
+          release/fetch.sh llvm-mingw "$RUNNER_TEMP/mingw"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=$RUNNER_TEMP/llvm/bin/clang" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          mkdir "$RUNNER_TEMP/made"
+          release/windows.sh "$RUNNER_TEMP/mingw" "$RUNNER_TEMP/made/bleedner.exe"
+          # Its license has to go along.
+          mkdir -p "$RUNNER_TEMP/made/mingw/x86_64-w64-mingw32/share/mingw32"
+          cp "$RUNNER_TEMP"/mingw/x86_64-w64-mingw32/share/mingw32/COPYING.* "$RUNNER_TEMP/made/mingw/x86_64-w64-mingw32/share/mingw32"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: made-windows
+          path: ${{ runner.temp }}/made
+          if-no-files-found: error
+          retention-days: 3
+
+  # Only for a release or by hand, as it takes long and no machine here has a card to try them on.
+  kernels:
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch Clang
+        run: release/fetch.sh llvm "$RUNNER_TEMP/llvm"
+      - name: Build
+        run: |
+          mkdir "$RUNNER_TEMP/made"
+          CLANG="$RUNNER_TEMP/llvm/bin/clang++" python3 gpu/build.py -o "$RUNNER_TEMP/made/bleedner-gpu.kernels"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: made-kernels
+          path: ${{ runner.temp }}/made
+          if-no-files-found: error
+          retention-days: 3
+
+  pack:
+    needs: [linux, macos, windows, kernels]
+    # Also when the kernels were left out.
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: made-*
+          path: ${{ runner.temp }}/made
+      - name: Pack
+        run: |
+          cd "$RUNNER_TEMP/made"
+          kernels=()
+          [ ! -d made-kernels ] || kernels=(--kernels made-kernels/bleedner-gpu.kernels)
+          python3 "$GITHUB_WORKSPACE/release/pack.py" --out "$RUNNER_TEMP/packages" --linux made-linux/bleedner --macos made-macos/bleedner \
+            --windows made-windows/bleedner.exe --mingw made-windows/mingw "${kernels[@]}"
+          cat "$RUNNER_TEMP/packages/SHA256SUMS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages
+          if-no-files-found: error
+          retention-days: 7
+
+  try:
+    needs: pack
+    if: ${{ !failure() && !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, system: linux-x86_64.tar.gz, python: python3 }
+          - { runner: macos-15, system: macos-arm64.tar.gz, python: python3 }
+          - { runner: macos-26, system: macos-arm64.tar.gz, python: python3 }
+          - { runner: windows-2022, system: windows-x86_64.zip, python: python }
+          - { runner: windows-2025, system: windows-x86_64.zip, python: python }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: made-linux
+          path: made-linux
+      - name: Try the package
+        env:
+          SYSTEM: ${{ matrix.system }}
+          PYTHON: ${{ matrix.python }}
+        run: |
+          PACKAGE=$(echo packages/bleedner-*-"$SYSTEM") REFERENCE=made-linux/reference "$PYTHON" tests/package/test_package.py -v
+
+  # The only job that may write. It runs nothing of the repository.
+  draft:
+    needs: [pack, try]
+    if: ${{ !failure() && !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd packages
+          sha256sum -c SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::there is a release or a draft for $GITHUB_REF_NAME already: delete the draft first"
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Bleedner ${GITHUB_REF_NAME#v}" --notes-file notes.md \
+            bleedner-*.tar.gz bleedner-*.zip SHA256SUMS

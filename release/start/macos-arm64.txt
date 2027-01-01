@@ -1,0 +1,21 @@
+Bleedner VERSION: 3D modeling and rendering from short scripts.
+
+Needs a Mac with an Apple chip and macOS 15 or later.
+The program is not signed by a known developer. If macOS refuses to open it, run this once in this folder:
+
+  xattr -d com.apple.quarantine bleedner
+
+  ./bleedner render --fast --out house.png examples/house.pipe   a quick picture
+  ./bleedner render --out house.png examples/house.pipe          a traced one
+  ./bleedner eval --out house.glb examples/house.pipe            a model
+  ./bleedner spec                                            the language
+  ./bleedner mcp                                             a server for AI agents, see MCP.md
+
+For Roblox: ./bleedner eval --roblox --out house.glb examples/house.pipe
+Import house.glb in Studio, then paste all of house.luau into the command bar.
+
+Live preview: ./bleedner view examples/house.pipe   (needs SDL 3: brew install sdl3)
+
+On the Mac's graphics chip (bleedner-gpu.kernels has to stay beside the program):
+  ./bleedner render --gpu --out house.png examples/house.pipe   about twice as fast; the first time macOS prepares it for some seconds
+  ./bleedner devices --check    tests the chip

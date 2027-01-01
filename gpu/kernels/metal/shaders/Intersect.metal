@@ -37,6 +37,10 @@ struct Hit {
 #include "../../gpu/fur.h"
 #endif
 
+#ifndef TREE_HIT  // Metal's own tree needs more: ../kernels.metal
+#define TREE_HIT(isect, r, sc) isect.intersect(r, sc.geometry)
+#endif
+
 inline float epsilon_at(float3 p) { return 1e-5f * (1.0f + length(p)); }
 
 inline float floor_distance(constant Config &cfg, float3 o, float3 d, float maxT) {
@@ -74,7 +78,7 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
 #ifdef BLEEDNER_ENTER_FIRST
         if (enterFirst) isect.enter_first();
 #endif
-        auto h = isect.intersect(ray(o, d, minT, reach), sc.geometry);
+        auto h = TREE_HIT(isect, ray(o, d, minT, reach), sc);
 #ifdef BLEEDNER_FUR
         if (strand_hit(sc, o, d, minT, h.type != intersection_type::none ? h.distance : reach, s)) return true;
 #endif
@@ -88,7 +92,7 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
                 front.assume_geometry_type(geometry_type::triangle);
                 front.force_opacity(forced_opacity::opaque);
                 front.set_triangle_cull_mode(triangle_cull_mode::back);
-                auto f = front.intersect(ray(o, d, max(minT, h.distance - pad), min(reach, h.distance + pad)), sc.geometry);
+                auto f = TREE_HIT(front, ray(o, d, max(minT, h.distance - pad), min(reach, h.distance + pad)), sc);
                 if (f.type != intersection_type::none) h = f;
             }
 #endif
@@ -174,7 +178,7 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT)
         if (gm.color.w >= 1.0f && (gm.pbr.z <= 0.0f || gm.pbr.x >= 1.0f)) return 0.0f;
     }
     if (sc.cfg->counts.w == 0u) return PAST_FUR(1.0f);
-#if !defined(BLEEDNER_FUR) && !defined(__NVPTX__)
+#if !defined(BLEEDNER_FUR) && !defined(__NVPTX__) && !defined(__METAL_VERSION__)  // Metal's walk takes no test of ours
     // One walk finds all that is on the way: something opaque ends it, and what lets light through takes its part of it, in
     // whatever order they come.
     bool opaque = sc.cfg->options.z != 0;
@@ -204,7 +208,7 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT)
         auto h = isect.intersect(ray(o, d, lo, maxT), sc.geometry, [&](uint tri) { return blocked = opaque || blocks(sc, tri); });
         if (blocked) return 0.0f;
 #else
-        auto h = isect.intersect(ray(o, d, lo, maxT), sc.geometry);
+        auto h = TREE_HIT(isect, ray(o, d, lo, maxT), sc);
 #endif
         if (h.type == intersection_type::none) return PAST_FUR(tr);
         if (opaque) return 0.0f;

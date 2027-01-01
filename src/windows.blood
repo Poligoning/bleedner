@@ -1,0 +1,164 @@
+// What gpu.blood and view.blood take from the system, for Windows: libraries, memory, short waits, the environment and the end of
+// the program. Elsewhere C has it under the names that gpu.blood says. Nothing in here is called there, so the program is not
+// linked with these names.
+//
+// Two functions of kernel32.dll are linked, GetProcAddress and LoadLibraryExW; all others are looked up when they are used.
+// On 64 bits Windows has one way to call a function, so __stdcall in a header changes nothing, and `long` is in no call here.
+
+namespace bleedner.windows
+
+/// LoadLibraryExW: where to look for a library and for what it needs in turn. The folder that the program was started in is in
+/// none of these: who can write there could put a library of their own in the place of a driver's.
+const BESIDE_IT: u32 = 0x100
+const BESIDE_PROGRAM: u32 = 0x200
+const SYSTEM: u32 = 0x800
+
+/// How long one thread may sleep at least, in units of 0.1 microseconds: less is not worth a call.
+const SHORTEST: u64 = 500
+
+/// A text as Windows wants it, in UTF-16 with a 0 behind it.
+fn wide(s: str) -> Vec<u16> {
+    let w = std.utf16.utf8_to_utf16(s)
+    w.push(0u16)
+    w
+}
+
+/// The address of a function of kernel32.dll, or 0.
+fn kernel(name: std.ffi.CStr) -> u64 needs { bleedner.gpu.C } {
+    let lib = bleedner.gpu.C.library(wide("kernel32.dll"), 0, SYSTEM)
+    if lib == 0 { 0 } else { bleedner.gpu.C.exported(lib, name) }
+}
+
+/// The library at this path, or that of this name in the folder of the system, or 0.
+pub fn library(name: str) -> u64 needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    quiet()
+    if !bleedner.text.has(name, "\\") && !bleedner.text.has(name, "/") && !bleedner.text.has(name, ":") {
+        return bleedner.gpu.C.library(wide(name), 0, SYSTEM)
+    }
+    // Only a whole path is looked for in one place alone.
+    let f = kernel(c"GetFullPathNameW")
+    let to: Vec<u16> = bleedner.math.filled(4096, 0u16)
+    let n = if f == 0 { 0u32 } else { bleedner.gpu.Card.full_path(f, wide(name), 4096, mut to, 0) }
+    if n == 0 || n >= 4096 { 0 } else { bleedner.gpu.C.library(to, 0, BESIDE_IT | SYSTEM) }
+}
+
+/// SDL3.dll beside the program, in the folder of the system or in one of PATH, or 0. The folders of PATH are gone through here, as
+/// Windows would also look in the folder that the program was started in.
+pub fn sdl() -> u64 needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    quiet()
+    let lib = bleedner.gpu.C.library(wide("SDL3.dll"), 0, BESIDE_PROGRAM | SYSTEM)
+    if lib != 0 {
+        return lib
+    }
+    for folder in (long_variable(c"PATH", 32768) ?? "").split(";") {
+        let f = folder.replace("\"", "")
+        // Only whole paths: `.` or `C:` would be where somebody works.
+        if std.path.is_fully_qualified_win(f) {
+            let lib = bleedner.gpu.C.library(wide("$f\\SDL3.dll".replace("/", "\\")), 0, BESIDE_IT | SYSTEM)
+            if lib != 0 {
+                return lib
+            }
+        }
+    }
+    0
+}
+
+/// A library that does not load is for us to tell, not for a window of the system that somebody has to close.
+fn quiet() needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    let f = kernel(c"SetErrorMode")
+    if f != 0 {
+        let _ = bleedner.gpu.Card.errors(f, 0x8001)
+    }
+}
+
+/// A variable of the environment.
+pub fn variable(name: std.ffi.CStr) -> Option<str> needs { bleedner.gpu.C, bleedner.gpu.Card } { long_variable(name, 4096) }
+
+/// The same, if it is shorter than `most`.
+fn long_variable(name: std.ffi.CStr, most: u32) -> Option<str> needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    let f = kernel(c"GetEnvironmentVariableW")
+    let key = try { name.to_str()? } catch { std.Malformed { .. } => "" }
+    if f == 0 || key.is_empty() {
+        return .None
+    }
+    let to: Vec<u16> = bleedner.math.filled(most.to_u64(), 0u16)
+    let n = bleedner.gpu.Card.variable(f, wide(key), mut to, most).to_u64()
+    // 0 is none, and as good as none an empty one, which Windows itself does not keep. A longer one gives the room it wants.
+    if n == 0 || n >= most.to_u64() { .None } else { .Some(std.utf16.utf16_to_utf8_lossy(to[0..n])) }
+}
+
+/// The folder of the program, with the \ at its end, or "".
+pub fn folder() -> str needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    let f = kernel(c"GetModuleFileNameW")
+    let to: Vec<u16> = bleedner.math.filled(4096, 0u16)
+    let n = if f == 0 { 0u64 } else { bleedner.gpu.Card.program(f, 0, mut to, 4096).to_u64() }
+    if n >= 4096 {
+        return ""
+    }
+    while n > 0 && to[n - 1] != 92u16 {
+        n -= 1
+    }
+    std.utf16.utf16_to_utf8_lossy(to[0..n])
+}
+
+/// Memory that stays where it is, on pages of its own, or 0.
+pub fn room(bytes: u64) -> u64 needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    let f = kernel(c"VirtualAlloc")
+    // MEM_COMMIT and MEM_RESERVE, PAGE_READWRITE.
+    if f == 0 { 0 } else { bleedner.gpu.Card.pages(f, 0, std.ffi.CSize.from_u64(bytes), 0x3000, 4) }
+}
+
+pub fn give_back(p: u64) needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    let f = kernel(c"VirtualFree")
+    if f != 0 {
+        let _ = bleedner.gpu.Card.unpage(f, p, std.ffi.CSize.from_u64(0), 0x8000) // MEM_RELEASE
+    }
+}
+
+/// Waits about so many microseconds. Sleep() counts in ticks of the system's clock, up to 15.6 ms each, which for every wait for the
+/// card would be longer than most of its work. Since Windows 10 1803 there is a timer that is finer.
+pub fn pause(us: u64) needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    let make = kernel(c"CreateWaitableTimerExW")
+    let set = kernel(c"SetWaitableTimer")
+    let wait = kernel(c"WaitForSingleObject")
+    let close = kernel(c"CloseHandle")
+    if make != 0 && set != 0 && wait != 0 && close != 0 {
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.
+        let timer = bleedner.gpu.Card.timer(make, 0, 0, 2, 0x1f0003)
+        if timer != 0 {
+            // Below 0 it counts from now.
+            let due: [i64; 1] = [0i64 - std.num.max(us * 10, SHORTEST).to_i64()]
+            let set = bleedner.gpu.Card.set_timer(set, timer, due, 0, 0, 0, 0) != 0
+            if set {
+                let _ = bleedner.gpu.Card.wait_for(wait, timer, (us / 1000 + 1000).to_u32())
+            }
+            let _ = bleedner.gpu.Card.close(close, timer)
+            if set {
+                return
+            }
+        }
+    }
+    let f = kernel(c"Sleep")
+    if f != 0 {
+        bleedner.gpu.Card.sleep(f, ((us + 999) / 1000).to_u32())
+    }
+}
+
+/// Ends the program at once. ExitProcess, and _exit of C with it, would still call every library, and that of a card that hangs might
+/// not return.
+pub fn leave(code: u8) needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    let f = kernel(c"TerminateProcess")
+    if f != 0 {
+        let _ = bleedner.gpu.Card.terminate(f, std.u64.MAX, code.to_u32()) // the program itself
+    }
+}
+
+/// The version of Windows, as 10.0.26100. GetVersionExW would say 6.2 to a program that does not name the versions it knows.
+pub fn version() -> str needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    let lib = bleedner.gpu.C.library(wide("ntdll.dll"), 0, SYSTEM)
+    let f = if lib == 0 { 0u64 } else { bleedner.gpu.C.exported(lib, c"RtlGetVersion") }
+    // OSVERSIONINFOW: its size, three numbers, the platform and a text of 128 letters.
+    let b: [u32; 69] = [0u32; 69]
+    b[0] = 276
+    if f == 0 || bleedner.gpu.Card.version(f, mut b) != 0 { "of an unknown version" } else { "${b[1]}.${b[2]}.${b[3]}" }
+}

@@ -230,19 +230,20 @@ name = shape(...) | op(...) | ...  (a line starting with | continues; _name: not
  + - * / // % ** sqrt sin cos tan (of radians: sin(radians(90)) is 1) asin acos atan atan2 exp log pow int float abs floor ceil round min max len sum range linspace zip str pi radians degrees
  rand(i,seed=0) clamp(x,lo,hi) spline(pts,n=8)
 Args by position or name. Shapes are centred on the origin and take at=(x,y,z)|[points] (a copy at each), z0= (its bottom; at= adds), rot=(rx,ry,rz)
- box(sx,sy=sx,sz=sy) cyl(r,h,axis=z) cone(r0,r1,h) sphere(r) icosphere(r,subdiv) torus(R,r) (in XY) pipe(ro,ri,h): round ones take segs=32
+ box(sx,sy=sx,sz=sy) cyl(r,h,axis=z) cone(r0,r1,h) sphere(r) icosphere(r,subdiv) torus(R,r) (in XY) pipe(ro,ri,h): round ones take segs=32 (12 for small things)
  polygon(n,r,h) plane(sx,sy) extrude2d([(x,y),...],h|z0,z1,holes=) (z 0..h) revolve([(r,z),...],segs=32) (about z; last=first: a ring)
  tube([(x,y,z),...],r=0.08|[r,...]) arc_tube(center,rx,rz=rx,start=-90,end=90,r=0.08) sweep(profile2d,path3d)
+ text3d("TEXT",size=0.5,depth=0.1) lies flat: | rot(90,0,0) stands it up, to read from the front (-y)
 Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) (keeps the original too) array(n,(dx,dy,dz)) radial(n,r=,axis=)
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
  bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
  shell(t,open_top=true) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
  2D: extrude2d(rect2d(60,40) | fillet2d(6) | cut2d(circle2d(5)), 0,5)
- More, each explained by bleedner spec NAME: slot2d regpoly2d offset2d union2d chamfer2d solidify gear thread text3d loft sheet mesh bezier nurbs deform inst group pivot join inset bisect remesh decimate unwrap smooth_add smooth_cut terrain volume bbox section clearance print assert drop
+ More, each explained by bleedner spec NAME: slot2d regpoly2d offset2d union2d chamfer2d solidify gear thread loft sheet mesh bezier nurbs deform inst group pivot join inset bisect remesh decimate unwrap smooth_add smooth_cut terrain volume bbox section clearance print assert drop
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=), presets:
- steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon leather skin brick clay leaf; colours in names count: red_plastic
+ steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon leather skin brick clay leaf; colours in names count, but not on metals: red_plastic (red orange yellow green blue purple pink white black gray brown beige navy teal, dark or light)
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32)
- Defaults: studio lights, a camera framing the parts, ground. photo() makes a photograph. Where faces share a plane the later part shows, and any part over the ground.
+ Defaults: studio lights, a camera framing the parts, ground under the lowest of them. photo() makes a photograph. Where faces share a plane the later part shows, and any part over the ground.
 Check: bleedner eval f.pipe: warnings; per part F faces, WT watertight, pieces if not 1, g genus if not 0, vol, bbox. bleedner view f.pipe: live view
  Look: -q (no report) --preview --render f.png. Final: -q --render f.png --out f.glb|.stl|.obj|.3mf (only the last part; --scene: all)
  User wants it fast or quick, or a draft of a video: add --fast (drawn, no ray tracing), and tell them so. Final or photoreal: leave it out
@@ -258,7 +259,7 @@ Example:
 @materials
 mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=, clearcoat=, sheen=, emissive=(r,g,b), emission=strength, alpha=)
  Colours (color=, color2=, emissive=, light and world colours) are sRGB as in CSS: (r,g,b) from 0 to 1, or a hex string, #rrggbb in quotes.
- A name containing a preset uses it (old_steel is steel); without color= a colour word tints it: red green navy beige ..., dark or light. Others are plain. color(r,g,b,a) sets only the colour.
+ A name containing a preset uses it (old_steel is steel); without color= a colour word tints it, if it is no metal. Others are plain. Stone walls: shader="brick", color=, color2= the mortar. color(r,g,b,a) sets only the colour.
  shader=checker|noise|marble|wood|gradient|brick|voronoi|wave|stripes|alpine|windows|ripple, color2=, scale= (without it, set by the size of the part), bump= (ripple: water streaks, bump=8)
  mat("water"): ior 1.33, color= is what 1 m of it lets through (depth=m); add shader="ripple", scale=3, bump=8 for waves; sink it into its basin so no faces coincide
  clearcoat_tex= replaces clearcoat with boxed linear luminance (0..1, not in GLB)
@@ -359,6 +360,7 @@ gear(teeth,module=1,h=1,pressure_angle=20,bore=0): involute spur gear, centred o
  bore gives a 32-sided hole, clear of the tooth-root outline
 thread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28): screw thread from z=0 to pitch*turns; on a bolt: align_z0(z) it a little into the head, then add(); a nut or lid that fits: cut(rod_and_thread | offset(0.3)), in mm
 text3d("TEXT",size=0.5,depth=0.1,lang=en): block letters A-Z 0-9 -._:&!?',/+() and Turkish ones, centred in x and y, on z=0; lang=tr draws i with its dot
+ round a mug of radius r, for a text w wide (0.86*size a letter): | deform(bend,x,-degrees(w/r)) | rot(90,0,0) | move(0,-r,z)
 load("file.stl|.obj|.glb|.gltf|.3mf|.ply|.off",yup=,part="name"): a mesh (alias import; yup turns Y-up into Z-up, which GLB does itself), all of the file or one part; as a statement, load(f,parts=true) adds every part by its name. GLB brings its PNG and JPEG pictures: with several materials by parts=true
 resample(pts,segs=24,cubic=true,smooth=0): an open path as segs+1 points, even by point index; smooth (0 to 1) relaxes corners first
 bezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles
@@ -374,7 +376,8 @@ unwrap(angle=45,margin=0.01): UVs for texture=: cut where it turns more than ang
 decimate(ratio|faces=N): fewer triangles (without either up to half, as far as the shape stays), bind() weights stay
 join(part,[parts],...): one part of all as they are, no boolean: fast for many overlapping pieces (branches)
 tube(...,segs=12,cap=,scales=) arc_tube(...,segs=24): ring segments; sphere, torus: rings=
-deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)
+deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) (the part, stretched to the path) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)
+ bend: axis= is the long way; its ends go up (+z), for axis=z to +x, and the other way if angle= is below 0
 deform(shear,axis=z,dir=x|-x|...,angle=|factor=0.5) deform(noise,amount=0.2,scale=1,seed=0,octaves=4,subdivs=0); noise(x,y,z,seed=0) is a number from 0 to 1
 scatter(part,count,seed=0,faces=all|top|...): places on its surface, for at=; repair(weld_tol=0,fill_holes=true,fix_winding=true) mends a loaded mesh
 solidify(t,offset=-1,open_top=false) subsurf(levels,crease=0|deg|true (20)); bevel(vertical) rounds a prism's inner corners too

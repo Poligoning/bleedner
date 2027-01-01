@@ -38,11 +38,13 @@ Each of the others turns `--roblox` on.
 
 The pictures of patterns take most of the time of an export, so they are kept on disk. When you export again, only parts that changed are baked; the files are the same to the byte as without.
 
-- **Where:** `$XDG_CACHE_HOME/bleedner`, or `~/.cache/bleedner`. `bleedner cache` says where, how many and how large; `bleedner cache --clear` removes them, and nothing else that lies there.
+- **Where:** `$XDG_CACHE_HOME/bleedner`, or `~/.cache/bleedner`; on a Mac `~/Library/Caches/bleedner`, on Windows `%LOCALAPPDATA%\bleedner`. `bleedner cache` says where, how many and how large; `bleedner cache --clear` removes them, and nothing else that lies there.
 - **How much:** 512 MiB at most. What was not used for longest goes first.
 - **When a part is baked again:** if its shape, place, UVs, material, units or size of picture changed, or a photo on it, or if Bleedner itself is another build. Parts bent by a skeleton are always baked.
 - **Off or elsewhere:** `--no-cache` for one export. `BLEEDNER_CACHE=off` for all; `BLEEDNER_CACHE=/some/folder` keeps them there. That folder may not be a link itself.
 - **What is in them:** pictures, UVs and numbers; no names of parts, scripts or folders.
+
+On a Mac and on Windows nothing is kept in the first ten seconds after the program was put in its place, nor by a program that is replaced while it runs.
 
 If the folder cannot be used, or the disk is full, the export bakes everything and says nothing.
 

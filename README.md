@@ -29,7 +29,8 @@ crate = box(1, 1, 1) | bevel(all, 0.04, segs=3) | mat("wood")
 ## Get it
 
 Download it from the [releases](../../releases), unpack it and run it: there is nothing to install. Linux on x86-64 is where
-it is at home. There are first builds for Macs with Apple chips and for Windows 10 and 11, without graphics cards for now.
+it is at home. There are builds for Macs with Apple chips and for Windows 10 and 11 too. On Windows, graphics cards and the preview are
+new and [not tried on a real card](docs/GPU.md#windows).
 
 ## Try it
 
@@ -83,20 +84,21 @@ AVX2) or macOS (Apple chips).
 
 ```sh
 blood build --release --lto=full bleedner.main -o bleedner
-python3 gpu/build.py    # only for --gpu: bleedner-gpu.kernels
+python3 gpu/build.py    # only for --gpu: bleedner-gpu.kernels; on a Mac it needs no other tools
 ```
 
 [`release/build.sh`](release/README.md) makes a somewhat faster program from the same sources, on Linux.
 
-- **`--gpu`** needs an AMD card with the HIP runtime, or an NVIDIA card with its driver. It has run on one card so far, a
-  Radeon RX 7900 GRE; for all others the code is only compiled. `bleedner devices --check` tests yours in a few seconds
-  and prints a report to put into an issue. Without a card, everything runs on the processor.
-- **`bleedner view`** needs SDL 3.
+- **`--gpu`** needs an AMD card with the HIP runtime, an NVIDIA card with its driver, or a Mac with a chip of Apple's. It has
+  run on three so far, a Radeon RX 7900 GRE, an Apple M4 and an RTX 4070 Ti; for all others the code is only compiled.
+  `bleedner devices --check` tests yours in a few seconds and prints a report to put into an issue. Without a card, everything runs on the processor.
+- **`bleedner view`** needs SDL 3, on a Mac `brew install sdl3`; [docs/VIEW.md](docs/VIEW.md) has the other ways.
 
 ## Read on
 
 | | |
 |---|---|
+| [CHANGELOG.md](CHANGELOG.md) | what changed in each version |
 | [docs/VIEW.md](docs/VIEW.md) | the live preview and its keys |
 | [docs/MCP.md](docs/MCP.md) | for AI agents: how to add the server, and what it can do |
 | [docs/GPU.md](docs/GPU.md) | graphics cards: which ones, how to test yours |

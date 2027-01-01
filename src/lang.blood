@@ -2099,7 +2099,8 @@ fn closest(w: str, words: str, pre: str, post: str) -> str {
             j += 1;
         }
         let d = edits(w, words[i..j]);
-        if d < best.2 && j > i {
+        // One letter is near to every other: it has to be in the word.
+        if d < best.2 && j > i && (w.len() > 1 || bleedner.text.has(words[i..j], w)) {
             best = (i, j, d);
         }
         i = (j + 1);
@@ -3763,9 +3764,13 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
             if !interp.shifts && index_depth(a.view()) <= 7 {
                 let path: [u64; 8] = [0u64; 8];
                 let plen: u64 = 0;
-                if interp.index_path_in(prog, a.view(), mut path, mut plen)? {
+                let sliced: Option<Value> = .None;
+                if interp.index_path_in(prog, a.view(), mut path, mut plen, mut sliced)? {
                     let iv = interp.eval(prog, i.view())?;
-                    return value_index_at(interp.vars[path[0]].1, path, 1, plen, iv);
+                    match std.mem.replace(mut sliced, .None) {
+                        .Some(sv) => return value_index_direct(sv, iv),
+                        .None => return value_index_at(interp.vars[path[0]].1, path, 1, plen, iv),
+                    }
                 }
             }
             let av = interp.eval(prog, a.view())?;
@@ -3935,7 +3940,7 @@ fn Interp.finish_call(mut interp: Interp, prog: Vec<Stmt>, name: str, args: Vec<
         } else {
             match a.unknown() {
                 .Ok(_) => .Ok(v),
-                .Err(e) => .Err(e),
+                .Err(e) => .Err(if e.ends_with("; name the others") { bleedner.text.cat2(e, usage(name)) } else { e }),
             }
         },
         .Err(e) => .Err(e),
@@ -3945,6 +3950,30 @@ fn Interp.finish_call(mut interp: Interp, prog: Vec<Stmt>, name: str, args: Vec<
         .Ok(v) => .Ok(v),
         .Err(e) => interp.call_err(args, at, e),
     }
+}
+
+/// How the language's own text writes a call of `name`, as ": loft(...)", or nothing. Where a line begins
+/// with it, it is explained; elsewhere it may be an example.
+@inline(never)
+fn usage(name: str) -> str {
+    let want = bleedner.text.cat2(name.clone(), "(");
+    for x in [spec_text("all"), spec_text("kit")] {
+        for l in x.lines() {
+            let l = l.trim();
+            if !bleedner.text.starts(l, want) { continue; }
+            let b = bytes(l);
+            let (i, deep) = (0u64, 0u64);
+            while i < b.len() {
+                if b[i] == 40u8 { deep += 1; }
+                if b[i] == 41u8 {
+                    deep -= 1;
+                    if deep == 0 { return bleedner.text.cat2(": ", l[0..i + 1].clone()); }
+                }
+                i += 1;
+            }
+        }
+    }
+    ""
 }
 
 @inline(never)
@@ -4359,7 +4388,7 @@ fn index_depth(e: Expr) -> u64 {
 
 /// Follows `list[i][j]` on a variable that holds a list without copying the list: `path[0..plen]`
 /// gets the variable's place and then each index. False, with nothing evaluated, for anything else.
-fn Interp.index_path_in(mut interp: Interp, prog: Vec<Stmt>, e: Expr, mut path: [u64; 8], mut plen: u64) -> Result<bool, str> needs { std.tasks.Tasks } {
+fn Interp.index_path_in(mut interp: Interp, prog: Vec<Stmt>, e: Expr, mut path: [u64; 8], mut plen: u64, mut sliced: Option<Value>) -> Result<bool, str> needs { std.tasks.Tasks } {
     match e {
         Expr.Name(n) => {
             let i = interp.var_at(n);
@@ -4374,16 +4403,26 @@ fn Interp.index_path_in(mut interp: Interp, prog: Vec<Stmt>, e: Expr, mut path: 
             .Ok(false)
         }
         Expr.Index(a, i) => {
-            if !interp.index_path_in(prog, a.view(), mut path, mut plen)? {
+            if !interp.index_path_in(prog, a.view(), mut path, mut plen, mut sliced)? {
                 return .Ok(false);
             }
             // Evaluating the index adds and drops variables, but changes none before them.
             let iv = interp.eval(prog, i.view())?;
+            match std.mem.replace(mut sliced, .None) {
+                .Some(sv) => {
+                    sliced = .Some(value_index_direct(sv, iv)?);
+                    return .Ok(true);
+                }
+                .None => {}
+            }
             let (len, kind) = value_len_arr(interp.vars[path[0]].1, path, 1, plen);
             match iv {
                 Value.Num(n) if len != std.u64.MAX => {
                     path[plen] = list_index(n, len)?;
                     plen += 1;
+                }
+                _ if len != std.u64.MAX && value_is_list(iv) => {
+                    sliced = .Some(value_index_at(interp.vars[path[0]].1, path, 1, plen, iv)?);
                 }
                 _ => return .Err(bleedner.text.cat2("cannot index a ", if len == std.u64.MAX { kind } else { "list" })),
             }
@@ -5790,6 +5829,8 @@ fn Interp.op(mut interp: Interp, name: str, mut a: Args) -> Result<Value, str> n
         }
         _ => .Err(bleedner.text.cat4("unknown function '", (name).clone(), "'", match closest(name, spec_names(), "; did you mean '", "'?") {
             _ if bleedner.text.is("hole", name) => bleedner.text.st("; use cut(cyl(r, h))"), _ if bleedner.text.is("rounded_box", name) => bleedner.text.st("; use box(...) | fillet(all, r)"),
+            _ if bleedner.text.is("hexagon", name) => bleedner.text.st("; use polygon(6, r, h)"), _ if bleedner.text.is("wedge", name) => bleedner.text.st("; use extrude2d([(0,0),(a,0),(0,b)], h)"),
+            _ if bleedner.text.is("rename", name) => bleedner.text.st("; a part is called by the name before its ="), _ if bleedner.text.is("emissive", name) => bleedner.text.st("; use mat(color=, emissive=(r,g,b), emission=strength)"),
             h if h.is_empty() => bleedner.text.st(" (see `bleedner spec`)"),
             h => bleedner.text.st(h),
         })),
@@ -5811,7 +5852,7 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
             m
         }
         2 | 3 => {
-            let r = a.xyz(["rx", "ry", "rz"], (0.0));
+            let r = a.xyz(if a.has("x") || a.has("y") || a.has("z") { ["x", "y", "z"] } else { ["rx", "ry", "rz"] }, (0.0));
             if (a.kw("origin")) is .Some(c) {
                 let o = to_v3(c).unwrap_or(bleedner.math.V3.zero());
                 let t = bleedner.math.Mat.translate(o).mul(bleedner.math.Mat.euler_deg(r)).mul(bleedner.math.Mat.translate(o.neg()));
@@ -5838,9 +5879,13 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
         }
         7 => {
             let n = copies_of(mut a, 2.0)?;
-            let step = a.vec3(2, "step", bleedner.math.vf(1.0, 0.0, 0.0));
+            let step = if a.pos.len() < 3 && !a.has("step") && (a.has("x") || a.has("y") || a.has("z")) {
+                bleedner.math.v3(a.num(99, "x", 0.0), a.num(99, "y", 0.0), a.num(99, "z", 0.0))
+            } else {
+                a.vec3(2, "step", bleedner.math.vf(1.0, 0.0, 0.0))
+            };
             if (a.get(2, "step")) is .Some(Value.Num(_)) {
-                let _ = a.fail(bad_arg("array", "step", "(dx, dy, dz)", ""), 0.0f64);
+                let _ = a.fail(bad_arg("array", "step", "(dx, dy, dz)", ", as in array(3, (2, 0, 0))"), 0.0f64);
             }
             bleedner.ops.array(m, n, step)
         }
@@ -5874,7 +5919,7 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
                 interp.note(bleedner.text.cat9((f).clone(), ": ", more, "(", fmt_num(p.x), ", ", fmt_num(p.y), ", ", bleedner.text.cat2(fmt_num(p.z), if left.len() == 1 { ") stays sharp: cut, the part would not hold together (a smaller width can help)" } else { "): cut, the part would not hold together (a smaller width can help)" })));
             }
             if n == r.verts.len() {
-                interp.note(bleedner.text.cat2((f).clone(), " changed nothing: no such edges (rims face z), or no width"));
+                interp.note(bleedner.text.cat2((f).clone(), " changed nothing: no such edges (rims face z: take them before rot() and without axis=, or use all), or no width"));
             }
             r
         }
@@ -5941,6 +5986,10 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
             if !okm {
                 interp.note(bleedner.text.cat3("mat(\"", nm, "\") is no preset, so it looks plain; give color= etc. (see `bleedner spec materials`)"));
             }
+            if okm {
+                let lost = unheard(mat[0], mat[0].name.clone(), a.has("color"), a.has("metallic"));
+                if !lost.is_empty() { interp.note(lost); }
+            }
             interp.timed = interp.timed || m.mat.view().ti != [0u8; 6];
             if a.has("faces") {
                 interp.note(bleedner.text.cat1("mat(faces=) is not supported: the material covers the whole part"));
@@ -5949,6 +5998,9 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
         }
         24 => {
             let mat = m.mat.view_of_mut();
+            if a.get(1, "r") is .Some(Value.Str(w)) {
+                return .Err(bleedner.text.cat3("color: takes r, g, b from 0 to 1; a word goes into the name of mat(), as in mat(\"", w, "_plastic\")"));
+            }
             mat[0].bare();
             mat[0].color = lin(a.xyz(["r", "g", "b"], 0.8));
             mat[0].alpha = a.num(4, "alpha", mat[0].alpha);
@@ -6713,6 +6765,25 @@ fn preset(mut m: bleedner.mesh.Material, name: str, table: str) -> bool {
     known
 }
 
+/// What the name of a material says that its look `m` does not show, or nothing: with `has_col` the colour
+/// was given with it, with `has_metal` how much of a metal it is.
+@inline(never)
+fn unheard(m: bleedner.mesh.Material, name: str, has_col: bool, has_metal: bool) -> str {
+    let low = bleedner.text.lower(name);
+    if has_col {
+        return if m.sk == 0 && bleedner.text.has(low, "brick") { bleedner.text.cat3("mat(\"", name.clone(), "\") with color= has no bricks: add shader=\"brick\", and color2= for the mortar") } else { "" };
+    }
+    if m.metallic > 0.0 && !has_metal && hue(low, m.color, false).is_some() {
+        return bleedner.text.cat3("mat(\"", name.clone(), "\"): a metal takes no colour from its name; give color=(r,g,b)");
+    }
+    for w in low.replace("_", " ").replace("-", " ").split(" ") {
+        if bleedner.text.among(w, "cyan magenta turquoise violet lime maroon olive crimson indigo") {
+            return bleedner.text.cat5("mat(\"", name.clone(), "\"): no colour is called ", bleedner.text.st(w), " here; give color=(r,g,b)");
+        }
+    }
+    ""
+}
+
 /// The colour that the words of `name` give a material of colour `c`, if any does. "dark" and
 /// "light" shade a colour or, with `known`, a preset.
 @inline(never)
@@ -7332,7 +7403,11 @@ pub fn point_tri_dist(p: bleedner.math.V3, a: bleedner.math.V3, b: bleedner.math
 fn binop(op: u8, move a: Value, move b: Value) -> Result<Value, str> {
     if op == OP_ADD && value_is_list(a) && value_is_list(b) {
         let out: Vec<Value> = into_items(move a);
-        out.append_move(into_items(move b));
+        let more: Vec<Value> = into_items(move b);
+        if out.len().saturating_add(more.len()) > 10_000_000 {
+            return .Err(bleedner.text.st("list too long"));
+        }
+        out.append_move(more);
         return .Ok(Value.List(out));
     }
     match (a, b) {
@@ -7358,8 +7433,20 @@ fn binop(op: u8, move a: Value, move b: Value) -> Result<Value, str> {
             };
             .Ok(Value.Num(r))
         }
-        (Value.Str(x), y) if op == OP_ADD => .Ok(Value.Str(bleedner.text.cat2((x).clone(), show(y)))),
-        (x, Value.Str(y)) if op == OP_ADD => .Ok(Value.Str(bleedner.text.cat2(show(x), (y).clone()))),
+        (Value.Str(x), y) if op == OP_ADD => {
+            let rhs = show(y);
+            if x.len().saturating_add(rhs.len()) > 16_777_216 {
+                return .Err(bleedner.text.st("string too long"));
+            }
+            .Ok(Value.Str(bleedner.text.cat2((x).clone(), rhs)))
+        }
+        (x, Value.Str(y)) if op == OP_ADD => {
+            let lhs = show(x);
+            if lhs.len().saturating_add(y.len()) > 16_777_216 {
+                return .Err(bleedner.text.st("string too long"));
+            }
+            .Ok(Value.Str(bleedner.text.cat2(lhs, (y).clone())))
+        }
         (Value.Str(x), Value.Str(y)) if op == OP_EQ || op == OP_NE => .Ok(Value.Num(bool_num(bleedner.text.is(x, y) == (op == OP_EQ)))),
         (Value.Sym(x), Value.Sym(y)) if op == OP_EQ => .Ok(Value.Num(bool_num(bleedner.text.is(x, y)))),
         (Value.V2(x, y), Value.Num(s)) if op == OP_MUL || op == OP_DIV => .Ok(if op == OP_MUL { Value.V2(x * s, y * s) } else { Value.V2(x / s, y / s) }),
@@ -7844,7 +7931,11 @@ fn math_fn(name: str, mut a: Args) -> Result<Option<Value>, str> {
         10 => {
             let lo = a.req(0, "start");
             let hi = a.req(1, "stop");
-            let n = (a.num(2, "n", (10.0))).to_u64();
+            let nf = a.num(2, "n", (10.0));
+            if !nf.is_finite() || nf < (0.0) || nf > 10_000_000.0 {
+                return .Err(bleedner.text.st("linspace: n must be between 0 and 10000000"));
+            }
+            let n = nf.to_u64();
             let out = bleedner.math.room(n);
             let i = 0;
             while i < n {
@@ -8443,7 +8534,11 @@ fn primitive(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut miss
         }
          23 | 24 => {
             let t = a.word(0, "text", "");
+            let both = a.find_arg(1, "size").0 != 0u8 && a.has("h");
             let h = a.num(1, "size", a.num(99, "h", (0.5)));
+            if both {
+                once(mut warn, bleedner.text.cat3(Line { n: line }, ": ", "text3d: h= is the height of the letters, as size= is, and did nothing here; depth= is how thick they are"));
+            }
             let d = a.num(2, "depth", a.num(99, "d", a.num(99, "t", (0.1))));
             let tr = a.choice(99, "lang", 0, "en tr") == 1;
             let n = bleedner.mesh.text_len(t, tr);

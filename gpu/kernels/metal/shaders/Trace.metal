@@ -773,6 +773,8 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          primitive_acceleration_structure geometry [[buffer(9)]],
                          device Output *outputs [[buffer(10)]],
                          constant uint4 &job [[buffer(11)]],
+                         // Where the samples of this launch go if they are a portion of a pixel's, else null: then they follow on those before.
+                         device Output *part,
                          device uint *hitCounts [[buffer(12)]],
 #ifdef BLEEDNER_AIR
                          device const Air *air, device float *depth,
@@ -786,11 +788,13 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     sc.air = air;
 #endif
     Output sum = {};
-    if (job.x != 0u) sum = outputs[id];
-    uint hits = job.x;
-    if (cfg.options.w != 0u && job.x != 0u) hits = hitCounts[id];
+    const uint before = part ? 0u : job.x;
+    if (before != 0u) sum = outputs[id];
+    uint hits = before;
+    if (cfg.options.w != 0u && before != 0u) hits = hitCounts[id];
     Rng rng;
-    rng.init(cfg.options.xy,id,job.x,as_type<uint2>(float2(sum.albedo.w,sum.normal.w)));
+    rng.init(cfg.options.xy,id,before,as_type<uint2>(float2(sum.albedo.w,sum.normal.w)));
+    if (part) rng.state += (ulong(hash32(job.x)) << 32) | hash32(~job.x);  // a place of its own in the pixel's sequence
     float aspect = float(cfg.frame.x)/float(cfg.frame.y);
     Path path;
     for (uint s = job.x; s < job.x + job.y; ++s) {
@@ -805,6 +809,11 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
         trace_path(sc, path, rng);
 #endif
         add_sample(path, sum, hits);
+    }
+    if (part) {
+        sum.normal.w = float(hits);
+        *part = sum;
+        return;
     }
     if (job.x + job.y == cfg.frame.z) {
         // Average over hits only for straight (unassociated) alpha.

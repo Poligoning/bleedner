@@ -11,6 +11,12 @@ BLEEDNER_GPU_LIB=$PWD/standin.so BLEEDNER_GPU_API=hip bleedner render --gpu --ou
 BLEEDNER=path/to/bleedner python3 tests/gpu/test_faults.py
 ```
 
+For the Windows program in Wine it is made as a DLL, with llvm-mingw:
+
+```sh
+CLANG=llvm-mingw/bin/x86_64-w64-mingw32-clang++ python3 tests/gpu/standin/build.py standin.dll --windows
+```
+
 Build it again when the kernels change. A mistake in `BLEEDNER_STANDIN_FAULT` or `_WITHOUT` ends the program with code 99.
 
 | Variable | What it does |

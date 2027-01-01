@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """splats(): Gaussian splats from a PLY file, alone and among parts. All of them are made up here.
 Run: BLEEDNER=path/to/bleedner python3 tests/render/test_splats.py"""
-import math, os, random, struct, subprocess, sys, tempfile, zlib
+import math, os, random, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 
 PROGRAM = os.path.realpath(os.environ.get("BLEEDNER", "bleedner"))
@@ -176,6 +176,51 @@ def test_parts_stay():
                 shots.append([p.read_bytes() for p in sorted(DIR.glob("stay*.png"))])
             assert len(shots[0]) == (2 if more else 1) and len(shots[1]) == len(shots[0])
             assert max(map(most_apart, *shots)) <= 1, (more, how)
+
+
+def test_edges_of_parts():
+    """In front of a wall of splats a part has the edge that it has in front of any other backdrop, also out of focus."""
+    ply("wall.ply", [splat((x * 0.12, 1.5, z * 0.12), (0.5, 0.5, 0.5), 0.12) for x in range(-25, 26) for z in range(-18, 19)])
+    for part, lens in (("a = sphere(0.7) | mat(color=(0.9,0.2,0.1))\n", "0"), ("a = sphere(0.5, at=(0,-1.5,0)) | mat(color=(0.9,0.2,0.1))\n", "0.3, focus=5")):
+        view = f"camera((0,-4,0),(0,0,0),fov=40,aperture={lens})\n"
+        for how in ((), ("--fast",)):
+            both, wall = (pixels(picture("edge", p + 'splats("wall.ply")\n' + view + PLAIN % ", spp=64", *how)) for p in (part, ""))
+            alone = pixels(picture("edge", part + view + PLAIN % ", spp=64, transparent=true", *how))
+            off = [max(abs(p[k] - (m[k] * m[3] + g[k] * (255 - m[3])) / 255) for k in range(3))
+                   for r, s, t in zip(both, alone, wall) for p, m, g in zip(r, s, t) if 0 < m[3] < 255]
+            assert len(off) > 50 and max(off) < 12, (lens, how, len(off), max(off))
+
+
+def test_orthographic():
+    """All is seen along one direction there, so a splat has the same colour wherever it is."""
+    k = 0.4 / 0.4886025119029199
+    ply("flat.ply", [splat((x, 0, 0), (0.5, 0.5, 0.5), 0.1, rest=[0, 0, -k] * 3) for x in (-1, -1, 0, 1, 1)])
+    row = pixels(picture("flat", 'splats("flat.ply")\ncamera((0,-2,0),(0,0,0),ortho=true,aperture=0)\n'))[H // 2]
+    lit = [p[0] for p in row if p[0] > 100]
+    assert lit and max(row[W // 2]) <= 129 and max(lit) <= 129, (max(lit), row[W // 2])
+
+
+def test_many_on_top():
+    """Large splats on top of each other, far more than can be seen, take little longer than out of sight, and look the same as
+    the first of them alone."""
+    few = [splat((0, 0.001 * i, 0), (0.2, 0.6, 0.9), 50, 0.9) for i in range(12)]
+    ply("few.ply", few)
+    ply("heap.ply", few + [splat((0, 1, 0), (1, 0, 0), 50, 0.9)] * 200000)
+    a = picture("few", 'splats("few.ply")\n' + FRONT)
+    took = []
+    for look in (FRONT, "camera((0,4,0),(0,8,0),fov=40,aperture=0)\n"):
+        start = time.perf_counter()
+        b = picture("heap", 'splats("heap.ply")\n' + look)
+        took.append(time.perf_counter() - start)
+        assert took[1:] or most_apart(a, b) <= 1, most_apart(a, b)
+    assert took[0] < 3 * took[1] + 1, took
+
+
+def test_said():
+    ply("said.ply", cloud(20))
+    (DIR / "said.pipe").write_text('a = box(1)\nsplats("said.ply")\n')
+    r = subprocess.run([PROGRAM, "eval", "--out", DIR / "said.glb", DIR / "said.pipe"], cwd=DIR, env=ENV, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "splats() shows in pictures only" in r.stdout + r.stderr, r.stdout + r.stderr
 
 
 def test_open():

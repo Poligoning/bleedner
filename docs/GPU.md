@@ -29,10 +29,15 @@ your folders.
 - `bleedner-gpu.kernels`, the compiled kernels, in the folder of the program. `BLEEDNER_GPU_KERNELS=FILE` names another place.
   `python3 gpu/build.py` makes it; that needs Python, clang and lld, but no card and no ROCm.
 
+On Windows the driver has all that is needed: `amdhip64_7.dll` or `amdhip64_6.dll` comes with AMD's (Adrenalin), `nvcuda.dll` with
+NVIDIA's. See [below](#windows).
+
 The program is not linked with anything of AMD or NVIDIA. It loads the driver when a picture asks for it, so it starts
 and renders on machines that have neither.
 
-NVIDIA cards go through CUDA with the same code. **That has not been tried yet**, on any card.
+On a Mac it needs a chip of Apple's (M1 or later) and macOS 13: see [Macs](#macs).
+
+NVIDIA cards go through CUDA with the same code, without their hardware for rays. An RTX 4070 Ti passed `devices --check` at a contributor's; no other has been tried.
 
 ## What is different from the CPU
 
@@ -49,7 +54,7 @@ flatten to a line go to the CPU, with a note.
 ## `--fast` on a card
 
 `--fast --gpu` draws the picture on the card as `--fast` draws it on the CPU, with kernels of its own
-(`gpu/kernels/draw`). There is no noise, so the pictures are far closer than traced ones: in 30 scenes at 640x480 the worst
+(`gpu/kernels/draw`). There is no noise, so the pictures are far closer than traced ones: in 31 scenes at 640x480 the worst
 was 51.7 dB from the CPU's, with 0.01 % of the pixels off by more than 16 of 255. `tests/gpu/test_draw.py` compares them.
 Pictures put on without UVs look coarse, as they do on the CPU.
 
@@ -73,20 +78,71 @@ Ryzen 9950X:
 
 From the finished scene to its pixels a frame takes 14 to 17.5 ms in the first three, and 28.5 in the valley.
 
-**These kernels have only run on that card** (gfx1100). For the other kinds, NVIDIA's included, they are only compiled. What is not known there:
+**These kernels have only run on that card** (gfx1100). For the other kinds they are only compiled, but for an RTX 4070 Ti that passed the check. What is not known there:
 
 - gfx1101, gfx1151, gfx1200 and gfx1201 have the path tracer as it is on gfx1100, with 192 of a card's registers for each path. Nobody has timed it.
 - gfx1010 to gfx1013, gfx1030 to gfx1036, gfx1102, gfx1103, gfx1150, gfx1152 and gfx1153 have fewer registers to share, so a path gets 128. That was only
   tried on gfx1100, held to as many paths side by side as those cards have, not with their caches and memory. Whether it gains anything is
   not measured. It takes 20 to 30 MB more memory on a large card.
 - gfx9 (Vega and most Instinct cards) works with 64 lanes at once in place of 32, about which gfx1100 says least. It has no such limit.
-- NVIDIA's cards have never run this code.
+- Of NVIDIA's cards only an RTX 4070 Ti has run this code. Pictures of many samples take longer there than in Blender, which uses the card's hardware for rays.
 
 If you have one of these cards, please put what `bleedner devices --check` prints into an issue, **passed or not**.
 
 A known gap: on gfx1100 the queues became 1.7 times as slow when a kernel used a multiple of 64 bytes of scratch memory a lane, so
 `spread` in `gpu/build.py` keeps every kernel off such sizes. It leaves out gfx9 (Vega and most Instinct cards), whose waves have
 64 lanes in place of 32. There are 28 such cases there, counting each kernel on each kind, and nobody has measured whether it costs anything.
+
+## Macs
+
+`--gpu` works on Macs with a chip of Apple's, through Metal. `bleedner-gpu.kernels` for a Mac has the text of the kernels, 105 KB, and
+macOS compiles it when a picture first asks for the card. `python3 gpu/build.py` on a Mac makes this file, or
+`--arch apple` anywhere; it needs Python only. The first picture takes some seconds longer, then macOS has the result and keeps it.
+
+| On the card | On the CPU, with a note |
+|---|---|
+| traced pictures and films, also with fur, `--better`, motion blur, glass, pictures, the denoiser, a transparent backdrop | `--fast`, rain and snow, and what other cards leave to the CPU too |
+
+- Nothing looks for the card without `--gpu`, `--device 0` or `BLEEDNER_GPU=1`. `bleedner view` stays on the CPU unless it gets `--gpu`.
+- **It has run on an Apple M4 with macOS 26.2 only.** M1 and M2 have no hardware for rays: `--gpu` works there by what Apple
+  says of them, but nobody has tried it. With `BLEEDNER_GPU=1` they stay on the CPU. Macs with Intel have no card for Bleedner.
+- A launch is cut to 0.1 s by the card's own clock, as the card draws the screen too. `BLEEDNER_GPU_SLICE` makes it shorter, never longer.
+
+Whole runs on an otherwise idle MacBook Air M4 (10 cores, no fan), median of 5, in seconds:
+
+| Scene | CPU | card | |
+|---|---|---|---|
+| a house, 800x560, 48 samples | 1.10 | 0.54 | 2.0 times |
+| a room, 640x360, 32 samples | 2.65 | 0.89 | 3.0 times |
+| the room with `--better` | 2.73 | 0.93 | 2.9 times |
+| a crate | 0.82 | 0.48 | 1.7 times |
+| a stair tower | 1.27 | 0.61 | 2.1 times |
+| fur far off, 480x270, 64 samples (2 runs) | 2.56 | 1.23 | 2.1 times |
+| fur with the denoiser, 480x270, 64 samples (2 runs) | 2.50 | 0.76 | 3.3 times |
+
+A Mac without a fan slows its processor when it gets warm: cold it took 1.9 s for the room. With the same samples the CPU's
+picture of a room has less noise, as it places them better. In 14 scenes of `tests/gpu/scenes`, at 480x270
+with 64 samples, the two were 48.8 dB or nearer to each other.
+
+`tests/gpu/test_metal.py` has the checks for Macs.
+
+## Windows
+
+**Nobody has run this on a real card in Windows yet.** The calls were tried in Wine, against a stand-in for the driver. If you
+have a card and Windows, please put what `bleedner devices --check` prints into an issue, passed or not.
+
+- **The same kernels.** `bleedner-gpu.kernels` is one file for both systems. AMD's code objects are of version 4, which every HIP since 5
+  is said to read. For NVIDIA it has PTX 4.1, which drivers since 340 are said to take.
+- **Which driver.** AMD's list for HIP on Windows names Windows 11 and the RX 7600 to 7900 and 9060 to 9070, the Radeon 880M, 890M and
+  the 8000S. Other cards may work or not. A driver from May 2026 on is said to have `amdhip64_7.dll` alone, older ones the 6. Take the
+  newest of either maker if something fails.
+- **Only from the system's folder.** Drivers are loaded from `System32` and from nowhere else, so a DLL in the folder where you work is not
+  taken for one.
+- **Two seconds.** Windows restarts a driver whose card does not answer for 2 seconds. Bleedner's pieces of 0.1 seconds are far below.
+- **Copies.** HIP on Windows has a fault by which a copy can overtake the kernel before it
+  ([12571](https://github.com/ROCm/rocm-systems/issues/12571)). It needs a recorded event, which Bleedner never asks for, and Bleedner waits for
+  the card before it fetches a picture. Should pictures still have old or missing parts, try `set PAL_DISABLE_SDMA=1`, and say so in the
+  issue.
 
 ## When something is wrong
 
@@ -96,9 +152,12 @@ with a note.
 | Message | What to do |
 |---|---|
 | no libamdhip64.so on this machine | install HIP, see above |
+| no amdhip64_7.dll, no nvcuda.dll on this machine | Windows: install the card's driver from its maker |
 | the kernels for the card are missing | put `bleedner-gpu.kernels` beside the program |
 | this kind of AMD card has no kernels | build them for it: `gpu/build.py --arch gfx1100` |
 | the card is full of other pictures | a smaller picture; with several lanes this one could not wait any longer |
+| macOS does not take the kernels | put the file of this release beside the program; else an issue, please, with the version of macOS |
+| the system has not compiled the kernels in 180 s | try again: macOS may be busy |
 | the card has no room for ... | a smaller picture, or close what else uses the card |
 | the card has not answered for 60 s | the card hangs; Bleedner asks nothing more of it and ends |
 
@@ -165,7 +224,9 @@ another library in place of the driver, for the tests.
 | gfx1153 | not named in either list | testers | only compiled |
 | gfx1200 | Radeon RX 9060, RX 9060 XT, RX 9050 | no | only compiled |
 | gfx1201 | Radeon RX 9070, RX 9070 XT, RX 9070 GRE, AI PRO R9700 | no | only compiled |
-| NVIDIA | from Maxwell (2014) on | no | only compiled |
+| NVIDIA | from Maxwell (2014) on | no | an RTX 4070 Ti passed the check |
+| apple | M3 and later | yes | **run**: M4, macOS 26.2 |
+| apple | M1, M2 | no | not tried |
 
 "testers" is explained below. The names are from LLVM's table of AMDGPU processors (https://llvm.org/docs/AMDGPUUsage.html) and AMD's GPU hardware
 specifications (https://rocm.docs.amd.com/en/latest/reference/gpu-arch-specs.html), read on 2026-12-31. ROCm itself does not
@@ -198,7 +259,9 @@ to turn it on for everybody, but it is what is missing.
 
 | File | What it does |
 |---|---|
-| `src/gpu.blood` | finds the driver, the cards and the kernels, and runs a picture. The only file with addresses in it |
+| `src/gpu.blood` | finds the driver, the cards and the kernels, and runs a picture |
+| `src/gpu_metal.blood` | the same for Macs: Metal's objects and messages. Only these two files have addresses in them |
+| `src/windows.blood` | what both need of Windows: loading libraries, memory, short waits |
 | `src/gpu_check.blood` | `bleedner devices --check` |
 | `src/gpu_pack.blood` | the scene as the lists that the kernels read |
 | `src/gpu_tree.blood` | the trees over triangles and strands |

@@ -104,19 +104,31 @@ struct Need {
 }
 
 /// All `parts` with the most pixels a side that each may have, 0: by its size. Each gets as many as its pattern needs, or
-/// if `exact` just those; copies that look the same are made once, and small ones share sheets. `kept`: the folder for what is
-/// kept from one export to the next, or "".
-pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<(bleedner.mesh.Mesh, u64)>, exact: bool, kept: str) -> (Vec<Worn>, Vec<Sheet>) needs { std.tasks.Tasks, std.sys.Fs } {
+/// if `exact` just those; copies that look the same are made once, and small ones share sheets. `kept`: where they are
+/// kept from one export to the next.
+pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<(bleedner.mesh.Mesh, u64)>, exact: bool, kept: bleedner.keep.Place) -> (Vec<Worn>, Vec<Sheet>) needs { std.tasks.Tasks, std.sys.Fs } {
     // Which part each is like: the number of a picture, or NONE.
-    let keys = std.tasks.run_workers(threads(sc, parts.len())) { r: u64 =>
-        let some: Vec<u64> = Vec.new()
-        let i = r
+    let w = threads(sc, parts.len())
+    let keys: Vec<Vec<u64>> = if w <= 1 {
+        let some: Vec<u64> = bleedner.math.room(parts.len())
+        let i = 0u64
         while i < parts.len() {
             let m = parts[i].0
             some.push(if m.faces.is_empty() || !patterned(sc, m.mat.view()) { NONE } else { bleedner.render.like(sc, m) })
-            i += threads(sc, parts.len())
+            i += 1
         }
-        some
+        [some]
+    } else {
+        std.tasks.run_workers(w) { r: u64 =>
+            let some: Vec<u64> = Vec.new()
+            let i = r
+            while i < parts.len() {
+                let m = parts[i].0
+                some.push(if m.faces.is_empty() || !patterned(sc, m.mat.view()) { NONE } else { bleedner.render.like(sc, m) })
+                i += w
+            }
+            some
+        }
     }
     let which: Vec<u64> = Vec.new()
     let firsts: Vec<u64> = Vec.new()
@@ -147,17 +159,20 @@ pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<(bleedner.mesh.Mesh, u64)>, 
     let done = bleedner.keep.pictures(sc, some, exact, kept)
     let (spots, plans) = lay(done)
     let sheets = printed(sc, mut done, spots, plans)
-    let out: Vec<Worn> = Vec.new()
+    let out: Vec<Worn> = bleedner.math.room(parts.len())
     let i = 0u64
     while i < parts.len() {
         let j = which[i]
-        let one = Worn { mesh: parts[i].0.clone(), sheet: NONE }
+        let placed = false
         if j != NONE {
             if done[j] is .Some(b) {
-                one = Worn { mesh: put_on(one.mesh, b, spots[j], plans), sheet: spots[j].sheet }
+                out.push(Worn { mesh: put_on(parts[i].0, b, spots[j], plans), sheet: spots[j].sheet })
+                placed = true
             }
         }
-        out.push(one)
+        if !placed {
+            out.push(Worn { mesh: parts[i].0.clone(), sheet: NONE })
+        }
         i += 1
     }
     (out, sheets)
@@ -248,26 +263,66 @@ fn printed(sc: bleedner.lang.Scene, mut done: Vec<Option<Baked>>, spots: Vec<Spo
         }
         j += 1
     }
-    let jobs = plans.len() * 4
-    let next = std.sync.Atomic.new<u64>(0u64)
-    let files = std.tasks.run_workers(threads(sc, jobs)) { r: u64 =>
-        let some: Vec<(u64, Vec<u8>)> = Vec.new()
-        loop {
-            let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            if k >= jobs {
-                break
-            }
-            let p = plans[k / 4]
-            // One that is alone has its files.
-            if p.has >> (k % 4) & 1 == 1 && !packed(done[on[k / 4][0]]) {
-                some.push((k, bleedner.export.png_small(p.size, p.size, 3, joined(done, on[k / 4], spots, p.size, k % 4))))
-            }
+    let todo: Vec<u64> = Vec.new()
+    let k = 0u64
+    while k < plans.len() * 4 {
+        let p = plans[k / 4]
+        // One that is alone has its files.
+        if p.has >> (k % 4) & 1 == 1 && !packed(done[on[k / 4][0]]) {
+            todo.push(k)
         }
-        some
+        k += 1
     }
     let out: Vec<Sheet> = Vec.new()
     for p in plans {
         out.push(Sheet { size: p.size, color: Vec.new(), normal: Vec.new(), both: Vec.new(), glow: Vec.new() })
+    }
+    let w = threads(sc, todo.len())
+    if todo.len() > 0 {
+        if w <= 1 {
+            for k in todo {
+                let p = plans[k / 4]
+                let f = bleedner.export.png_small(p.size, p.size, 3, joined(done, on[k / 4], spots, p.size, k % 4))
+                if k % 4 == 0 {
+                    out[k / 4].color = f
+                } else if k % 4 == 1 {
+                    out[k / 4].normal = f
+                } else if k % 4 == 2 {
+                    out[k / 4].both = f
+                } else {
+                    out[k / 4].glow = f
+                }
+            }
+        } else {
+            let next = std.sync.Atomic.new<u64>(0u64)
+            let files = std.tasks.run_workers(w) { r: u64 =>
+                let some: Vec<(u64, Vec<u8>)> = Vec.new()
+                loop {
+                    let t = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    if t >= todo.len() {
+                        break
+                    }
+                    let k = todo[t]
+                    let p = plans[k / 4]
+                    some.push((k, bleedner.export.png_small(p.size, p.size, 3, joined(done, on[k / 4], spots, p.size, k % 4))))
+                }
+                some
+            }
+            for part in move files {
+                for item in move part {
+                    let (k, f) = item
+                    if k % 4 == 0 {
+                        out[k / 4].color = f
+                    } else if k % 4 == 1 {
+                        out[k / 4].normal = f
+                    } else if k % 4 == 2 {
+                        out[k / 4].both = f
+                    } else {
+                        out[k / 4].glow = f
+                    }
+                }
+            }
+        }
     }
     let s = 0u64
     while s < plans.len() {
@@ -279,24 +334,26 @@ fn printed(sc: bleedner.lang.Scene, mut done: Vec<Option<Baked>>, spots: Vec<Spo
                 out[s].normal = std.mem.take(mut one.files[1])
                 out[s].both = std.mem.take(mut one.files[2])
                 out[s].glow = std.mem.take(mut one.files[3])
+                one.files = Vec.new()
                 done[j] = .Some(one)
             }
         }
         s += 1
     }
-    for part in move files {
-        for item in move part {
-            let (k, f) = item
-            if k % 4 == 0 {
-                out[k / 4].color = f
-            } else if k % 4 == 1 {
-                out[k / 4].normal = f
-            } else if k % 4 == 2 {
-                out[k / 4].both = f
-            } else {
-                out[k / 4].glow = f
-            }
+    // Pixels are no longer needed; only the UVs and materials in `done` stay for `put_on`.
+    let dj = 0u64
+    while dj < done.len() {
+        if std.mem.replace(mut done[dj], .None) is .Some(b) {
+            let one = b
+            one.color = Vec.new()
+            one.normal = Vec.new()
+            one.roughness = Vec.new()
+            one.metalness = Vec.new()
+            one.glow = Vec.new()
+            one.files = Vec.new()
+            done[dj] = .Some(one)
         }
+        dj += 1
     }
     out
 }
@@ -619,7 +676,7 @@ struct Who {
     /// What `texels` works with: the middle of each, whether one point tells of it, and what it gives.
     mids: Vec<Texel>,
     looks: Vec<simd<f32, 8>>,
-    calm: Vec<bool>,
+    calm: Vec<u8>,
     out: Vec<Texel>,
     asks: Vec<Ask>,
     got: Vec<Texel>,
@@ -687,7 +744,7 @@ fn Job.who(j: Job, y0: u64, rows: u64, mut out: Who) {
     let y = y0
     while y < y0 + rows {
         for t in j.lists[y] {
-            let f = j.flats[t.to_u64()]
+            let f: view Flat = j.flats[t.to_u64()]
             let s = 0u64
             while s < FINE {
                 let py = (y * FINE + s).to_f64()
@@ -753,6 +810,7 @@ fn Texel.none() -> Texel {
     Texel { base: zero, glow: zero, nrm: zero, much: zero }
 }
 
+@inline(always)
 fn Texel.add(mut a: Texel, b: Texel) {
     a.base = a.base.add(b.base)
     a.glow = a.glow.add(b.glow)
@@ -762,7 +820,7 @@ fn Texel.add(mut a: Texel, b: Texel) {
 
 /// Point (px, py) of the picture, on triangle t; below 0: the middle of the triangle.
 fn Job.point(j: Job, mut near: bleedner.render.Kept, imgs: Vec<bleedner.mesh.Img>, t: u32, px: f64, py: f64) -> Texel {
-    let f = j.flats[t.to_u64()]
+    let f: view Flat = j.flats[t.to_u64()]
     let mid = px < 0.0
     let u = if mid { 1.0 / 3.0 } else { bleedner.math.clamp(f.a[0] + f.b[0] * px + f.c[0] * py, 0.0, 1.0) }
     let v = if mid { 1.0 / 3.0 } else { bleedner.math.clamp(f.a[1] + f.b[1] * px + f.c[1] * py, 0.0, 1.0 - u) }
@@ -783,7 +841,7 @@ fn lane4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
 @inline(never)
 fn Job.four(j: Job, asks: [Ask], mut out: Vec<Texel>, mut cells: bleedner.render.Cells4) {
     let t = asks[0].t.to_u64()
-    let f = j.flats[t]
+    let f: view Flat = j.flats[t]
     let xs: [f64; 4] = [0.0; 4]
     let ys: [f64; 4] = [0.0; 4]
     let i = 0u64
@@ -895,9 +953,11 @@ fn Job.texels(j: Job, imgs: Vec<bleedner.mesh.Img>, mut w: Who, a: Tile, edge: u
     let (y0, rows, x0, cols, from, to) = (a.y0, a.rows, a.x0, a.cols, a.from, a.to)
     let wide = n * FINE
     w.near.leave()
+    w.cells.leave()
     // The middle of each, and with edges in the pattern another point.
+    // `w.calm` holds 0: empty, 1: calm, 2: nine points, 3: lone triangle written.
     roomy(mut w.mids, cols * rows, Texel.none())
-    refill(mut w.calm, cols * rows, false)
+    refill(mut w.calm, cols * rows, 0u8)
     roomy(mut w.ends, if j.sharp { cols * rows } else { 0 }, Texel.none())
     roomy(mut w.looks, cols * rows, std.simd.f32x8.splat(0.0f32))
     roomy(mut w.nine, cols * FINE * FINE, Texel.none())
@@ -905,42 +965,47 @@ fn Job.texels(j: Job, imgs: Vec<bleedner.mesh.Img>, mut w: Who, a: Tile, edge: u
     while y < rows {
         w.asks.clear()
         let py = (y0 + y) * FINE
+        let row_pt = y * FINE * wide + x0 * FINE
+        let row_i = y * cols
         let x = 0u64
         while x < cols {
-            let at = y * FINE * wide + (x0 + x) * FINE
-            if whole(w.points, at) && whole(w.points, at + wide) && whole(w.points, at + wide * 2) {
-                w.calm[y * cols + x] = true
-                w.asks.push(Ask { t: w.points[at + wide + 1], x: ((x0 + x) * FINE + 1).to_u32(), y: (py + 1).to_u32() })
+            let at = row_pt + x * FINE
+            let mid_t = w.points[at + wide + 1]
+            if mid_t != NO && whole(w.points, at) && whole(w.points, at + wide) && whole(w.points, at + wide * 2) {
+                w.calm[row_i + x] = 1u8
+                w.asks.push(Ask { t: mid_t, x: ((x0 + x) * FINE + 1).to_u32(), y: (py + 1).to_u32() })
             } else {
                 // No middle: what is there from before does not count.
-                w.mids[y * cols + x].much.z = 0.0
+                w.mids[row_i + x].much.z = 0.0
             }
             x += 1
         }
-        j.points(imgs, w.asks, mut w.got, mut w.cells, mut w.near)
-        let k = 0u64
-        while k < w.got.len() {
-            let i = y * cols + w.asks[k].x.to_u64() / FINE - x0
-            w.mids[i] = w.got[k]
-            w.looks[i] = w.got[k].look(j.still)
-            k += 1
-        }
-        if j.sharp && y >= from && y < to {
-            // The first or the last point, in turns.
-            k = 0
-            while k < w.asks.len() {
-                let x = w.asks[k].x.to_u64() / FINE
-                let o = if (x - edge + y) % 2 == 0 { 0u64 } else { 2u64 }
-                w.asks[k] = Ask { t: w.points[(y * FINE + o) * wide + x * FINE + o], x: (x * FINE + o).to_u32(), y: (py + o).to_u32() }
+        if !w.asks.is_empty() {
+            j.points(imgs, w.asks, mut w.got, mut w.cells, mut w.near)
+            let k = 0u64
+            while k < w.got.len() {
+                let i = row_i + w.asks[k].x.to_u64() / FINE - x0
+                w.mids[i] = w.got[k]
+                w.looks[i] = w.got[k].look(j.still)
                 k += 1
             }
-            j.points(imgs, w.asks, mut w.got, mut w.cells, mut w.near)
-            k = 0
-            while k < w.got.len() {
-                let i = y * cols + w.asks[k].x.to_u64() / FINE - x0
-                w.ends[i] = w.got[k]
-                w.calm[i] = under(w.got[k].look(j.still) - w.looks[i], BEND)
-                k += 1
+            if j.sharp && y >= from && y < to {
+                // The first or the last point, in turns.
+                k = 0
+                while k < w.asks.len() {
+                    let x = w.asks[k].x.to_u64() / FINE
+                    let o = if (x - edge + y) % 2 == 0 { 0u64 } else { 2u64 }
+                    w.asks[k] = Ask { t: w.points[(y * FINE + o) * wide + x * FINE + o], x: (x * FINE + o).to_u32(), y: (py + o).to_u32() }
+                    k += 1
+                }
+                j.points(imgs, w.asks, mut w.got, mut w.cells, mut w.near)
+                k = 0
+                while k < w.got.len() {
+                    let i = row_i + w.asks[k].x.to_u64() / FINE - x0
+                    w.ends[i] = w.got[k]
+                    w.calm[i] = if under(w.got[k].look(j.still) - w.looks[i], BEND) { 1u8 } else { 0u8 }
+                    k += 1
+                }
             }
         }
         y += 1
@@ -949,40 +1014,44 @@ fn Job.texels(j: Job, imgs: Vec<bleedner.mesh.Img>, mut w: Who, a: Tile, edge: u
     while y < to {
         w.asks.clear()
         let py = (y0 + y) * FINE
-        let x = 0u64
-        while x < cols {
-            let i = y * cols + x
+        let row_i = y * cols
+        let row_pt = y * FINE * wide
+        let x = a.left
+        while x < a.right {
+            let i = row_i + x
             // At the sides of what is looked at here nothing is known of those beyond.
-            let ok = w.calm[i]
+            let ok = w.calm[i] == 1u8
             if ok && x > 0 && x + 1 < cols {
                 ok = w.mids[i - 1].much.z > 0.0 && w.mids[i + 1].much.z > 0.0 && smooth(w.looks[i - 1], w.looks[i], w.looks[i + 1])
             }
             if ok && y > 0 && y + 1 < rows {
                 ok = w.mids[i - cols].much.z > 0.0 && w.mids[i + cols].much.z > 0.0 && smooth(w.looks[i - cols], w.looks[i], w.looks[i + cols])
             }
-            w.calm[i] = ok || x < a.left || x >= a.right
+            if !ok {
+                w.calm[i] = 0u8
+            }
             x += 1
         }
-        x = 0
-        while x < cols {
-            let i = y * cols + x
-            if !w.calm[i] {
+        x = a.left
+        while x < a.right {
+            let i = row_i + x
+            if w.calm[i] == 0u8 {
                 let at = x * FINE * FINE
-                let s = 0u64
-                while s < FINE * FINE {
-                    w.nine[at + s].much.z = 0.0
-                    s += 1
-                }
-                let some = false
+                let px = (x0 + x) * FINE
                 if w.mids[i].much.z > 0.0 {
+                    w.calm[i] = 2u8
+                    let s = 0u64
+                    while s < FINE * FINE {
+                        w.nine[at + s].much.z = 0.0
+                        s += 1
+                    }
                     // All are there. First the corners, but for the one that is known.
                     w.nine[at + FINE * FINE / 2] = w.mids[i]
                     let known = if !j.sharp { NO.to_u64() } else if (x0 + x - edge + y) % 2 == 0 { 0u64 } else { FINE * FINE - 1 }
                     if j.sharp {
                         w.nine[at + known] = w.ends[i]
                     }
-                    let px = (x0 + x) * FINE
-                    let row = y * FINE * wide + px
+                    let row = row_pt + px
                     if known != 0 {
                         w.asks.push(Ask { t: w.points[row], x: px.to_u32(), y: py.to_u32() })
                     }
@@ -992,32 +1061,51 @@ fn Job.texels(j: Job, imgs: Vec<bleedner.mesh.Img>, mut w: Who, a: Tile, edge: u
                     if known != FINE * FINE - 1 {
                         w.asks.push(Ask { t: w.points[row + FINE - 1], x: (px + FINE - 1).to_u32(), y: (py + FINE - 1).to_u32() })
                     }
-                    x += 1
-                    continue
-                }
-                s = 0
-                while s < FINE * FINE {
-                    let t = w.points[(y * FINE + s / FINE) * wide + (x0 + x) * FINE + s % FINE]
-                    if t != NO {
-                        some = true
-                        w.asks.push(Ask { t, x: ((x0 + x) * FINE + s % FINE).to_u32(), y: (py + s / FINE).to_u32() })
+                } else {
+                    let some = false
+                    let ry = 0u64
+                    let row = row_pt + px
+                    while ry < FINE {
+                        let rx = 0u64
+                        while rx < FINE {
+                            let t = w.points[row + rx]
+                            if t != NO {
+                                if !some {
+                                    some = true
+                                    w.calm[i] = 2u8
+                                    let s = 0u64
+                                    while s < FINE * FINE {
+                                        w.nine[at + s].much.z = 0.0
+                                        s += 1
+                                    }
+                                }
+                                w.asks.push(Ask { t, x: (px + rx).to_u32(), y: (py + ry).to_u32() })
+                            }
+                            rx += 1
+                        }
+                        row += wide
+                        ry += 1
                     }
-                    s += 1
-                }
-                let t = w.lone[y * n + x0 + x]
-                if !some && t != NO {
-                    w.out[(y - from) * across + x0 + x - edge] = j.point(mut w.near, imgs, t, -1.0, 0.0)
+                    if !some {
+                        let t = w.lone[y * n + x0 + x]
+                        if t != NO {
+                            w.out[(y - from) * across + x0 + x - edge] = j.point(mut w.near, imgs, t, -1.0, 0.0)
+                            w.calm[i] = 3u8
+                        }
+                    }
                 }
             }
             x += 1
         }
-        j.answer(imgs, mut w, x0, py)
+        if !w.asks.is_empty() {
+            j.answer(imgs, mut w, x0, py)
+        }
         // Where those and the middle are alike, they tell enough. Else the others too.
         w.asks.clear()
         x = a.left
         while x < a.right {
-            let i = y * cols + x
-            if !w.calm[i] && w.mids[i].much.z > 0.0 {
+            let i = row_i + x
+            if w.calm[i] == 2u8 && w.mids[i].much.z > 0.0 {
                 let at = x * FINE * FINE
                 let like = true
                 let s = 0u64
@@ -1026,32 +1114,41 @@ fn Job.texels(j: Job, imgs: Vec<bleedner.mesh.Img>, mut w: Who, a: Tile, edge: u
                     s += if s == 2 { 4 } else { 2 }
                 }
                 if !like {
-                    s = 1
-                    while s < FINE * FINE {
-                        w.asks.push(Ask { t: w.points[(y * FINE + s / FINE) * wide + (x0 + x) * FINE + s % FINE], x: ((x0 + x) * FINE + s % FINE).to_u32(), y: (py + s / FINE).to_u32() })
-                        s += 2
-                    }
+                    let px = (x0 + x) * FINE
+                    let row = row_pt + px
+                    w.asks.push(Ask { t: w.points[row + 1], x: (px + 1).to_u32(), y: py.to_u32() })
+                    w.asks.push(Ask { t: w.points[row + wide], x: px.to_u32(), y: (py + 1).to_u32() })
+                    w.asks.push(Ask { t: w.points[row + wide + 2], x: (px + 2).to_u32(), y: (py + 1).to_u32() })
+                    w.asks.push(Ask { t: w.points[row + wide * 2 + 1], x: (px + 1).to_u32(), y: (py + 2).to_u32() })
                 }
             }
             x += 1
         }
-        j.answer(imgs, mut w, x0, py)
+        if !w.asks.is_empty() {
+            j.answer(imgs, mut w, x0, py)
+        }
+        let out_row = (y - from) * across + x0 - edge
         x = a.left
         while x < a.right {
-            let i = y * cols + x
-            let o = (y - from) * across + x0 + x - edge
-            if w.calm[i] {
-                w.out[o] = w.mids[i]
-            } else {
+            let st = w.calm[row_i + x]
+            let o = out_row + x
+            if st == 1u8 {
+                w.out[o] = w.mids[row_i + x]
+            } else if st == 2u8 {
                 // Added up in the order of the points.
+                let acc = Texel.none()
                 let at = x * FINE * FINE
                 let s = 0u64
                 while s < FINE * FINE {
-                    if w.nine[at + s].much.z > 0.0 {
-                        w.out[o].add(w.nine[at + s])
+                    let q: view Texel = w.nine[at + s]
+                    if q.much.z > 0.0 {
+                        acc.add(q)
                     }
                     s += 1
                 }
+                w.out[o] = acc
+            } else if st == 0u8 {
+                w.out[o].much.z = 0.0
             }
             x += 1
         }
@@ -1133,7 +1230,7 @@ fn Job.band(j: Job, imgs: Vec<bleedner.mesh.Img>, k: u64, mut w: Who) -> Rows {
     let all = rows + above + if from + rows < n { 1u64 } else { 0u64 }
     j.who(from - above, all, mut w)
     let m = n * rows
-    refill(mut w.out, m, Texel.none())
+    roomy(mut w.out, m, Texel.none())
     // In tiles, whose texels stay in the processor's cache.
     let x0 = 0u64
     while x0 < n {
@@ -1146,7 +1243,7 @@ fn Job.band(j: Job, imgs: Vec<bleedner.mesh.Img>, k: u64, mut w: Who) -> Rows {
     let out = Rows { on: bleedner.math.filled(m, 0u8), color: bleedner.math.filled(m * 3, 0u8), normal: bleedner.math.filled(m * 3, 128u8), rough: bleedner.math.filled(m, 0u8), metal: bleedner.math.filled(m, 0u8), glow: bleedner.math.filled(if j.glows { m * 3 } else { 0 }, 0.0f32), base: bleedner.math.V3.zero(), much: bleedner.math.V3.zero(), twice: w.twice }
     let x = 0u64
     while x < m {
-        let p = w.out[x]
+        let p: view Texel = w.out[x]
         if p.much.z > 0.0 {
             let k = 1.0 / p.much.z
             let c = p.base.mul(k)
@@ -1190,7 +1287,10 @@ fn Job.enough(j: Job, imgs: Vec<bleedner.mesh.Img>, mut w: Who) -> (u64, bool) {
         // Not in columns below each other.
         let x = y / step * (step * 3 / 7) % step
         while x + LOOK <= n {
-            refill(mut w.out, LOOK * LOOK, Texel.none())
+            roomy(mut w.out, LOOK * LOOK, Texel.none())
+            if w.out.len() > LOOK * LOOK {
+                w.out.truncate(LOOK * LOOK)
+            }
             j.texels(imgs, mut w, Tile { y0: y, rows: LOOK, x0: x, cols: LOOK, from: 0, to: LOOK, left: 0, right: LOOK }, x, LOOK)
             for q in w.out {
                 if q.much.z > 0.0 {
@@ -1310,26 +1410,37 @@ fn pictures(sc: bleedner.lang.Scene, needs_: Vec<Need>, exact: bool, pack: bool)
     }
     let order = bleedner.math.sort_order(keys)
     let spare: std.sync.Mutex<Vec<Who>> = std.sync.Mutex.new(Vec.new<Who>())
-    let next = std.sync.Atomic.new<u64>(0u64)
-    let ready = std.tasks.run_workers(std.num.min(threads(sc, count), std.num.max(MANY / (wide * wide), 1u64))) { r: u64 =>
-        let some: Vec<(u64, Option<Baked>)> = Vec.new()
-        loop {
-            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            if i >= count {
-                break
-            }
-            some.push((order[i], pictured(sc, needs_[order[i]], exact, pack, spare)))
-        }
-        some
-    }
+    let avail = if sc.render.threads > 0 { std.num.min(sc.render.threads, 256u64) } else { std.tasks.Tasks.width() }
+    let outer = std.num.min(threads(sc, count), std.num.max(MANY / (wide * wide), 1u64))
     let out: Vec<Option<Baked>> = Vec.new()
     while out.len() < count {
         out.push(.None)
     }
-    for part in move ready {
-        for item in move part {
-            let (i, b) = item
-            out[i] = b
+    if outer <= 1 {
+        let i = 0u64
+        while i < count {
+            out[order[i]] = pictured(sc, needs_[order[i]], exact, pack, spare, std.num.max(avail, 1u64))
+            i += 1
+        }
+    } else {
+        let next = std.sync.Atomic.new<u64>(0u64)
+        let ready = std.tasks.run_workers(outer) { r: u64 =>
+            let some: Vec<(u64, Option<Baked>)> = Vec.new()
+            loop {
+                let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if i >= count {
+                    break
+                }
+                let inner = if outer >= avail && next.load(std.sync.Ordering.Relaxed) + avail <= count { 1u64 } else { avail }
+                some.push((order[i], pictured(sc, needs_[order[i]], exact, pack, spare, inner)))
+            }
+            some
+        }
+        for part in move ready {
+            for item in move part {
+                let (i, b) = item
+                out[i] = b
+            }
         }
     }
     let _ = std.sync.Mutex.into_inner(move spare)
@@ -1337,26 +1448,58 @@ fn pictures(sc: bleedner.lang.Scene, needs_: Vec<Need>, exact: bool, pack: bool)
 }
 
 /// The pictures of one part.
-fn pictured(sc: bleedner.lang.Scene, d: Need, exact: bool, pack: bool, spare: std.sync.Mutex<Vec<Who>>) -> Option<Baked> needs { std.tasks.Tasks } {
+fn pictured(sc: bleedner.lang.Scene, d: Need, exact: bool, pack: bool, spare: std.sync.Mutex<Vec<Who>>, inner: u64) -> Option<Baked> needs { std.tasks.Tasks } {
     let .Some(j) = Job.fit(sc, d, exact, spare) else { return .None }
-    let got = painted(sc, j, spare)
-    if got.is_none() && j.own {
+    let own = j.own
+    let got = painted(sc, move j, spare, inner)
+    if got.is_none() && own {
         // Its own UVs lie on each other, so it gets new ones.
         let .Some(k) = Job.fit(sc, Need { mesh: d.mesh.clone(), size: d.size, anew: true }, exact, spare) else { return .None }
-        got = painted(sc, k, spare)
+        got = painted(sc, move k, spare, inner)
     }
     let .Some(b) = got else { return .None }
     if pack && b.alone() {
-        b.pack(sc)
+        b.pack(inner)
     }
     .Some(b)
 }
 
 /// The part `j` painted: every thread takes its next rows.
-fn painted(sc: bleedner.lang.Scene, j: Job, spare: std.sync.Mutex<Vec<Who>>) -> Option<Baked> needs { std.tasks.Tasks } {
+fn painted(sc: bleedner.lang.Scene, move j: Job, spare: std.sync.Mutex<Vec<Who>>, inner: u64) -> Option<Baked> needs { std.tasks.Tasks } {
     let bands = (j.n + BAND - 1) / BAND
+    let workers = std.num.max(1u64, std.num.min(inner, bands))
+    let n = j.n
+    let light: Vec<f32> = Vec.new()
+    let base = bleedner.math.V3.zero()
+    let much = bleedner.math.V3.zero()
+    let twice = 0u64
+    let own = j.own
+    let glows = j.glows
+    if workers <= 1 {
+        let on: Vec<u8> = Vec.with_capacity(n * n)
+        let out = Baked { mesh: j.mesh.clone(), size: n, color: Vec.with_capacity(n * n * 3), normal: Vec.with_capacity(n * n * 3), roughness: Vec.with_capacity(n * n), metalness: Vec.with_capacity(n * n), glow: Vec.new(), own, has: 0, files: Vec.new() }
+        let w = Who.take(spare)
+        let k = 0u64
+        while k < bands {
+            let r = j.band(sc.images, k, mut w)
+            on.append_copy(r.on)
+            out.color.append_copy(r.color)
+            out.normal.append_copy(r.normal)
+            out.roughness.append_copy(r.rough)
+            out.metalness.append_copy(r.metal)
+            light.append_copy(r.glow)
+            base = base.add(r.base)
+            much = much.add(r.much)
+            twice += r.twice
+            k += 1
+        }
+        Who.give(move w, spare)
+        j.flats = Vec.new()
+        j.lists = Vec.new()
+        return finish_baked(move out, move on, move light, n, own, glows, base, much, twice)
+    }
     let next = std.sync.Atomic.new<u64>(0u64)
-    let parts = std.tasks.run_workers(threads(sc, bands)) { r: u64 =>
+    let parts = std.tasks.run_workers(workers) { r: u64 =>
         let some: Vec<(u64, Rows)> = Vec.new()
         let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
         if k < bands {
@@ -1369,6 +1512,8 @@ fn painted(sc: bleedner.lang.Scene, j: Job, spare: std.sync.Mutex<Vec<Who>>) -> 
         }
         some
     }
+    j.flats = Vec.new()
+    j.lists = Vec.new()
     let rows: Vec<Option<Rows>> = Vec.new()
     while rows.len() < bands {
         rows.push(.None)
@@ -1379,7 +1524,24 @@ fn painted(sc: bleedner.lang.Scene, j: Job, spare: std.sync.Mutex<Vec<Who>>) -> 
             rows[k] = .Some(x)
         }
     }
-    j.finish(rows[0..bands])
+    let on: Vec<u8> = Vec.with_capacity(n * n)
+    let out = Baked { mesh: j.mesh.clone(), size: n, color: Vec.with_capacity(n * n * 3), normal: Vec.with_capacity(n * n * 3), roughness: Vec.with_capacity(n * n), metalness: Vec.with_capacity(n * n), glow: Vec.new(), own, has: 0, files: Vec.new() }
+    let k = 0u64
+    while k < bands {
+        if std.mem.replace(mut rows[k], .None) is .Some(r) {
+            on.append_copy(r.on)
+            out.color.append_copy(r.color)
+            out.normal.append_copy(r.normal)
+            out.roughness.append_copy(r.rough)
+            out.metalness.append_copy(r.metal)
+            light.append_copy(r.glow)
+            base = base.add(r.base)
+            much = much.add(r.much)
+            twice += r.twice
+        }
+        k += 1
+    }
+    finish_baked(move out, move on, move light, n, own, glows, base, much, twice)
 }
 
 /// Whether it gets a sheet of its own.
@@ -1388,7 +1550,7 @@ fn Baked.alone(b: Baked) -> bool {
 }
 
 /// Makes files of its pictures, which it then no longer has.
-fn Baked.pack(mut b: Baked, sc: bleedner.lang.Scene) needs { std.tasks.Tasks } {
+fn Baked.pack(mut b: Baked, inner: u64) needs { std.tasks.Tasks } {
     let n = b.size
     let has = b.has
     let both: Vec<u8> = Vec.new()
@@ -1405,44 +1567,74 @@ fn Baked.pack(mut b: Baked, sc: bleedner.lang.Scene) needs { std.tasks.Tasks } {
             i += 1
         }
     }
-    let files = std.tasks.run_workers(4u64) { r: u64 =>
-        if has >> r & 1 == 0 {
-            Vec.new<u8>()
-        } else {
-            bleedner.export.png_small(n, n, 3, if r == 0 { b.color } else if r == 1 { b.normal } else if r == 2 { both } else { b.glow })
-        }
-    }
-    b.files = files
-    b.color = Vec.new()
-    b.normal = Vec.new()
     b.roughness = Vec.new()
     b.metalness = Vec.new()
-    b.glow = Vec.new()
+    let want: Vec<u64> = Vec.new()
+    let c = 0u64
+    while c < 4 {
+        if has >> c & 1 == 1 {
+            want.push(c)
+        }
+        c += 1
+    }
+    let files: Vec<Vec<u8>> = [Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>()]
+    if inner <= 1 || want.len() <= 1 {
+        if has & 1 == 1 {
+            files[0] = bleedner.export.png_small(n, n, 3, b.color)
+            b.color = Vec.new()
+        }
+        if has >> 1 & 1 == 1 {
+            files[1] = bleedner.export.png_small(n, n, 3, b.normal)
+            b.normal = Vec.new()
+        }
+        if has >> 2 & 1 == 1 {
+            files[2] = bleedner.export.png_small(n, n, 3, both)
+            both = Vec.new()
+        }
+        if has >> 3 & 1 == 1 {
+            files[3] = bleedner.export.png_small(n, n, 3, b.glow)
+            b.glow = Vec.new()
+        }
+    } else {
+        let workers = std.num.min(inner, want.len())
+        let next = std.sync.Atomic.new<u64>(0u64)
+        let parts = std.tasks.run_workers(workers) { _: u64 =>
+            let some: Vec<(u64, Vec<u8>)> = Vec.new()
+            loop {
+                let t = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if t >= want.len() {
+                    break
+                }
+                let r = want[t]
+                let data = if r == 0 {
+                    bleedner.export.png_small(n, n, 3, b.color)
+                } else if r == 1 {
+                    bleedner.export.png_small(n, n, 3, b.normal)
+                } else if r == 2 {
+                    bleedner.export.png_small(n, n, 3, both)
+                } else {
+                    bleedner.export.png_small(n, n, 3, b.glow)
+                }
+                some.push((r, data))
+            }
+            some
+        }
+        for part in move parts {
+            for item in move part {
+                let (r, data) = item
+                files[r] = data
+            }
+        }
+        b.color = Vec.new()
+        b.normal = Vec.new()
+        b.glow = Vec.new()
+    }
+    b.files = files
 }
 
-/// The picture that these rows make. None if parts of it lie on each other there.
-fn Job.finish(j: Job, rows: [Option<Rows>]) -> Option<Baked> {
-    let n = j.n
-    let on: Vec<u8> = Vec.with_capacity(n * n)
-    let out = Baked { mesh: j.mesh.clone(), size: n, color: Vec.with_capacity(n * n * 3), normal: Vec.with_capacity(n * n * 3), roughness: Vec.with_capacity(n * n), metalness: Vec.with_capacity(n * n), glow: Vec.new(), own: j.own, has: 0, files: Vec.new() }
-    let light: Vec<f32> = Vec.new()
-    let base = bleedner.math.V3.zero()
-    let much = bleedner.math.V3.zero()
-    let twice = 0u64
-    for x in rows {
-        if x is .Some(r) {
-            on.append_copy(r.on)
-            out.color.append_copy(r.color)
-            out.normal.append_copy(r.normal)
-            out.roughness.append_copy(r.rough)
-            out.metalness.append_copy(r.metal)
-            light.append_copy(r.glow)
-            base = base.add(r.base)
-            much = much.add(r.much)
-            twice += r.twice
-        }
-    }
-    if much.z == 0.0 || j.own && twice * 1000 > much.z.to_u64() {
+/// The picture that these buffers make. None if parts of it lie on each other there.
+fn finish_baked(move out: Baked, move on: Vec<u8>, move light: Vec<f32>, n: u64, own: bool, glows: bool, base: bleedner.math.V3, much: bleedner.math.V3, twice: u64) -> Option<Baked> {
+    if much.z == 0.0 || own && twice * 1000 > much.z.to_u64() {
         return .None
     }
     let peak: f64 = 0.0
@@ -1454,6 +1646,7 @@ fn Job.finish(j: Job, rows: [Option<Rows>]) -> Option<Baked> {
             out.glow.push(bleedner.export.level(v.to_f64() / peak, true))
         }
     }
+    light = Vec.new()
     // The material is what is left: one value for each picture that is not needed.
     let k = 1.0 / much.z
     let mb = out.mesh.mat.view_of_mut()
@@ -1473,17 +1666,20 @@ fn Job.finish(j: Job, rows: [Option<Rows>]) -> Option<Baked> {
     mb[0].roughness = much.x * k
     mb[0].metallic = much.y * k
     plain(mut mb[0])
-    if j.glows {
+    if glows {
         mb[0].emissive = bleedner.math.V3.splat(if peak > 0.0 { 1.0 } else { 0.0 })
         mb[0].emission_strength = if peak > 0.0 { peak } else { 1.0 }
     }
-    let from = nearest(on, n)
-    spread(mut out.color, from, 3)
-    spread(mut out.normal, from, 3)
-    spread(mut out.roughness, from, 1)
-    spread(mut out.metalness, from, 1)
-    spread(mut out.glow, from, 3)
     out.has = kinds(out)
+    if out.has != 0 {
+        let from = nearest(on, n)
+        on = Vec.new()
+        spread(mut out.color, from, 3)
+        spread(mut out.normal, from, 3)
+        spread(mut out.roughness, from, 1)
+        spread(mut out.metalness, from, 1)
+        spread(mut out.glow, from, 3)
+    }
     .Some(out)
 }
 
@@ -1535,43 +1731,49 @@ fn flat(px: Vec<u8>, on: Vec<u8>, rough: f64) -> bool {
 /// For each texel the nearest one that is `on`, in steps to the sides, up and down.
 fn nearest(on: Vec<u8>, n: u64) -> Vec<u32> {
     let from = bleedner.math.filled32(n * n, NO)
-    let todo: Vec<u32> = Vec.with_capacity(n * n)
-    let i = 0u64
-    while i < n * n {
-        if on[i] == 1 {
-            from[i] = i.to_u32()
-        }
-        i += 1
-    }
-    // Only those at a border have any to tell of.
-    i = 0
-    while i < n * n {
-        if on[i] == 1 {
-            let x = i % n
-            if x > 0 && on[i - 1] == 0 || x + 1 < n && on[i + 1] == 0 || i >= n && on[i - n] == 0 || i + n < n * n && on[i + n] == 0 {
-                todo.push(i.to_u32())
-            }
-        }
-        i += 1
-    }
-    let k = 0u64
-    while k < todo.len() {
-        let at = todo[k].to_u64()
-        let x = at % n
-        let y = at / n
-        let s = 0u64
-        while s < 4 {
-            let ok = if s == 0 { x > 0 } else if s == 1 { x + 1 < n } else if s == 2 { y > 0 } else { y + 1 < n }
-            if ok {
-                let q = if s == 0 { at - 1 } else if s == 1 { at + 1 } else if s == 2 { at - n } else { at + n }
-                if from[q] == NO {
-                    from[q] = from[at]
-                    todo.push(q.to_u32())
+    let cur: Vec<u32> = Vec.new()
+    let nxt: Vec<u32> = Vec.new()
+    let y = 0u64
+    while y < n {
+        let row = y * n
+        let x = 0u64
+        while x < n {
+            let i = row + x
+            if on[i] == 1 {
+                from[i] = i.to_u32()
+                let edge = (x > 0 && on[i - 1] == 0) || (x + 1 < n && on[i + 1] == 0) || (y > 0 && on[i - n] == 0) || (y + 1 < n && on[i + n] == 0)
+                if edge {
+                    cur.push(i.to_u32())
                 }
             }
-            s += 1
+            x += 1
         }
-        k += 1
+        y += 1
+    }
+    while !cur.is_empty() {
+        nxt.clear()
+        for v in cur {
+            let at = v.to_u64()
+            let x = at % n
+            let y = at / n
+            if x > 0 && from[at - 1] == NO {
+                from[at - 1] = from[at]
+                nxt.push((at - 1).to_u32())
+            }
+            if x + 1 < n && from[at + 1] == NO {
+                from[at + 1] = from[at]
+                nxt.push((at + 1).to_u32())
+            }
+            if y > 0 && from[at - n] == NO {
+                from[at - n] = from[at]
+                nxt.push((at - n).to_u32())
+            }
+            if y + 1 < n && from[at + n] == NO {
+                from[at + n] = from[at]
+                nxt.push((at + n).to_u32())
+            }
+        }
+        std.mem.swap(mut cur, mut nxt)
     }
     from
 }

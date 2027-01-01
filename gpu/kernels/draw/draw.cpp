@@ -53,7 +53,7 @@ struct Setup {
     uint pad;
 };
 struct Node { uint setup, next; };
-struct Count { uint setups, nodes, lost, pad; };
+struct Count { uint setups, nodes, lost, things, alone; };
 
 struct Job {
     Config cfg;
@@ -90,7 +90,7 @@ constant uint STEPS = 1u << 16;  // no list is walked further
 #ifndef DIRECT
 #define DIRECT 512.0
 #endif
-constant uint MANY = 256;        // a triangle in more tiles than this is asked for in all of them
+constant uint MANY = 256;        // a triangle in more tiles than this is in the lists of blocks of 8 by 8 tiles instead
 constant float ACROSS[8] = {0.5625f, 0.4375f, 0.8125f, 0.3125f, 0.1875f, 0.0625f, 0.6875f, 0.9375f};
 constant float DOWN[8] = {0.3125f, 0.6875f, 0.5625f, 0.1875f, 0.8125f, 0.4375f, 0.9375f, 0.0625f};
 
@@ -101,6 +101,8 @@ constant float DOWN[8] = {0.3125f, 0.6875f, 0.5625f, 0.1875f, 0.8125f, 0.4375f, 
 FN const float4 *floats(const Job &j, uint at) { return (const float4 *)((const uint *)j.stage + at); }
 FN uint kind_of(const Job &j, uint mat) { return ((const uint *)j.stage + j.stage->kinds)[mat]; }
 FN uint across(const View &v) { return (v.w + 7u) / 8u; }
+// The lists of a view: first one for each tile, then one for each block of 64 by 64 pixels.
+FN uint blocks_of(const View &v) { return across(v) * ((v.h + 7u) / 8u); }
 
 // ---- Views.
 FN float3 place(const View &v, float3 p) {
@@ -128,10 +130,17 @@ FN float3 plane_of(const View &v, float3 p, float3 n) {
 FN void clear_tiles(const Job &j, uint i) {
     if (i < j.knob[6]) j.heads[i] = NONE;
     if (i < j.knob[7]) j.maps[i] = 0.0f;
-    if (i == 0u) *j.count = Count{0u, 0u, 0u, 0u};
+    if (i == 0u) *j.count = Count{0u, 0u, 0u, 0u, 0u};
 }
 
 struct Dot { double x, y, z; };
+// Whether some of the square of `wide` pixels from (x, y) on, counted from the first tile of s, may be in s.
+FN bool meets(const Setup &s, float x, float y, float wide) {
+    bool in = true;
+    for (uint i = 0; i < 3; ++i)
+        in = in && s.e[i][2] + s.e[i][0] * x + s.e[i][1] * y + max(s.e[i][0], 0.0f) * wide + max(s.e[i][1], 0.0f) * wide >= -1e-6f;
+    return in;
+}
 FN Dot turned(Dot a, Dot b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 FN double least(double a, double b) { return a < b ? a : b; }
 FN double most(double a, double b) { return a > b ? a : b; }
@@ -216,18 +225,24 @@ FN void sort_triangle(const Job &j, const View &v, uint view, uint tri) {
     if (at < j.knob[3]) j.setups[at] = s;
     uint *heads = j.heads + v.tiles, wide8 = across(v);
     if ((tx1 - tx0 + 1u) * (ty1 - ty0 + 1u) > MANY) {
-        // The last of a view's tiles is no place, but has those that are looked at in all.
-        uint node = ADD(&j.count->nodes, 1u);
-        if (node < j.knob[4]) j.nodes[node] = {at, SWAP(heads + wide8 * ((v.h + 7u) / 8u), node)};
+        for (uint by = ty0 / 8u; by <= ty1 / 8u; ++by)
+            for (uint bx = tx0 / 8u; bx <= tx1 / 8u; ++bx) {
+                // With room for rounding: what a tile has may not be missing from its block.
+                float x = bx * 64u - s.x, y = by * 64u - s.y;
+                bool in = true;
+                for (uint i = 0; i < 3; ++i) {
+                    float a = s.e[i][0] * x, b = s.e[i][1] * y, c = (max(s.e[i][0], 0.0f) + max(s.e[i][1], 0.0f)) * 64.0f;
+                    in = in && s.e[i][2] + a + b + c >= -1e-6f * (1.0f + abs(s.e[i][2]) + abs(a) + abs(b) + c);
+                }
+                if (!in) continue;
+                uint node = ADD(&j.count->nodes, 1u);
+                if (node < j.knob[4]) j.nodes[node] = {at, SWAP(heads + blocks_of(v) + by * ((wide8 + 7u) / 8u) + bx, node)};
+            }
         return;
     }
     for (uint ty = ty0; ty <= ty1; ++ty)
         for (uint tx = tx0; tx <= tx1; ++tx) {
-            float bx = tx * 8u - s.x, by = ty * 8u - s.y;
-            bool in = true;
-            for (uint i = 0; i < 3; ++i)
-                in = in && s.e[i][2] + s.e[i][0] * bx + s.e[i][1] * by + max(s.e[i][0], 0.0f) * 8.0f + max(s.e[i][1], 0.0f) * 8.0f >= -1e-6f;
-            if (!in) continue;
+            if (!meets(s, tx * 8u - s.x, ty * 8u - s.y, 8.0f)) continue;
             uint node = ADD(&j.count->nodes, 1u);
             if (node < j.knob[4]) j.nodes[node] = {at, SWAP(heads + ty * wide8 + tx, node)};
         }
@@ -237,18 +252,12 @@ FN void sort_triangle(const Job &j, const View &v, uint view, uint tri) {
 template <class F> FN void each_in(const Job &j, const View &v, uint tx, uint ty, F f) {
     uint *heads = j.heads + v.tiles, wide = across(v), steps = 0;
     for (uint list = 0; list < 2u; ++list) {
-        uint n = heads[list ? ty * wide + tx : wide * ((v.h + 7u) / 8u)];
+        uint n = heads[list ? ty * wide + tx : blocks_of(v) + ty / 8u * ((wide + 7u) / 8u) + tx / 8u];
         while (n < j.knob[4] && steps++ < STEPS) {
             Node node = j.nodes[n];
             if (node.setup < j.knob[3]) {
                 const Setup &s = j.setups[node.setup];
-                bool in = true;
-                if (!list) {
-                    float bx = tx * 8u - s.x, by = ty * 8u - s.y;
-                    for (uint i = 0; i < 3; ++i)
-                        in = in && s.e[i][2] + s.e[i][0] * bx + s.e[i][1] * by + max(s.e[i][0], 0.0f) * 8.0f + max(s.e[i][1], 0.0f) * 8.0f >= -1e-6f;
-                }
-                if (in) f(s);
+                if (list || meets(s, tx * 8u - s.x, ty * 8u - s.y, 8.0f)) f(s);
             }
             n = node.next;
         }
@@ -333,7 +342,7 @@ FN void draw_map(const Job &j, uint tile, uint lane) {
     if (tile >= j.knob[6]) return;
     const View &v = j.views[view_at(j, tile, false)];
     uint t = tile - v.tiles, wide = across(v), tx = t % wide, ty = t / wide;
-    if (t >= wide * ((v.h + 7u) / 8u)) return;
+    if (t >= blocks_of(v)) return;
     uint x = tx * 8u + lane % 8u, y = ty * 8u + lane / 8u;
     if (x >= v.w || y >= v.h) return;
     float d = 0.0f;
@@ -559,18 +568,20 @@ FN bool between(const Job &j, float x, float y, float3 p, float3 n, float3 ng, f
     return true;
 }
 
-FN void near_of(const Job &j, bool net, float x, float y, const thread Point &s, float3 n, thread float *a, bool shine) {
-    if (!net || !between(j, x, y, s.p, n, s.ng, s.t, a, shine)) {
-        around(j, s.p, n, s.ng, a);
-        for (uint k = LAMPS; k < 16u; ++k) a[LIT + k] = 0.0f;
-        lamps_at(j, s.p, s.ng, a);
-    }
+// With `net` only from there. Whether it could be had.
+FN bool near_of(const Job &j, bool net, float x, float y, const thread Point &s, float3 n, thread float *a, bool shine) {
+    if (net) return between(j, x, y, s.p, n, s.ng, s.t, a, shine);
+    around(j, s.p, n, s.ng, a);
+    for (uint k = LAMPS; k < 16u; ++k) a[LIT + k] = 0.0f;
+    lamps_at(j, s.p, s.ng, a);
+    return true;
 }
 
 // A point of the net: how it faces, where it is, and what `around` and the lamps give there.
 FN void draw_net(const Job &j, uint2 g) {
     const View &v = j.views[0];
     uint2 most = uint2(net_width(v), v.h / 4u + 5u);
+    if (!(g.x | g.y)) j.count->things = j.count->alone = 0u;  // the lists of draw_paint
     if (g.x >= most.x || g.y >= most.y) return;
     float *to = j.net + (g.y * most.x + g.x) * 64u, a[64];
     uint x = min(g.x * 4u, v.w - 1u), y = min(g.y * 4u, v.h - 1u), id = j.ids[((j.knob[2] * v.h + y) * v.w + x) * 8u];
@@ -747,7 +758,8 @@ FN float3 through(const Job &j, float x, float y, const thread Point &s, thread 
 }
 
 // The colour of `id` at a point of v: `look` in draw.blood. With `probe`, what is dull there and how much stands about it.
-FN float3 look(const Job &j, const View &v, bool net, float x, float y, uint id, bool over, thread float *probe) {
+// `net`: what lights it comes from the net, or if that has nothing for this point, `missed` is set.
+FN float3 look(const Job &j, const View &v, bool net, float x, float y, uint id, bool over, thread float *probe, thread bool &missed) {
     constant World &w = j.cfg.world;
     Point s = hit(j, v, x, y, id);
     float3 l, o = s.p;
@@ -760,7 +772,10 @@ FN float3 look(const Job &j, const View &v, bool net, float x, float y, uint id,
         float3 n;
         Mat m = stuff(j, s, n);
         float a[64];
-        near_of(j, net, x, y, s, n, a, m.rough < 0.6f || m.clearcoat + m.transmission > 0.0f);
+        if (!near_of(j, net, x, y, s, n, a, m.rough < 0.6f || m.clearcoat + m.transmission > 0.0f)) {
+            missed = true;
+            return 0.0f;
+        }
         if (probe) {
             m.clearcoat = 0.0f, m.f0 = 0.0f, m.emit = 0.0f;
             for (uint k = 0; k < 3; ++k) probe[8u + k] = m.base[k] * (a[SHUT] * (1.0f - m.metallic));
@@ -809,7 +824,8 @@ FN void draw_box(const Job &j, uint i) {
         float3 p = place(v, v.o.xyz + w);
         if (!(p.z > 0.0f && max(abs(p.x - 8.0f), abs(p.y - 8.0f)) < 8.0f)) continue;
         uint id = as_type<uint>(j.maps[v.map[0] + uint(p.y) * 16u + uint(p.x)]);
-        float3 l = look(j, v, false, p.x, p.y, id, false, row);
+        bool missed;
+        float3 l = look(j, v, false, p.x, p.y, id, false, row, missed);
         for (uint c = 0; c < 3; ++c) row[c] = l[c];
         break;
     }
@@ -824,10 +840,91 @@ FN bool alike(const Job &j, uint a, uint b) {
     return m == as_type<uint>(q.n0.w) && dot(p.n0.xyz, q.n0.xyz) > 0.96f && uint(j.materials[m].pattern.x) != SH_WINDOWS;
 }
 
-// A pixel of the picture: each thing in it once, in the middle of the points that it has. knob 2 is the layer.
+// A pixel of the picture: each thing in it once, in the middle of the points that it has. Few pixels have more than one, and
+// few things are not in the net, but all lanes of a group would wait for those. So here each pixel paints its first thing,
+// and the others go into lists, where they lie side by side: `other` has the things, `out` the numbers of those that are not
+// in the net. Neither is used for anything else before the picture is done. knob 2 is the layer, 7 how many pixels there are.
+struct Thing {
+    uint pixel;  // with DONE its colour is there, and in bits 28 to 30 how many points it has, less one
+    union {
+        struct { uint id, points; };
+        float l[3];
+    };
+};
+constant uint DONE = 1u << 31, WHERE = (1u << 28) - 1u, NOTHING = NONE;
+static_assert(sizeof(Thing) == 16);
+
+FN float3 part(float3 c) { return all(isfinite(c)) ? c : float3(0.0f); }
+FN uint done(uint pixel, uint points) { return pixel | DONE | (uint(__builtin_popcount(points)) - 1u) << 28; }
+// The colour of the thing `id` that has these points of a pixel.
+FN float3 thing(const Job &j, bool net, uint pixel, uint id, uint points, bool over, thread bool &missed) {
+    const View &v = j.views[0];
+    float sx = 0.0f, sy = 0.0f, n = 0.0f;
+    for (uint q = 0; q < 8; ++q)
+        if (points >> q & 1u) sx += ACROSS[q], sy += DOWN[q], n += 1.0f;
+    if (points == 255u) sx = sy = 4.0f;
+    return part(look(j, v, net, float(pixel % v.w) + sx / n, float(pixel / v.w) + sy / n, id, over, nullptr, missed));
+}
 FN void draw_paint(const Job &j, uint2 p) {
     const View &v = j.views[0];
     uint i = p.y * v.w + p.x, layer = j.knob[2];
+    const uint *at = j.ids + (layer * v.w * v.h + i) * 8u;
+    bool over = layer > 0u, clear = j.stage->flags & 1u;
+    float4 below = over ? j.under[i] : float4(0.0f, 0.0f, 0.0f, 0.0f);
+    uint id[8], left = 255u, any = 0u, many = 0u, points[8] = {0u};
+    bool same = true;
+    for (uint k = 0; k < 8; ++k) id[k] = at[k], same = same && id[k] == id[0], any |= id[k];
+    if (over && !any) {
+        j.pic[i] = below;
+        return;
+    }
+    same = same && alike(j, id[0], id[0]);
+    float cover = 0.0f;
+    for (uint k = 0; k < 8 && left; ++k) {
+        if (!(left >> k & 1u)) continue;
+        uint mine = same ? 255u : 0u;
+        for (uint q = k; q < 8 && !same; ++q)
+            if ((left >> q & 1u) && (q == k || alike(j, id[q], id[k]))) mine |= 1u << q;
+        left &= ~mine;
+        if (id[k]) cover += __builtin_popcount(mine) * 0.125f;
+        if (over || id[k] || !clear) id[many] = id[k], points[many++] = mine;
+    }
+    float3 l = 0.0f;
+    bool missed = false;
+    if (many && over && !id[0]) l = part(below.xyz);
+    else if (many) l = thing(j, true, i, id[0], points[0], over, missed);
+    l = l * (__builtin_popcount(points[0]) * 0.125f);
+    uint first = missed ? 0u : 1u;
+    if (many > first) {
+        Thing *list = (Thing *)j.other;
+        uint n = many - first, to = ADD(&j.count->things, n);
+        if (to + n <= j.knob[7]) {
+            for (uint k = 0; k < n; ++k) {
+                Thing t;
+                t.pixel = i, t.id = id[first + k], t.points = points[first + k];
+                if (over && !t.id) {
+                    float3 c = part(below.xyz);
+                    t.pixel = done(i, t.points);
+                    for (uint q = 0; q < 3; ++q) t.l[q] = c[q];
+                }
+                list[to + k] = t;
+            }
+            j.pic[i] = float4(missed ? float3(0.0f) : l, clear ? max(below.w, cover) : 1.0f);
+            return;
+        }
+        // No room: what is left of it stays empty, and the pixel is for draw_whole.
+        for (uint k = to; k < min(to + n, j.knob[7]); ++k) list[k].pixel = NOTHING;
+        j.pic[i] = float4(0.0f, 0.0f, 0.0f, -1.0f);
+        return;
+    }
+    if (clear && !over) l = l / max(cover, 0.125f);
+    j.pic[i] = float4(l, clear ? max(below.w, cover) : 1.0f);
+}
+// A pixel that found no room in the list: all its things in turn.
+FN void draw_whole(const Job &j, uint2 p) {
+    const View &v = j.views[0];
+    uint i = p.y * v.w + p.x, layer = j.knob[2];
+    if (j.count->things <= j.knob[7] || j.pic[i].w >= 0.0f) return;
     const uint *at = j.ids + (layer * v.w * v.h + i) * 8u;
     bool over = layer > 0u, clear = j.stage->flags & 1u;
     float4 below = over ? j.under[i] : float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -849,12 +946,51 @@ FN void draw_paint(const Job &j, uint2 p) {
         if (whole) sx = sy = 4.0f;
         float3 c = 0.0f;
         if (over && id[k] == 0u) c = below.xyz;
-        else if (over || id[k] || !clear) c = look(j, v, true, p.x + sx / n, p.y + sy / n, id[k], over, nullptr);
+        else if (over || id[k] || !clear) {
+            bool missed = false;
+            c = look(j, v, true, p.x + sx / n, p.y + sy / n, id[k], over, nullptr, missed);
+            if (missed) c = look(j, v, false, p.x + sx / n, p.y + sy / n, id[k], over, nullptr, missed);
+        }
         if (all(isfinite(c))) l += c * (n * 0.125f);
         if (id[k]) cover += n * 0.125f;
     }
     if (clear && !over) l = l / max(cover, 0.125f);
     j.pic[i] = float4(l, clear ? max(below.w, cover) : 1.0f);
+}
+// The things in the list; then those that are not in the net.
+FN void draw_things(const Job &j, uint i) {
+    if (i >= min(j.count->things, j.knob[7])) return;
+    Thing &t = ((Thing *)j.other)[i];
+    if (t.pixel & DONE) return;  // or NOTHING
+    bool missed = false;
+    float3 c = thing(j, true, t.pixel, t.id, t.points, j.knob[2] > 0u, missed);
+    if (missed) {
+        j.out[ADD(&j.count->alone, 1u)] = i;
+        return;
+    }
+    t.pixel = done(t.pixel, t.points);
+    for (uint q = 0; q < 3; ++q) t.l[q] = c[q];
+}
+FN void draw_alone(const Job &j, uint i) {
+    if (i >= min(j.count->alone, j.knob[7])) return;
+    Thing &t = ((Thing *)j.other)[j.out[i]];
+    bool missed = false;
+    float3 c = thing(j, false, t.pixel, t.id, t.points, j.knob[2] > 0u, missed);
+    t.pixel = done(t.pixel, t.points);
+    for (uint q = 0; q < 3; ++q) t.l[q] = c[q];
+}
+// Adds those of a pixel, which lie one after the other, to its first, in their order.
+FN void draw_join(const Job &j, uint i) {
+    uint n = min(j.count->things, j.knob[7]);
+    const Thing *list = (const Thing *)j.other;
+    if (i >= n || list[i].pixel == NOTHING || (i && ((list[i - 1u].pixel ^ list[i].pixel) & WHERE) == 0u)) return;
+    uint pixel = list[i].pixel & WHERE;
+    float3 l = j.pic[pixel].xyz;
+    float cover = j.pic[pixel].w;
+    for (uint k = i; k < n && (list[k].pixel & WHERE) == pixel; ++k)
+        l += float3(list[k].l[0], list[k].l[1], list[k].l[2]) * (float((list[k].pixel >> 28 & 7u) + 1u) * 0.125f);
+    if ((j.stage->flags & 1u) && !j.knob[2]) l = l / max(cover, 0.125f);
+    j.pic[pixel] = float4(l, cover);
 }
 
 // The picture so far becomes what the next layer lies over, and in the end how much of a pixel is covered is counted in
@@ -943,6 +1079,10 @@ ENTRY(draw_6_note) LIST(note(j, i))
 ENTRY(draw_7_box) LIST(draw_box(j, i))
 ENTRY(draw_8_net) { PLACE draw_net(j, group * 8u + uint2(lane & 7u, lane >> 3)); }
 ENTRY(draw_9_paint) PIXEL(draw_paint(j, p))
+ENTRY(draw_things_) LIST(draw_things(j, i))
+ENTRY(draw_alone_) LIST(draw_alone(j, i))
+ENTRY(draw_join_) LIST(draw_join(j, i))
+ENTRY(draw_whole_) PIXEL(draw_whole(j, p))
 ENTRY(draw_keep_) LIST(draw_keep(j, i))
 ENTRY(draw_count_) LIST(draw_count(j, i))
 ENTRY(draw_meter_) LIST(draw_meter(j, i))

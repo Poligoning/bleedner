@@ -81,17 +81,37 @@ fn mixed(a: bleedner.math.V3, b: bleedner.math.V3, t: simd<f64, 4>) -> Four { Fo
 
 // ------------------------------------------------------------------ noise
 
-/// Cells of the noise that were asked for lately. Points next to each other are mostly in the same.
+/// Cells of the noise that were asked for lately, plus the last grain axes and bent triangle.
 pub struct Cells4 {
     all: Vec<Cell>,
+    of: (bleedner.math.V3, bleedner.math.V3),
+    axes: [bleedner.math.V3; 3],
+    on: u64,
+    bent: Bent,
 }
 
 const KEEP: u64 = 1024
 
 pub fn Cells4.none() -> Cells4 {
-    // No cell starts at 0.5.
+    // No cell starts at 0.5; no number equals NaN.
     let one = Cell { x: 0.5, y: 0.5, z: 0.5, k: [0.0; 8] }
-    Cells4 { all: bleedner.math.filled(KEEP, one) }
+    let none = 0.0 / 0.0
+    let zero = bleedner.math.V3.zero()
+    Cells4 { all: bleedner.math.filled(KEEP, one), of: (bleedner.math.V3.splat(none), bleedner.math.V3.splat(none)), axes: bleedner.math.AXES, on: std.u64.MAX, bent: Bent { p: zero, e1: zero, e2: zero, from: bleedner.math.AXES, to: bleedner.math.AXES } }
+}
+
+/// Before looks at another part: the triangle is not one of its own.
+pub fn Cells4.leave(mut c: Cells4) {
+    c.on = std.u64.MAX
+}
+
+@inline(always)
+fn Cells4.axes(mut c: Cells4, x: bleedner.math.V3, up: bleedner.math.V3) -> [bleedner.math.V3; 3] {
+    if c.of.0 != x || c.of.1 != up {
+        c.axes = grain(x, up)
+        c.of = (x, up)
+    }
+    c.axes
 }
 
 /// Where in `Cells4` the cells that start at four places are, in the lowest bits of each: whole numbers this far from 0 have
@@ -133,34 +153,53 @@ fn noise4(p: Four, slope: bool, mut c: Cells4) -> (simd<f64, 4>, Four) {
     let x0 = std.simd.f64x4.lane(xi, 0)
     let y0 = std.simd.f64x4.lane(yi, 0)
     let z0 = std.simd.f64x4.lane(zi, 0)
-    let k: [simd<f64, 4>; 8] = [splat4(0.0); 8]
     if all4((xi == splat4(x0)) & (yi == splat4(y0)) & (zi == splat4(z0))) {
         let q = c.cell(h[0], x0, y0, z0)
-        for j in 0..8 {
-            k[j] = splat4(q[j])
+        let k0 = splat4(q[0])
+        let k1 = splat4(q[1])
+        let k2 = splat4(q[2])
+        let k3 = splat4(q[3])
+        let k4 = splat4(q[4])
+        let k5 = splat4(q[5])
+        let k6 = splat4(q[6])
+        let k7 = splat4(q[7])
+        let v = k0 + k1 * fx + k2 * fy + k3 * fz + k4 * fx * fy + k5 * fy * fz + k6 * fz * fx + k7 * fx * fy * fz
+        if !slope {
+            return (v, Four { x: splat4(0.0), y: splat4(0.0), z: splat4(0.0) })
         }
-    } else {
-        let x = xi.to_array()
-        let y = yi.to_array()
-        let z = zi.to_array()
-        let q = c.cell(h[0], x0, y0, z0)
-        let r = c.cell(h[1], x[1], y[1], z[1])
-        let s = c.cell(h[2], x[2], y[2], z[2])
-        let t = c.cell(h[3], x[3], y[3], z[3])
-        for j in 0..8 {
-            k[j] = std.simd.f64x4.from_array([q[j], r[j], s[j], t[j]])
-        }
+        let six = splat4(6.0)
+        let one1 = splat4(1.0)
+        return (v, Four {
+            x: six * tx * (one1 - tx) * (k1 + k4 * fy + k6 * fz + k7 * fy * fz),
+            y: six * ty * (one1 - ty) * (k2 + k4 * fx + k5 * fz + k7 * fx * fz),
+            z: six * tz * (one1 - tz) * (k3 + k5 * fy + k6 * fx + k7 * fx * fy),
+        })
     }
-    let v = k[0] + k[1] * fx + k[2] * fy + k[3] * fz + k[4] * fx * fy + k[5] * fy * fz + k[6] * fz * fx + k[7] * fx * fy * fz
+    let x = xi.to_array()
+    let y = yi.to_array()
+    let z = zi.to_array()
+    let q = c.cell(h[0], x0, y0, z0)
+    let r = if x[1] == x0 && y[1] == y0 && z[1] == z0 { q } else { c.cell(h[1], x[1], y[1], z[1]) }
+    let s = if x[2] == x[1] && y[2] == y[1] && z[2] == z[1] { r } else { c.cell(h[2], x[2], y[2], z[2]) }
+    let t = if x[3] == x[2] && y[3] == y[2] && z[3] == z[2] { s } else { c.cell(h[3], x[3], y[3], z[3]) }
+    let k0 = std.simd.f64x4.from_array([q[0], r[0], s[0], t[0]])
+    let k1 = std.simd.f64x4.from_array([q[1], r[1], s[1], t[1]])
+    let k2 = std.simd.f64x4.from_array([q[2], r[2], s[2], t[2]])
+    let k3 = std.simd.f64x4.from_array([q[3], r[3], s[3], t[3]])
+    let k4 = std.simd.f64x4.from_array([q[4], r[4], s[4], t[4]])
+    let k5 = std.simd.f64x4.from_array([q[5], r[5], s[5], t[5]])
+    let k6 = std.simd.f64x4.from_array([q[6], r[6], s[6], t[6]])
+    let k7 = std.simd.f64x4.from_array([q[7], r[7], s[7], t[7]])
+    let v = k0 + k1 * fx + k2 * fy + k3 * fz + k4 * fx * fy + k5 * fy * fz + k6 * fz * fx + k7 * fx * fy * fz
     if !slope {
         return (v, Four { x: splat4(0.0), y: splat4(0.0), z: splat4(0.0) })
     }
     let six = splat4(6.0)
     let one1 = splat4(1.0)
     (v, Four {
-        x: six * tx * (one1 - tx) * (k[1] + k[4] * fy + k[6] * fz + k[7] * fy * fz),
-        y: six * ty * (one1 - ty) * (k[2] + k[4] * fx + k[5] * fz + k[7] * fx * fz),
-        z: six * tz * (one1 - tz) * (k[3] + k[5] * fy + k[6] * fx + k[7] * fx * fy),
+        x: six * tx * (one1 - tx) * (k1 + k4 * fy + k6 * fz + k7 * fy * fz),
+        y: six * ty * (one1 - ty) * (k2 + k4 * fx + k5 * fz + k7 * fx * fz),
+        z: six * tz * (one1 - tz) * (k3 + k5 * fy + k6 * fx + k7 * fx * fy),
     })
 }
 
@@ -270,12 +309,19 @@ pub fn fbm4(p: Four, oct: u64, mut c: Cells4) -> simd<f64, 4> {
 /// As `chance`, which most often is asked for one place by all four.
 @inline(never)
 fn chance4(x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4>) -> simd<f64, 4> {
+    let x0 = std.simd.f64x4.lane(x, 0)
+    let y0 = std.simd.f64x4.lane(y, 0)
+    let z0 = std.simd.f64x4.lane(z, 0)
+    let r0 = hash3(bleedner.math.sat_i64(x0), bleedner.math.sat_i64(y0), bleedner.math.sat_i64(z0))
+    if all4((x == splat4(x0)) & (y == splat4(y0)) & (z == splat4(z0))) {
+        return splat4(r0)
+    }
     let a = x.to_array()
     let b = y.to_array()
     let c = z.to_array()
-    let r: [f64; 4] = [chance(a[0], b[0], c[0]), 0.0, 0.0, 0.0]
+    let r: [f64; 4] = [r0, 0.0, 0.0, 0.0]
     for i in 1..4 {
-        r[i] = if a[i] == a[i - 1] && b[i] == b[i - 1] && c[i] == c[i - 1] { r[i - 1] } else { chance(a[i], b[i], c[i]) }
+        r[i] = if a[i] == a[i - 1] && b[i] == b[i - 1] && c[i] == c[i - 1] { r[i - 1] } else { hash3(bleedner.math.sat_i64(a[i]), bleedner.math.sat_i64(b[i]), bleedner.math.sat_i64(c[i])) }
     }
     std.simd.f64x4.from_array(r)
 }
@@ -540,7 +586,7 @@ fn look4(m: bleedner.mesh.Material, pw: Four, n: Four, tex: (bleedner.math.V3, f
         let leans = false
         let p = at
         let along = k == bleedner.mesh.SH_WOOD || k == bleedner.mesh.SH_MARBLE
-        let ax = if along { grain(tex.2, tex.3) } else { bleedner.math.AXES }
+        let ax = if along { c.axes(tex.2, tex.3) } else { bleedner.math.AXES }
         if along {
             p = Four { x: p.dot(Four.of(ax[0])), y: p.dot(Four.of(ax[1])), z: p.dot(Four.of(ax[2])) }
         }
@@ -670,8 +716,8 @@ pub fn Skin.wide(s: Skin, t: u64) -> bool { wide_kind(s.mats[s.attrs[t].mat.to_u
 /// `Skin.at` at four places (u, v) of triangle t, to the same bits.
 @inline(never)
 pub fn Skin.four(s: Skin, t: u64, u: simd<f64, 4>, v: simd<f64, 4>, fp: f64, mut c: Cells4) -> Look4 {
-    let q = s.tris[t]
-    let a = s.attrs[t]
+    let q: view Tri = s.tris[t]
+    let a: view TriAttr = s.attrs[t]
     let k = a.mat.to_u64()
     let m = s.mats[k]
     let n = Four.of(a.n0).mul(splat4(1.0) - u - v).add(Four.of(a.n1).mul(u)).add(Four.of(a.n2).mul(v)).norm()
@@ -679,13 +725,16 @@ pub fn Skin.four(s: Skin, t: u64, u: simd<f64, 4>, v: simd<f64, 4>, fp: f64, mut
         let r = look4(m, Four.of(q.p0).add(Four.of(q.e1).mul(u)).add(Four.of(q.e2).mul(v)), n, s.tex[k], fp, mut c)
         return Look4 { base: r.0, rough: r.1, metal: r.2, emit: r.3, n, bumped: r.4 }
     }
-    let r = s.rest(t)
-    let e1 = r[1].sub(r[0])
-    let e2 = r[2].sub(r[0])
-    let from = frame(q.e1, q.e2)
-    let to = frame(e1, e2)
-    let x = look4(m, Four.of(r[0]).add(Four.of(e1).mul(u)).add(Four.of(e2).mul(v)), turned4(n, from, to), s.tex[k], fp, mut c)
-    Look4 { base: x.0, rough: x.1, metal: x.2, emit: x.3, n, bumped: turned4(x.4, to, from) }
+    if c.on != t {
+        let r = s.rest(t)
+        let e1 = r[1].sub(r[0])
+        let e2 = r[2].sub(r[0])
+        c.bent = Bent { p: r[0], e1, e2, from: frame(q.e1, q.e2), to: frame(e1, e2) }
+        c.on = t
+    }
+    let b = c.bent
+    let x = look4(m, Four.of(b.p).add(Four.of(b.e1).mul(u)).add(Four.of(b.e2).mul(v)), turned4(n, b.from, b.to), s.tex[k], fp, mut c)
+    Look4 { base: x.0, rough: x.1, metal: x.2, emit: x.3, n, bumped: turned4(x.4, b.to, b.from) }
 }
 
 test "four points at once are to the last bit what one after another are" {

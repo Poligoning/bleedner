@@ -203,18 +203,23 @@ pub fn word(b: [u8], i: u64) -> u64 {
 /// The bytes of a number of each type: char, uchar, short, ushort, int, uint, float and double.
 const SIZES: [u8; 8] = [1, 1, 2, 2, 4, 4, 4, 8]
 
-/// An `f32` loaded little-endian at `at`, widened; a NaN reads as 0.
+/// An `f32` loaded little-endian at `at`, widened (preserving NaN for vertex checks).
 @inline(always)
 priv fn f32_le(b: [u8], at: u64) -> f64 {
-    let x = std.f32.from_bits(std.bytes.load_u32_le(b, at))
-    if std.f32.is_nan(x) { 0.0 } else { x.to_f64() }
+    std.f32.from_bits(std.bytes.load_u32_le(b, at)).to_f64()
 }
 
-/// An `f32` loaded big-endian at `at`, widened; a NaN reads as 0.
+/// An `f32` loaded big-endian at `at`, widened (preserving NaN for vertex checks).
 @inline(always)
 priv fn f32_be(b: [u8], at: u64) -> f64 {
-    let x = std.f32.from_bits(std.bytes.load_u32_be(b, at))
-    if std.f32.is_nan(x) { 0.0 } else { x.to_f64() }
+    std.f32.from_bits(std.bytes.load_u32_be(b, at)).to_f64()
+}
+
+/// An `f32` loaded little-endian at `at` for non-position attributes; NaN reads as 0.
+@inline(always)
+priv fn f32_attr_le(b: [u8], at: u64) -> f64 {
+    let x = std.f32.from_bits(std.bytes.load_u32_le(b, at))
+    if std.f32.is_nan(x) { 0.0 } else { bleedner.math.fmax(x.to_f64(), -1e300) }
 }
 
 /// The number of type `t`, as `SIZES` has them, at `i`.
@@ -427,8 +432,12 @@ fn Json.name(j: Json, o: u64, key: str) -> str {
     let i = 0u64
     while (bleedner.text.find(s, "\\", i)) is .Some(k) {
         out.push(cut(s, i, k))
-        i = k + 2
         let c = bleedner.uv.byte(sb, k + 1)
+        if c >= 128u64 {
+            i = k + 1
+            continue
+        }
+        i = k + 2
         let n = if c == 110u64 { 10u64 } else if c == 116u64 { 9u64 } else { c }
         if c == 117u64 {
             n = 0
@@ -510,7 +519,7 @@ pub fn beside(path: str, name: str) -> str {
     if name.is_empty() || bleedner.text.starts(name, "/") || bleedner.text.has(name, "..") || bleedner.text.has(name, "\\") || bleedner.text.has(name, ":") {
         return ""
     }
-    bleedner.text.cat2(cut(path, 0, path.len() - bleedner.text.after(path, 47u8).len()).to_owned(), name)
+    bleedner.text.cat2(cut(path, 0, path.len() - bleedner.text.leaf(path).len()).to_owned(), name)
 }
 
 /// The hex digit at `i`, or 0.
@@ -694,9 +703,9 @@ fn Gltf.values(g: Gltf, a0: u64, n: u64) -> Vec<bleedner.math.V3> {
     if t == 6 && n == 3 {
         let idx = 0u64
         while idx < count {
-            let x0 = bleedner.math.fmax(f32_le(b, pos), -1e300)
-            let x1 = bleedner.math.fmax(f32_le(b, pos + 4), -1e300)
-            let x2 = bleedner.math.fmax(f32_le(b, pos + 8), -1e300)
+            let x0 = f32_attr_le(b, pos)
+            let x1 = f32_attr_le(b, pos + 4)
+            let x2 = f32_attr_le(b, pos + 8)
             out.push(bleedner.math.v3(x0, x1, x2))
             pos = pos.wrapping_add(step)
             idx += 1
@@ -706,8 +715,8 @@ fn Gltf.values(g: Gltf, a0: u64, n: u64) -> Vec<bleedner.math.V3> {
     if t == 6 && n == 2 {
         let idx = 0u64
         while idx < count {
-            let x0 = bleedner.math.fmax(f32_le(b, pos), -1e300)
-            let x1 = bleedner.math.fmax(f32_le(b, pos + 4), -1e300)
+            let x0 = f32_attr_le(b, pos)
+            let x1 = f32_attr_le(b, pos + 4)
             out.push(bleedner.math.v3(x0, 1.0 - x1, 1.0))
             pos = pos.wrapping_add(step)
             idx += 1
@@ -757,9 +766,9 @@ fn Gltf.positions(g: Gltf, a0: u64, at: bleedner.math.Mat, mut verts: Vec<bleedn
         let pos = i
         let idx = 0u64
         while idx < count {
-            let x0 = bleedner.math.fmax(f32_le(b, pos), -1e300)
-            let x1 = bleedner.math.fmax(f32_le(b, pos + 4), -1e300)
-            let x2 = bleedner.math.fmax(f32_le(b, pos + 8), -1e300)
+            let x0 = f32_le(b, pos)
+            let x1 = f32_le(b, pos + 4)
+            let x2 = f32_le(b, pos + 8)
             let q = at.point(bleedner.math.v3(x0, x1, x2))
             verts.push(bleedner.math.v3(q.x, -q.z, q.y))
             pos = pos.wrapping_add(step)

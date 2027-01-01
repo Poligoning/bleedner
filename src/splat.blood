@@ -49,7 +49,7 @@ struct Spot {
 /// How many numbers a pixel has in what `layer` gives: the colour of all splats and how much of what is behind them
 /// shows; then the same of those alone that are in front of the nearest part.
 pub const PLANES: u64 = 8
-/// So many rows of pixels are drawn at a time, by one thread.
+/// So many rows of pixels are drawn at a time, by one thread, or more if most splats are large.
 const BAND: u64 = 16
 /// Where a splat ends, in units of its spread.
 const EDGE: f64 = 3.0
@@ -244,9 +244,10 @@ fn sides(d: bleedner.math.V3) -> [f64; 16] {
     ]
 }
 
-/// The splat `i` of `c` on a picture of `w` by `h` pixels, or none if it is not on it.
+/// The splat `i` of `c` on a picture of `w` by `h` pixels, or none if it is not on it. In the file's own directions the camera is
+/// at `eye` and looks along `ahead`.
 @inline(never)
-fn spot(c: Cloud, by: bleedner.math.Mat, i: u64, cam: bleedner.render.Cam, eye: bleedner.math.V3, w: f64, h: f64, near: f64) -> Option<Spot> {
+fn spot(c: Cloud, by: bleedner.math.Mat, i: u64, cam: bleedner.render.Cam, eye: bleedner.math.V3, ahead: bleedner.math.V3, w: f64, h: f64, near: f64) -> Option<Spot> {
     let o = i * c.wide
     let p = bleedner.math.v3(c.all[o].to_f64(), c.all[o + 1].to_f64(), c.all[o + 2].to_f64())
     let rel = by.point(p).sub(cam.pos)
@@ -286,7 +287,7 @@ fn spot(c: Cloud, by: bleedner.math.Mat, i: u64, cam: bleedner.render.Cam, eye: 
     if !(px + rx > 0.0 && px - rx < w && py + ry > 0.0 && py - ry < h && det > 0.0 && det < 1e30) {
         return .None
     }
-    let s = sides(p.sub(eye).norm_in())
+    let s = sides(if cam.ortho { ahead } else { p.sub(eye).norm_in() })
     let color: [f32; 3] = [0.0f32; 3]
     let more = (c.wide - COLOR - 3) / 3
     for a in 0..3u64 {
@@ -300,10 +301,21 @@ fn spot(c: Cloud, by: bleedner.math.Mat, i: u64, cam: bleedner.render.Cam, eye: 
     .Some(Spot { x: px.to_f32(), y: py.to_f32(), w: rx.to_f32(), h: ry.to_f32(), a: (syy * m).to_f32(), b: (-sxy * m).to_f32(), c: (sxx * m).to_f32(), cover: cover.to_f32(), color, z: z.to_f32() })
 }
 
+/// The first pixel from `j` on that is not covered, by `open` as `draw` has it. What is passed on the way is made shorter.
+fn next(mut open: [u32], j: u64) -> u64 {
+    let k = j
+    while open[k].to_u64() != k {
+        open[k] = open[open[k].to_u64()]
+        k = open[k].to_u64()
+    }
+    k
+}
+
 /// Draws `s` on the rows from `y0` on, `w` pixels wide, that `rows` has, behind what is there. `far` is how far off the
-/// nearest part is in each pixel.
+/// nearest part is in each pixel. `open` has for each pixel, and one more, the next from it on that is not covered yet, as far as
+/// that is known: many large splats on top of each other would else take as long as if each were seen.
 @inline(never)
-fn draw(s: Spot, w: u64, y0: u64, mut rows: [f32], far: [f32]) {
+fn draw(s: Spot, w: u64, y0: u64, mut rows: [f32], far: [f32], mut open: [u32]) {
     let (sx, sy) = (s.x.to_f64(), s.y.to_f64())
     let (a, b, c) = (s.a.to_f64(), s.b.to_f64(), s.c.to_f64())
     let high = rows.len() / (w * PLANES)
@@ -321,6 +333,11 @@ fn draw(s: Spot, w: u64, y0: u64, mut rows: [f32], far: [f32]) {
             let half = in2.sqrt()
             let x0 = bleedner.math.fmax((sx + mid - half + 0.5).floor(), 0.0).to_u64()
             let x1 = std.num.min(bleedner.math.fmax((sx + mid + half + 0.5).floor(), 0.0).to_u64(), w)
+            let end = (y - y0) * w + x1
+            if x0 >= x1 || next(mut open, (y - y0) * w + x0) >= end {
+                y += 1
+                continue
+            }
             let dx = x0.to_f64() + 0.5 - sx
             let g = s.cover.to_f64() * bleedner.elementary.exp(-(a * dx * dx + 2.0 * b * dx * dy + c * dy * dy))
             let by = bleedner.elementary.exp(-(a * (2.0 * dx + 1.0) + 2.0 * b * dy))
@@ -341,6 +358,21 @@ fn draw(s: Spot, w: u64, y0: u64, mut rows: [f32], far: [f32]) {
                     rows[i + 1] += much * s.color[1]
                     rows[i + 2] += much * s.color[2]
                     rows[i + 3] = t - much
+                    if t - much <= SHUT {
+                        open[j] = (j + 1).to_u32()
+                    }
+                } else {
+                    // On to the next that shows something, if that is some way off.
+                    let to = std.num.min(next(mut open, j), end)
+                    if to > j + 8 {
+                        x += to - j
+                        i += (to - j) * PLANES
+                        j = to
+                        let dx = x.to_f64() + 0.5 - sx
+                        g = s.cover.to_f64() * bleedner.elementary.exp(-(a * dx * dx + 2.0 * b * dx * dy + c * dy * dy))
+                        by = bleedner.elementary.exp(-(a * (2.0 * dx + 1.0) + 2.0 * b * dy))
+                        continue
+                    }
                 }
                 g *= by
                 by *= again
@@ -365,11 +397,12 @@ pub fn layer(files: Vec<bleedner.read.Loaded>, which: Vec<(u64, bleedner.math.Ma
         let n = c.all.len() / c.wide
         // Where the camera is for the splats as the file has them: that is what their colours go by.
         let eye = undo(by, cam.pos)
+        let ahead = undo(by, cam.pos.add(cam.fwd)).sub(eye).norm_in()
         let workers = std.num.min(threads, n / 4096 + 1)
         let parts = std.tasks.run_workers(workers) { r: u64 =>
             let out: Vec<Spot> = Vec.new()
             for i in n * r / workers..n * (r + 1) / workers {
-                if spot(c, by, i, cam, eye, w.to_f64(), h.to_f64(), near) is .Some(s) {
+                if spot(c, by, i, cam, eye, ahead, w.to_f64(), h.to_f64(), near) is .Some(s) {
                     out.push(s)
                 }
             }
@@ -387,26 +420,45 @@ pub fn layer(files: Vec<bleedner.read.Loaded>, which: Vec<(u64, bleedner.math.Ma
         keys.push(s.z.to_bits().to_u64())
     }
     let order = bleedner.math.sort_order(keys)
-    let bands: Vec<Vec<u32>> = bleedner.math.lists((h + BAND - 1) / BAND)
+    // Each splat is listed in all the bands it is in. Higher ones keep that from taking far more room than the splats.
+    let band = BAND
+    while band < h {
+        let all = 0u64
+        for s in spots {
+            all += std.num.min(((s.h * 2.0f32).to_f64() / band.to_f64()).to_u64(), h / band) + 1
+        }
+        if all <= spots.len() * 8 {
+            break
+        }
+        band *= 2
+    }
+    let bands: Vec<Vec<u32>> = bleedner.math.lists((h + band - 1) / band)
     for i in order {
         let s: view Spot = spots[i]
-        let b0 = bleedner.math.fmax((s.y - s.h).to_f64(), 0.0).to_u64() / BAND
-        let b1 = std.num.min(bleedner.math.fmax((s.y + s.h).to_f64(), 0.0).to_u64() / BAND, bands.len() - 1)
+        let b0 = bleedner.math.fmax((s.y - s.h).to_f64(), 0.0).to_u64() / band
+        let b1 = std.num.min(bleedner.math.fmax((s.y + s.h).to_f64(), 0.0).to_u64() / band, bands.len() - 1)
         for b in b0..b1 + 1 {
             bands[b].push(i.to_u32())
         }
     }
     let out: Vec<f32> = bleedner.math.filled(w * h * PLANES, 0.0f32)
-    std.tasks.par_for_chunks_mut(mut out, BAND * w * PLANES) { (b: u64, mut rows: [f32]) -> () =>
+    std.tasks.par_for_chunks_mut(mut out, band * w * PLANES) { (b: u64, mut rows: [f32]) -> () =>
         let n = rows.len() / PLANES
         for k in 0..n {
             rows[k * PLANES + 3] = 1.0f32
             // None is behind a part so far.
             rows[k * PLANES + 7] = -1.0f32
         }
-        let y0 = b * BAND
+        let y0 = b * band
+        let open: Vec<u32> = bleedner.math.room<u32>(n + 1)
+        for k in 0..n + 1 {
+            open.push(k.to_u32())
+        }
         for i in bands[b] {
-            draw(spots[i.to_u64()], w, y0, mut rows, far[y0 * w..y0 * w + n])
+            if next(mut open, 0) == n {
+                break
+            }
+            draw(spots[i.to_u64()], w, y0, mut rows, far[y0 * w..y0 * w + n], mut open)
         }
         for k in 0..n {
             let i = k * PLANES
@@ -418,6 +470,37 @@ pub fn layer(files: Vec<bleedner.read.Loaded>, which: Vec<(u64, bleedner.math.Ma
         }
     }
     out
+}
+
+/// At the edge of a part, where it is out of focus and in fur, a pixel has some of a part but nothing in its middle, which is where
+/// `far` is from. Those get what is nearest beside them, or the part would be lost there behind the splats. `a` is the alpha.
+@inline(never)
+pub fn edges(mut far: Vec<f32>, a: Vec<u8>, w: u64) {
+    let n = far.len()
+    for back in 0..2u64 {
+        for k in 0..n {
+            let i = if back == 0 { k } else { n - 1 - k }
+            if a[i] == 0 || far[i] < std.f32.INFINITY {
+                continue
+            }
+            let x = i % w
+            let least = far[i]
+            // The one before it in its row, then three of the row before.
+            for d in 0..4u64 {
+                let step = [1u64, w + 1, w, w - 1][d]
+                // Not round the side of the picture into another row.
+                let left = (d < 2) == (back == 0)
+                if d != 2 && (if left { x == 0 } else { x + 1 == w }) {
+                    continue
+                }
+                if (if back == 0 { i >= step } else { i + step < n }) {
+                    let z = far[if back == 0 { i - step } else { i + step }]
+                    least = if z < least { z } else { least }
+                }
+            }
+            far[i] = least
+        }
+    }
 }
 
 /// Puts a `layer` over a picture, whose alpha says where there are parts. What neither covers is black, or is not there if

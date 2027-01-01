@@ -176,3 +176,20 @@ program. `tests/render/test_wide.py` tests it.
 ## Pictures made on a card
 
 `render --gpu` is not byte for byte what the CPU makes. See [`GPU.md`](GPU.md).
+
+## Errors say what to write
+
+Too many arguments by position: the error ends with the form of the call as `bleedner spec` has it, such as
+`loft([(z,[(x,y),...]),...],segs=24,t=0,align=true)`. Before, it said "name the others" and no names. `color("red")`, `array(3, 2)`,
+`hexagon`, `wedge`, `rename` and `emissive` name what to use, and a keyword of one letter is no longer taken for a misspelling of
+any other one. `tests/script/test_errors.py` tests it.
+
+## Warnings for what a script says and the model does not show
+
+Models and pictures stay as they were; the report gets a line for a colour word on a metal (`black_steel`), for a colour that is
+not known beside a preset that is (`cyan_neon`), for `mat("brick", color=)`, which has no bricks, and for `text3d(size=, h=)`, where `h=`
+does nothing. `tests/script/test_silent.py` tests it.
+
+## Names that are taken too
+
+`rot(z=45)` is `rot(rz=45)`, and `array(3, x=2)` is `array(3, (2, 0, 0))`. Both were errors. `tests/script/test_names.py` tests it.

@@ -86,7 +86,7 @@ bleedner render --adaptive --out house.png house.pipe
 ```
 
 or in the script `render(adaptive=true)`. It is off unless asked for, and may be used together with `--better`. The same scene
-gives the same bytes each time, with any number of threads. It is for the CPU: with `--gpu` a note says that it does nothing.
+gives the same bytes each time, with any number of threads. On a card it is for pictures of few samples, see below.
 
 **With the denoiser** (the default) a picture is made in two passes anyway: the first, of a seventh of the samples, tells how many
 more each pixel gets. Once the denoiser is done, what is left of the noise is nearly all at edges and in small things, for which the
@@ -121,3 +121,38 @@ mostly sooner. Do not expect anything where all is small detail, as in little pi
 rare bright specks, as in a room lit by the sun through a window: a few samples cannot tell where those fall.
 
 It changes nothing for rain and snow, for motion blur that is put together from several moments, for fewer than 5 samples, or 8 without the denoiser.
+
+## On a card
+
+With the denoiser a card of AMD's or NVIDIA's makes pictures of 48 samples and more in two passes too, and with `--adaptive` those of fewer: the first of a seventh of the samples, at least four, and
+the second by the rule `want`. Together that is about three quarters of `spp=` where all is noisy, and less than half in most other pictures.
+
+A few samples cannot tell where rare bright specks fall, like those of the sun in a window. If they find that much noise, every pixel gets at
+least 16, and if `spp=` is below 48 all get the same.
+
+Fur, rain, snow, motion blur from several moments, pictures without the denoiser and those of fewer than 5 samples are sampled evenly, and so
+is everything on a Mac, whose kernels do not have the second pass yet.
+
+Below 48 samples the first pass is too small for some pictures: a room that the sun lights through a window had twice the error
+with 16 samples, and looked restless in a film. So there it is `--adaptive` that asks for it.
+
+How long evenly spread samples need for the same error against a picture of 2048 samples, over what two passes need (tracing on an
+RX 7900 GRE at 1920x1080, two seeds):
+
+| Scene | `spp=16`, `--adaptive` | `spp=48` | `spp=64` |
+|---|---|---|---|
+| house (`examples/roblox`) | 2.7 | 3.6 * | |
+| metal knob, three lamps | 2.8 | 3.0 * | |
+| crate (`examples/roblox`) | 2.4 | 2.6 | |
+| stair tower (`examples/roblox`) | 2.0 | 2.2 | |
+| a room | 1.9 | | 2.2 |
+| things that glow | 1.5 | 1.7 | |
+| still life | 1.3 | | 1.5 |
+| a cup, much glass | 1.0 | 1.4 | 1.4 |
+| a room with the sun in the window | 1.0 | 1.0 | 1.15 |
+| glass and water | 0.9 | 1.2 | |
+
+\* reckoned on from the longest evenly spread picture, 96 or 128 samples.
+
+The mean brightness stays within 0.1 of 255 of what it was, but for the things that glow (0.2 darker with 16 samples) and the room with the sun
+(0.2 darker with 48): where noise is left, the denoiser takes the brightest specks away. Nothing of this has run on another card.

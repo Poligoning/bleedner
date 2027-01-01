@@ -1,17 +1,23 @@
 // A driver library without a card: the calls of CUDA and of HIP that Bleedner makes, carried out by running the same
 // kernels as ordinary C++ on the CPU (set.cpp). README.md lists the switches.
+#ifdef _WIN32
+#include "on_windows.h"
+#else
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <link.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#define release_memory free
+static ssize_t own_path(char *to, size_t room) { return readlink("/proc/self/exe", to, room); }
+#endif
+#include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <time.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -21,7 +27,12 @@
 #include <thread>
 #include <vector>
 
-#define API extern "C" __attribute__((visibility("default"))) int
+#ifdef _WIN32
+#define SHOWN __declspec(dllexport)
+#else
+#define SHOWN __attribute__((visibility("default")))
+#endif
+#define API extern "C" SHOWN int
 typedef uint64_t Ptr;
 
 struct Kernel {
@@ -147,6 +158,16 @@ static int enter(Call call, bool goes_on = false) {
 }
 
 // Takes functions out of this library's own list, so that dlsym does not find them: an older driver.
+#ifdef _WIN32
+static void forget(const std::string &names) {
+    for (size_t from = 0; from < names.size();) {
+        size_t to = std::min(names.find(',', from), names.size());
+        std::string name = names.substr(from, to - from);
+        from = to + 1;
+        if (!forget_one(name.c_str())) misused("BLEEDNER_STANDIN_WITHOUT: there is no " + name);
+    }
+}
+#else
 static void forget(const std::string &names) {
     Dl_info me;
     link_map *map;
@@ -175,6 +196,7 @@ static void forget(const std::string &names) {
         mprotect(at, 8192, PROT_READ);
     }
 }
+#endif
 
 // ---- Memory.
 struct Block {
@@ -188,19 +210,14 @@ static size_t used, most;
 static thread_local const char *running;
 
 // With guard, every block ends where a page begins that nobody may touch.
-static void touched(int, siginfo_t *info, void *) {
-    if (!running) {  // not a kernel: a fault of the program itself
-        signal(SIGSEGV, SIG_DFL);
-        return;
-    }
+static void touched(Ptr p) {
     char s[400];
-    Ptr p = (Ptr)info->si_addr;
-    int n = snprintf(s, sizeof s, "stand-in: %s touched %#lx, which is in no block", running, (unsigned long)p);
+    int n = snprintf(s, sizeof s, "stand-in: %s touched %#llx, which is in no block", running, (unsigned long long)p);
     // No lock: the program ends here anyway.
     auto after = blocks.upper_bound(p);
     if (after != blocks.begin()) {
         auto b = std::prev(after);
-        n += snprintf(s + n, sizeof s - n, "; %lu bytes into one of %zu", (unsigned long)(p - b->first), b->second.size);
+        n += snprintf(s + n, sizeof s - n, "; %llu bytes into one of %zu", (unsigned long long)(p - b->first), b->second.size);
     }
     s[n++] = '\n';
     if (write(2, s, n) < 0) _exit(98);
@@ -208,19 +225,34 @@ static void touched(int, siginfo_t *info, void *) {
     _exit(98);
 }
 
+// A fault that is not a kernel's is one of the program itself.
+#ifdef _WIN32
+static LONG CALLBACK caught(EXCEPTION_POINTERS *e) {
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && running) touched((Ptr)e->ExceptionRecord->ExceptionInformation[1]);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void guard() { AddVectoredExceptionHandler(1, caught); }
+#else
+static void caught(int, siginfo_t *info, void *) {
+    if (running) touched((Ptr)info->si_addr);
+    signal(SIGSEGV, SIG_DFL);
+}
+static void guard() {
+    struct sigaction a = {};
+    a.sa_sigaction = caught;
+    a.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &a, nullptr);
+    sigaction(SIGBUS, &a, nullptr);
+}
+#endif
+
 static void start() {
     told_memory = number("BLEEDNER_STANDIN_MB", 8192) << 20;
     told_guard = number("BLEEDNER_STANDIN_GUARD", 0);
     if (const char *path = getenv("BLEEDNER_STANDIN_LOG")) told_log = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     read_faults(word("BLEEDNER_STANDIN_FAULT", ""));
     forget(word("BLEEDNER_STANDIN_WITHOUT", ""));
-    if (told_guard) {
-        struct sigaction a = {};
-        a.sa_sigaction = touched;
-        a.sa_flags = SA_SIGINFO;
-        sigaction(SIGSEGV, &a, nullptr);
-        sigaction(SIGBUS, &a, nullptr);
-    }
+    if (told_guard) guard();
 }
 
 // A copy must lie within one block, as on a card.
@@ -254,7 +286,7 @@ static int alloc(Ptr *p, size_t n) {
     blocks[*p] = b;
     used += n;
     most = std::max(most, used);
-    note("alloc %zu bytes at %#lx, %zu in use", n, (unsigned long)*p, used);
+    note("alloc %zu bytes at %#llx, %zu in use", n, (unsigned long long)*p, used);
     return 0;
 }
 
@@ -316,13 +348,13 @@ static int release(Ptr p) {
     auto b = blocks.find(p);
     if (b == blocks.end()) {
         // The makers' own calls allow 0 in HIP only; nothing should ever ask for another.
-        note("free of no block %#lx", (unsigned long)p);
+        note("free of no block %#llx", (unsigned long long)p);
         return 1;
     }
     used -= b->second.size;
-    note("free %zu bytes at %#lx, %zu in use", b->second.size, (unsigned long)p, used);
+    note("free %zu bytes at %#llx, %zu in use", b->second.size, (unsigned long long)p, used);
     if (b->second.map) munmap(b->second.map, b->second.mapped);
-    else free((void *)p);
+    else release_memory((void *)p);
     blocks.erase(b);
     return e;
 }
@@ -350,7 +382,7 @@ static int copy(Call call, Ptr card, const void *from, void *to, size_t n) {
     bool whole = true, own = in_host(call == UPLOAD ? from : to, n, &whole);
     if (int e = enter(call, own && call == UPLOAD)) return e;
     if (stuck) return 0;
-    if (!inside(card, n)) return note("%s %zu bytes at %#lx, not in a block", CALL[call], n, (unsigned long)card), 1;
+    if (!inside(card, n)) return note("%s %zu bytes at %#llx, not in a block", CALL[call], n, (unsigned long long)card), 1;
     if (!whole) return note("%s %zu bytes, not in a block of the host", CALL[call], n), 1;
     note("%s %zu bytes%s", CALL[call], n, own ? " through the host's" : "");
     if (own && call == UPLOAD) {
@@ -398,7 +430,7 @@ static std::string set_of(const std::string &code) {
     std::string path = word("BLEEDNER_GPU_KERNELS", "");
     if (path.empty()) {
         char own[4096];
-        ssize_t n = readlink("/proc/self/exe", own, sizeof own);
+        ssize_t n = own_path(own, sizeof own);
         path = std::string(own, n > 0 ? n : 0);
         path = path.substr(0, path.rfind('/') + 1) + "bleedner-gpu.kernels";
     }
@@ -691,7 +723,7 @@ API cuGetErrorName(int code, const char **s) {
         if (w.code == code) return *s = w.cuda, 0;
     return *s = nullptr, 1;
 }
-extern "C" __attribute__((visibility("default"))) const char *hipGetErrorName(int code) {
+extern "C" SHOWN const char *hipGetErrorName(int code) {
     for (const Word &w : WORDS)
         if (w.code == code && w.hip) return w.hip;
     return "hipErrorUnknown";

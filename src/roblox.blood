@@ -1833,8 +1833,8 @@ fn cut_one(photo: Sheets, pivot: bleedner.math.V3, plain: bleedner.mesh.Mesh, wo
 }
 
 /// The `chosen` parts of `sc` as a file (`obj`: OBJ, else GLB), and the script that goes beside it. What it did
-/// goes to the scene's log, and what is wrong to its warnings. `kept`: the folder for baked pictures, or "".
-pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: str, obj: bool, kept: str) -> (Vec<u8>, str) needs { std.tasks.Tasks, std.sys.Fs } {
+/// goes to the scene's log, and what is wrong to its warnings. `kept`: where baked pictures are.
+pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: str, obj: bool, kept: bleedner.keep.Place) -> (Vec<u8>, str) needs { std.tasks.Tasks, std.sys.Fs } {
     let k = if want.studs { 1.0 } else { bleedner.export.unit_mm(sc.units) / STUD_MM }
     let w = Out { obj, text: "# bleedner, in studs, Y up\n", base: [0, 0, 0], bin: Vec.new(), views: "", accessors: "", meshes: "", materials: "", nodes: "", images: "", textures: "", n_view: 0, n_mesh: 0, n_acc: 0, n_mat: 0, n_tex: 0, grouped: Vec.new(), data: "" }
     let warn: Vec<str> = Vec.new()
@@ -2130,7 +2130,7 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
         warn.push(bleedner.text.st("roblox: skeletons and motion are left out: the parts are as in the first frame"))
     }
     let lua = beside(path)
-    let title = clean(bleedner.text.after(path[0..lua.len() - 5], 47u8))
+    let title = clean(bleedner.text.leaf(path[0..lua.len() - 5]))
     if np > 0 {
         // The model's own pivot: the script's origin if that is in or near it, else the middle of its base.
         let o = bleedner.math.V3.zero()
@@ -2140,7 +2140,7 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
             o = bleedner.math.v3(o.x, all.0.y, o.z)
         }
         bleedner.text.put3(mut w.data, "O ", Nums { p: o }, ";\n")
-        log.push(bleedner.text.cat7("roblox: ", np, " MeshParts, ", nb, " collision boxes; after the import, paste ", bleedner.text.after(lua, 47u8), " into Studio's command bar"))
+        log.push(bleedner.text.cat7("roblox: ", np, " MeshParts, ", nb, " collision boxes; after the import, paste ", bleedner.text.leaf(lua), " into Studio's command bar"))
     }
     let script = bleedner.text.cat6("--[[ ", title.clone(), HEAD.clone(), w.data.clone(), "]]\n", if want.share { LUAU.replace("@SHARE@", SHARE) } else { LUAU.replace("@SHARE@", "") }).replace("@NAME@", title)
     if script.len() > 190000 {

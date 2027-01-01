@@ -278,35 +278,71 @@ pub fn noise(p: bleedner.math.V3, seed: f64, octaves: u64) -> f64 {
 /// picks no face.
 @inline(never)
 pub fn scatter(m: bleedner.mesh.Mesh, n: u64, sel: str, seed: f64) -> Vec<bleedner.math.V3> {
-    let ts = bleedner.csg.tri_list(m)
-    // The picked area up to each triangle's end.
-    let ends: Vec<f64> = Vec.new()
+    let any_face = sel.is_empty()
+    let kind = if any_face { 0u64 } else { bleedner.text.which(sel, "all top bottom left right front back sides side") }
+    if !any_face && kind > 8 {
+        return Vec.new()
+    }
+    let (vs, ts) = m.tri_mesh()
+    // The picked area up to each picked triangle's end, and its index in `ts`.
+    let ends: Vec<f64> = bleedner.math.room(ts.len())
+    let tris: Vec<u32> = bleedner.math.room(ts.len())
     let area = 0.0
-    let last = 0u64
     let i = 0u64
     while i < ts.len() {
         let t = ts[i]
-        let d = bleedner.math.tri_normal(t.0, t.1, t.2)
-        if bleedner.inset.picked(sel, d.norm()) && d.len() > 0.0 {
-            area = area + d.len()
-            last = i
+        let a = vs[t[0].to_u64()]
+        let b = vs[t[1].to_u64()]
+        let c = vs[t[2].to_u64()]
+        let d = bleedner.math.tri_normal(a, b, c)
+        let l = d.len()
+        if l > 0.0 {
+            let ok = if any_face {
+                true
+            } else {
+                let u = if l > 1e-300 { d.mul(1.0 / l) } else { bleedner.math.vf(0.0, 0.0, 1.0) }
+                let along = match kind {
+                    0 => 1.0,
+                    1 => u.z,
+                    2 => -u.z,
+                    3 => -u.x,
+                    4 => u.x,
+                    5 => -u.y,
+                    6 => u.y,
+                    7 | 8 => 1.0 - u.z.abs(),
+                    _ => 0.0,
+                }
+                along > 0.7 && u.len2() > 0.0
+            }
+            if ok {
+                area = area + l
+                ends.push(area)
+                tris.push(i.to_u32())
+            }
         }
-        ends.push(area)
         i += 1
     }
-    let out: Vec<bleedner.math.V3> = Vec.new()
-    let k = 0u64
     let count = if area > 0.0 { n } else { 0u64 }
+    let out: Vec<bleedner.math.V3> = bleedner.math.room(count)
+    if count == 0 {
+        return out
+    }
+    let last = ends.len() - 1
+    let k = 0u64
+    let inv_n = n.to_f64()
     let i = 0u64
     while i < count {
-        let at = area * (i.to_f64() + bleedner.lang.rand((i * 3).to_f64(), seed)) / n.to_f64()
+        let at = area * (i.to_f64() + bleedner.lang.rand((i * 3).to_f64(), seed)) / inv_n
         while k < last && ends[k] <= at {
             k += 1
         }
-        let t = ts[k]
+        let t = ts[tris[k].to_u64()]
+        let a = vs[t[0].to_u64()]
+        let b = vs[t[1].to_u64()]
+        let c = vs[t[2].to_u64()]
         let r = bleedner.lang.rand((i * 3 + 1).to_f64(), seed).sqrt()
         let s = bleedner.lang.rand((i * 3 + 2).to_f64(), seed)
-        out.push(t.0.mul(1.0 - r).add(t.1.mul(r * (1.0 - s))).add(t.2.mul(r * s)))
+        out.push(a.mul(1.0 - r).add(b.mul(r * (1.0 - s))).add(c.mul(r * s)))
         i += 1
     }
     out

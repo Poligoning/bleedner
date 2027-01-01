@@ -1,8 +1,9 @@
 // Baked pictures kept on disk between exports, for bake.blood: a part that is as it was is not baked again.
 //
 // Each part has a file, named by a hash of all that its pictures depend on. In it is a hash of that and of this program itself:
-// one that another build has made does not count, and is written over. The files of the folder are not trusted, and nothing that goes wrong with them is an error: then the part is baked. What is not there is baked from a
-// part and a scene made anew of what was hashed (see `Ink`), so that nothing else can have a say in the pictures.
+// one that another build has made does not count, and is written over. The files of the folder are not trusted, and nothing that
+// goes wrong with them is an error: then the part is baked. What is not there is baked from a part and a scene made anew of what
+// was hashed (see `Ink`), so that nothing else can have a say in the pictures.
 
 namespace bleedner.keep
 
@@ -14,31 +15,107 @@ const LONG: u64 = 256u64 << 20
 const HEAD: [u8; 16] = b"bleedner-baked1\n"
 const SUMMED: u64 = 24
 const FIXED: u64 = 240
+/// Where Linux has the program that runs.
+const RUNNING: str = "/proc/self/exe"
+/// How long the file of the program has to have been as it is when it starts, where only its path is known: longer than any
+/// system takes from there to the first line of the program. 10 s, in ns.
+const SETTLED: i64 = 10_000_000_000
 /// Files that were begun and not touched for so long are of a run that was stopped: an hour, in ns.
 const STALE: i64 = 3_600_000_000_000
 
 // ------------------------------------------------------------------ the folder
 
+/// Where pictures are kept, and the program that runs: where it is, and which file that was when it started, if its path may
+/// lead to another one by now.
+pub struct Place {
+    /// "" for none.
+    dir: str,
+    program: str,
+    seen: Option<Seen>,
+}
+
+/// What tells a file from any other, and from itself after a change.
+@derive(Copy, Eq)
+struct Seen {
+    dev: u64,
+    low: u64,
+    high: u64,
+    len: u64,
+    modified: i64,
+    changed: i64,
+}
+
+fn Seen.of(s: std.sys.Stat) -> Seen {
+    Seen { dev: s.dev, low: s.inode, high: s.inode_hi, len: s.len, modified: s.modified.ns, changed: s.changed.ns }
+}
+
+pub fn Place.none() -> Place {
+    Place { dir: "", program: "", seen: .None }
+}
+
+/// To be asked first of all. Linux has the running file itself, whatever became of its name, and lets nobody write to it. Elsewhere there is but its path,
+/// and another build may have been put there since this one started: its hash on pictures of this one would bring them back
+/// later as its own. So the file has to be the same when it is hashed as it is now, and to have been there, untouched, for some
+/// time before: a file that is written, or moved to its place, is changed by that.
+pub fn place() -> Place needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = folder()
+    if dir.is_empty() {
+        return Place.none()
+    }
+    if std.os.linux() && seen(RUNNING).is_some() {
+        return Place { dir, program: RUNNING, seen: .None }
+    }
+    let path: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    let .Ok(program) = path else { return Place.none() }
+    let .Some(x) = seen(program) else { return Place.none() }
+    let before = std.sys.Clock.wall().ns.saturating_sub(SETTLED)
+    if x.changed > before || x.modified > before {
+        return Place.none()
+    }
+    Place { dir, program, seen: .Some(x) }
+}
+
+fn seen(path: str) -> Option<Seen> needs { std.sys.Fs } {
+    let r: Result<Seen, std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        Seen.of(std.sys.Fs.stat_fd(fd)?)
+    }
+    if r is .Ok(x) { .Some(x) } else { .None }
+}
+
 /// The folder for the files, or "" for none: BLEEDNER_CACHE says `off` or `0`, or which one; else it is in the user's folder for
-/// caches.
-pub fn folder() -> str needs { std.sys.Env } {
+/// caches, as each system has it.
+fn folder() -> str needs { std.sys.Env } {
     let own = std.sys.Env.var("BLEEDNER_CACHE") ?? ""
     if own == "off" || own == "0" {
         return ""
     }
     if !own.is_empty() {
         let n = own.len()
-        while n > 1 && own.byte(n - 1) == '/' {
+        while n > 1 && parts_at(own, n - 1) {
             n -= 1
         }
         return own[0..n].clone()
+    }
+    if std.os.windows() {
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        return if std.path.is_abs_in(.Windows, local) { bleedner.text.cat2(local, "\\bleedner") } else { "" }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.macos() {
+        return if home.starts_with("/") { std.path.join(home, "Library/Caches/bleedner") } else { "" }
     }
     let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
     if base.starts_with("/") {
         return std.path.join(base, "bleedner")
     }
-    let home = std.sys.Env.var("HOME") ?? ""
     if home.starts_with("/") { std.path.join(home, ".cache/bleedner") } else { "" }
+}
+
+/// Whether a path has the end of a folder's name at byte i.
+fn parts_at(path: str, i: u64) -> bool {
+    path.byte(i) == '/' || std.os.windows() && path.byte(i) == '\\'
 }
 
 /// Whether `dir` is there, and a folder itself, not a link to one.
@@ -47,14 +124,14 @@ fn there(dir: str) -> bool needs { std.sys.Fs } {
     if s is .Ok(x) { x.kind == std.sys.FileKind.Dir } else { false }
 }
 
-/// Makes the folder `dir` and those it is in, for the user only.
+/// Makes the folder `dir` and those it is in, for the user only; on Windows with the rights of the folder they are in.
 fn make(dir: str) -> bool needs { std.sys.Fs } {
     if there(dir) {
         return true
     }
     let i = 1u64
     while i <= dir.len() {
-        if i == dir.len() || dir.byte(i) == '/' {
+        if i == dir.len() || parts_at(dir, i) {
             // Most are there.
             let _ = try std.sys.Fs.create_dir_mode(dir[0..i].clone(), 448u32)
         }
@@ -430,12 +507,15 @@ fn photo(im: bleedner.mesh.Img) -> [u8; 32] {
     h.finish()
 }
 
-/// The program that runs, hashed; none if it cannot be read. 64 bits for each piece are enough to tell one build from another,
+/// The program that runs, hashed; none if it cannot be read, or is not the file that it was (see `place`). 64 bits for each piece are enough to tell one build from another,
 /// and take an eighth of the time of `Blake3`.
-fn program() -> Option<[u8; 32]> needs { std.sys.Fs } {
+fn program(path: str, was: Option<Seen>) -> Option<[u8; 32]> needs { std.sys.Fs } {
     let r: Result<[u8; 32], std.sys.IoError> = try {
-        let fd = std.sys.Fs.open("/proc/self/exe", std.sys.OpenHow.Read)?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)
+        if was is .Some(x) && Seen.of(std.sys.Fs.stat_fd(fd)?) != x {
+            fail std.sys.io(.NotFound, "")
+        }
         let n = std.sys.Fs.size(fd)?
         let all = std.hash.Blake3.new()
         hash_words(mut all, [n])
@@ -449,6 +529,10 @@ fn program() -> Option<[u8; 32]> needs { std.sys.Fs } {
             hash_words(mut all, [std.hash.xxh64(b, 0)])
             at += b.len()
         }
+        // Nobody wrote to it meanwhile.
+        if was is .Some(x) && Seen.of(std.sys.Fs.stat_fd(fd)?) != x {
+            fail std.sys.io(.NotFound, "")
+        }
         all.finish()
     }
     if r is .Ok(x) { .Some(x) } else { .None }
@@ -461,8 +545,9 @@ fn sealed(program: [u8; 32], key: [u8; 32]) -> [u8; 32] {
 
 // ------------------------------------------------------------------ pictures, kept or baked
 
-/// `bake.pictures`, with those that `dir` has from there, and the others put there. "": without.
-pub fn pictures(sc: bleedner.lang.Scene, needs_: Vec<bleedner.bake.Need>, exact: bool, dir: str) -> Vec<Option<bleedner.bake.Baked>> needs { std.tasks.Tasks, std.sys.Fs } {
+/// `bake.pictures`, with those that are `kept` from there, and the others put there.
+pub fn pictures(sc: bleedner.lang.Scene, needs_: Vec<bleedner.bake.Need>, exact: bool, kept: Place) -> Vec<Option<bleedner.bake.Baked>> needs { std.tasks.Tasks, std.sys.Fs } {
+    let dir = kept.dir.clone()
     if dir.is_empty() || needs_.is_empty() {
         return bleedner.bake.pictures(sc, needs_, exact, true)
     }
@@ -480,7 +565,7 @@ pub fn pictures(sc: bleedner.lang.Scene, needs_: Vec<bleedner.bake.Need>, exact:
     }
     scope {
         // Nobody waits for it but who finds a file, or has baked.
-        let early = fork { program() }
+        let early = fork { program(kept.program, kept.seen) }
         if known {
             let who = std.tasks.Task.join_ok(move early)
             if who is .Some(p) {

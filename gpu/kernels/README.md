@@ -6,6 +6,7 @@
 |---|---|
 | `gpu/kernels.cpp`, `gpu/fur.h`, `gpu/air.h`, `gpu/fall.h`, `gpu/include/` | the kernels, fur and weather, and the words of the Metal language for clang |
 | `metal/shaders/` | the path tracer |
+| `metal/kernels.metal`, `metal/strands.h` | its entries for Apple's chips, what `gpu/kernels.cpp` is for the others, and the walk through the strands of fur there |
 | `stream/` | the path tracer in pieces, for the queues |
 | `draw/draw.cpp` | `--fast` of `src/draw.blood` for cards, with the shaders above |
 
@@ -16,6 +17,12 @@ Benjamin Hornung's renderer for ROCm.
 
 As upstream's `tools/gpu/build.py` does it: the flags `FLAGS`, `CARD` and `NVIDIA` there, and three sets,
 `kernels` (none), `fur` (`-DBLEEDNER_FUR`) and `air` (`-DBLEEDNER_FUR -DBLEEDNER_AIR`). The include folder is `gpu/include`.
+
+For a Mac `gpu/build.py` joins `metal/kernels.metal` and what it includes to one text, as macOS compiles it on the spot and finds no
+files. What is in `metal/shaders` has to stay within Metal's language, and so has `gpu/fur.h`, so a lambda needs `#ifndef __METAL_VERSION__` around it,
+and every pointer `device`, `thread` or `constant`. `Job` there has the layout of that in `gpu/kernels.cpp`.
+Apple's hardware only says which triangle a ray meets. How far off it is `tree_hit` counts as the other cards do: on a plain of 20 km
+the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide.pipe`, 17.5 dB from the CPU's picture, now 57).
 
 ## Changes
 
@@ -266,6 +273,16 @@ As upstream's `tools/gpu/build.py` does it: the flags `FLAGS`, `CARD` and `NVIDI
 - **One walk for a shadow ray** (`metal/shaders/Intersect.metal`, not in the sets with strands). Upstream walks to the nearest surface, and from
   the root again after each that lets light through. `intersector::all` gives everything on the way in any order: what is opaque ends
   the walk, the rest multiplies. Two surfaces at the same distance both count now.
+- **Two passes** (`gpu/uneven.h`, sets without strands): samples where the noise is, for pictures with the denoiser. `docs/SAMPLING.md` says what
+  for. Four kernels work on the whole picture: `need` and `soften` find what each pixel needs and count it in bins, `deal` notes where the portions
+  of each tile of 8 by 8 pixels begin, `gather` adds them up. `bleedner_trace` traces portions if `Job::a` is set: every lane takes
+  one of 4 samples, finds its pixel by two searches, and leaves a sum of its own. All that lanes share are sums of whole numbers
+  (64 bits, relaxed), and the portions of a pixel are added in order, so the bytes are the same every time.
+  Lists of pixels that got their samples one after the other held up the card: 576 pixels with 256 samples each took a second.
+
+  The kernels for Macs do not have it yet: `trace_pixels` gets no place for a portion there. What a port has to know: an atomic addition of 64 bits (without one, two counters of 32 bits do for `bins`, and `all`
+  and `noise` can be summed for each tile first); `as_type` of floats for the bins; `Job::a` to `c` are lists in the kernels of this pass,
+  not images; word 2 of `batch` is the number of first samples; lanes past the last portion return at once.
 - **The denoiser works by groups** (`gpu/filter.h`). 8 by 8 pixels work out the distances between their neighbourhoods once,
   in the memory of the group: 30 to 12 ms at 1920x1080. About ten pixels in a million differ, by 1 of 255.
 

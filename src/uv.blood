@@ -1,0 +1,915 @@
+// Image coordinates (UVs) of loaded meshes, and the PNG and JPEG pictures that go on them.
+//
+// A part carries its UVs in `More::uv`, as the triangles they came on: the three corners of
+// each, which move along with the part, then the (u, v, 1) of each corner, zero where the file gave
+// none. The operations on faces need not know of them. What is drawn or exported looks its corners
+// up on those triangles, so cuts, bevels and joins leave the picture where it was.
+
+namespace bleedner.uv
+
+@inline(never)
+priv fn get(x: [bleedner.math.V3], i: u64) -> bleedner.math.V3 {
+    if i < x.len() { x[i] } else { bleedner.math.V3.zero() }
+}
+
+/// Three vectors from `x[i]` on.
+@inline(never)
+pub fn three(x: [bleedner.math.V3], i: u64) -> [bleedner.math.V3; 3] {
+    [get(x, i), get(x, i + 1), get(x, i + 2)]
+}
+
+/// The corners of triangle `c`.
+@inline(never)
+pub fn corners(vs: [bleedner.math.V3], c: [u32; 3]) -> [bleedner.math.V3; 3] {
+    [get(vs, c[0].to_u64()), get(vs, c[1].to_u64()), get(vs, c[2].to_u64())]
+}
+
+priv fn three_more(mut out: Vec<bleedner.math.V3>, p: [bleedner.math.V3; 3]) {
+    out.push(p[0]);
+    out.push(p[1]);
+    out.push(p[2]);
+}
+
+/// The sum of the three `x` weighed by `w`.
+priv fn mix(x: [bleedner.math.V3; 3], w: bleedner.math.V3) -> bleedner.math.V3 {
+    x[0].mul(w.x).add(x[1].mul(w.y)).add(x[2].mul(w.z))
+}
+
+// Methods on `bleedner.mesh.Mesh` are qualified with the owner type so `m.hold()` etc. resolve.
+/// Before the part's points move: puts the UVs on its triangles as they are, with the numbers of
+/// the corners in place of the points.
+@inline(never)
+pub fn bleedner.mesh.Mesh.hold(mut m: bleedner.mesh.Mesh) {
+    if bleedner.mesh.Material.has_uv(m.mat.view()) {
+        let out: Vec<bleedner.math.V3> = Vec.new()
+        m.soup(mut out)
+        let (_, ts) = m.tri_mesh()
+        let i: u64 = 0
+        while i < out.len() {
+            if i % 6 < 3 {
+                out[i] = bleedner.math.V3.splat(ts[i / 6][i % 3].to_f64())
+            }
+            i += 1
+        }
+        let mb = m.mat.view_of_mut()
+    mb[0].take_uv(.None, move out)
+    }
+}
+
+/// After `hold`: takes the UVs to where the points are now. With `b`, that is how bind() bent it.
+@inline(never)
+pub fn bleedner.mesh.Mesh.drape(mut m: bleedner.mesh.Mesh, b: Option<bleedner.rig.Bind>) {
+    let out: Vec<bleedner.math.V3> = Vec.new()
+    if bleedner.mesh.Material.has_uv(m.mat.view()) {
+        let vs = m.tri_mesh().0
+        let mb = m.mat.view_of_mut()
+        out = mb[0].give_uv()
+        let i: u64 = 0
+        while i < out.len() {
+            if i % 6 < 3 {
+                out[i] = get(vs, out[i].x.to_u64())
+            }
+            i += 1
+        }
+    } else if b.is_none() {
+        return
+    }
+    let mb = m.mat.view_of_mut()
+    mb[0].take_uv(b, move out)
+}
+
+/// Adds the part's triangles to `out` as `More::uv` has them.
+@inline(never)
+pub fn bleedner.mesh.Mesh.soup(m: bleedner.mesh.Mesh, mut out: Vec<bleedner.math.V3>) {
+    let none: Vec<bleedner.math.V3> = Vec.new()
+    let s = bleedner.mesh.Material.uv_or(m.mat.view(), none)
+    let (vs, ts) = m.tri_mesh()
+    let near = Near { s: s, g: bleedner.csg.Grid.new(Vec.new()), eps: 0.0 }
+    // Most triangles are the ones the UVs came on, in the same order; others are searched for.
+    let j: u64 = 0
+    let ci: u64 = 0
+    while ci < ts.len() {
+        let c: [u32; 3] = ts[ci]
+        let at = out.len()
+        three_more(mut out, corners(vs, c))
+        if near.s.is_empty() || same(near.s, j, out, at) {
+            three_more(mut out, three(near.s, j + 3))
+        } else {
+            j = near.look(at, mut out)
+        }
+        j = j + 6
+        ci += 1
+    }
+}
+
+/// The (u, v, 1) of each corner of each of the part's triangles, zero where it has none; empty for
+/// a part without UVs.
+@inline(never)
+pub fn bleedner.mesh.Mesh.uvs(m: bleedner.mesh.Mesh) -> Vec<bleedner.math.V3> {
+    let all: Vec<bleedner.math.V3> = Vec.new()
+    let out: Vec<bleedner.math.V3> = Vec.new()
+    if bleedner.mesh.Material.has_uv(m.mat.view()) {
+        m.soup(mut all)
+        let i: u64 = 0
+        while i < all.len() {
+            if i % 6 > 2 {
+                out.push(all[i])
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Takes the UVs of `b`, which is about to join the part. Where one of the two has none, its
+/// triangles say so.
+@inline(never)
+pub fn bleedner.mesh.Mesh.uv_with(mut m: bleedner.mesh.Mesh, b: bleedner.mesh.Mesh) {
+    if bleedner.mesh.Material.has_uv(m.mat.view()) || bleedner.mesh.Material.has_uv(b.mat.view()) {
+        let out: Vec<bleedner.math.V3> = Vec.new()
+        m.soup(mut out)
+        b.soup(mut out)
+        let mb = m.mat.view_of_mut()
+    mb[0].take_uv(.None, move out)
+    }
+}
+
+/// Whether the triangles at `s[j]` and `out[at]` are one.
+@inline(never)
+priv fn same(s: [bleedner.math.V3], j: u64, out: [bleedner.math.V3], at: u64) -> bool {
+    let i = at
+    while i < out.len() {
+        let si = j + (i - at)
+        if si >= s.len() || !vec_same(s[si], out[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@inline(always)
+priv fn vec_same(a: bleedner.math.V3, b: bleedner.math.V3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+/// Finds the triangle of `s`, as `More::uv` has them, at a point.
+priv struct Near {
+    s: [bleedner.math.V3],
+    g: bleedner.csg.Grid,
+    /// Loading welds points up to a millionth of the size apart. 0 before the first search.
+    eps: f64,
+}
+
+priv fn Near.start(mut near: Near) {
+    let boxes: Vec<(bleedner.math.V3, bleedner.math.V3)> = Vec.new()
+    let i: u64 = 0
+    while i < near.s.len() {
+        let p = three(near.s, i)
+        boxes.push(bleedner.csg.tri_box(p[0], p[1], p[2]))
+        i = i + 6
+    }
+    near.g = bleedner.csg.Grid.new(boxes)
+    near.eps = bleedner.math.fmax(near.g.size.len() * 2e-6, 1e-300)
+}
+
+/// The (u, v) at `q` if triangle `j` went on that far.
+@inline(never)
+priv fn Near.on(near: Near, j: u64, q: bleedner.math.V3) -> bleedner.math.V3 {
+    let p = three(near.s, j)
+    let e = p[1].sub(p[0])
+    let f = p[2].sub(p[0])
+    let d = q.sub(p[0])
+    let m = e.cross(f)
+    let m = m.mul(1.0 / bleedner.math.fmax(m.len2(), 1e-300))
+    let v = d.cross(f).dot(m)
+    let w = e.cross(d).dot(m)
+    mix(three(near.s, j + 3), bleedner.math.v3(1.0 - v - w, v, w))
+}
+
+/// The triangle nearest to `q`.
+@inline(never)
+priv fn Near.at(mut near: Near, q: bleedner.math.V3) -> u64 {
+    if near.eps == 0.0 {
+        near.start()
+    }
+    let pad = near.eps
+    let got: Vec<u32> = Vec.new()
+    let best_d = 1e300
+    let best_j: u64 = 0
+    // In the end the pad reaches across the part.
+    while best_d > pad && pad < 1e300 {
+        near.g.query(q, q, pad, mut got)
+        let gi: u64 = 0
+        while gi < got.len() {
+            let j = got[gi].to_u64() * 6
+            let p = three(near.s, j)
+            let d = bleedner.lang.point_tri_dist(q, p[0], p[1], p[2])
+            if d < best_d {
+                best_d = d
+                best_j = j
+            }
+            gi += 1
+        }
+        pad = pad * 4.0
+    }
+    best_j
+}
+
+/// Adds the (u, v) of the corners at `out[at]` to `out`. Gives the place in `s` they were found at.
+@inline(never)
+priv fn Near.look(mut near: Near, at: u64, mut out: Vec<bleedner.math.V3>) -> u64 {
+    let mid = mix(three(out, at), bleedner.math.V3.splat(1.0 / 3.0))
+    let j = near.at(mid)
+    let t = near.on(j, mid)
+    let i = at
+    let len = out.len()
+    while i < len {
+        let q = get(out, i)
+        // Seen from just inside the triangle, a corner on a seam is on the right side of it.
+        let ii = near.at(q.lerp(mid, 0.02))
+        let oo = near.on(ii, q)
+        let far = near.on(j, q)
+        // One that is on another piece of the picture goes with the middle.
+        let o = if oo.sub(far).len2() > far.sub(t).len2() * 4.0 + 1e-18 { far } else { oo }
+        let k = 1e7
+        out.push(bleedner.math.v3((o.x * k).round() / k, (o.y * k).round() / k, o.z))
+        i += 1
+    }
+    j
+}
+
+/// Adds the triangles that face `f` of `m` is cut into, with their points and the UVs that `g` gives it of `vt`, to `out`.
+@inline(never)
+pub fn face(m: bleedner.mesh.Mesh, f: Vec<u32>, g: Vec<u32>, vt: Vec<bleedner.math.V3>, mut out: Vec<bleedner.math.V3>) {
+    let len = f.len()
+    let ok = len == g.len()
+    if ok {
+        let k: u64 = 0
+        while k < g.len() {
+            if g[k].to_u64() >= vt.len() {
+                ok = false
+                break
+            }
+            k += 1
+        }
+    }
+    // As `tri_mesh` does, or finding them takes long.
+    // A file may name points that it does not have: it is refused once it is read.
+    let there = true
+    for v in f {
+        there = there && v.to_u64() < m.verts.len()
+    }
+    let from: u64 = if len == 4 && there && bleedner.mesh.quad_split(m, f) == 2 { 1 } else { 0 }
+    let n = len.saturating_sub(2) * 6
+    let i: u64 = 0
+    while i < n {
+        // A fan: corners 0, k + 1 and k + 2.
+        let c = if i % 3 == 0 { 0 } else { i / 6 + i % 3 }
+        if len == 4 {
+            c = (c + from) & 3
+        }
+        out.push(if i % 6 < 3 { get(m.verts, f[c].to_u64()) } else if ok { get(vt, g[c].to_u64()) } else { bleedner.math.V3.zero() })
+        i += 1
+    }
+}
+
+// ------------------------------------------------------------------ PNG
+
+/// The byte at `i`, or 0 past the end.
+@inline(always)
+pub fn byte(b: [u8], i: u64) -> u64 {
+    if i < b.len() { b[i].to_u64() } else { 0 }
+}
+
+/// The number at `i`, high byte first.
+@inline(never)
+@overflow(wrap)
+pub fn be(b: [u8], i: u64) -> u64 {
+    let len = b.len()
+    if len >= 4 && i <= len - 4 {
+        return std.bytes.load_u32_be(b, i).to_u64()
+    }
+    byte(b, i) << 24 | byte(b, i + 1) << 16 | byte(b, i + 2) << 8 | byte(b, i + 3)
+}
+
+/// Adds the `n` bytes of `b` from `i` on, if they are all there.
+@inline(never)
+priv fn some(mut out: Vec<u8>, b: [u8], i: u64, n: u64) {
+    if i <= b.len() && n <= b.len() - i {
+        out.push_bytes(b[i..i + n])
+    }
+}
+
+/// `n` bits of `b` from bit `i` on, the first the lowest.
+@inline(never)
+@overflow(wrap)
+priv fn bits(b: [u8], mut i: u64, n: u64) -> u64 {
+    let v = low(look(b, i), n)
+    i = i + n
+    v
+}
+
+/// The `n` lowest bits.
+@inline(always)
+@overflow(wrap)
+priv fn low(x: u64, n: u64) -> u64 {
+    x & ((1u64 << (n & 63)) - 1)
+}
+
+/// The bits of `b` from bit `i` on, 57 or more. There are zeros after the end.
+@inline(always)
+@overflow(wrap)
+priv fn look(b: [u8], i: u64) -> u64 {
+    let from = i >> 3
+    let len = b.len()
+    (if len >= 8 && from <= len - 8 { std.bytes.load_u64_le(b, from) } else { last(b, from) }) >> (i & 7)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn last(b: [u8], i: u64) -> u64 {
+    let v: u64 = 0
+    let k: u64 = 0
+    while k < 8 {
+        v = v | byte(b, i + k) << (k * 8)
+        k += 1
+    }
+    v
+}
+
+/// Adds the Huffman code number `k` to `quick`, whose symbols have the lengths `lens`: at its 2048 places, for each 11 bits
+/// that start with a symbol, 16 times that and how many bits it has. The symbols that have more go after the places
+/// of both codes, with their bits and `k` above that. Code 0 comes first, and starts anew.
+@inline(never)
+@overflow(wrap)
+priv fn table(lens: [u8], k: u64, mut quick: Vec<u32>) {
+    if k == 0 {
+        quick.clear()
+        while quick.len() < 4096 {
+            quick.push(0)
+        }
+    }
+    // The bits of the next one, the first the lowest.
+    let code: u64 = 0
+    let l: u64 = 1
+    while l < 16 {
+        let i: u64 = 0
+        while i < lens.len() {
+            if lens[i].to_u64() == l {
+                let e = (i << 4 | l).to_u32()
+                if l > 11 {
+                    quick.push((k << 15 | code).to_u32() << 16 | e)
+                } else {
+                    let j = code
+                    while j < 2048 {
+                        quick[k << 11 | j] = e
+                        j = j + (1u64 << l)
+                    }
+                }
+                let bit = 1u64 << l
+                while bit > 1 {
+                    bit = bit >> 1
+                    code = code ^ bit
+                    if code & bit > 0 {
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+        l += 1
+    }
+}
+
+/// Which symbol of code `k` the bits `w` start with, as in `table`, or 999 for bits that are none.
+@inline(always)
+@overflow(wrap)
+priv fn symbol(quick: [u32], k: u64, w: u64) -> u64 {
+    let e = quick[k << 11 | w & 2047]
+    if e > 0 { e.to_u64() } else { long(quick, (w & 32767).to_u32() | k.to_u32() << 15) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn long(quick: [u32], w: u32) -> u64 {
+    let i: u64 = 4096
+    while i < quick.len() {
+        let e = quick[i]
+        let d = e >> 16 ^ w
+        if d >> 15 == 0 && d << (31 - (e & 15)) << 1 == 0 {
+            return (e & 65535).to_u64()
+        }
+        i += 1
+    }
+    999u64 << 4 | 15
+}
+
+/// Unpacks the symbols of a block from bit `i` on into `out`, by the two codes in `quick`. Gives the bit after them.
+@inline(never)
+@overflow(wrap)
+priv fn block(b: [u8], i: u64, quick: [u32], size: u64, mut out: Vec<u8>) -> u64 {
+    let i = i
+    // `out` is longer than what is in it, by more than a symbol can add.
+    let n = out.len()
+    while n < size && i >> 3 <= b.len() {
+        if out.len() < n + 300 {
+            // A little at a time: each block starts with what is there and fills the rest with zeros again.
+            out.resize_u8(n + 300 + std.num.min(if n < 0xf00_0000 { 32768 } else { n / 2 }, size - n), 0)
+        }
+        // A length and how far back it is take 48 bits at most.
+        let w = look(b, i)
+        let e = symbol(quick, 0, w)
+        let s = e >> 4
+        let used = e & 15
+        w = w >> used
+        i = i + used
+        if s < 256 {
+            out[n] = s.to_u8()
+            n = n + 1
+            // Another one or two are in what was read, if they have 11 bits at most.
+            let more: u64 = 0
+            while more < 2 && n < size && i >> 3 < b.len() {
+                let e = quick[w & 2047].to_u64()
+                if e == 0 || e >> 4 > 255 {
+                    break
+                }
+                out[n] = (e >> 4).to_u8()
+                n = n + 1
+                w = w >> (e & 15)
+                i = i + (e & 15)
+                more += 1
+            }
+            continue
+        }
+        if s == 256 || s > 285 {
+            break
+        }
+        let s = s - 257
+        let used = if s < 8 || s > 27 { 0u64 } else { (s - 4) >> 2 }
+        let end = bleedner.export.LBASE[s].to_u64() + n + low(w, used)
+        w = w >> used
+        i = i + used
+        let e = symbol(quick, 1, w)
+        let s = e >> 4
+        let used = e & 15
+        w = w >> used
+        i = i + used
+        let used = if s < 4 { 0u64 } else { (std.num.min(s, 29) - 2) >> 1 }
+        let back = (if s < 30 { bleedner.export.DBASE[s].to_u64() } else { 999 }) + low(w, used)
+        i = i + used
+        if back > n {
+            // From before the start come zeros, eight at a time as upstream has them.
+            early(mut out, n, end, back)
+        } else if back > 7 {
+            // Eight at a time, and what is too much is written over.
+            while n < end {
+                let x = std.bytes.load_u64_le(out, n - back)
+                std.bytes.store_u64_le(mut out.items, n, x)
+                n = n + 8
+            }
+        } else {
+            while n < end {
+                out[n] = out[n - back]
+                n = n + 1
+            }
+        }
+        n = end
+    }
+    out.truncate(n)
+    i
+}
+
+/// Broken data: fills `n` to `end` from `back` before each, where some of that is before the start.
+@inline(never)
+@overflow(wrap)
+priv fn early(mut out: Vec<u8>, n: u64, end: u64, back: u64) {
+    let n = n
+    let step: u64 = if back > 7 { 8 } else { 1 }
+    while n < end {
+        // Eight bytes that are not all there are zeros.
+        let x: u64 = if n >= back { std.bytes.load_u64_le(out, n - back) } else { 0 }
+        std.bytes.store_u64_le(mut out.items, n, x)
+        n = n + step
+    }
+}
+
+/// Unpacks `size` bytes of zlib data (RFC 1950, 1951). Broken data gives other bytes, or fewer.
+@inline(never)
+@overflow(wrap)
+pub fn inflate(b: [u8], size: u64) -> Vec<u8> {
+    // Nothing is packed closer than 1032 to 1. No more than that is set aside, nor at once more than 256 MB:
+    // the size may be wrong.
+    let out: Vec<u8> = Vec.with_capacity_u8(std.num.min(std.num.min(size, b.len().saturating_mul(1032)), 0x1000_0000) + 8192)
+    let lens: Vec<u8> = Vec.new()
+    let quick: Vec<u32> = Vec.new()
+    let i: u64 = 16
+    while out.len() < size && i / 8 <= b.len() {
+        let kind = bits(b, mut i, 3) / 2
+        if kind == 0 {
+            i = (i + 7) / 8 * 8
+            let n = bits(b, mut i, 32) & 65535
+            some(mut out, b, i / 8, n)
+            i = i + n * 8
+            continue
+        }
+        let nl: u64 = 288
+        let all: u64 = 320
+        lens.clear()
+        if kind == 1 {
+            while lens.len() < all {
+                let k = lens.len()
+                let v: u8 = if k < 144 { 8 } else if k < 256 { 9 } else if k < 280 { 7 } else if k < 288 { 8 } else { 5 }
+                lens.push(v)
+            }
+        } else {
+            nl = bits(b, mut i, 5) + 257
+            all = bits(b, mut i, 5) + 1 + nl
+            let n = bits(b, mut i, 4) + 4
+            // The lengths of the code for the lengths: where each is.
+            let order: [u8; 19] = b"\x03\x11\x0f\x0d\x0b\x09\x07\x05\x04\x06\x08\x0a\x0c\x0e\x10\x12\x00\x01\x02"
+            let q: u64 = 0
+            while q < 19 {
+                let k = order[q].to_u64()
+                let at = i + k * 3
+                let v: u8 = if k < n { (bits(b, mut at, 3) & 7).to_u8() } else { 0 }
+                lens.push(v)
+                q += 1
+            }
+            i = i + n * 3
+            table(lens, 0, mut quick)
+            lens.clear()
+            while lens.len() < all {
+                // They have 7 bits at most.
+                let e = quick[low(look(b, i), 11)].to_u64()
+                let s = e >> 4
+                i = i + (e & 15)
+                let n: u64 = 1
+                let v: u8 = 0
+                if s < 16 {
+                    v = s.to_u8()
+                } else if s == 16 {
+                    n = bits(b, mut i, 2) + 3
+                    v = if lens.is_empty() { 0 } else { lens[lens.len() - 1] }
+                } else if s == 17 {
+                    n = bits(b, mut i, 3) + 3
+                } else {
+                    n = bits(b, mut i, 7) + 11
+                }
+                let k: u64 = 0
+                while k < n {
+                    lens.push(v)
+                    k += 1
+                }
+            }
+        }
+        table(lens[0..nl], 0, mut quick)
+        table(lens[nl..all], 1, mut quick)
+        i = block(b, i, quick, size, mut out)
+    }
+    out
+}
+
+/// Whether `b` starts as a picture that `decode_png` knows.
+@inline(never)
+pub fn is_png(b: [u8]) -> bool {
+    if byte(b, 0) == 255 {
+        return bleedner.jpeg.is_jpeg(b)
+    }
+    let depth = byte(b, 24)
+    let kind = byte(b, 25)
+    b.starts_with(b"\x89PNG") && (depth == 8 || depth == 16) && (kind == 0 || kind >= 2 && kind <= 4 || kind == 6) && byte(b, 28) == 0
+}
+
+/// A JPEG, or a PNG picture of 8 or 16 bits a channel, not interlaced. `srgb` turns its values
+/// from sRGB into linear light, and has its alpha, if that hides something, in the top bits of `Img.raw`.
+pub fn decode_png(b: [u8], srgb: bool, mut im: bleedner.mesh.Img) -> bool needs { std.tasks.Tasks } {
+    if byte(b, 0) == 255 {
+        let _ = bleedner.jpeg.jpeg(b, mut im)
+    } else {
+        png(b, srgb, mut im)
+    }
+    tones(mut im, srgb)
+    !im.raw.is_empty()
+}
+
+@overflow(wrap)
+priv fn png(b: [u8], srgb: bool, mut im: bleedner.mesh.Img) {
+    let w = be(b, 16)
+    let h = be(b, 20)
+    let kind = byte(b, 25)
+    let size = byte(b, 24) / 8
+    let ch = byte(b"\x01\x00\x03\x01\x02\x00\x04", kind)
+    let bpp = ch * size
+    let row = w * bpp + 1
+    let z: Vec<u8> = Vec.new()
+    let pal: u64 = 0
+    // Where the alpha of the colours of a palette is, and of how many.
+    let clear: u64 = 0
+    let clears: u64 = 0
+    let i: u64 = 8
+    while i < b.len() {
+        let n = be(b, i)
+        let tag = be(b, i + 4)
+        i = i + 8
+        if tag == 0x49444154 {
+            some(mut z, b, i, n)
+        } else if tag == 0x504c5445 {
+            pal = i
+        } else if tag == 0x74524e53 && kind == 3 {
+            clear = i
+            clears = n
+        }
+        i = i + n + 4
+    }
+    let all = row.saturating_mul(h)
+    let d = inflate(z, all)
+    // At the end is a sum of all the data.
+    if is_png(b) && d.len() == all && bleedner.export.adler(d).to_u64() == be(z, z.len().saturating_sub(4)) {
+        unfilter(mut d, row, bpp)
+        im.raw.reserve(w * h)
+        if kind == 3 {
+            // The colours of the palette first.
+            let colours: [u32; 256] = [0u32; 256]
+            let k: u64 = 0
+            while k < 256 {
+                colours[k] = rgb(b, pal + k * 3, 1)
+                k += 1
+            }
+            let y: u64 = 0
+            while y < h {
+                let line = d[y * row + 1..y * row + row]
+                let x: u64 = 0
+                while x < w {
+                    im.raw.push(colours[line[x * bpp].to_u64()])
+                    x += 1
+                }
+                y += 1
+            }
+        } else {
+            let k = if ch < 3 { 0 } else { size }
+            let y: u64 = 0
+            while y < h {
+                let line = d[y * row + 1..y * row + row]
+                let x: u64 = 0
+                // Four bytes at once, of which three count.
+                while k == 1 && x * bpp + 4 <= line.len() {
+                    im.raw.push(std.bytes.load_u32_le(line, x * bpp) & 0xff_ffff)
+                    x += 1
+                }
+                while x < w {
+                    let at = x * bpp
+                    im.raw.push(line[at].to_u32() | line[at + k].to_u32() << 8 | line[at + k * 2].to_u32() << 16)
+                    x += 1
+                }
+                y += 1
+            }
+        }
+        if srgb && im.wrap & 16 == 0 && (kind > 3 || clears > 0) {
+            // The high byte of the alpha of each pixel, or its colour's number.
+            let last: u32 = 0
+            let much: [u64; 3] = [0, 0, 0]
+            let i: u64 = 0
+            let y: u64 = 0
+            while y < h {
+                let at = y * row + 1 + bpp - size
+                let x: u64 = 0
+                while x < w {
+                    let a = byte(d, at)
+                    if kind <= 3 {
+                        a = if a < clears { byte(b, clear + a) } else { 255 }
+                    }
+                    // What is not to be seen has the colour of what is beside it, which comes into its edge.
+                    if a > 0 {
+                        last = im.raw[i] & 0xff_ffff
+                    }
+                    im.raw[i] = last | a.to_u32() << 24
+                    if a < 255 {
+                        let k: u64 = if a < 32 { 0 } else if a < 224 { 1 } else { 2 }
+                        much[k] = much[k] + 1
+                    }
+                    i = i + 1
+                    at = at + bpp
+                    x += 1
+                }
+                y += 1
+            }
+            im.cut = if much[0] == 0 && much[1] == 0 && much[2] == 0 { 0 } else if much[1] * 4 > much[0] { 2 } else { 1 }
+        }
+    }
+    im.w = w
+    im.h = h
+}
+
+/// Has the pixels of `im` count in steps of 1/255.
+@inline(never)
+pub fn tones(mut im: bleedner.mesh.Img, srgb: bool) {
+    let i: u64 = 0
+    while i < 256 {
+        let c = bleedner.math.V3.splat(i.to_f64() / 255.0)
+        im.add(if srgb { bleedner.lang.lin(c) } else { c })
+        i += 1
+    }
+    im.tones = 256
+}
+
+/// The colour whose parts are `k` bytes apart from `at` on.
+@overflow(wrap)
+priv fn rgb(x: [u8], at: u64, k: u64) -> u32 {
+    (byte(x, at) | byte(x, at + k) << 8 | byte(x, at + k * 2) << 16).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn adiff(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+/// Adds `above` to a row.
+@inline(never)
+@overflow(wrap)
+priv fn add_row(mut now: [u8], above: [u8]) {
+    let n = std.num.min(now.len(), above.len())
+    let x: u64 = 0
+    while x < n {
+        now[x] = now[x] + above[x]
+        x += 1
+    }
+}
+
+/// Adds to each byte of a row after the first the one to the left, above or left of that which is nearest to what the
+/// three say.
+@inline(never)
+@overflow(wrap)
+priv fn nearest(mut now: [u8], above: [u8], bpp: u64) {
+    let n = std.num.min(now.len(), above.len())
+    let x: u64 = 1
+    // Those with none to the left get the one above.
+    while x <= bpp && x < n {
+        now[x] = now[x] + above[x]
+        x += 1
+    }
+    while x < n {
+        let a = now[x - bpp].to_i32()
+        let u = above[x].to_i32()
+        let c = above[x - bpp].to_i32()
+        let p = (u - c).abs()
+        let q = (a - c).abs()
+        let s = (a + u - c * 2).abs()
+        // Picked without a jump, for it is hard to tell which it will be.
+        let v = if q <= s { u } else { c }
+        let v = if p <= std.num.min(q, s) { a } else { v }
+        now[x] = now[x] + v.to_u8()
+        x += 1
+    }
+}
+
+/// Undoes the filters of rows of `row` bytes, the first of which says which.
+@inline(never)
+@overflow(wrap)
+priv fn unfilter(mut d: Vec<u8>, row: u64, bpp: u64) {
+    let len = d.len()
+    let from: u64 = 0
+    let above: Vec<u8> = Vec.zeroed_u8(row)
+    while from < len {
+        let f = d[from]
+        // The row above starts at `up`; the first has none.
+        let first = from == 0
+        let up = if first { 0 } else { from - row }
+        let x: u64 = 1
+        if f == 0 || f == 2 && first {
+            // Nothing to do.
+        } else if f == 1 {
+            x = bpp + 1
+            while x < row {
+                d[from + x] = d[from + x] + d[from + x - bpp]
+                x += 1
+            }
+        } else if f == 2 {
+            // From a copy, so that many go at once.
+            above.copy_from_slice(0, d, up, row)
+            let now = d.slice_mut(from + 1, from + row)
+            add_row(mut now, above[1..row])
+        } else if f == 3 {
+            while x < row {
+                let a = if x > bpp { d[from + x - bpp].to_u64() } else { 0 }
+                let u = if first { 0 } else { d[up + x].to_u64() }
+                d[from + x] = d[from + x] + ((a + u) >> 1).to_u8()
+                x += 1
+            }
+        } else {
+            if !first {
+                above.copy_from_slice(0, d, up, row)
+            }
+            let now = d.slice_mut(from, from + row)
+            nearest(mut now, above, bpp)
+        }
+        from = from + row
+    }
+}
+
+/// The place and size of the next smaller copy of a picture, which starts at `at`.
+@inline
+pub fn smaller(at: (u64, u64, u64)) -> (u64, u64, u64) {
+    let (p, w, h) = at
+    (p + w * h, std.num.max(w / 2, 1), std.num.max(h / 2, 1))
+}
+
+/// Adds ever smaller copies to a picture, each half the size of the last, which keep far away
+/// surfaces from shimmering.
+@inline(never)
+pub fn shrink(mut im: bleedner.mesh.Img) {
+    let from: (u64, u64, u64) = (0, im.w, im.h)
+    let last = from
+    while std.num.max(last.1, last.2) > 1 {
+        last = smaller(last)
+    }
+    // How many pixels they all have.
+    im.px.reserve(last.0 + 1 - std.num.min(im.w * im.h, last.0))
+    while std.num.max(from.1, from.2) > 1 {
+        let to = smaller(from)
+        // Between four pixels, a lookup gives their mean: for each column which two of a row, and how far from one to the other.
+        let cols: Vec<(u64, u64, f64)> = bleedner.math.room(to.1)
+        let row: Vec<bleedner.math.V3> = bleedner.math.room(to.1 * 2)
+        let x: u64 = 0
+        while x < to.1 {
+            cols.push(between(x, to.1, from.1))
+            x += 1
+        }
+        let y: u64 = 0
+        while y < to.2 {
+            let (j0, j1, t) = between(y, to.2, from.2)
+            row.clear()
+            thin(im, from, j0, cols, mut row)
+            thin(im, from, j1, cols, mut row)
+            let x: u64 = 0
+            while x < to.1 {
+                im.add(row[x].lerp(row[x + to.1], t))
+                x += 1
+            }
+            y += 1
+        }
+        from = to
+    }
+}
+
+/// Adds to `row` what lies between the pixels of row `y` of the copy at `from` as `cols` has it.
+@inline(never)
+priv fn thin(im: bleedner.mesh.Img, from: (u64, u64, u64), y: u64, cols: Vec<(u64, u64, f64)>, mut row: Vec<bleedner.math.V3>) {
+    let at = from.0 + y * from.1
+    let k: u64 = 0
+    while k < cols.len() {
+        let (i, j, s) = cols[k]
+        row.push(im.at_in(at + i).lerp(im.at_in(at + j), s))
+        k += 1
+    }
+}
+
+/// Which two of `m` pixels in a row number `i` of `n` lies between, and how far from the one to the other, as `around` has it.
+@inline(never)
+priv fn between(i: u64, n: u64, m: u64) -> (u64, u64, f64) {
+    let x = (i.to_f64() + 0.5) / n.to_f64() * m.to_f64() + m.to_f64() - 0.5
+    let i = x.to_u64()
+    (i % m, (i + 1) % m, x - x.floor())
+}
+
+/// Where in a picture of `n` pixels the place x is, if it does not just come again and again but as `how` says (see `read.place`).
+@inline(never)
+priv fn once(x: f64, how: u64, n: f64) -> f64 {
+    let how = how & 3
+    if how == 0 {
+        return x
+    }
+    let y = if how > 1 { 1.0 - (1.0 - (x - (x * 0.5).floor() * 2.0)).abs() } else { x }
+    bleedner.math.clamp(y, 0.5 / n, 1.0 - 0.5 / n)
+}
+
+/// Lookup of a repeating picture at `uv` (see `Ctx::uv`), v up, moved by `off` texels: between the two
+/// copies whose texels are about as big as what the ray covers.
+pub fn sheet(im: bleedner.mesh.Img, uv: [bleedner.math.V3; 3], off: bleedner.math.V3) -> bleedner.math.V3 {
+    let w = im.w.to_f64()
+    let h = im.h.to_f64()
+    let u = uv[0].x + off.dot(uv[1]) / w
+    let v = uv[0].y + off.dot(uv[2]) / h
+    if im.wrap & 15 > 0 {
+        u = once(u, im.wrap & 3, w)
+        v = once(v, im.wrap >> 2, h)
+    }
+    let n = uv[0].z * bleedner.math.fmax(w, h)
+    let at: (u64, u64, u64) = (0, im.w, im.h)
+    while n >= 2.0 && at.0 < im.len() {
+        at = smaller(at)
+        n = n * 0.5
+    }
+    around(im, at, u, v).lerp(around(im, smaller(at), u, v), bleedner.math.fmax(n - 1.0, 0.0))
+}
+
+/// Bilinear lookup at (u, v), v up, of a repeating picture that starts at `at` in `im`.
+@inline(never)
+priv fn around(im: bleedner.mesh.Img, at: (u64, u64, u64), u: f64, v: f64) -> bleedner.math.V3 {
+    let w = at.1.to_f64()
+    let h = at.2.to_f64()
+    let x = (u - u.floor()) * w + w - 0.5
+    let y = (v.floor() + 1.0 - v) * h + h - 0.5
+    im.blend(at, x, y)
+}

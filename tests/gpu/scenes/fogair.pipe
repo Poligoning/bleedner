@@ -1,0 +1,10 @@
+# Fog with a beam, a lamp's halo and fur in it, without snow or rain.
+ground = box(12,12,0.1, at=(0,3,-0.05)) | mat("concrete")
+cat = sphere(0.3, segs=32, at=(-0.5,0,0.32)) | mat("coat", color="#8a5a30") | fur(length=0.05, density=0.6)
+post = box(0.2,0.2,1.2, at=(0.6,0.6,0.6)) | mat("oak")
+light("spot", at=(-1.8,1.5,2.4), look=(0.3,0,0), power=250, angle=25)
+light("point", at=(0.6,0.3,1.4), power=30, size=0.05, color=(1,0.7,0.4))
+world(color=(0.02,0.025,0.04))
+fog(0.08, height=3)
+camera((0.3,-3.6,1.1), (0,0,0.6), fov=38)
+render(size=(480,270), spp=64)

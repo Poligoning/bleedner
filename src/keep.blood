@@ -1,0 +1,1168 @@
+// Baked pictures kept on disk between exports, for bake.blood: a part that is as it was is not baked again.
+//
+// Each part has a file, named by a hash of all that its pictures depend on. In it is a hash of that and of this program itself:
+// one that another build has made does not count, and is written over. The files of the folder are not trusted, and nothing that goes wrong with them is an error: then the part is baked. What is not there is baked from a
+// part and a scene made anew of what was hashed (see `Ink`), so that nothing else can have a say in the pictures.
+
+namespace bleedner.keep
+
+/// How many bytes all files may have together.
+const MOST: u64 = 512u64 << 20
+/// The longest file that is read or written.
+const LONG: u64 = 256u64 << 20
+/// What each file starts with. Then come a checksum of the rest, the hash with the program in it, numbers, UVs and pictures.
+const HEAD: [u8; 16] = b"bleedner-baked1\n"
+const SUMMED: u64 = 24
+const FIXED: u64 = 240
+/// Files that were begun and not touched for so long are of a run that was stopped: an hour, in ns.
+const STALE: i64 = 3_600_000_000_000
+
+// ------------------------------------------------------------------ the folder
+
+/// The folder for the files, or "" for none: BLEEDNER_CACHE says `off` or `0`, or which one; else it is in the user's folder for
+/// caches.
+pub fn folder() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("BLEEDNER_CACHE") ?? ""
+    if own == "off" || own == "0" {
+        return ""
+    }
+    if !own.is_empty() {
+        let n = own.len()
+        while n > 1 && own.byte(n - 1) == '/' {
+            n -= 1
+        }
+        return own[0..n].clone()
+    }
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if base.starts_with("/") {
+        return std.path.join(base, "bleedner")
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { std.path.join(home, ".cache/bleedner") } else { "" }
+}
+
+/// Whether `dir` is there, and a folder itself, not a link to one.
+fn there(dir: str) -> bool needs { std.sys.Fs } {
+    let s: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(dir)
+    if s is .Ok(x) { x.kind == std.sys.FileKind.Dir } else { false }
+}
+
+/// Makes the folder `dir` and those it is in, for the user only.
+fn make(dir: str) -> bool needs { std.sys.Fs } {
+    if there(dir) {
+        return true
+    }
+    let i = 1u64
+    while i <= dir.len() {
+        if i == dir.len() || dir.byte(i) == '/' {
+            // Most are there.
+            let _ = try std.sys.Fs.create_dir_mode(dir[0..i].clone(), 448u32)
+        }
+        i += 1
+    }
+    there(dir)
+}
+
+/// What a file of ours is by its name: 1 pictures, 2 begun; 0: not ours.
+fn kind(name: str) -> u64 {
+    let n = name.len()
+    if n < 69 {
+        return 0
+    }
+    let i = 0u64
+    while i < 64 {
+        if !digit(name.byte(i)) {
+            return 0
+        }
+        i += 1
+    }
+    if name[64..n] == ".bake" {
+        return 1
+    }
+    if n != 85 || name.byte(64) != '.' || name[81..n] != ".new" {
+        return 0
+    }
+    i = 65
+    while i < 81 {
+        if !digit(name.byte(i)) {
+            return 0
+        }
+        i += 1
+    }
+    2
+}
+
+fn digit(c: u8) -> bool {
+    c >= '0' && c <= '9' || c >= 'a' && c <= 'f'
+}
+
+@derive(Copy)
+struct Size {
+    len: u64,
+    at: i64,
+}
+
+/// A file of ours in the folder: how long it is, and when it was last used.
+struct Item {
+    name: str,
+    len: u64,
+    at: i64,
+    begun: bool,
+}
+
+/// The files in `dir` that are ours by their names. Links and folders are not.
+fn items(dir: str, threads: u64) -> Vec<Item> needs { std.tasks.Tasks, std.sys.Fs } {
+    let all: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let .Ok(es) = all else { return Vec.new() }
+    let names: Vec<str> = Vec.new()
+    for e in es {
+        if kind(e.name) > 0 {
+            names.push(e.name.clone())
+        }
+    }
+    let workers = std.num.max(1u64, std.num.min(threads, names.len() / 64))
+    let parts = std.tasks.run_workers(workers) { r: u64 =>
+        let some: Vec<Option<Size>> = Vec.new()
+        let i = r
+        while i < names.len() {
+            let s: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(std.path.join(dir, names[i]))
+            some.push(if s is .Ok(x) && x.kind == std.sys.FileKind.File { .Some(Size { len: x.len, at: x.modified.ns }) } else { .None })
+            i += workers
+        }
+        some
+    }
+    let out: Vec<Item> = Vec.new()
+    let i = 0u64
+    while i < names.len() {
+        if parts[i % workers][i / workers] is .Some(x) {
+            out.push(Item { name: names[i].clone(), len: x.len, at: x.at, begun: kind(names[i]) == 2 })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Removes the file `name` if it is ours by its head too.
+fn remove(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(dir, name)
+    let b = std.bytes.Bytes.new()
+    let r: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, 0, 16, mut b)?
+    }
+    if r.is_err() || !headed(b) {
+        return false
+    }
+    let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    gone.is_ok()
+}
+
+fn headed(b: [u8]) -> bool {
+    b.len() >= 16 && same(b[0..16], HEAD)
+}
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// `bleedner cache`, and with `clear` `bleedner cache --clear`: what it says.
+pub fn told(clear: bool) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    let dir = folder()
+    if dir.is_empty() {
+        return "no pictures are kept: BLEEDNER_CACHE says so, or there is no home folder"
+    }
+    let all: Vec<Item> = if there(dir) { items(dir, 8) } else { Vec.new() }
+    let sum = 0u64
+    let n = 0u64
+    for x in all {
+        if !clear || remove(dir, x.name) {
+            sum += std.num.min(x.len, 1u64 << 40)
+            n += 1
+        }
+    }
+    let mb = "${sum / 1_000_000}.${sum / 100_000 % 10} MB"
+    if clear { "$dir: removed $n files of baked pictures, $mb" } else { "$dir: $n files of baked pictures, $mb of at most ${MOST >> 20} MiB" }
+}
+
+// ------------------------------------------------------------------ what the pictures depend on
+
+/// Numbers that are hashed, and read again in the same order. What is baked is made of what `Ink` gives back, so that a field
+/// left out here is left out of the part too, and shows as a wrong picture in any test, not only after a change.
+struct Ink {
+    v: Vec<u64>,
+    at: u64,
+}
+
+fn Ink.num(mut k: Ink, x: f64) { k.v.push(x.to_bits()) }
+
+fn Ink.point(mut k: Ink, p: bleedner.math.V3) {
+    k.num(p.x)
+    k.num(p.y)
+    k.num(p.z)
+}
+
+fn Ink.points(mut k: Ink, ps: [bleedner.math.V3]) {
+    k.v.push(ps.len())
+    for p in ps {
+        k.point(p)
+    }
+}
+
+fn Ink.next(mut k: Ink) -> u64 {
+    k.at += 1
+    k.v[k.at - 1]
+}
+
+fn Ink.f(mut k: Ink) -> f64 { std.f64.from_bits(k.next()) }
+
+fn Ink.p(mut k: Ink) -> bleedner.math.V3 {
+    let x = k.f()
+    let y = k.f()
+    let z = k.f()
+    bleedner.math.v3(x, y, z)
+}
+
+fn Ink.ps(mut k: Ink) -> Vec<bleedner.math.V3> {
+    let out: Vec<bleedner.math.V3> = Vec.new()
+    let n = k.next()
+    while out.len() < n {
+        out.push(k.p())
+    }
+    out
+}
+
+/// Of a scene: what bake.blood and the parts of render.blood that it uses ask of it, but for the photos and how many threads.
+fn Ink.scene(mut k: Ink, sc: bleedner.lang.Scene) {
+    k.v.push(if sc.render.photo { 1u64 } else { 0u64 })
+    k.num(sc.render.round)
+    let u = std.bytes.of_str(sc.units)
+    k.v.push(u.len())
+    for c in u {
+        k.v.push(c.to_u64())
+    }
+}
+
+/// A scene with that and nothing more.
+fn Ink.bare(mut k: Ink) -> bleedner.lang.Scene {
+    let sc = bleedner.lang.Scene.new()
+    sc.render.photo = k.next() == 1
+    sc.render.round = k.f()
+    sc.units = k.word()
+    sc
+}
+
+fn Ink.word(mut k: Ink) -> str {
+    let n = k.next()
+    let b: Vec<u8> = Vec.new()
+    while b.len() < n {
+        b.push((k.next() & 255).to_u8())
+    }
+    std.text.from_utf8(b) catch { std.Malformed { .. } => "" }
+}
+
+/// A part but for its name and its pivot, and of its photos only which it has. Not for one that bind() bent.
+fn Ink.part(mut k: Ink, m: bleedner.mesh.Mesh) {
+    k.points(m.verts)
+    k.v.push(m.faces.len())
+    for f in m.faces {
+        k.v.push(f.len())
+        for i in f {
+            k.v.push(i.to_u64())
+        }
+    }
+    k.num(m.smooth)
+    let t = m.mat.view()
+    for p in [t.color, t.emissive, t.color2, t.fx, t.edge, t.sss_radius, t.sss_color] {
+        k.point(p)
+    }
+    for x in [t.alpha, t.metallic, t.roughness, t.emission_strength, t.transmission, t.ior, t.depth, t.clearcoat, t.sheen, t.shader_scale, t.bump, t.snow, t.lit, t.aniso, t.rough_var, t.fin_k, t.vary, t.tscale, t.cut, t.sss] {
+        k.num(x)
+    }
+    for x in [t.sk.to_u64(), t.fin.to_u64(), t.brush.to_u64(), t.rest.to_u64(), t.gl.to_u64(), if t.thin { 1u64 } else { 0u64 }] {
+        k.v.push(x)
+    }
+    for x in t.ti {
+        k.v.push(if x == 0u8 { 0u64 } else { 1u64 })
+    }
+    let s = std.bytes.of_str(t.shader)
+    k.v.push(s.len())
+    for c in s {
+        k.v.push(c.to_u64())
+    }
+    if t.more is .Some(x) {
+        k.v.push(1)
+        k.points(x.uv)
+        for p in x.axes {
+            k.point(p)
+        }
+        if x.fur is .Some(f) {
+            k.v.push(1)
+            for q in f.num {
+                k.num(q)
+            }
+            for p in [f.lie, f.color, f.tip, f.mid] {
+                k.point(p)
+            }
+            k.v.push(f.first.to_u64())
+        } else {
+            k.v.push(0)
+        }
+    } else {
+        k.v.push(0)
+    }
+}
+
+/// That part. `ti`: which photos it has. Every field is named here, so that a new one does not compile until it is in `part`.
+fn Ink.whole(mut k: Ink, ti: [u8; 6]) -> bleedner.mesh.Mesh {
+    let verts = k.ps()
+    let faces: Vec<Vec<u32>> = Vec.new()
+    let n = k.next()
+    while faces.len() < n {
+        let f: Vec<u32> = Vec.new()
+        let c = k.next()
+        while f.len() < c {
+            f.push(k.next().to_u32())
+        }
+        faces.push(f)
+    }
+    let smooth = k.f()
+    let p: [bleedner.math.V3; 7] = [bleedner.math.V3.zero(); 7]
+    for i in 0..7 {
+        p[i] = k.p()
+    }
+    let x: [f64; 20] = [0.0; 20]
+    for i in 0..20 {
+        x[i] = k.f()
+    }
+    let w: [u64; 6] = [0; 6]
+    for i in 0..6 {
+        w[i] = k.next()
+    }
+    let has = ti
+    for i in 0..6 {
+        if k.next() == 0 {
+            has[i] = 0
+        }
+    }
+    let shader = k.word()
+    let more: Option<bleedner.mesh.More> = .None
+    if k.next() == 1 {
+        let uv = k.ps()
+        let axes: [bleedner.math.V3; 3] = [k.p(), k.p(), k.p()]
+        let fur: Option<bleedner.mesh.Fur> = .None
+        if k.next() == 1 {
+            let num: [f64; 8] = [0.0; 8]
+            for i in 0..8 {
+                num[i] = k.f()
+            }
+            let lie = k.p()
+            let color = k.p()
+            let tip = k.p()
+            let mid = k.p()
+            fur = .Some(bleedner.mesh.Fur { num, lie, color, tip, mid, first: k.next().to_u32() })
+        }
+        more = .Some(bleedner.mesh.More { bind: .None, uv, axes, fur })
+    }
+    let mat = bleedner.mesh.Material {
+        name: "", color: p[0], emissive: p[1], color2: p[2], fx: p[3], edge: p[4], sss_radius: p[5], sss_color: p[6],
+        alpha: x[0], metallic: x[1], roughness: x[2], emission_strength: x[3], transmission: x[4], ior: x[5], depth: x[6],
+        clearcoat: x[7], sheen: x[8], shader_scale: x[9], bump: x[10], snow: x[11], lit: x[12], aniso: x[13], rough_var: x[14],
+        fin_k: x[15], vary: x[16], tscale: x[17], cut: x[18], sss: x[19],
+        sk: w[0].to_u8(), fin: w[1].to_u8(), brush: w[2].to_u8(), rest: w[3].to_u32(), gl: w[4].to_u32(), thin: w[5] == 1,
+        ti: has, shader, more,
+    }
+    bleedner.mesh.Mesh { verts, faces, mat: Box.new(mat), smooth, pivot: .None }
+}
+
+fn Ink.hash(k: Ink) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    hash_words(mut h, k.v)
+    h.finish()
+}
+
+fn hash_words(mut h: std.hash.Blake3, v: [u64]) {
+    let b = Vec.zeroed_u8(std.num.min(v.len(), 4096u64) * 8)
+    let i = 0u64
+    while i < v.len() {
+        let n = std.num.min(v.len() - i, 4096u64)
+        let j = 0u64
+        while j < n {
+            std.bytes.store_u64_le_slice(mut b, j * 8, v[i + j])
+            j += 1
+        }
+        h.update(b[0..n * 8])
+        i += n
+    }
+}
+
+/// A photo: all that `Img` has.
+fn photo(im: bleedner.mesh.Img) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    hash_words(mut h, [im.w, im.h, im.raw.len(), im.px.len(), im.tones, im.wrap, im.cut.to_u64()])
+    let v: Vec<u64> = Vec.new()
+    for x in im.raw {
+        v.push(x.to_u64())
+        if v.len() == 4096 {
+            hash_words(mut h, v)
+            v.clear()
+        }
+    }
+    for c in im.px {
+        v.push(c[0].to_bits().to_u64() | c[1].to_bits().to_u64() << 32)
+        v.push(c[2].to_bits().to_u64())
+        if v.len() >= 4096 {
+            hash_words(mut h, v)
+            v.clear()
+        }
+    }
+    hash_words(mut h, v)
+    h.finish()
+}
+
+/// The program that runs, hashed; none if it cannot be read. 64 bits for each piece are enough to tell one build from another,
+/// and take an eighth of the time of `Blake3`.
+fn program() -> Option<[u8; 32]> needs { std.sys.Fs } {
+    let r: Result<[u8; 32], std.sys.IoError> = try {
+        let fd = std.sys.Fs.open("/proc/self/exe", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let n = std.sys.Fs.size(fd)?
+        let all = std.hash.Blake3.new()
+        hash_words(mut all, [n])
+        let b = std.bytes.Bytes.with_capacity(1u64 << 16)
+        let at = 0u64
+        while at < n {
+            b.clear()
+            if std.sys.Fs.read_at(fd, at, std.num.min(n - at, 1u64 << 16), mut b)? == 0 {
+                fail std.sys.io(.UnexpectedEof, "")
+            }
+            hash_words(mut all, [std.hash.xxh64(b, 0)])
+            at += b.len()
+        }
+        all.finish()
+    }
+    if r is .Ok(x) { .Some(x) } else { .None }
+}
+
+/// The hash of a part's inputs with the program in it.
+fn sealed(program: [u8; 32], key: [u8; 32]) -> [u8; 32] {
+    std.hash.blake3_keyed(program, key)
+}
+
+// ------------------------------------------------------------------ pictures, kept or baked
+
+/// `bake.pictures`, with those that `dir` has from there, and the others put there. "": without.
+pub fn pictures(sc: bleedner.lang.Scene, needs_: Vec<bleedner.bake.Need>, exact: bool, dir: str) -> Vec<Option<bleedner.bake.Baked>> needs { std.tasks.Tasks, std.sys.Fs } {
+    if dir.is_empty() || needs_.is_empty() {
+        return bleedner.bake.pictures(sc, needs_, exact, true)
+    }
+    let keys = named(sc, needs_, exact)
+    let known = false
+    for k in keys {
+        if k is .Some(x) && !known {
+            let s: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(file(dir, x))
+            known = s.is_ok()
+        }
+    }
+    let out: Vec<Option<bleedner.bake.Baked>> = Vec.new()
+    while out.len() < needs_.len() {
+        out.push(.None)
+    }
+    scope {
+        // Nobody waits for it but who finds a file, or has baked.
+        let early = fork { program() }
+        if known {
+            let who = std.tasks.Task.join_ok(move early)
+            if who is .Some(p) {
+                found(sc, needs_, keys, p, dir, mut out)
+            }
+            let at = others(sc, needs_, keys, exact, mut out)
+            if who is .Some(p) {
+                write(sc, dir, p, keys, at, out)
+            }
+        } else {
+            let at = others(sc, needs_, keys, exact, mut out)
+            if std.tasks.Task.join_ok(move early) is .Some(p) {
+                write(sc, dir, p, keys, at, out)
+            }
+        }
+    }
+    out
+}
+
+/// The hash of each part's inputs; none for one that is not kept.
+fn named(sc: bleedner.lang.Scene, needs_: Vec<bleedner.bake.Need>, exact: bool) -> Vec<Option<[u8; 32]>> needs { std.tasks.Tasks } {
+    let n = needs_.len()
+    // The photos that parts have on, each once.
+    let used: Vec<u64> = Vec.new()
+    for d in needs_ {
+        for t in d.mesh.mat.view().ti {
+            if t > 0u8 && !used.contains(t.to_u64() - 1) {
+                used.push(t.to_u64() - 1)
+            }
+        }
+    }
+    // Hashes of the photos and the parts, by all threads.
+    let jobs = used.len() + n
+    let workers = bleedner.bake.threads(sc, jobs)
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let parts = std.tasks.run_workers(workers) { r: u64 =>
+        let some: Vec<(u64, Option<[u8; 32]>)> = Vec.new()
+        loop {
+            let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= jobs {
+                break
+            }
+            some.push((j, if j < used.len() {
+                .Some(photo(sc.images[used[j]]))
+            } else {
+                let d: view bleedner.bake.Need = needs_[j - used.len()]
+                // What a skeleton does to a part is too much to tell, and such parts are few.
+                if d.mesh.mat.view().bound() { .None } else { .Some(asked(sc, d, exact).hash()) }
+            }))
+        }
+        some
+    }
+    let sums: Vec<Option<[u8; 32]>> = bleedner.math.filled(jobs, Option.None<[u8; 32]>)
+    for part in parts {
+        for x in part {
+            sums[x.0] = x.1
+        }
+    }
+    let keys: Vec<Option<[u8; 32]>> = Vec.new()
+    for i in 0..n {
+        if sums[used.len() + i] is .Some(h) {
+            let k = std.hash.Blake3.new()
+            k.update(h)
+            for t in needs_[i].mesh.mat.view().ti {
+                let j = 0u64
+                while t > 0u8 && j < used.len() {
+                    if used[j] == t.to_u64() - 1 && sums[j] is .Some(p) {
+                        k.update(p)
+                    }
+                    j += 1
+                }
+            }
+            keys.push(.Some(k.finish()))
+        } else {
+            keys.push(.None)
+        }
+    }
+    keys
+}
+
+/// Puts into `out` what the files have.
+fn found(sc: bleedner.lang.Scene, needs_: Vec<bleedner.bake.Need>, keys: Vec<Option<[u8; 32]>>, program: [u8; 32], dir: str, mut out: Vec<Option<bleedner.bake.Baked>>) needs { std.tasks.Tasks, std.sys.Fs } {
+    if !there(dir) {
+        return
+    }
+    let n = keys.len()
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let parts = std.tasks.run_workers(bleedner.bake.threads(sc, n)) { r: u64 =>
+        let some: Vec<(u64, Option<bleedner.bake.Baked>)> = Vec.new()
+        loop {
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= n {
+                break
+            }
+            if keys[i] is .Some(k) {
+                some.push((i, read(file(dir, k), sealed(program, k), needs_[i].mesh)))
+            }
+        }
+        some
+    }
+    for part in move parts {
+        for x in move part {
+            let (i, b) = x
+            out[i] = b
+        }
+    }
+}
+
+/// Bakes what `out` has not, and gives their numbers: from what was hashed alone, but for photos, which are large and stay where
+/// they are, and skeletons.
+fn others(sc: bleedner.lang.Scene, needs_: Vec<bleedner.bake.Need>, keys: Vec<Option<[u8; 32]>>, exact: bool, mut out: Vec<Option<bleedner.bake.Baked>>) -> Vec<u64> needs { std.tasks.Tasks } {
+    let all: Vec<u64> = Vec.new()
+    for photos in 0..2 {
+        let some: Vec<bleedner.bake.Need> = Vec.new()
+        let at: Vec<u64> = Vec.new()
+        let bare = bleedner.lang.Scene.new()
+        for i in 0..keys.len() {
+            if out[i].is_none() && (keys[i].is_none() || needs_[i].mesh.mat.view().ti != [0u8; 6]) == (photos == 1) {
+                let d: view bleedner.bake.Need = needs_[i]
+                if keys[i].is_some() {
+                    let k = asked(sc, d, exact)
+                    let size = k.next()
+                    let _ = k.next()
+                    bare = k.bare()
+                    some.push(bleedner.bake.Need { mesh: k.whole(d.mesh.mat.view().ti), size, anew: false })
+                } else {
+                    some.push(needs_[i].clone())
+                }
+                at.push(i)
+            }
+        }
+        if some.is_empty() {
+            continue
+        }
+        bare.render.threads = sc.render.threads
+        let made = if photos == 1 { bleedner.bake.pictures(sc, some, exact, true) } else { bleedner.bake.pictures(bare, some, exact, true) }
+        all.append_copy(at)
+        let j = 0u64
+        for b in move made {
+            out[at[j]] = b
+            j += 1
+        }
+    }
+    all
+}
+
+/// All of `d` that is hashed: how large, whether just so, the scene and the part.
+fn asked(sc: bleedner.lang.Scene, d: bleedner.bake.Need, exact: bool) -> Ink {
+    let k = Ink { v: Vec.new(), at: 0 }
+    k.v.push(d.size)
+    k.v.push(if exact { 1u64 } else { 0u64 })
+    k.scene(sc)
+    k.part(d.mesh)
+    k
+}
+
+fn hex(key: [u8; 32]) -> str {
+    let s = ""
+    std.enc.push_hex(mut s, key, 32)
+    s
+}
+
+/// The file for the inputs `key`.
+fn file(dir: str, key: [u8; 32]) -> str {
+    std.path.join(dir, bleedner.text.cat2(hex(key), ".bake"))
+}
+
+// ------------------------------------------------------------------ one file
+
+fn finite(b: [u8], at: u64) -> Option<f64> {
+    let x = std.f64.from_bits(std.bytes.load_u64_le(b, at))
+    if x.abs() < 1e12 { .Some(x) } else { .None }
+}
+
+/// The pictures of `m` in the file `path`, whose hash is `key`; none if there are none, or if anything about the file is not as it should be.
+fn read(path: str, key: [u8; 32], m: bleedner.mesh.Mesh) -> Option<bleedner.bake.Baked> needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    let r: Result<bool, std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let s = std.sys.Fs.stat_fd(fd)?
+        if s.kind != std.sys.FileKind.File || s.len < FIXED || s.len > LONG {
+            false
+        } else {
+            // Its numbers have to agree with its length before the rest is read.
+            let _ = std.sys.Fs.read_at(fd, 0, FIXED, mut b)?
+            if b.len() != FIXED || !headed(b) || !same(b.view_of()[24..56], key) || lengths(b, s.len).is_none() {
+                false
+            } else {
+                while b.len() < s.len && std.sys.Fs.read_at(fd, b.len(), s.len - b.len(), mut b)? > 0 {}
+                if b.len() == s.len {
+                    // Used now. If that cannot be said, it only goes sooner.
+                    let _ = try std.sys.Fs.set_times_fd(fd, std.sys.FileTime.Now, std.sys.FileTime.Now)
+                }
+                b.len() == s.len
+            }
+        }
+    }
+    if r is .Ok(whole) && whole { parsed(b, key, m) } else { .None }
+}
+
+/// How long the UVs and the nine pictures in a file of `len` bytes that starts with `b` are; none if that cannot be.
+fn lengths(b: [u8], len: u64) -> Option<[u64; 10]> {
+    let n = std.bytes.load_u64_le(b, 56)
+    if n < 16 || n > 4096 {
+        return .None
+    }
+    let out: [u64; 10] = [0; 10]
+    let sum = FIXED
+    for i in 0..10 {
+        let x = std.bytes.load_u64_le(b, 160 + i * 8)
+        if x > LONG {
+            return .None
+        }
+        // Bytes of one and of three a texel are just so long; a PNG is never much longer than what is in it.
+        let px = n * n * if i == 3 || i == 4 { 1u64 } else { 3u64 }
+        if i > 0 && i < 6 && x != 0 && x != px || i > 5 && x > px + px / 8 + 4096 {
+            return .None
+        }
+        out[i] = x
+        sum += x
+    }
+    if sum == len { .Some(out) } else { .None }
+}
+
+/// What the file `b` has, for the part `m`.
+fn parsed(b: [u8], key: [u8; 32], m: bleedner.mesh.Mesh) -> Option<bleedner.bake.Baked> {
+    let .Some(len) = lengths(b, b.len()) else { return .None }
+    if std.bytes.load_u64_le(b, 16) != std.hash.xxh64(b[SUMMED..b.len()], 0) {
+        return .None
+    }
+    if !same(b[24..56], key) {
+        return .None
+    }
+    let n = std.bytes.load_u64_le(b, 56)
+    let has = std.bytes.load_u64_le(b, 64)
+    let own = std.bytes.load_u64_le(b, 72)
+    let corners = m.tri_mesh().1.len() * 3
+    if has > 15 || own > 1 || len[0] != corners * 24 {
+        return .None
+    }
+    let x: [f64; 9] = [0.0; 9]
+    for i in 0..9 {
+        let .Some(v) = finite(b, 80 + i * 8) else { return .None }
+        x[i] = v
+    }
+    // Three corners that `put_on` fills, then their UVs, for each triangle.
+    let uv: Vec<bleedner.math.V3> = Vec.with_capacity(corners * 2)
+    for i in 0..corners {
+        if i % 3 == 0 {
+            for j in 0..3 {
+                uv.push(bleedner.math.V3.zero())
+            }
+        }
+        let at = FIXED + i * 24
+        let .Some(u) = finite(b, at) else { return .None }
+        let .Some(v) = finite(b, at + 8) else { return .None }
+        let .Some(w) = finite(b, at + 16) else { return .None }
+        if u < -0.01 || u > 1.01 || v < -0.01 || v > 1.01 {
+            return .None
+        }
+        uv.push(bleedner.math.v3(u, v, w))
+    }
+    let out = bleedner.bake.Baked { mesh: bleedner.mesh.Mesh.new(), size: n, color: Vec.new(), normal: Vec.new(), roughness: Vec.new(), metalness: Vec.new(), glow: Vec.new(), own: own == 1, has, files: Vec.new() }
+    let alone = out.alone()
+    let at = FIXED + len[0]
+    for i in 1..10 {
+        let d = b[at..at + len[i]]
+        at += len[i]
+        if i < 6 {
+            if alone && !d.is_empty() {
+                return .None
+            }
+            let v = d.to_vec()
+            if i == 1 {
+                out.color = v
+            } else if i == 2 {
+                out.normal = v
+            } else if i == 3 {
+                out.roughness = v
+            } else if i == 4 {
+                out.metalness = v
+            } else {
+                out.glow = v
+            }
+        } else if alone {
+            if d.is_empty() == (has >> (i - 6) & 1 == 1) || !d.is_empty() && !png(d, n) {
+                return .None
+            }
+            out.files.push(d.to_vec())
+        } else if !d.is_empty() {
+            return .None
+        }
+    }
+    if !alone && bleedner.bake.kinds(out) != has {
+        return .None
+    }
+    let mt = m.mat.get()
+    mt.set(.None, uv)
+    bleedner.bake.plain(mut mt)
+    mt.color = bleedner.math.v3(x[0], x[1], x[2])
+    mt.roughness = x[3]
+    mt.metallic = x[4]
+    mt.emissive = bleedner.math.v3(x[5], x[6], x[7])
+    mt.emission_strength = x[8]
+    out.mesh.mat = Box.new(mt)
+    .Some(out)
+}
+
+/// Whether `d` starts as a PNG of n pixels a side.
+fn png(d: [u8], n: u64) -> bool {
+    d.len() > 57 && std.bytes.load_u64_be(d, 0) == 0x89504E470D0A1A0Au64 && std.bytes.load_u64_be(d, 8) == 0x0000000D49484452u64 && std.bytes.load_u32_be(d, 16).to_u64() == n && std.bytes.load_u32_be(d, 20).to_u64() == n
+}
+
+/// What comes before the pictures of `b` in its file, without the checksum.
+fn start(b: bleedner.bake.Baked, key: [u8; 32]) -> Vec<u8> {
+    let uv = b.mesh.mat.view().uv()
+    let out: Vec<u8> = Vec.with_capacity(FIXED + uv.len() * 12)
+    out.push_bytes(HEAD)
+    word(mut out, 0)
+    out.push_bytes(key)
+    for x in [b.size, b.has, if b.own { 1u64 } else { 0u64 }] {
+        word(mut out, x)
+    }
+    let mt = b.mesh.mat.view()
+    for x in [mt.color.x, mt.color.y, mt.color.z, mt.roughness, mt.metallic, mt.emissive.x, mt.emissive.y, mt.emissive.z, mt.emission_strength] {
+        word(mut out, x.to_bits())
+    }
+    // One is free.
+    word(mut out, 0)
+    word(mut out, uv.len() / 2 * 24)
+    for i in 0..9 {
+        word(mut out, piece(b, i).len())
+    }
+    for i in 0..uv.len() {
+        if i % 6 > 2 {
+            word(mut out, uv[i].x.to_bits())
+            word(mut out, uv[i].y.to_bits())
+            word(mut out, uv[i].z.to_bits())
+        }
+    }
+    out
+}
+
+fn word(mut out: Vec<u8>, x: u64) {
+    let b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut b, 0, x)
+    out.push_bytes(b)
+}
+
+/// Picture i of a file.
+fn piece(b: bleedner.bake.Baked, i: u64) -> [u8] from { b } {
+    if i == 0 {
+        return b.color.view_of()
+    }
+    if i == 1 {
+        return b.normal.view_of()
+    }
+    if i == 2 {
+        return b.roughness.view_of()
+    }
+    if i == 3 {
+        return b.metalness.view_of()
+    }
+    if i == 4 || b.files.len() < 4 {
+        return if i == 4 { b.glow.view_of() } else { b.glow[0..0] }
+    }
+    b.files[i - 5].view_of()
+}
+
+/// Puts those of `made` whose numbers are in `at` into the folder. Each file is there with its full length, but empty,
+/// before any is counted, and is filled only if all that are there then, those of other runs too, are no more than `MOST`: of
+/// two runs at once, the one that counts last sees both. So it needs no lock.
+fn write(sc: bleedner.lang.Scene, dir: str, program: [u8; 32], keys: Vec<Option<[u8; 32]>>, at: Vec<u64>, made: Vec<Option<bleedner.bake.Baked>>) needs { std.tasks.Tasks, std.sys.Fs } {
+    if at.is_empty() || !make(dir) {
+        return
+    }
+    let threads = bleedner.bake.threads(sc, at.len())
+    let stamp = std.perf.now_ns()
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let begun = std.tasks.run_workers(threads) { r: u64 =>
+        let some: Vec<(u64, str, Vec<u8>)> = Vec.new()
+        loop {
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= at.len() {
+                break
+            }
+            if keys[at[i]] is .Some(k) && made[at[i]] is .Some(b) {
+                let s = start(b, sealed(program, k))
+                let len = s.len()
+                for j in 0..9 {
+                    len += piece(b, j).len()
+                }
+                let name = bleedner.text.cat2(hex(k), ".")
+                name.push(hex16(stamp ^ i << 48))
+                name.push(".new")
+                if len <= LONG && begin(std.path.join(dir, name), len) {
+                    some.push((at[i], name, s))
+                }
+            }
+        }
+        some
+    }
+    let all: Vec<(u64, str, Vec<u8>)> = Vec.new()
+    for part in move begun {
+        for x in move part {
+            all.push(x)
+        }
+    }
+    if all.is_empty() {
+        return
+    }
+    let fits = room(dir, all, threads)
+    let turn = std.sync.Atomic.new<u64>(0u64)
+    let _ = std.tasks.run_workers(std.num.min(threads, all.len())) { r: u64 =>
+        loop {
+            let i = turn.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= all.len() {
+                break
+            }
+            let path = std.path.join(dir, all[i].1)
+            let ok = false
+            if i < fits && made[all[i].0] is .Some(b) {
+                ok = fill(path, all[i].2, b)
+                if ok {
+                    let r: Result<(), std.sys.IoError> = try std.sys.Fs.rename(path, std.path.join(dir, bleedner.text.cat2(all[i].1[0..64].clone(), ".bake")))
+                    ok = r.is_ok()
+                }
+            }
+            if !ok {
+                let _ = try std.sys.Fs.remove(path)
+            }
+        }
+        0u64
+    }
+}
+
+fn hex16(x: u64) -> str {
+    let b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut b, 0, x)
+    let s = ""
+    std.enc.push_hex(mut s, b, 8)
+    s
+}
+
+/// A new file of `len` bytes, of which only the head is there, so that it takes no room on the disk yet.
+fn begin(path: str, len: u64) -> bool needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, HEAD)?
+        std.sys.Fs.truncate(fd, len)?
+    }
+    if r is .Err(e) && e.kind != std.sys.IoKind.Exists {
+        let _ = try std.sys.Fs.remove(path)
+    }
+    r.is_ok()
+}
+
+fn fill(path: str, head: Vec<u8>, b: bleedner.bake.Baked) -> bool needs { std.sys.Fs } {
+    let h = std.hash.Xxh64.new(0)
+    h.update(head[SUMMED..head.len()])
+    for i in 0..9 {
+        h.update(piece(b, i))
+    }
+    let first = head.clone()
+    std.bytes.store_u64_le_slice(mut first, 16, h.finish())
+    let r: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnlyNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, first)?
+        for i in 0..9 {
+            if !piece(b, i).is_empty() {
+                std.sys.Fs.write_all(fd, piece(b, i))?
+            }
+        }
+    }
+    r.is_ok()
+}
+
+/// Makes room for the files `mine`, which are there with their lengths: what was not used for longest goes. How many of them
+/// have room then. What other runs have begun stays.
+fn room(dir: str, mine: Vec<(u64, str, Vec<u8>)>, threads: u64) -> u64 needs { std.tasks.Tasks, std.sys.Fs } {
+    let all = items(dir, threads)
+    let own: Map<str, u64> = Map.new()
+    let i = 0u64
+    while i < mine.len() {
+        own.insert(mine[i].1.clone(), i)
+        i += 1
+    }
+    let lens = bleedner.math.filled(mine.len(), 0u64)
+    let sum = 0u64
+    let now = std.i64.MIN
+    for x in all {
+        sum += disk(x.len)
+        if own.lookup(x.name) is .Some(j) {
+            lens[j] = disk(x.len)
+            now = std.num.max(now, x.at)
+        }
+    }
+    let old: Vec<(i64, u64)> = Vec.new()
+    i = 0
+    while i < all.len() {
+        // The time of our own new files is the folder's: its clock may not be this machine's.
+        let stale = all[i].at < now.saturating_sub(STALE)
+        if !all[i].begun || stale && !own.contains(all[i].name) {
+            old.push((if all[i].begun { std.i64.MIN } else { all[i].at }, i))
+        }
+        i += 1
+    }
+    old.sort_by { a, b => a.0.cmp(b.0) }
+    i = 0
+    while i < old.len() && (sum > MOST || old[i].0 == std.i64.MIN) {
+        let x: view Item = all[old[i].1]
+        if remove(dir, x.name) {
+            sum -= disk(x.len)
+        }
+        i += 1
+    }
+    let n = mine.len()
+    while n > 0 && sum > MOST {
+        n -= 1
+        sum -= lens[n]
+    }
+    n
+}
+
+/// How much of a disk a file takes. One can say that it has any length; past a terabyte they are all alike, so that sums hold.
+fn disk(len: u64) -> u64 {
+    (std.num.min(len, 1u64 << 40) + 4095) / 4096 * 4096
+}
+
+// ------------------------------------------------------------------ tests
+
+/// A part where every field has something in it.
+priv fn sample() -> bleedner.bake.Need {
+    let k = bleedner.math.vf(0.1, 0.2, 0.3)
+    let mat = bleedner.mesh.Material.default_mat()
+    mat.sk = bleedner.mesh.SH_BRICK
+    mat.shader = "brick"
+    mat.ti = [1, 2, 3, 4, 5, 6]
+    mat.more = .Some(bleedner.mesh.More { bind: .None, uv: [k, k, k, k, k, k], axes: bleedner.math.AXES, fur: .Some(bleedner.mesh.Fur { num: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], lie: k, color: k, tip: k, mid: k, first: 3 }) })
+    let z = bleedner.math.V3.zero()
+    bleedner.bake.Need { mesh: bleedner.mesh.Mesh { verts: [z, bleedner.math.vf(1.0, 0.0, 0.0), bleedner.math.vf(0.0, 1.0, 0.0), k], faces: [[0, 1, 2]], mat: Box.new(mat), smooth: 30.0, pivot: .None }, size: 256, anew: false }
+}
+
+/// The smallest change of a number.
+priv fn nudge(mut x: f64) { x = std.f64.from_bits(x.to_bits() ^ 1) }
+
+/// Changes the input `i` and gives its name; "" past the last.
+priv fn change(i: u64, mut sc: bleedner.lang.Scene, mut d: bleedner.bake.Need, mut exact: bool) -> str {
+    let t = d.mesh.mat.get()
+    let m = d.mesh.clone()
+    let what = ""
+    let n = 0u64
+    for p0 in [t.color, t.emissive, t.color2, t.fx, t.edge, t.sss_radius, t.sss_color] {
+        let p = p0
+        for j in 0..3 {
+            if i == n {
+                let q = [p.x, p.y, p.z]
+                nudge(mut q[j])
+                p = bleedner.math.v3(q[0], q[1], q[2])
+                if n < 3 { t.color = p } else if n < 6 { t.emissive = p } else if n < 9 { t.color2 = p } else if n < 12 { t.fx = p } else if n < 15 { t.edge = p } else if n < 18 { t.sss_radius = p } else { t.sss_color = p }
+                what = "colour or vector $n"
+            }
+            n += 1
+        }
+    }
+    if i == 21 { nudge(mut t.alpha); what = "alpha" }
+    if i == 22 { nudge(mut t.metallic); what = "metallic" }
+    if i == 23 { nudge(mut t.roughness); what = "roughness" }
+    if i == 24 { nudge(mut t.emission_strength); what = "emission_strength" }
+    if i == 25 { nudge(mut t.transmission); what = "transmission" }
+    if i == 26 { nudge(mut t.ior); what = "ior" }
+    if i == 27 { nudge(mut t.depth); what = "depth" }
+    if i == 28 { nudge(mut t.clearcoat); what = "clearcoat" }
+    if i == 29 { nudge(mut t.sheen); what = "sheen" }
+    if i == 30 { nudge(mut t.shader_scale); what = "shader_scale" }
+    if i == 31 { nudge(mut t.bump); what = "bump" }
+    if i == 32 { nudge(mut t.snow); what = "snow" }
+    if i == 33 { nudge(mut t.lit); what = "lit" }
+    if i == 34 { nudge(mut t.aniso); what = "aniso" }
+    if i == 35 { nudge(mut t.rough_var); what = "rough_var" }
+    if i == 36 { nudge(mut t.fin_k); what = "fin_k" }
+    if i == 37 { nudge(mut t.vary); what = "vary" }
+    if i == 38 { nudge(mut t.tscale); what = "tscale" }
+    if i == 39 { nudge(mut t.cut); what = "cut" }
+    if i == 40 { nudge(mut t.sss); what = "sss" }
+    if i == 41 { t.sk = bleedner.mesh.SH_WOOD; what = "sk" }
+    if i == 42 { t.fin = bleedner.mesh.FN_CLOTH; what = "fin" }
+    if i == 43 { t.brush = 2; what = "brush" }
+    if i == 44 { t.rest = 7; what = "rest" }
+    if i == 45 { t.gl = 7; what = "gl" }
+    if i == 46 { t.thin = !t.thin; what = "thin" }
+    if i == 47 { t.shader = "brics"; what = "shader" }
+    if i >= 48 && i < 54 { t.ti[i - 48] = 0; what = "photo ${i - 48}" }
+    if i >= 54 && i < 69 && t.more is .Some(x) {
+        let y = x.clone()
+        let j = i - 54
+        what = "more $j"
+        if j == 0 { nudge(mut y.uv[5].x) }
+        if j == 1 { nudge(mut y.uv[5].y) }
+        if j == 2 { nudge(mut y.axes[2].z) }
+        if j == 3 { y.fur = .None }
+        if j > 3 && y.fur is .Some(f) {
+            let g = f
+            if j < 12 { nudge(mut g.num[j - 4]) }
+            if j == 12 { nudge(mut g.lie.y) }
+            if j == 13 { nudge(mut g.color.y); nudge(mut g.tip.z) }
+            if j == 14 { g.first = 4 }
+            y.fur = .Some(g)
+        }
+        t.more = .Some(y)
+    }
+    m.mat = Box.new(t)
+    if i == 69 { nudge(mut m.verts[2].y); what = "a corner" }
+    if i == 70 { m.verts.push(m.verts[0]); what = "one more corner" }
+    if i == 71 { m.faces[0][1] = 3; what = "a face" }
+    if i == 72 { m.faces.push([0, 2, 3]); what = "one more face" }
+    if i == 73 { m.faces[0].push(3); what = "a longer face" }
+    if i == 74 { nudge(mut m.smooth); what = "smooth" }
+    d.mesh = m
+    if i == 75 { d.size = 512; what = "size" }
+    if i == 76 { exact = !exact; what = "exact" }
+    if i == 77 { sc.units = "cm"; what = "units" }
+    if i == 78 { nudge(mut sc.render.round); what = "round" }
+    if i == 79 { sc.render.photo = !sc.render.photo; what = "photo()" }
+    what
+}
+
+test "each input of a picture changes its hash, and is given back as it was" {
+    let seen: Vec<[u8; 32]> = [asked(bleedner.lang.Scene.new(), sample(), false).hash()]
+    let i = 0u64
+    loop {
+        let sc = bleedner.lang.Scene.new()
+        let d = sample()
+        let exact = false
+        let what = change(i, mut sc, mut d, mut exact)
+        if what.is_empty() {
+            break
+        }
+        let k = asked(sc, d, exact)
+        let h = k.hash()
+        assert !seen.contains(h)
+        seen.push(h)
+        // What is baked is made of this alone, so it has to be all there.
+        let size = k.next()
+        let _ = k.next()
+        let bare = k.bare()
+        let again = bleedner.bake.Need { mesh: k.whole(d.mesh.mat.view().ti), size, anew: false }
+        assert k.at == k.v.len()
+        assert asked(bare, again, exact).hash() == h
+        i += 1
+    }
+    assert i == 80
+}
+
+test "each byte of a photo changes its hash" {
+    let im = bleedner.mesh.Img { w: 2, h: 1, raw: [1, 2], px: [[0.5f32, 0.25f32, 1.0f32]], tones: 1, wrap: 0, cut: 0 }
+    let seen: Vec<[u8; 32]> = [photo(im)]
+    for i in 0..10 {
+        let q = im.clone()
+        if i == 0 { q.w = 3 }
+        if i == 1 { q.h = 2 }
+        if i == 2 { q.raw[1] = 3 }
+        if i == 3 { q.raw.push(0) }
+        if i > 3 && i < 7 { q.px[0][i - 4] = 0.75f32 }
+        if i == 7 { q.tones = 0 }
+        if i == 8 { q.wrap = 1 }
+        if i == 9 { q.cut = 1 }
+        let h = photo(q)
+        assert !seen.contains(h)
+        seen.push(h)
+    }
+}
+
+test "only names that this program gives are its own" {
+    let a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert kind(bleedner.text.cat2(a.clone(), ".bake")) == 1
+    assert kind(bleedner.text.cat2(a.clone(), ".0123456789abcdef.new")) == 2
+    for s in ["", ".bake.bak", ".new", ".0123456789abcdeg.new"] {
+        assert kind(bleedner.text.cat2(a.clone(), s.clone())) == 0
+    }
+    assert kind("notes.bake") == 0 && kind(bleedner.text.cat2("X", a[1..64].clone())) == 0
+}

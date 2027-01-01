@@ -1,0 +1,10 @@
+# Parts that are nearly nothing in one direction: foil, wires, needles, and plates with a hair between them.
+foil = box(1,0.00001,0.8, at=(-0.9,0.3,0.5)) | rot(0,0,17) | mat("gold")
+glassfoil = box(0.7,0.0001,0.7, at=(0,-0.3,0.45)) | mat("glass")
+wire = cyl(0.0008,1.6, segs=8) | rot(0,72,10) | move(0.2,0.1,0.7) | mat("copper")
+needle = cone(0.02,0,1.2, segs=12, at=(1.1,0.2,0.6)) | mat("steel")
+low = box(0.8,0.8,0.05, at=(0.8,-0.5,0.025)) | mat("walnut")
+sheet = box(0.7,0.7,0.0002, at=(0.8,-0.5,0.0502)) | mat(color=(0.9,0.9,0.85))
+light("area", at=(-1.5,-2.5,3), look=(0,0,0.4), size=0.6, power=200)
+camera((0.3,-3.2,1.3), (0.1,0,0.45), fov=40)
+render(size=(480,270), spp=64)

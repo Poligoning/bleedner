@@ -1,0 +1,108 @@
+# Bleedner
+
+**3D modeling and rendering from short scripts.** Write a few lines, get a model, a picture or a film. It is one small
+program without an installer, fast enough to run on every save, and made to be driven by people and by AI agents alike.
+
+![A small house made with the building pieces, rendered by Bleedner](docs/images/house.jpg)
+
+This line, saved as `crate.pipe`, is a whole script:
+
+```
+crate = box(1, 1, 1) | bevel(all, 0.04, segs=3) | mat("wood")
+```
+
+- **Real modeling:** cuts, bevels, shells, sketches, lofts, gears, threads, text, terrain, skeletons and falling bodies.
+- **Real rendering:** path traced on the processor or the graphics card, or drawn in a few hundredths of a second.
+- **Live preview:** a window that follows your script each time you save it.
+- **Building pieces:** walls, floors, stairs, roofs, windows and fences that snap together.
+- **For AI agents:** a built-in [MCP server](docs/MCP.md), by which an agent reads the language, checks its scripts, looks at
+  pictures of them and writes files.
+- **Formats:** GLB, STL, OBJ, 3MF, STEP, USDZ, PLY, SVG and more, both ways for most of them.
+- **Game engines:** GLB goes into most of them as it is. For Roblox there is a mode of its own, with textures and collision
+  boxes ([docs/ROBLOX.md](docs/ROBLOX.md)).
+
+| | | |
+|---|---|---|
+| ![Brick tower](docs/images/tower.jpg) | ![Wooden crate](docs/images/crate.jpg) | ![Fur, traced on a graphics card](docs/images/fur.jpg) |
+
+## Get it
+
+Download it from the [releases](../../releases), unpack it and run it: there is nothing to install. Linux on x86-64 is where
+it is at home. There are first builds for Macs with Apple chips and for Windows 10 and 11, without graphics cards for now.
+
+## Try it
+
+```sh
+bleedner render --fast --out crate.png crate.pipe   # a quick picture
+bleedner render --out crate.png crate.pipe          # a traced one
+bleedner render --gpu --out crate.png crate.pipe    # on the graphics card
+bleedner eval --out crate.glb crate.pipe            # a model
+bleedner view crate.pipe                            # look around in it
+bleedner spec                                       # the language
+```
+
+You don't have to learn the language: give `bleedner spec` to your AI agent, or add the MCP server, and say what you want.
+Every part comes back with checks (closed, pieces, holes, volume, size), so the agent can find and fix its own mistakes.
+
+## Light and edges done right
+
+Bleedner grew out of [Bob](https://github.com/Bndrwe/bob) 1.4. Scripts for it still run, and some of them look better now. The same
+script with the same settings, once in each:
+
+| Bob 1.4 | Bleedner |
+|---|---|
+| ![No sun through the window once it stands high](docs/images/compare/window-before.jpg)<br>No sun through the window once it stands high | ![Sunlight comes in, however high the sun stands](docs/images/compare/window-bleedner.jpg)<br>**Sunlight comes in, however high the sun stands** |
+| ![Things that glow hardly light what is near them](docs/images/compare/glow-before.jpg)<br>Things that glow hardly light what is near them | ![They light it](docs/images/compare/glow-bleedner.jpg)<br>**They light it** |
+| ![Ragged highlights where faces meet](docs/images/compare/edges-before.jpg)<br>Ragged highlights where faces meet | ![Hard edges catch the light evenly](docs/images/compare/edges-bleedner.jpg)<br>**Hard edges catch the light evenly** |
+| ![Bevels break up on plates full of holes](docs/images/compare/bevel-before.jpg)<br>Bevels break up on plates full of holes | ![Bevels stay whole](docs/images/compare/bevel-bleedner.jpg)<br>**Bevels stay whole** |
+
+The scripts are in [docs/images/compare](docs/images/compare), what was wrong and why in [docs/DIFFERENCES.md](docs/DIFFERENCES.md).
+
+## How fast
+
+Whole runs on a graphics card, start to picture, at 1280x720 with 128 samples a pixel and no denoiser:
+
+| Scene | Bleedner | Bob 1.4 | Blender 5.3.1, Cycles |
+|---|---|---|---|
+| still life | **0.8 s** | 1.7 s | 2.5 s |
+| cup | **1.0 s** | 2.1 s | 3.1 s |
+| interior | **1.2 s** | 2.9 s | 4.7 s |
+
+On the processor the same scenes take Blender about twice as long (9 to 21 s against 5 to 9 s), and Bob 7 to 10 % longer. Models
+of large scenes are written in about 70 % of Bob's time: a street of houses in 30 ms instead of 43.
+
+Measured on a Radeon RX 7900 GRE and a Ryzen 9 9950X, Blender with hardware ray tracing on the card. The samples are the same,
+not the noise: against Blender, Bleedner's is a little lower in the first two scenes and higher in the interior, where it takes
+about half as many samples again to be level. Blender does far more than this, of course.
+
+## Build
+
+It is written in [Blood](https://blood-lang.org). You need version 0.0.22 of it and Clang 16 or later, on Linux (x86-64 with
+AVX2) or macOS (Apple chips).
+
+```sh
+blood build --release --lto=full bleedner.main -o bleedner
+python3 gpu/build.py    # only for --gpu: bleedner-gpu.kernels
+```
+
+[`release/build.sh`](release/README.md) makes a somewhat faster program from the same sources, on Linux.
+
+- **`--gpu`** needs an AMD card with the HIP runtime, or an NVIDIA card with its driver. It has run on one card so far, a
+  Radeon RX 7900 GRE; for all others the code is only compiled. `bleedner devices --check` tests yours in a few seconds
+  and prints a report to put into an issue. Without a card, everything runs on the processor.
+- **`bleedner view`** needs SDL 3.
+
+## Read on
+
+| | |
+|---|---|
+| [docs/VIEW.md](docs/VIEW.md) | the live preview and its keys |
+| [docs/MCP.md](docs/MCP.md) | for AI agents: how to add the server, and what it can do |
+| [docs/GPU.md](docs/GPU.md) | graphics cards: which ones, how to test yours |
+| [docs/SAMPLING.md](docs/SAMPLING.md) | `--better` and `--adaptive`: cleaner pictures in the same time |
+| [docs/ROBLOX.md](docs/ROBLOX.md) | models for Roblox Studio, step by step |
+| [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | what was mended in the pictures and models, and why |
+
+## License
+
+[MIT](LICENSE); [THIRD-PARTY.md](THIRD-PARTY.md) names the code that has licenses of its own. Bleedner is not affiliated with Blender or Roblox.

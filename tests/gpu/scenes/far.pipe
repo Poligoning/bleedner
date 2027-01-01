@@ -1,0 +1,10 @@
+# The same kind of still life, but 3 km from the origin, where single precision has steps of 0.2 mm.
+ground = box(8,8,0.1, at=(3000,2000,99.95)) | mat("concrete")
+ball = sphere(0.4, segs=64, at=(2999.2,2000,100.4)) | mat("chrome")
+orb = sphere(0.35, segs=64, at=(3000.1,1999.6,100.35)) | mat("glass")
+crate = box(0.6, at=(3000.9,2000.2,100.3)) | rot(0,0,0) | mat("oak")
+rod = cyl(0.02,1, at=(3000.3,2000.7,100.5)) | mat("red_plastic")
+light("area", at=(2998.5,1997.5,103), look=(3000,2000,100.4), size=1, power=250)
+light("point", at=(3001.5,1999,102), power=60, size=0.05)
+camera((3000.4,1996.3,101.6), (3000,2000,100.35), fov=34)
+render(size=(480,270), spp=64)

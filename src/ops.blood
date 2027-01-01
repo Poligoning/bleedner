@@ -1,0 +1,3931 @@
+// Modeling operators: bevel, shell, subdivision, patterns and placement.
+
+namespace bleedner.ops
+
+pub struct EdgeInfo {
+    pub a: u32,
+    pub b: u32,
+    pub n1: bleedner.math.V3,
+    pub n2: bleedner.math.V3,
+    /// The face with normal n1 runs from a to b (rather than b to a).
+    pub fwd: bool,
+}
+
+/// Whether face `f` visits `a` immediately followed by `b`.
+@inline(never)
+pub fn runs(f: Vec<u32>, a: u32, b: u32) -> bool {
+    let k = f.len();
+    for i in 0..k {
+        if (f[i]) == a && (f[((i + 1)) % k]) == b {
+            return true;
+        }
+    }
+    false
+}
+
+/// The sides of all faces, by their ends: the lower number, the higher, and the face.
+@inline(never)
+pub fn face_sides(m: bleedner.mesh.Mesh) -> Vec<(u32, u32, u64)> {
+    let list: Vec<(u32, u32, u64)> = Vec.new();
+    let ks: Vec<u64> = Vec.new();
+    let fi = 0u64;
+    while fi < m.faces.len() {
+        let f = m.faces[fi];
+        let a = f[0];
+        let i = 0u64;
+        while i < f.len() {
+            let b = f[if i + 1 < f.len() { i + 1 } else { 0 }];
+            let u = std.num.min(a, b);
+            let v = std.num.max(a, b);
+            list.push((u, v, fi));
+            ks.push(bleedner.math.pkey(u, v));
+            a = b;
+            i = i + 1;
+        }
+        fi = fi + 1;
+    }
+    let ord = bleedner.math.sort_order(ks);
+    let out = Vec.new();
+    for i in ord {
+        out.push(list[i]);
+    }
+    out
+}
+
+/// Every manifold edge at which the surface turns by 30 degrees or more, with its two face normals.
+@inline(never)
+fn sharp_edges(m: bleedner.mesh.Mesh) -> Vec<EdgeInfo> {
+    // The margin keeps edges at exactly the threshold angle (e.g. the 30
+    // degree side edges of a 12-segment cylinder) on one side regardless of
+    // rounding, so the selection does not change under rigid motions.
+    let flat = bleedner.elementary.cos(bleedner.math.deg(30.0)) - 1e-9;
+    let list = face_sides(m);
+    let normals: Vec<bleedner.math.V3> = bleedner.math.room(m.faces.len());
+    for f in m.faces {
+        normals.push(m.face_normal(f));
+    }
+    let out: Vec<EdgeInfo> = Vec.new();
+    let i = 0u64;
+    while (i + 1) < list.len() {
+        if (list[i]).0 == (list[(i + 1)]).0 && (list[i]).1 == (list[(i + 1)]).1 {
+            let (n1, n2) = (normals[list[i].2], normals[list[i + 1].2]);
+            if n1.dot(n2) < flat {
+                out.push(EdgeInfo { a: list[i].0, b: list[i].1, n1, n2, fwd: runs(m.faces[list[i].2], list[i].0, list[i].1) });
+            }
+            i = (i + 2);
+        } else {
+            i = (i + 1);
+        }
+    }
+    out
+}
+
+/// The names of edges that bevel() and fillet() take.
+pub const EDGES: str = "vertical horizontal top_rim top bottom_rim bottom outer_rim rims rim sharp all convex concave";
+
+/// Selects of the edges `sharp` of `m` by a semantic name.
+@inline(never)
+fn select_edges(m: bleedner.mesh.Mesh, sharp: Vec<EdgeInfo>, sel: str) -> Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)> {
+    let (lo, hi) = m.bbox();
+    // A fixed minimum tolerance can select both rims of a thin plate.
+    let tol = 1e-5 * hi.to(lo);
+    let out = Vec.new();
+    let way = bleedner.text.which(sel, EDGES);
+    for e in sharp {
+        let pa = (m.verts[(e.a).to_u64()]);
+        let pb = (m.verts[(e.b).to_u64()]);
+        let d = pb.sub(pa).norm_in();
+        // Sculta counts an edge as vertical up to about 45 degrees from the z axis
+        // (|dz| >= 0.7), so the slanted side edges of a pyramid or frustum qualify.
+        let vertical = d.z.abs() >= (0.7 - 1e-9);
+        // And as horizontal within about 11.5 degrees of horizontal (|dz| <= 0.2).
+        let horizontal = d.z.abs() <= (0.2);
+        let horiz = d.z.abs() < (1e-3);
+        let top = (pa.z - hi.z).abs() < tol && (pb.z - hi.z).abs() < tol;
+        let bottom = (pa.z - lo.z).abs() < tol && (pb.z - lo.z).abs() < tol;
+        // An outer rim edge has one face pointing along +-z and one sideways.
+        let rim = horiz && (e.n1.z.abs() > (0.99) || e.n2.z.abs() > (0.99));
+        // Convex edges only: the solid's corner points outward.
+        let convex = edge_convex(e, pa, pb);
+        let pick = match way {
+            // vertical
+            0 => vertical && convex,
+            // horizontal
+            1 => horizontal && convex,
+            // top_rim top
+            2 | 3 => top && convex,
+            // bottom_rim bottom
+            4 | 5 => bottom && convex,
+            // outer_rim rims
+            6 | 7 => (top || bottom) && convex,
+            // rim
+            8 => rim && convex,
+            // sharp all
+            9 | 10 => true,
+            // convex
+            11 => convex,
+            // concave
+            12 => !convex,
+            _ => false,
+        };
+        if pick {
+            out.push((pa, pb, e.n1, e.n2));
+        }
+    }
+    out
+}
+
+fn edge_convex(e: EdgeInfo, pa: bleedner.math.V3, pb: bleedner.math.V3) -> bool {
+    // With outward normals and the edge directed as face 1 runs it, the corner points
+    // outward exactly when n1 x n2 points along the edge. (A probe along n1 + n2 is
+    // outside both face planes at every edge, so it cannot tell concave from convex.)
+    let d = if e.fwd { pb.sub(pa) } else { pa.sub(pb) };
+    let c = e.n1.cross(e.n2);
+    c.len() > (1e-6) && c.dot(d) > (0.0)
+}
+
+/// Where p is along a slanted line, on which few different corners of a part fall together.
+@inline(never)
+fn slant(p: bleedner.math.V3) -> f64 {
+    p.dot(bleedner.math.v3((0.48), (0.36), (0.8)))
+}
+
+/// Where the ends of edges are along that line, by code (see end_of), and the codes in that order,
+/// or none when they are few.
+@inline(never)
+fn ends(es: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>) -> (Vec<f64>, Vec<u64>) {
+    let at: Vec<f64> = Vec.new();
+    let keys: Vec<u64> = Vec.new();
+    for c in (0..es.len() * 2) {
+        let s = slant(end_of(es, c));
+        at.push(s);
+        keys.push(bleedner.math.fkey(s));
+    }
+    let ord = if keys.len() > 48 { bleedner.math.sort_order(keys) } else { Vec.new() };
+    (at, ord)
+}
+
+/// Puts in `out` the codes of the ends that can be within tol of p or q.
+@inline(never)
+fn meeting(at: (Vec<f64>, Vec<u64>), p: bleedner.math.V3, q: bleedner.math.V3, tol: f64, mut out: Vec<u32>) {
+    out.clear();
+    let (s, t, near) = (slant(p), slant(q), tol * 2.0);
+    if at.1.is_empty() {
+        let c = 0;
+        for x in at.0 {
+            if (x - s).abs() <= near || (x - t).abs() <= near {
+                out.push(c);
+            }
+            c = (c + 1);
+        }
+    }
+    for k in 0..2 {
+        let s = if k == 0 { s } else { t };
+        let (i, n): (u64, u64) = (0u64, at.1.len());
+        while i < n {
+            let h = (i + n) / 2;
+            if at.0[at.1[h]] < s - near {
+                i = (h + 1);
+            } else {
+                n = h;
+            }
+        }
+        while i < at.1.len() && at.0[at.1[i]] <= s + near {
+            out.push((at.1[i]).to_u32());
+            i = (i + 1);
+        }
+    }
+}
+
+/// Joins collinear edges that share normals into longer runs.
+fn chain(es_in: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, tol: f64) -> Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)> {
+    let es = es_in.clone()
+    let at = ends(es);
+    // The edge that each one was joined to, itself for those left.
+    let own = bleedner.math.iota32(es.len().to_u32());
+    let cand: Vec<u32> = Vec.new();
+    let changed = true;
+    while changed {
+        changed = false;
+        let i = 0;
+        while i < es.len() {
+            let j = i;
+            while (own[i]).to_u64() == i && j < es.len() {
+                let (a1, b1, n11, n12) = (es[i]);
+                meeting(at, a1, b1, tol, mut cand);
+                for c in mut cand {
+                    c = bleedner.mesh.find(mut own, (c).to_u64() / 2).to_u32();
+                }
+                bleedner.math.sort_dedup_u32(mut cand);
+                let from = j;
+                j = es.len();
+                for k in cand {
+                    let k = (k).to_u64();
+                    if k <= from {
+                        continue;
+                    }
+                    let (a2, b2, n21, n22) = es[k];
+                    let joined: Option<(bleedner.math.V3, bleedner.math.V3)> = if near(b1, a2, tol) {
+                        .Some((a1, b2))
+                    } else if near(b1, b2, tol) {
+                        .Some((a1, a2))
+                    } else if near(a1, a2, tol) {
+                        .Some((b1, b2))
+                    } else if near(a1, b2, tol) {
+                        .Some((b1, a2))
+                    } else {
+                        .None
+                    };
+                    if joined is .Some(pq) {
+                        let p = pq.0;
+                        let q = pq.1;
+                        if ((near(n11, n21, 1e-6) && near(n12, n22, 1e-6)) || (near(n11, n22, 1e-6) && near(n12, n21, 1e-6)))
+                            && b1.sub(a1).norm().cross_far(b2.sub(a2).norm()).len() < (1e-6)
+                        {
+                            es[i] = (p, q, n11, n12);
+                            own[k] = i.to_u32();
+                            changed = true;
+                            // On with the edges after it, from the new ends.
+                            j = k;
+                            break;
+                        }
+                    }
+                }
+            }
+            i = (i + 1);
+        }
+    }
+    let out = Vec.new();
+    let i = 0;
+    while i < es.len() {
+        if (own[i]).to_u64() == i {
+            out.push(es[i]);
+        }
+        i = (i + 1);
+    }
+    out
+}
+
+/// Whether a face with the normal n is a cap or a wall of a prism along ax.
+fn upright(n: bleedner.math.V3, ax: bleedner.math.V3) -> bool {
+    let c = n.dot(ax).abs();
+    c * (1.0 - c) < (1e-6)
+}
+
+/// How far the points reach along ax.
+@inline(never)
+fn reach(ps: Vec<bleedner.math.V3>, ax: bleedner.math.V3) -> (f64, f64) {
+    let (lo, hi) = ((std.f64.INFINITY), (-std.f64.INFINITY));
+    for p in ps {
+        lo = bleedner.math.fmin(lo, p.dot(ax));
+        hi = bleedner.math.fmax(hi, p.dot(ax));
+    }
+    (lo, hi)
+}
+
+/// The rims of the prism m along ax that es, all its sharp edges, are; "" when it is no such
+/// prism or some are not on a rim.
+@inline(never)
+fn level_rims(m: bleedner.mesh.Mesh, es: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, ax: bleedner.math.V3, tol: f64) -> str {
+    let at = Vec.new();
+    for e in es {
+        if e.0.sub(e.1).dot(ax).abs() > tol || !upright(e.2, ax) || !upright(e.3, ax) {
+            return "";
+        }
+        at.push(e.0);
+    }
+    let ((lo, hi), (a, b)) = (reach(at, ax), reach(m.verts, ax));
+    if hi > lo + tol { "rims" } else if hi > (a + b) * 0.5 { "top" } else { "bottom" }
+}
+
+/// boolean_near for bevel. With `check`, the part stays as it was if closed_shape then says otherwise.
+@inline(never)
+fn near_checked(mut m: bleedner.mesh.Mesh, c: bleedner.mesh.Mesh, tools: [bleedner.mesh.Mesh], op: bleedner.csg.Op, check: Option<(u64, i64)>, whole: bool, mut boxes: Vec<(bleedner.math.V3, bleedner.math.V3)>) -> Result<(), bool> {
+    if check.is_none() {
+        return bleedner.csg.boolean_near(mut m, c, tools, op, true, true, whole, mut boxes);
+    }
+    let old = m.dup();
+    let r = bleedner.csg.boolean_near(mut m, c, tools, op, true, true, whole, mut boxes);
+    // The faces are others after this.
+    boxes.clear();
+    bleedner.csg.cleanup(mut m);
+    if bleedner.mesh.closed_shape(m) == check {
+        return r;
+    }
+    m = old;
+    .Err(true)
+}
+
+/// Rounds (segs > 1) or chamfers (segs == 1) the selected convex edges by
+/// subtracting a profile prism along each edge. `left` gets the middles of the edges that stay as they
+/// are, because the part would not hold with them cut.
+pub fn bevel(m: bleedner.mesh.Mesh, sel: str, w: f64, segs: u64, mut left: Vec<bleedner.math.V3>) -> bleedner.mesh.Mesh {
+    if w == 0.0 {
+        return m.dup();
+    }
+    let (lo, hi) = m.bbox();
+    // Use the same scale as select_edges when matching neighbouring endpoints.
+    let tol = 1e-5 * hi.to(lo);
+    let segs = if segs < 1 { 1 } else { segs };
+    let turns = sharp_edges(m);
+    let es = select_edges(m, turns, sel);
+    let foot: Option<(Vec<(f64, f64)>, bleedner.mesh.Mesh, f64, f64)> = if es.is_empty() { .None } else { z_foot(m) };
+    if sel == "sharp" && !es.is_empty() {
+        let r: Option<bleedner.mesh.Mesh> = .None;
+        if foot is .Some(f) {
+            let pts = f.0;
+            let z0 = f.2;
+            let z1 = f.3;
+            let flat_z = true;
+            for e in es {
+                if e.0.z != e.1.z {
+                    flat_z = false;
+                    break;
+                }
+            }
+            if m.verts.len() == pts.len() * 2 && m.faces.len() == pts.len() + 2 && flat_z && !is_convex_solid(m) {
+                if sharp_rim_width(m, pts, z0, z1, w) is .Some(d) {
+                    r = rim_rings(pts, z0, z1, d, segs, true, true, Vec.new());
+                }
+            }
+        }
+        if r.is_none() {
+            r = bevel_split(m, w, segs, tol * 1e-4);
+        }
+        if r is .Some(o) {
+            o.look_of(m);
+            return o;
+        }
+    }
+    let es = chain(es, tol);
+    // Like Sculta, no edge is cut wider than half of any other sharp edge leaving its
+    // ends; a wider chamfer would run past the neighbouring edge and eat the part.
+    // Sculta keeps that rule for the vertical edges and rims of a z prism (every sharp
+    // edge between faces that are flat or upright). Anywhere else, as in Sculta, a
+    // neighbour lying in one of the edge's two faces narrows the cut on that face only,
+    // to half of how far the neighbour reaches from the edge, so one short edge (say a
+    // small chamfer) does not narrow the whole bevel.
+    let sharp = chain(select_edges(m, turns, "sharp"), tol);
+    let convex = !es.is_empty() && is_convex_solid(m);
+    // On a smooth convex prism (a cylinder), whichever way it lies, all sharp edges are on its
+    // rims, and take the rule for rims. One of the faces at the first edge is a cap.
+    let sel: str = sel.clone();
+    let ax = bleedner.math.v3(0.0, 0.0, 1.0);
+    if convex && (sel == "all" || sel == "convex") {
+        for a in [ax, es[0].2, es[0].3] {
+            let s = level_rims(m, es, a, tol);
+            if !s.is_empty() {
+                sel = s;
+                ax = a;
+                break;
+            }
+        }
+    }
+    let flat_prism = true;
+    for e in sharp {
+        if !(upright(e.2, ax) && upright(e.3, ax)) {
+            flat_prism = false;
+            break;
+        }
+    }
+    // The z selectors (vertical, horizontal, top, bottom, outer and the rims) start with these letters.
+    let first = if sel.len() > 0 { sel.byte(0) } else { 0u8 };
+    let prism = (first == 118u8 || first == 104u8 || first == 116u8 || first == 98u8 || first == 111u8 || first == 114u8) && flat_prism;
+    let (top, bot) = match sel {
+        "top_rim" | "top" => (true, false),
+        "bottom_rim" | "bottom" => (false, true),
+        "outer_rim" | "rims" | "rim" | "all" => (true, true),
+        "horizontal" => (prism, prism),
+        _ => (false, false),
+    };
+    // Rims of a z prism are held, as Sculta holds them, to the height (0.45 of it for both,
+    // 0.9 for one) and to keeping a tenth of each cap edge, not to half of the next edge:
+    // a 32-sided cylinder takes a chamfer wider than half of a side.
+    let rim = prism && sel != "all" && (top || bot);
+    // Convex clipping needs a scale-relative plane test too: a short
+    // neighbour can otherwise appear to lie in both faces. Keep the
+    // existing margin for the cutters on nearly coplanar surfaces.
+    let pad = bleedner.math.fmax(tol, 1e-5);
+    let plane_tol = if convex { tol } else { pad };
+    let ws: Vec<(f64, f64)> = bleedner.math.room(es.len());
+    let (z0, z1) = reach(m.verts, ax);
+    let at = ends(sharp);
+    let by: Vec<u32> = Vec.new();
+    for (pa, pb, n1, n2) in es {
+        meeting(at, pa, pb, tol, mut by);
+        bleedner.math.sort_dedup_u32(mut by);
+        let last = std.u64.MAX;
+        let w1 = if rim { bleedner.math.fmin(w, (z1 - z0) * if top && bot { 0.45 } else { 0.9 }) } else { w };
+        let w2 = w1;
+        // For rims, how fast the edge shortens as the cap is set in (Sculta keeps 10% of it).
+        let shrink = 0.0;
+        for k in by {
+            let k = k.to_u64() / 2;
+            if k == last {
+                continue;
+            }
+            last = k;
+            let (qa, qb, _, _) = sharp[k];
+            // Exactly one shared end: a neighbour, not the edge itself.
+            let shared = 0u64;
+            let i = 0u64;
+            while i < 4 {
+                let x = if i < 2 { qa } else { qb };
+                let y = if i % 2 == 0 { pa } else { pb };
+                if near(x, y, tol) {
+                    shared = shared + 1;
+                }
+                i = i + 1;
+            }
+            let q = qb.sub(qa);
+            if shared == 1 && rim {
+                if q.dot(ax).abs() <= tol {
+                    let (s, f) = if qa.to(pa) <= tol || qb.to(pa) <= tol { (pa, pb) } else { (pb, pa) };
+                    let c = bleedner.math.clamp(f.sub(s).norm().dot((if qa.to(s) <= tol { qb } else { qa }).sub(s).norm()), -1.0, 0.999999);
+                    shrink = shrink + ((1.0 + c) / (1.0 - c)).sqrt();
+                }
+            } else if shared == 1 {
+                let f1 = !prism && q.dot(n1).abs() <= plane_tol;
+                let f2 = !prism && q.dot(n2).abs() <= plane_tol;
+                let lim = q.len() * 0.5 * if prism { 1.0 } else { q.norm().cross(pb.sub(pa).norm()).len() };
+                if !f2 || f1 {
+                    w1 = bleedner.math.fmin(w1, lim);
+                }
+                if !f1 || f2 {
+                    w2 = bleedner.math.fmin(w2, lim);
+                }
+            }
+        }
+        if shrink > 0.0 {
+            w1 = bleedner.math.fmin(w1, pb.to(pa) * 0.9 / shrink);
+            w2 = w1;
+        }
+        ws.push((w1, w2));
+    }
+    if convex {
+        // Convex solid: the beveled shape is the solid clipped by one plane per
+        // profile chord; no booleans needed.
+        let polys = hull_of(sides(m));
+        let k = 0u64;
+        for (pa, pb, n1, n2) in es {
+            for item in bevel_planes(pa, pb, n1, n2, ws[k].0, ws[k].1, segs) {
+                clip_convex(mut polys, item.0, item.1);
+            }
+            k = k + 1;
+        }
+        if segs == 1 {
+            // Chamfer corners: where three chamfered edges meet, cut the
+            // triangle through the face corners where two chamfers meet (as Blender does).
+            let ends: Vec<(bleedner.math.V3, bleedner.math.V3, f64)> = Vec.new();
+            let k = 0u64;
+            for (pa, pb, _, _) in es {
+                let d = pb.sub(pa);
+                let l = d.len();
+                if l > 1e-12 {
+                    let wk = bleedner.math.fmin(ws[k].0, ws[k].1);
+                    ends.push((pa, d.mul(1.0 / l), wk));
+                    ends.push((pb, d.mul(-1.0 / l), wk));
+                }
+                k = k + 1;
+            }
+            let used = bleedner.math.filled(ends.len(), false);
+            let i = 0u64;
+            while i < ends.len() {
+                if !used[i] {
+                    let v = ends[i].0;
+                    let dirs: Vec<bleedner.math.V3> = Vec.new();
+                    let wk = w;
+                    let j = i;
+                    while j < ends.len() {
+                        if !used[j] && ends[j].0.to(v) <= tol {
+                            used[j] = true;
+                            dirs.push(ends[j].1);
+                            wk = bleedner.math.fmin(wk, ends[j].2);
+                        }
+                        j = j + 1;
+                    }
+                    if dirs.len() == 3 {
+                        // At w from both edges, whatever the angle between them.
+                        let p0 = v.add(dirs[0].add(dirs[1]).mul(wk / bleedner.math.fmax(dirs[0].cross(dirs[1]).len(), 1e-9)));
+                        let p1 = v.add(dirs[1].add(dirs[2]).mul(wk / bleedner.math.fmax(dirs[1].cross(dirs[2]).len(), 1e-9)));
+                        let p2 = v.add(dirs[2].add(dirs[0]).mul(wk / bleedner.math.fmax(dirs[2].cross(dirs[0]).len(), 1e-9)));
+                        let n = bleedner.math.tri_normal(p0, p1, p2);
+                        if n.len() > 1e-14 {
+                            let nn = if n.dot(v.sub(p0)) < 0.0 { n.norm().neg() } else { n.norm() };
+                            clip_convex(mut polys, nn, nn.dot(p0));
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        let out = faces_of(polys);
+        out.look_of(m);
+        return out;
+    }
+    // A straight z prism is rebuilt from its outline, as Sculta does it: rounded corners for
+    // the vertical edges, inset rings for the rims, both for all. With holes, only its rims,
+    // and the holes are then cut straight through.
+    if sel != "sharp" {
+        if foot is .Some(f) {
+            let pts = f.0;
+            let holes = f.1;
+            let z0 = f.2;
+            let z1 = f.3;
+            if holes.faces.is_empty() || ((top || bot) && sel != "all") {
+                // all: the vertical edges rounded first, then both rims of the rounded outline.
+                // all (as chamfers): the walls follow the outline with its corners cut, and the caps
+                // the outline set in, each cap point repeated for its corner's points on the wall.
+                let cut: Vec<(f64, f64)> = Vec.new();
+                let own: Vec<u64> = Vec.new();
+                if sel == "all" && segs == 1 {
+                    if round_outline(pts, w, 1, -1.0) is .Some(o) {
+                        cut = o.0;
+                        own = o.1;
+                    }
+                }
+                let cap: Vec<(f64, f64)> = Vec.new();
+                if !cut.is_empty() {
+                    let c = inset(pts, inset_dirs(pts, false), bleedner.math.fmin(w, (z1 - z0) * 0.45));
+                    let i = 0u64;
+                    while i < own.len() {
+                        cap.push(c[own[i]]);
+                        i = i + 1;
+                    }
+                }
+                let r: Option<bleedner.mesh.Mesh> = .None;
+                if sel == "vertical" {
+                    if round_outline(pts, w, segs, -1.0) is .Some(o) {
+                        r = .Some(bleedner.mesh.extrude2d(o.0, z0, z1));
+                    }
+                } else if top && bot && sel == "all" {
+                    if !cut.is_empty() {
+                        r = rim_rings(cut, z0, z1, w, 1, true, true, cap);
+                    }
+                } else if top || bot {
+                    r = rim_rings(pts, z0, z1, w, segs, top, bot, Vec.new());
+                }
+                if r is .Some(o) {
+                    if sel == "all" {
+                        bleedner.mesh.weld(mut o, w * 1e-9);
+                    }
+                    if !holes.faces.is_empty() {
+                        o = bleedner.csg.boolean(o, holes, bleedner.csg.Op.Subtract);
+                    }
+                    o.look_of(m);
+                    return o;
+                }
+            }
+        }
+    }
+    let ray = bleedner.csg.RayGrid.new(m, lo, hi);
+    let n = es.len();
+    // A concave edge has solid just beside it on face 1's outside; like Sculta, it is
+    // filled in rather than cut.
+    let fills: Vec<bool> = bleedner.math.room(n);
+    let hollow = select_edges(m, turns, "concave");
+    let k = 0u64;
+    while k < n {
+        let (pa, pb, n1, n2) = es[k];
+        let (w1, w2) = ws[k];
+        fills.push(ray.inside(pa.add(pb).mul(0.5).add(n1.sub(n2).mul(bleedner.math.fmin(w1, w2) * 0.01))));
+        k = k + 1;
+    }
+    let (cutters, mids) = cutters_of(es, ws, fills, hollow, ray, segs, tol, pad, true);
+    if cutters.is_empty() {
+        return m.dup();
+    }
+    // Cutters whose boxes are apart go into one mesh and one boolean: fills first, then
+    // cuts. A batch that would open a closed solid, split off a loose sliver, or open or
+    // close a tunnel is split in two and retried, down to single cutters, which are left
+    // out. Every later cut of an open mesh only opens it further, so an open mesh takes
+    // every cut unchecked.
+    let out = m.dup();
+    let r0 = bleedner.mesh.closed_shape(out);
+    let quick = r0.is_some();
+    let check: Option<(u64, i64)> = .None;
+    let tries = 4u64;
+    // 0: the first try. 1: again from the start, once a cutter failed close by, on even triangles and with
+    // those in one plane joined and cut anew after each step: the fans at the corners of a plate with
+    // holes leave slivers, which fold. 2: if that fails too, as the first, with the rest the long way.
+    let way = 0u64;
+    loop {
+        let failed = false;
+        // Of the faces of `out`, empty when they are to be found anew.
+        let boxes: Vec<(bleedner.math.V3, bleedner.math.V3)> = Vec.new();
+        left.clear();
+        let later: Vec<u64> = Vec.new();
+        let work: Vec<Vec<u64>> = Vec.new();
+        for pass in [false, true] {
+            let first = work.len();
+            let i = cutters.len();
+            while i > 0 {
+                i -= 1;
+                if cutters[i].1 == pass {
+                    let (c, r) = (cutters[i].2, cutters[i].3);
+                    let gi = first;
+                    let placed = false;
+                    while gi < work.len() && !placed {
+                        let b = work[gi];
+                        let far = true;
+                        let k = 0u64;
+                        while k < b.len() && far {
+                            let j = b[k];
+                            if lines_near(c.0, c.1, cutters[j].2.0, cutters[j].2.1, r + cutters[j].3 + pad) {
+                                far = false;
+                            }
+                            k = k + 1;
+                        }
+                        if far {
+                            work[gi].push(i);
+                            placed = true;
+                        }
+                        gi = gi + 1;
+                    }
+                    if !placed {
+                        work.push([i].to_vec());
+                    }
+                }
+            }
+        }
+        while !work.is_empty() {
+            let .Some(b) = work.try_pop() else { break };
+            let op = if cutters[b[0]].1 { bleedner.csg.Op.Union } else { bleedner.csg.Op.Subtract };
+            if quick {
+                // On the faces near the cutters only, a few at a time and then one at a time; the
+                // rest go the long way below.
+                let rest: Vec<u64> = Vec.new();
+                let ci = 0u64;
+                while ci < b.len() {
+                    let end = if ci + 8 < b.len() { ci + 8 } else { b.len() };
+                    let c = bleedner.mesh.Mesh.new();
+                    let tools: Vec<bleedner.mesh.Mesh> = Vec.new();
+                    let jj = ci;
+                    while jj < end {
+                        let j = b[jj];
+                        c.append(cutters[j].0);
+                        tools.push(cutters[j].0.clone());
+                        jj = jj + 1;
+                    }
+                    if near_checked(mut out, c, tools, op, check, way == 1, mut boxes).is_err() {
+                        let jj = ci;
+                        while jj < end {
+                            let j = b[jj];
+                            // Left out if it splits the part, or opens or closes a tunnel. It seems to where a
+                            // weld joins slivers in one corner, so on the first try that counts as a failure.
+                            let t = cutters[j].0;
+                            match near_checked(mut out, t, [], op, check, way == 1, mut boxes) {
+                                .Err(true) => rest.push(j),
+                                .Err(false) => {
+                                    if way == 0 {
+                                        rest.push(j);
+                                    } else if way == 1 {
+                                        later.push(j);
+                                    } else {
+                                        left.push(mids[j]);
+                                    }
+                                }
+                                .Ok(_) => {}
+                            }
+                            if way < 2 && !rest.is_empty() {
+                                break;
+                            }
+                            jj = jj + 1;
+                        }
+                    }
+                    ci = end;
+                    if way < 2 && !rest.is_empty() {
+                        break;
+                    }
+                }
+                if way < 2 && !rest.is_empty() {
+                    failed = true;
+                    break;
+                }
+                b = rest;
+                // Once enough cutters failed the long way, the rest are not tried.
+                if b.is_empty() || tries == 0 {
+                    for j in b {
+                        left.push(mids[j]);
+                    }
+                    continue;
+                }
+            }
+            let c = bleedner.mesh.Mesh.new();
+            for j in b {
+                c.append(cutters[j].0);
+            }
+            // One try is enough where a batch is split next, and once enough cutters failed.
+            let next = if r0.is_some() && (b.len() > 1 || tries == 0) { bleedner.csg.boolean_once(out, c, op) } else { bleedner.csg.boolean(out, c, op) };
+            if r0.is_none() || bleedner.mesh.closed_shape(next) == r0 {
+                out = next;
+                boxes.clear();
+                continue;
+            }
+            if b.len() == 1 {
+                left.push(mids[b[0]]);
+                tries = (if tries > 1 { tries } else { 1 }) - 1;
+            }
+            if b.len() > 1 {
+                let x: Vec<u64> = Vec.new();
+                let y: Vec<u64> = Vec.new();
+                let bi = 0u64;
+                while bi < b.len() {
+                    if bi < b.len() / 2 { x.push(b[bi]); } else { y.push(b[bi]); }
+                    bi = bi + 1;
+                }
+                work.push(y);
+                work.push(x);
+            }
+        }
+        // Those that the shape spoke against, again now that the rest are done, while it helps.
+        let more = !failed && !later.is_empty();
+        while more {
+            more = false;
+            let still: Vec<u64> = Vec.new();
+            for j in later {
+                let op = if cutters[j].1 { bleedner.csg.Op.Union } else { bleedner.csg.Op.Subtract };
+                if near_checked(mut out, cutters[j].0, [], op, check, true, mut boxes).is_ok() {
+                    more = true;
+                } else {
+                    still.push(j);
+                }
+            }
+            later = still;
+            more = more && !later.is_empty();
+        }
+        for j in later {
+            left.push(mids[j]);
+        }
+        if failed {
+            way = way + 1;
+            out = if way == 1 { bleedner.csg.even_copy(m) } else { m.dup() };
+            if way == 1 && bleedner.mesh.closed_shape(out) != r0 {
+                way = 2;
+                out = m.dup();
+            }
+            let again = cutters_of(es, ws, fills, hollow, ray, segs, tol, pad, way == 1);
+            cutters = again.0;
+            mids = again.1;
+            continue;
+        }
+        // Corners next to edges, and edges of four faces, can go unseen from close by. If the
+        // part does not hold once they are joined: again with a look after every step, and only if that
+        // does not help, all of it the long way.
+        if way == 1 {
+            // Where it was closed without, a cleanup that opens it is left out.
+            // What touches itself in a corner gets one for each side.
+            let old = out.dup();
+            bleedner.csg.cleanup(mut out);
+            bleedner.csg.split_nonmanifold(mut out);
+            if bleedner.mesh.closed_shape(out) != r0 {
+                out = old;
+                bleedner.csg.split_nonmanifold(mut out);
+            }
+        } else if quick {
+            bleedner.csg.cleanup(mut out);
+        }
+        if !quick || bleedner.mesh.closed_shape(out) == r0 {
+            break;
+        }
+        if way == 1 {
+            way = 2;
+            out = m.dup();
+            let again = cutters_of(es, ws, fills, hollow, ray, segs, tol, pad, false);
+            cutters = again.0;
+            mids = again.1;
+            continue;
+        }
+        way = 2;
+        quick = check.is_none();
+        check = r0;
+        out = m.dup();
+    }
+    out
+}
+
+/// The cutters of the edges es with the widths ws, fills to add and the others to subtract: each with whether it is a
+/// fill, a line and how far from it it reaches; and the middle of an edge of each. With `loops` the fills around a
+/// boss or a pocket are one too. One by one they leave gaps between them that are thinner than a hair, and
+/// a face that has a corner there is hard to cut.
+@inline(never)
+fn cutters_of(es: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, ws: Vec<(f64, f64)>, fills: Vec<bool>, hollow: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, ray: bleedner.csg.RayGrid, segs: u64, tol: f64, pad: f64, loops: bool) -> (Vec<(bleedner.mesh.Mesh, bool, (bleedner.math.V3, bleedner.math.V3), f64)>, Vec<bleedner.math.V3>) {
+    let n = es.len();
+    // Where a cut edge runs on along a flat face into one other cut edge, turning less than
+    // 45 degrees toward the side being cut (around a hole, say), each edge's cutter, run on
+    // straight past its end, would notch the solid beyond the joint, and the overlapping
+    // slivers of many short edges leave seams the booleans cannot close. Such a run is cut
+    // by one cutter swept along it, mitred at its joints. link[2k + end] is the other edge's
+    // end there (u64::MAX for none, MAX - 1 for more than one).
+    let link: Vec<u64> = bleedner.math.filled(n * 2, std.u64.MAX);
+    let at = ends(es);
+    let by: Vec<u32> = Vec.new();
+    let a = 0u64;
+    while a < n * 2 {
+        let p = end_of(es, a);
+        meeting(at, p, p, tol, mut by);
+        bleedner.math.sort_dedup_u32(mut by);
+        for b in by {
+            let b = b.to_u64();
+            if b / 2 != a / 2 && p.to(end_of(es, b)) <= tol {
+                link[a] = if link[a] == std.u64.MAX { b } else { std.u64.MAX - 1 };
+            }
+        }
+        a = a + 1;
+    }
+    let a = 0u64;
+    while a < n * 2 {
+        let b = link[a];
+        let runs = b < n * 2 && link[b] == a && if fills[a / 2] || fills[b / 2] {
+            loops && fills[a / 2] && fills[b / 2] && runs_on(es, a, b)
+        } else {
+            bends_in(es, a, b) && bends_in(es, b, a)
+        };
+        if b < n * 2 && !runs {
+            link[a] = std.u64.MAX;
+        }
+        a = a + 1;
+    }
+    // Of fills only whole loops are swept: at an end of its own each grows narrow.
+    let seen: Vec<bool> = bleedner.math.filled(n, false);
+    for k in 0..n {
+        if !fills[k] || seen[k] {
+            continue;
+        }
+        // From one end of the edge on, and if that is no loop, from the other.
+        for from in [k * 2, k * 2 + 1] {
+            let at = from;
+            while link[at] < n * 2 && link[at] / 2 != k {
+                seen[at / 2] = true;
+                at = link[at] ^ 1;
+            }
+            if link[at] < n * 2 {
+                seen[at / 2] = true;
+                break;
+            }
+            // Back again, and every joint apart.
+            while at != from {
+                let b = at ^ 1;
+                at = link[b];
+                link[b] = std.u64.MAX;
+                link[at] = std.u64.MAX;
+            }
+        }
+        seen[k] = true;
+    }
+    // Chains of linked edges, from an end without a link or around a loop, as codes
+    // 2k + forward: edge k run from pa to pb or back.
+    let cutters: Vec<(bleedner.mesh.Mesh, bool, (bleedner.math.V3, bleedner.math.V3), f64)> = Vec.new();
+    // The middle of an edge of each.
+    let mids: Vec<bleedner.math.V3> = Vec.new();
+    let done: Vec<bool> = bleedner.math.filled(n, false);
+    let s = 0u64;
+    while s < n {
+        if done[s] {
+            s = s + 1;
+            continue;
+        }
+        // Back to the chain's first edge; at = the end it is entered by.
+        let at = s * 2;
+        let closed = false;
+        while link[at] < n * 2 && !closed {
+            at = link[at] ^ 1;
+            closed = at / 2 == s;
+        }
+        let ch: Vec<u64> = Vec.new();
+        while at < n * 2 && !done[at / 2] {
+            ch.push(at ^ 1);
+            done[at / 2] = true;
+            at = link[at ^ 1];
+        }
+        let (pa, pb, _, _) = es[s];
+        let (w1, w2) = ws[s];
+        let fill = fills[s];
+        // A cut runs on past each free end of its chain so that the cuts at a corner
+        // overlap, but not where the edge runs into more solid there, as at a mirror seam
+        // (a concave edge meets the end and the solid goes on past it): going on would
+        // carve a slot into that solid. end = the edge's end as 2k + (0 for pa, 1 for pb).
+        let run = [0.0f64, 0.0f64];
+        let ri = 0u64;
+        while ri < 2 {
+            let end = if ri == 0 { ch[0] ^ 1 } else { ch[ch.len() - 1] };
+            let (_, _, n1, n2) = es[end / 2];
+            let p = end_of(es, end);
+            let d = p.sub(end_of(es, end ^ 1)).norm();
+            let (u, v) = ws[end / 2];
+            let w = bleedner.math.fmin(u, v);
+            let c = p.sub(n1.add(n2).mul(w * 0.01));
+            if fill && ch.len() > 1 {
+                // Around a loop there is no end.
+            } else if fill {
+                // Where its faces grow narrow towards the end, a fill does so too, from as far back as
+                // both of its sides are on the part.
+                if cutter_profile(pa, pb, n1, n2, u, v, segs, true) is .Some(cp) {
+                    let prof = cp.1;
+                    let back: f64 = 0.0;
+                    while back < 10.0 {
+                        let cc = c.sub(d.mul(w * (back + 0.25)));
+                        if ray.inside(cc.add(prof[0])) && ray.inside(cc.add(prof[segs])) {
+                            run[ri] = -w * back;
+                            break;
+                        }
+                        back = back * 2.0 + 1.0;
+                    }
+                }
+            } else {
+                let hits = false;
+                for h in hollow {
+                    if h.0.to(p) <= tol || h.1.to(p) <= tol {
+                        hits = true;
+                        break;
+                    }
+                }
+                if closed || !(hits && ray.inside(c.add(d.mul(w * 0.5)))) {
+                    run[ri] = bleedner.math.fmax(u, v);
+                }
+            }
+            ri = ri + 1;
+        }
+        if chain_cutter(es, ws, ch, closed, segs, fill, run) is .Some(c) {
+            // With a line and how far from it the cutter reaches, not its box: which cutters
+            // share a batch below must not change when the part is turned. A chain's is just
+            // the mean of its points.
+            let o = pa;
+            let e = pb;
+            let r = bleedner.math.fmax(w1, w2) * 3.0;
+            if ch.len() > 1 {
+                o = bleedner.math.V3.splat(0.0);
+                for p in c.verts {
+                    o = o.add(p.mul(1.0 / c.verts.len().to_f64()));
+                }
+                r = pad;
+                for p in c.verts {
+                    r = bleedner.math.fmax(r, p.to(o) + pad);
+                }
+                e = o;
+            }
+            cutters.push((c, fill, (o, e), r));
+            mids.push(pa.add(pb).mul(0.5));
+        }
+        s = s + 1;
+    }
+    (cutters, mids)
+}
+
+fn part(x: f64, y: f64) -> f64 {
+    if y > 0.0 { bleedner.math.clamp(x / y, 0.0, 1.0) } else { 0.0 }
+}
+
+/// Whether the lines a to b and p to q are less than s apart.
+@inline(never)
+fn lines_near(a: bleedner.math.V3, b: bleedner.math.V3, p: bleedner.math.V3, q: bleedner.math.V3, s: f64) -> bool {
+    let (u, v, w) = (b.sub(a), q.sub(p), a.sub(p));
+    let (uu, vv, uv) = (u.len2(), v.len2(), u.dot(v));
+    // Most are so far from each other that the balls around them are too, by more than rounding.
+    let far = (uu.sqrt() + vv.sqrt()) * 0.5 + s;
+    if w.add(u.sub(v).mul(0.5)).len2() > far * far * 1.000001 {
+        return false;
+    }
+    // The point of the first line that is nearest to the other's whole length, the point of that
+    // nearest to it, and again: the last two are the nearest.
+    let i = part(uv * w.dot(v) - vv * w.dot(u), uu * vv - uv * uv);
+    let j = part(w.add(u.mul(i)).dot(v), vv);
+    let i = part(v.mul(j).sub(w).dot(u), uu);
+    w.add(u.mul(i)).sub(v.mul(j)).len() < s
+}
+
+/// Whether a and b are at most s apart.
+@inline
+fn near(a: bleedner.math.V3, b: bleedner.math.V3, s: f64) -> bool {
+    let d = a.sub(b);
+    d.dot(d) <= s * s
+}
+
+/// The outline (counter-clockwise), the holes as prisms reaching past both caps, and the z
+/// range of a straight z prism.
+fn z_foot(m: bleedner.mesh.Mesh) -> Option<(Vec<(f64, f64)>, bleedner.mesh.Mesh, f64, f64)> {
+    let (e, norm) = bleedner.inset.flat_sides(m)?;
+    let (lo, hi) = m.bbox();
+    let zt = (hi.z - lo.z) * 1e-4;
+    let outer: Vec<(f64, f64)> = Vec.new();
+    let holes = bleedner.mesh.Mesh.new();
+    let ok = zt > (1e-12);
+    let seen = bleedner.math.filled(e.len(), false);
+    for i in 0..e.len() {
+        let l: Vec<(f64, f64)> = Vec.new();
+        let h = i;
+        while e[h].start != std.u64.MAX && !seen[h] {
+            seen[h] = true;
+            let p = m.verts[e[h].start];
+            let nz = norm[e[h].side].z;
+            let up = (p.z - hi.z).abs() < zt;
+            ok = ok && (up || (p.z - lo.z).abs() < zt) && (nz.abs() < (0.02) || (nz.abs() > (0.99) && up == (nz > (0.0))));
+            if nz > 0.99 {
+                l.push((p.x, p.y));
+            }
+            h = e[h].next;
+        }
+        if !l.is_empty() {
+            ok = ok && l.len() > 2 && !crosses(l);
+            if bleedner.csg.area2(l) > (0.0) {
+                ok = ok && outer.is_empty();
+                outer = l;
+            } else {
+                holes.append(bleedner.mesh.extrude2d(l, lo.z + lo.z - hi.z, hi.z + hi.z - lo.z));
+            }
+        }
+    }
+    if ok && !outer.is_empty() { .Some((outer, holes, lo.z, hi.z)) } else { .None }
+}
+
+/// The two caps can have different ear diagonals. As each corner moves along
+/// its miter, keep at least 5% of every original triangle's signed area.
+fn sharp_rim_width(m: bleedner.mesh.Mesh, pts: Vec<(f64, f64)>, z0: f64, z1: f64, w0: f64) -> Option<f64> {
+    let w = w0
+    let (vs, ts) = m.tri_mesh();
+    let dirs = bleedner.math.room(vs.len());
+    for v in vs {
+        if v.z != z0 && v.z != z1 { return .None; }
+        let i = 0u64;
+        let found = false;
+        while i < pts.len() && !found {
+            if pts[i].0 == v.x && pts[i].1 == v.y {
+                found = true;
+            } else {
+                i = i + 1;
+            }
+        }
+        if !found { return .None; }
+        let (_, a, b, _, _) = corner(pts, i);
+        let den = 1.0 - a.0 * b.0 - a.1 * b.1;
+        dirs.push(bleedner.math.v3((a.1 - b.1) / den, (b.0 - a.0) / den, (0.0)));
+    }
+    for t in ts {
+        let (i, j, k) = ((t[0]).to_u64(), (t[1]).to_u64(), (t[2]).to_u64());
+        let p = vs[j].sub(vs[i]);
+        let q = vs[k].sub(vs[i]);
+        if p.z != (0.0) || q.z != (0.0) { continue; }
+        let u = dirs[j].sub(dirs[i]);
+        let v = dirs[k].sub(dirs[i]);
+        // Area ratio at inset x is 1 + b*x + a*x*x. Take the first positive
+        // root even if the triangle would turn back before the requested inset.
+        let area = p.cross(q).z;
+        if area == (0.0) { return .None; }
+        let a = u.cross(v).z / area;
+        let b = (p.cross(v).z + u.cross(q).z) / area;
+        let disc = b * b - 4.0 * 0.95 * a;
+        if disc >= (0.0) {
+            let d = disc.sqrt();
+            if b > (0.0) && a < (0.0) {
+                w = bleedner.math.fmin(w, (b + d) / (-2.0 * a));
+            } else if d > b {
+                w = bleedner.math.fmin(w, 2.0 * 0.95 / (d - b));
+            }
+        }
+    }
+    .Some(w)
+}
+
+/// Corner i of a ring: the point, unit vectors to the previous and next points, and
+/// the lengths of those two sides.
+@inline(never)
+pub fn corner(p: Vec<(f64, f64)>, i: u64) -> ((f64, f64), (f64, f64), (f64, f64), f64, f64) {
+    let n = p.len();
+    let a = (p[(((i + n) - 1) % n)]);
+    let b = (p[i]);
+    let c = (p[if (i + 1) == n { 0 } else { (i + 1) }]);
+    let (x1, y1, x2, y2) = (a.0 - b.0, a.1 - b.1, c.0 - b.0, c.1 - b.1);
+    let (l1, l2) = ((x1 * x1 + y1 * y1).sqrt(), (x2 * x2 + y2 * y2).sqrt());
+    (b, (x1 / l1, y1 / l1), (x2 / l2, y2 / l2), l1, l2)
+}
+
+fn ring_end(p: Vec<(f64, f64)>, i: u64, n: u64) -> (f64, f64) {
+    if i < n { p[i] } else { p[0] }
+}
+
+/// Whether two sides of a ring cross, or one doubles back along the side before it.
+@inline(never)
+pub fn crosses(p: Vec<(f64, f64)>) -> bool {
+    let n = p.len();
+    let boxes = Vec.new();
+    let i = 0;
+    while i < n {
+        let (a, b) = (ring_end(p, i, n), ring_end(p, i + 1, n));
+        let (a, b) = (bleedner.math.v3(a.0, a.1, (0.0)), bleedner.math.v3(b.0, b.1, (0.0)));
+        boxes.push(bleedner.csg.tri_box(a, b, b));
+        i = (i + 1);
+    }
+    let g = bleedner.csg.Grid.new(boxes);
+    let near = Vec.new();
+    let found = false;
+    i = 0;
+    while i < n && !found {
+        let (_, u1, u2, _, _) = corner(p, i);
+        found = (u1.0 * u2.1 - u1.1 * u2.0).abs() < (1e-12) && u1.0 * u2.0 + u1.1 * u2.1 > (0.0);
+        // The later sides that come near this one.
+        let (lo, hi) = g.boxes[i];
+        g.candidates(lo, hi, (0.0), mut near);
+        for j in near {
+            let j = (j).to_u64();
+            found = found || (j > i + 1 && (i > 0 || j + 1 < n) && bleedner.csg.seg_cross(ring_end(p, i, n), ring_end(p, i + 1, n), ring_end(p, j, n), ring_end(p, j + 1, n)));
+        }
+        i = (i + 1);
+    }
+    found
+}
+
+/// The outline with each corner turning 20 degrees or more cut back by up to w along
+/// both sides (no more than half of either), chamfered or rounded with segs segments. As in Sculta's
+/// sketches with `r` 0 or more: every corner, cut back by w and as an arc of radius r needs, no more
+/// than 0.48 of a side.
+@inline(never)
+pub fn round_outline(p: Vec<(f64, f64)>, w: f64, segs: u64, r: f64) -> Option<(Vec<(f64, f64)>, Vec<u64>)> {
+    let out: Vec<(f64, f64)> = Vec.new();
+    let own: Vec<u64> = Vec.new();
+    let i = 0;
+    while i < p.len() {
+        let (b, u1, u2, l1, l2) = corner(p, i);
+        let dot = u1.0 * u2.0 + u1.1 * u2.1;
+        if dot < (if r < (0.0) { -0.9396926 } else { -1.0 + 1e-12 }) {
+            out.push(b);
+            own.push(i);
+        } else {
+            // A circular arc tangent to both sides where they are cut back by d.
+            let half = bleedner.elementary.acos(dot) * 0.5;
+            let side = bleedner.math.fmin(l1, l2);
+            let d = if r < (0.0) { bleedner.math.fmin(w, side * 0.5) } else { bleedner.math.fmin(w + r / bleedner.elementary.tan(half), side * 0.48) };
+            let dc = d / bleedner.elementary.cos(half) / (2.0 + 2.0 * dot).sqrt();
+            let ctr = (b.0 + (u1.0 + u2.0) * dc, b.1 + (u1.1 + u2.1) * dc);
+            let rr = d * bleedner.elementary.tan(half);
+            let a0 = bleedner.elementary.atan2((u1.1 * d + b.1 - ctr.1), u1.0 * d + b.0 - ctr.0);
+            let da = bleedner.elementary.atan2((u2.1 * d + b.1 - ctr.1), u2.0 * d + b.0 - ctr.0) - a0;
+            if da > bleedner.math.PI {
+                da -= 2.0 * bleedner.math.PI;
+            }
+            if da < -bleedner.math.PI {
+                da += 2.0 * bleedner.math.PI;
+            }
+            let s = 0;
+            while s <= segs {
+                let t = a0 + da * s.to_f64() / segs.to_f64();
+                let q = (ctr.0 + rr * bleedner.elementary.cos(t), ctr.1 + rr * bleedner.elementary.sin(t));
+                // Two cuts that meet halfway along a side leave one point there.
+                let same = false;
+                if !out.is_empty() {
+                    let l = out[out.len() - 1];
+                    if (l.0 - q.0).abs() + (l.1 - q.1).abs() <= w * 1e-9 {
+                        same = true;
+                    }
+                }
+                if !same {
+                    out.push(q);
+                    own.push(i);
+                }
+                s = (s + 1);
+            }
+        }
+        i = (i + 1);
+    }
+    if !out.is_empty() {
+        let a = out[0];
+        let b = out[out.len() - 1];
+        if (a.0 - b.0).abs() + (a.1 - b.1).abs() <= w * 1e-9 {
+            let _ = out.try_pop();
+            let _ = own.try_pop();
+        }
+    }
+    if crosses(out) { .None } else { .Some((out, own)) }
+}
+
+/// Displacement per unit inset on a counter-clockwise outline. Near a pointed
+/// tip the two offset lines meet far down the part. Move one width toward the
+/// mean of the ring instead, as Sculta does for miters longer than sqrt(20).
+@inline(never)
+fn inset_dirs(p: Vec<(f64, f64)>, limit_miters: bool) -> Vec<bleedner.math.V3> {
+    let mean = bleedner.math.V3.zero();
+    for (x, y) in p {
+        mean = mean.add_far(bleedner.math.v3(x, y, (0.0)));
+    }
+    let mean = mean.mul_far((1.0) / p.len().to_f64());
+    let dirs = bleedner.math.room(p.len());
+    for i in 0..p.len() {
+        let (b, u1, u2, _, _) = corner(p, i);
+        let den = 1.0 - u1.0 * u2.0 - u1.1 * u2.1;
+        let dir = if limit_miters && den < (0.1) {
+            mean.sub(bleedner.math.v3(b.0, b.1, (0.0))).norm()
+        } else {
+            bleedner.math.v3((u1.1 - u2.1) / den, (u2.0 - u1.0) / den, (0.0))
+        };
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// Keep at least a tenth of each edge and leave room for the opposite rim.
+/// A corner can run past the far wall without the final outline crossing itself.
+fn rim_width(p: Vec<(f64, f64)>, dirs: Vec<bleedner.math.V3>, w0: f64) -> f64 {
+    let w = w0
+    let gap2 = (std.f64.INFINITY);
+    let i = 0;
+    while i < p.len() {
+        let j = (i + 1) % p.len();
+        let a = bleedner.math.v3(p[i].0, p[i].1, 0.0);
+        let side = bleedner.math.v3(p[j].0, p[j].1, 0.0).sub(a);
+        let len = side.len();
+        let t = side.norm_in();
+        let shrink = dirs[i].sub(dirs[j]).dot(t);
+        if shrink > (0.0) {
+            w = bleedner.math.fmin(w, 0.9 * len / shrink);
+        }
+        let inward = bleedner.math.v3(-t.y, t.x, (0.0));
+        for k in 0..p.len() {
+            // Skip corners moving away from or nearly parallel to this side.
+            if k != i && k != j && dirs[k].dot(inward) < (-0.1) {
+                let r = bleedner.math.v3(p[k].0, p[k].1, 0.0).sub(a);
+                let gap = r.sub(t.mul(bleedner.math.clamp(r.dot(t), (0.0), len)));
+                gap2 = bleedner.math.fmin(gap2, gap.len2());
+            }
+        }
+        i = (i + 1);
+    }
+    bleedner.math.fmin(w, 0.45 * gap2.sqrt())
+}
+
+@inline(never)
+fn inset(p: Vec<(f64, f64)>, dirs: Vec<bleedner.math.V3>, d: f64) -> Vec<(f64, f64)> {
+    let out = bleedner.math.room(p.len());
+    let i = 0;
+    while i < p.len() {
+        let v = dirs[i].mul(d);
+        out.push((p[i].0 + v.x, p[i].1 + v.y));
+        i += 1;
+    }
+    out
+}
+
+/// The prism rebuilt from rings of the outline inset along a chamfer (segs 1) or a
+/// quarter round at the top and/or bottom, or .None if the inset outline folds.
+@inline(never)
+fn rim_rings(p: Vec<(f64, f64)>, z0: f64, z1: f64, w: f64, segs: u64, top: bool, bot: bool, cap: Vec<(f64, f64)>) -> Option<bleedner.mesh.Mesh> {
+    let n = p.len();
+    let w = bleedner.math.fmin(w, (z1 - z0) * if top && bot { 0.45 } else { 0.9 });
+    let dirs = if cap.is_empty() { inset_dirs(p, true) } else { Vec.new() };
+    let w = if cap.is_empty() { rim_width(p, dirs, w) } else { w };
+    let end = if cap.is_empty() { inset(p, dirs, w) } else { cap.clone() };
+    if crosses(end) {
+        return .None;
+    }
+    // Rings from the bottom up: the profile from the bottom cap to the side, then from
+    // the side to the top cap; an end left sharp has one ring at its cap.
+    let o = bleedner.mesh.Mesh.new();
+    let last = ((segs * 2) + 1);
+    let k = 0u64;
+    for s in (0..last + 1) {
+        let up = s > segs;
+        let t = ((if up { (last - s) } else { s }).to_f64()) / segs.to_f64();
+        let a = t * bleedner.math.PI * 0.5;
+        let (d, h): (f64, f64) = if !(if up { top } else { bot }) {
+            (0.0, 0.0)
+        } else if segs == 1 {
+            (w * (1.0 - t), w * t)
+        } else {
+            (w * (1.0 - bleedner.elementary.sin(a)), w * (1.0 - bleedner.elementary.cos(a)))
+        };
+        if (if up { top } else { bot }) || s == 0 || s == last {
+            let mid = if d != (0.0) && d != w { inset(p, dirs, d) } else { Vec.new() };
+            let ring: [(f64, f64)] = if d == (0.0) { p[0..p.len()] } else if d == w { end[0..end.len()] } else { mid[0..mid.len()] };
+            for q in ring {
+                o.add_vert(bleedner.math.v3(q.0, q.1, if up { z1 - h } else { z0 + h }));
+            }
+            k = (k + 1);
+        }
+    }
+    let cap0: Vec<u32> = bleedner.math.room(n);
+    let cap1: Vec<u32> = bleedner.math.room(n);
+    for i in 0..n {
+        cap0.push((n - 1 - i).to_u32());
+        cap1.push(((((k - 1) * n) + i)).to_u32());
+        for r in 1..k {
+            let (a, b) = (((r * n) + i).to_u32(), ((r * n) + (i + 1) % n).to_u32());
+            o.quad((a - n.to_u32()), (b - n.to_u32()), b, a);
+        }
+    }
+    o.faces.push(cap0);
+    o.faces.push(cap1);
+    .Some(o)
+}
+
+/// Profile points of a bevel around the edge corner at the origin.
+fn bevel_profile(pa: bleedner.math.V3, pb: bleedner.math.V3, n1: bleedner.math.V3, n2: bleedner.math.V3, w1: f64, w2: f64, segs: u64) -> Option<(bleedner.math.V3, Vec<bleedner.math.V3>)> {
+    let len = pb.to(pa);
+    if len < (1e-9) {
+        return .None;
+    }
+    let e = pb.sub(pa).mul(1.0 / len);
+    let t1 = e.cross_far(n1).norm();
+    if t1.dot(n2) > (0.0) {
+        t1 = t1.neg();
+    }
+    let t2 = e.cross_far(n2).norm();
+    if t2.dot(n1) > (0.0) {
+        t2 = t2.neg();
+    }
+    .Some((e, bevel_arc(t1.mul(w1), t2.mul(w2), t1.dot(t2), segs)))
+}
+
+/// Rational quadratic through a and b, with the corner at the origin.
+fn bevel_arc(a: bleedner.math.V3, b: bleedner.math.V3, dot: f64, segs: u64) -> Vec<bleedner.math.V3> {
+    let prof: Vec<bleedner.math.V3> = [a].to_vec();
+    let weight = bleedner.elementary.sin((bleedner.elementary.acos(bleedner.math.clamp(dot, (-1.0), (1.0))) * 0.5));
+    for i in 1..segs {
+        let t = (i.to_f64()) / segs.to_f64();
+        let w0 = (1.0 - t) * (1.0 - t);
+        let w1 = 2.0 * t * (1.0 - t) * weight;
+        let w2 = t * t;
+        prof.push(a.mul(w0).add(b.mul(w2)).mul(1.0 / (w0 + w1 + w2)));
+    }
+    prof.push(b);
+    prof
+}
+
+/// Half-spaces n.p <= w whose intersection with a convex solid bevels the edge.
+fn bevel_planes(pa: bleedner.math.V3, pb: bleedner.math.V3, n1: bleedner.math.V3, n2: bleedner.math.V3, w1: f64, w2: f64, segs: u64) -> Vec<(bleedner.math.V3, f64)> {
+    let out = Vec.new();
+    let bp = bevel_profile(pa, pb, n1, n2, w1, w2, segs);
+    if bp is .Some(bpv) {
+        let e = bpv.0;
+        let prof = bpv.1;
+        let i = 0u64;
+        while (i + 1) < prof.len() {
+            let p0 = pa.add((prof[i]));
+            let p1 = pa.add((prof[(i + 1)]));
+            let n = e.cross_far(p1.sub(p0)).norm();
+            if n.dot(pa.sub(p0)) < (0.0) {
+                n = n.neg();
+            }
+            out.push((n, n.dot(p0)));
+            i = (i + 1);
+        }
+    }
+    out
+}
+
+/// End a % 2 (pa, pb) of edge a / 2.
+@inline(never)
+fn end_of(es: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, a: u64) -> bleedner.math.V3 {
+    let e = (es[a / 2]);
+    if a % 2 == 0 { e.0 } else { e.1 }
+}
+
+/// Whether edge a / 2 runs on at its end a % 2 into edge b / 2 along a face they share,
+/// turning less than 45 degrees toward the side its cutter takes away.
+@inline(never)
+fn bends_in(es: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, a: u64, b: u64) -> bool {
+    let (_, _, n1, n2) = (es[a / 2]);
+    let (_, _, m1, m2) = (es[b / 2]);
+    let d = end_of(es, a).sub(end_of(es, a ^ 1)).norm();
+    let f = end_of(es, b ^ 1).sub(end_of(es, b)).norm();
+    let j = (1.0 - 1e-9);
+    d.dot_far(f) > (0.7071) && f.dot_far(n1.add(n2)) > (1e-6) && bleedner.math.fmax(bleedner.math.fmax(n1.dot_far(m1), n1.dot_far(m2)), bleedner.math.fmax(n2.dot_far(m1), n2.dot_far(m2))) > j
+}
+
+/// Whether edge a / 2 runs on at its end a % 2 into edge b / 2 along a face they share, turning less than 45 degrees
+/// either way.
+@inline(never)
+fn runs_on(es: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, a: u64, b: u64) -> bool {
+    let (_, _, n1, n2) = (es[a / 2]);
+    let (_, _, m1, m2) = (es[b / 2]);
+    let d = end_of(es, a).sub(end_of(es, a ^ 1)).norm();
+    let f = end_of(es, b ^ 1).sub(end_of(es, b)).norm();
+    d.dot_far(f) > (0.7071) && bleedner.math.fmax(bleedner.math.fmax(n1.dot_far(m1), n1.dot_far(m2)), bleedner.math.fmax(n2.dot_far(m1), n2.dot_far(m2))) > 1.0 - 1e-9
+}
+
+/// Edge code / 2 of a chain (see bevel), run from pa to pb if code is odd: its start, end,
+/// direction, the cutter's profile, and its faces' normals, in the order of the faces of the
+/// edge before it, q.
+@inline(never)
+fn chain_edge(es: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, ws: Vec<(f64, f64)>, code: u64, q: (bleedner.math.V3, bleedner.math.V3), segs: u64, fill: bool) -> Option<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, Vec<bleedner.math.V3>, (bleedner.math.V3, bleedner.math.V3))> {
+    let (pa, pb, n1, n2) = (es[code / 2]);
+    let (w1, w2) = (ws[code / 2]);
+    if code & 1 == 0 {
+        std.mem.swap(mut pa, mut pb);
+    }
+    if q.0.dot(n2) + q.1.dot(n1) > q.0.dot(n1) + q.1.dot(n2) {
+        std.mem.swap(mut n1, mut n2);
+        std.mem.swap(mut w1, mut w2);
+    }
+    let (e, prof) = cutter_profile(pa, pb, n1, n2, w1, w2, segs, fill)?;
+    .Some((pa, pb, e, prof, (n1, n2)))
+}
+
+/// The prism to subtract along a convex edge, or with `fill` the one to add into a
+/// concave edge (the faces then run toward each other's outside); or one cutter swept
+/// along a chain of edges, mitred where they meet. run: how far it goes on past its ends.
+@inline(never)
+fn chain_cutter(es: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, ws: Vec<(f64, f64)>, ch: Vec<u64>, closed: bool, segs: u64, fill: bool, run0: [f64; 2]) -> Option<bleedner.mesh.Mesh> {
+    let nc = ch.len();
+    // The two runs in which a fill narrows take at most 3/4 of its edge, and it is as much thinner on a short one: else they
+    // cross, and nearer to each other they leave slivers.
+    let (from, to, _, _) = (es[(ch[0]) / 2]);
+    let k = if fill { bleedner.math.fmin(1.0, from.sub(to).len() * -0.75 / bleedner.math.fmin(run0[0] + run0[1], -1e-300)) } else { 1.0 };
+    let run: [f64; 2] = [run0[0] * k, run0[1] * k];
+    let rings: Vec<Vec<bleedner.math.V3>> = Vec.new();
+    // The edge before: the last one, round a loop, its faces in the order of the first's.
+    let (_, _, n1, n2) = (es[(ch[0]) / 2]);
+    let (_, _, f, pf, q) = chain_edge(es, ws, (ch[(nc - 1)]), (n1, n2), segs, fill)?;
+    for j in 0..nc {
+        let (v, b, e, pk, nq) = chain_edge(es, ws, (ch[j]), if j == 0 { (n1, n2) } else { q }, segs, fill)?;
+        // Each profile point at the start, run on past an open end, or at a joint run along
+        // both edges to their bisecting plane; and past the end of an open chain.
+        let mv = e.add(f).norm();
+        let r = Vec.new();
+        let t = Vec.new();
+        let i = 0;
+        while i < pk.len() {
+            let (p, o) = (pk[i].mul(k), pf[i].mul(k));
+            r.push(if j == 0 && !closed { v.sub(e.mul(run[0])).add(p) } else { v.add(onto(p, e, mv).add(onto(o, f, mv)).mul((0.5))) });
+            t.push(b.add(e.mul(run[1])).add(p));
+            i = (i + 1);
+        }
+        rings.push(r);
+        if (j + 1) == nc && !closed {
+            rings.push(t);
+        }
+        q = nq;
+        f = e;
+        pf = pk;
+    }
+    // A run below 0: from there the profile narrows to the end.
+    let ri = 0u64;
+    while ri < 2 {
+        let sv = run[ri];
+        if sv < 0.0 {
+            let at = end_of(es, if ri == 0 { ch[0] ^ 1 } else { ch[nc - 1] });
+            let tip = Vec.new();
+            let last = if ri == 0 { 0 } else { rings.len() - 1 };
+            for p in rings[last] {
+                tip.push(at.add(p.sub(at).mul(0.01)));
+            }
+            rings.push(tip);
+            if ri == 0 {
+                // A fill has one edge, and so two rings before.
+                rings.swap(0, 2);
+                rings.swap(1, 2);
+            }
+        }
+        ri = ri + 1;
+    }
+    .Some(bleedner.mesh.skin(rings, closed))
+}
+
+/// p run along e to the plane through the origin across n.
+fn onto(p: bleedner.math.V3, e: bleedner.math.V3, n: bleedner.math.V3) -> bleedner.math.V3 {
+    p.sub(e.mul(p.dot(n) / e.dot(n)))
+}
+
+/// The edge's direction and the cutter's profile in the plane through the origin,
+/// perpendicular to it, with the corner at the origin.
+fn cutter_profile(pa: bleedner.math.V3, pb: bleedner.math.V3, n1: bleedner.math.V3, n2: bleedner.math.V3, w1: f64, w2: f64, segs: u64, fill: bool) -> Option<(bleedner.math.V3, Vec<bleedner.math.V3>)> {
+    let w = bleedner.math.fmax(w1, w2);
+    let (e, prof) = bevel_profile(pa, pb, n1, n2, w1, w2, segs)?;
+    let out_dir = n1.add(n2).norm();
+    if fill {
+        // The faces run toward each other's outside. Just the gap between them, its corner
+        // a hair inside the solid: anything deeper could poke out where the solid is thin.
+        for p in mut prof {
+            p = p.neg();
+        }
+        prof.push(out_dir.mul(w * -0.02));
+    } else {
+        let (a, b) = ((prof[0]), (prof[segs]));
+        let h = w * 0.75;
+        prof.push(b.add(n2.mul(h)));
+        prof.push(out_dir.mul(h * 2.0));
+        prof.push(a.add(n1.mul(h)));
+    }
+    .Some((e, prof))
+}
+
+/// Makes a face of the last n points of o.
+@inline(never)
+pub fn close(mut o: bleedner.mesh.Mesh, n: u64) {
+    let l = bleedner.math.iota32(n.to_u32());
+    for i in mut l {
+        i = ((i) + (o.verts.len() - n).to_u32());
+    }
+    o.faces.push(l);
+}
+
+/// Bevels every sharp edge at once by moving corners, as Sculta does: around each corner of
+/// a sharp edge, the sides between one sharp edge and the next share one new corner, set in
+/// from both edges by w (or by less, where a neighbouring corner is near); a strip of segs
+/// quads joins the two sides of each sharp edge, and a patch the corners where three or more
+/// meet. Where that folds a side over or faces pass through each other, the corners there
+/// are set in by half as much, or not at all in the end. .None if m is not closed or that
+/// does not help.
+@inline(never)
+fn bevel_split(m: bleedner.mesh.Mesh, w: f64, segs: u64, eps: f64) -> Option<bleedner.mesh.Mesh> {
+    let (e, norm) = bleedner.inset.flat_sides(m)?;
+    let nh = e.len();
+    // Edges that turn by 30 degrees or more, as select_edges takes them.
+    let sharp = bleedner.math.filled(nh, false);
+    // x: the share of w for each corner of a sharp edge, 0 for the others.
+    let part = bleedner.inset.zeros(m.verts.len());
+    // Where each half-edge starts now, and the mean normal of the sides sharing that corner.
+    let pos: Vec<(bleedner.math.V3, bleedner.math.V3)> = bleedner.math.room(nh);
+    let h = 0;
+    while h < nh {
+        let r = e[h];
+        pos.push((bleedner.math.V3.zero(), bleedner.math.V3.zero()));
+        if r.start != std.u64.MAX {
+            pos[h].0 = m.verts[r.start];
+            if norm[r.side].dot(norm[e[r.other].side]) < 0.866025402784 {
+                sharp[h] = true;
+                part[r.start].x = 1.0;
+            }
+        }
+        h = (h + 1);
+    }
+    let out: Option<bleedner.mesh.Mesh> = .None;
+    for _ in 0..20 {
+        for h in 0..nh {
+            if (sharp[h]) {
+                let c = next_sharp(e, sharp, h);
+                let p = corner_in(m, e, norm, part, h, c, w);
+                let k = h;
+                loop {
+                    k = bleedner.inset.around(e, k);
+                    pos[k] = p;
+                    if k == c { break; }
+                }
+            }
+        }
+        // Points of the bad triangles, and the ends of edges that turned round.
+        let bad: Vec<bleedner.math.V3> = Vec.new();
+        let o = bleedner.mesh.Mesh.new();
+        let h = 0;
+        while h < nh {
+            let r = e[h];
+            if r.start != std.u64.MAX {
+                let d = bleedner.inset.along(m, e, h);
+                let (p, q) = (pos[h].0, pos[r.next].0);
+                if q.sub(p).dot(d) < d.dot(d) * 0.05 {
+                    bad.push(p);
+                    bad.push(q);
+                }
+            }
+            if (sharp[h]) {
+                let n: u64 = 1;
+                let k = next_sharp(e, sharp, h);
+                while k > h {
+                    n = (n + 1);
+                    k = next_sharp(e, sharp, k);
+                }
+                for s in 0..segs {
+                    if h < r.other {
+                        patch_at(mut o, e, sharp, pos, segs, h, s, 0);
+                        patch_at(mut o, e, sharp, pos, segs, h, (s + 1), 0);
+                        patch_at(mut o, e, sharp, pos, segs, r.other, ((segs - s) - 1), 0);
+                        patch_at(mut o, e, sharp, pos, segs, r.other, (segs - s), 0);
+                        close(mut o, 4);
+                    }
+                    // Rows of the patch between three corners, from the first of its edges.
+                    let u = 0;
+                    while k == h && n == 3 && (s + u) < segs {
+                        patch_at(mut o, e, sharp, pos, segs, h, (s + 1), u);
+                        patch_at(mut o, e, sharp, pos, segs, h, s, u);
+                        patch_at(mut o, e, sharp, pos, segs, h, s, (u + 1));
+                        let c: u64 = 3;
+                        if ((s + u) + 1) < segs {
+                            patch_at(mut o, e, sharp, pos, segs, h, (s + 1), (u + 1));
+                            c = 4;
+                        }
+                        close(mut o, c);
+                        u = (u + 1);
+                    }
+                }
+                if k == h && n > 3 {
+                    // One face between more than three.
+                    let s = 0;
+                    while s < (n * segs) {
+                        patch_at(mut o, e, sharp, pos, segs, k, (s % segs), 0);
+                        s = (s + 1);
+                        if (s % segs) == 0 { k = next_sharp(e, sharp, k); }
+                    }
+                    close(mut o, s);
+                    let last_f = o.faces.len() - 1;
+                    o.faces[last_f].reverse();
+                }
+            }
+            h = (h + 1);
+        }
+        if bad.is_empty() {
+            add_sides(e, norm, pos, mut o, mut bad);
+            let ts = bleedner.csg.tri_list(o);
+            for i in bleedner.csg.crossings(ts, eps) {
+                let (a, b, c) = (ts[i]);
+                bad.push(a);
+                bad.push(b);
+                bad.push(c);
+            }
+        }
+        if bad.is_empty() {
+            bleedner.csg.cleanup(mut o);
+            let (r, q) = (bleedner.mesh.report(m), bleedner.mesh.report(o));
+            if q.watertight && q.shells == r.shells && q.genus == r.genus { out = .Some(o); }
+            break;
+        }
+        let hit = bleedner.math.filled(part.len(), false);
+        let keys: Vec<u64> = Vec.new();
+        for p in bad {
+            keys.push(bleedner.math.fkey(p.x));
+        }
+        let last = bleedner.math.V3.splat((1e300));
+        for i in bleedner.math.sort_order(keys) {
+            let p = (bad[i]);
+            if p == last {
+                continue;
+            }
+            last = p;
+            // The corner that is nearest now.
+            let at = std.u64.MAX;
+            let l = (1e300);
+            for h in 0..nh {
+                let d = pos[h].0.sub(p).len2();
+                if d < l && e[h].start != std.u64.MAX {
+                    at = h;
+                    l = d;
+                }
+            }
+            let v = e[at].start;
+            if !(hit[v]) {
+                hit[v] = true;
+                let x = part[v].x;
+                part[v].x = if x > (0.1) { x * 0.5 } else { (0.0) };
+            }
+        }
+    }
+    out
+}
+
+/// The next sharp edge round the start of h after h.
+@inline(never)
+fn next_sharp(e: Vec<bleedner.inset.Rim>, sharp: Vec<bool>, h: u64) -> u64 {
+    let c = bleedner.inset.around(e, h);
+    while !(sharp[c]) {
+        c = bleedner.inset.around(e, c);
+    }
+    c
+}
+
+/// Adds a face of its own corners.
+@inline(never)
+pub fn add_face(mut o: bleedner.mesh.Mesh, f: [bleedner.math.V3]) {
+    for p in f {
+        o.add_vert(p);
+    }
+    close(mut o, f.len());
+}
+
+/// The new corner between sharp edge h and the next one round, c: in from both by w to the
+/// miter on a flat side, else along the crease of the sides beside them; and the normal there.
+fn corner_in(m: bleedner.mesh.Mesh, e: Vec<bleedner.inset.Rim>, norm: Vec<bleedner.math.V3>, part: Vec<bleedner.math.V3>, h: u64, c: u64, w: f64) -> (bleedner.math.V3, bleedner.math.V3) {
+    let v = e[h].start;
+    let (n1, n2) = (norm[e[bleedner.inset.around(e, h)].side], norm[e[c].side]);
+    let n = n1;
+    let flat = true;
+    let k = bleedner.inset.around(e, h);
+    while k != c {
+        k = bleedner.inset.around(e, k);
+        let q = norm[e[k].side];
+        n = n.add(q);
+        flat = flat && q.dot(n1) > (0.995);
+    }
+    n = n.norm();
+    if h == c {
+        // Only one sharp edge ends here: its bevel tapers to nothing.
+        return ((m.verts[v]), n);
+    }
+    let (u1, u2) = (bleedner.inset.along(m, e, h).norm(), bleedner.inset.along(m, e, c).norm());
+    let (s1, s2) = if flat { (n, n) } else { (n1, n2) };
+    let (a, b) = (u1.cross(s1).norm_in(), s2.cross(u2).norm_in());
+    let q = a.add(b);
+    let (d, l): (bleedner.math.V3, f64) = if flat {
+        let den: f64 = 1.0 + a.dot(b);
+        if den > 0.15 { (q, 1.0 / den) } else { (q.norm(), 1.0) }
+    } else {
+        let k = n1.cross(n2).norm_in();
+        (if k.dot(q) < 0.0 { k.neg() } else { k }, 2.0 / bleedner.math.fmax(k.cross(u1).len() + k.cross(u2).len(), 0.8))
+    };
+    let d = d.mul(bleedner.math.fmin(l, 2.5 / d.len()));
+    let t = w;
+    let k = h;
+    loop {
+        // No more than 0.45 of the way to a corner that moves too, 0.85 to one that does not.
+        let u = bleedner.inset.along(m, e, k);
+        let q = d.dot(u);
+        if q > u.len() * 1e-6 {
+            t = bleedner.math.fmin(t, u.dot(u) / q * if part[e[e[k].other].start].x > 0.0 { 0.45 } else { 0.85 });
+        }
+        if k == c { break; }
+        k = bleedner.inset.around(e, k);
+    }
+    (m.verts[v].add(d.mul(t * part[v].x)), n)
+}
+
+/// The middle control point, times its weight, and the weight of the arc from a to b, each
+/// a point and the normal of the plane the arc is tangent to there.
+@inline(never)
+fn arc(a: (bleedner.math.V3, bleedner.math.V3), b: (bleedner.math.V3, bleedner.math.V3)) -> (bleedner.math.V3, f64) {
+    let g = a.1.dot(b.1);
+    let den = 1.0 - g * g;
+    let q = a.0.add(b.0).mul((0.5));
+    if den > (0.05) {
+        let d = a.0.sub(q);
+        let (r, s) = (d.dot(a.1), -d.dot(b.1));
+        let k = ((g + 1.0) * 0.5).sqrt();
+        (q.add(a.1.mul((r - g * s) / den)).add(b.1.mul((s - g * r) / den)).mul(k), k)
+    } else {
+        (q, (1.0))
+    }
+}
+
+/// Adds point s, u of the patch at the start of h.
+@inline(never)
+fn patch_at(mut o: bleedner.mesh.Mesh, e: Vec<bleedner.inset.Rim>, sharp: Vec<bool>, pos: Vec<(bleedner.math.V3, bleedner.math.V3)>, segs: u64, h: u64, s: u64, u: u64) {
+    let k = next_sharp(e, sharp, h);
+    let l = next_sharp(e, sharp, k);
+    let t = ((segs - s) - u);
+    let _ = o.add_vert(blend(pos[h], pos[k], pos[l], bleedner.math.v3(t.to_f64(), s.to_f64(), u.to_f64())));
+}
+
+/// Point x of the patch between three corners, x their weights: arcs between each two.
+fn blend(a: (bleedner.math.V3, bleedner.math.V3), b: (bleedner.math.V3, bleedner.math.V3), c: (bleedner.math.V3, bleedner.math.V3), x: bleedner.math.V3) -> bleedner.math.V3 {
+    let (p, q, r) = (arc(a, b), arc(b, c), arc(c, a));
+    let (i, j, k) = (2.0 * x.x * x.y, 2.0 * x.y * x.z, 2.0 * x.z * x.x);
+    let s = p.0.mul(i).add(q.0.mul(j)).add(r.0.mul(k)).add(a.0.mul(x.x * x.x)).add(b.0.mul(x.y * x.y)).add(c.0.mul(x.z * x.z));
+    s.mul(1.0 / (p.1 * i + q.1 * j + r.1 * k + x.dot(x)))
+}
+
+/// Adds the flat sides to the strips and patches in o. The corners of one that cannot be cut
+/// into faces, as where its outlines cross, go in bad.
+fn add_sides(e: Vec<bleedner.inset.Rim>, norm: Vec<bleedner.math.V3>, pos: Vec<(bleedner.math.V3, bleedner.math.V3)>, mut o: bleedner.mesh.Mesh, mut bad: Vec<bleedner.math.V3>) {
+    let starts = bleedner.math.lists(norm.len());
+    let seen = bleedner.math.filled(e.len(), false);
+    let h = 0;
+    while h < e.len() {
+        let k = h;
+        while e[k].start != std.u64.MAX && !seen[k] {
+            if k == h {
+                starts[e[h].side].push(h.to_u32());
+            }
+            seen[k] = true;
+            k = e[k].next;
+        }
+        h = (h + 1);
+    }
+    let i = 0;
+    while i < starts.len() {
+        let loops: Vec<Vec<bleedner.math.V3>> = Vec.new();
+        let first = bad.len();
+        for s in starts[i] {
+            let k = s.to_u64();
+            let l = Vec.new();
+            loop {
+                l.push(pos[k].0);
+                bad.push(pos[k].0);
+                k = e[k].next;
+                if k == s.to_u64() { break; }
+            }
+            loops.push(l);
+        }
+        let tf = bleedner.csg.triangulate_loops(loops, (norm[i]), (0.0));
+        if tf is .Some(fs) {
+            for f in fs {
+                add_face(mut o, f);
+            }
+            bad.truncate(first);
+        }
+        i = (i + 1);
+    }
+}
+
+/// Offsets every vertex inward by t along its face planes; false when that turns the solid or some
+/// of its faces inside out.
+pub fn offset_inward(m: bleedner.mesh.Mesh, t: f64) -> (bleedner.mesh.Mesh, bool) {
+    let out = offset_raw(m, t, (0.0), (-1.0), (0.1));
+    let (lo, hi) = out.bbox();
+    let tol = 1e-6 * bleedner.math.fmax((1.0), hi.to(lo));
+    let ok = turned(m, out, tol) < (0.02);
+    bleedner.mesh.weld(mut out, tol);
+    (out, ok)
+}
+
+/// The share of the surface of `o`, an offset of `m` with the same faces, that is turned over: 0 when
+/// none is, and 1 when the solid is inside out.
+@inline(never)
+fn turned(m: bleedner.mesh.Mesh, o: bleedner.mesh.Mesh, tol: f64) -> f64 {
+    if m.volume() * o.volume() < (0.0) {
+        return (1.0);
+    }
+    let (bad, all): (f64, f64) = (0.0, 1e-300);
+    for f in m.faces {
+        // The area along the original normal (corners that shrink to a point are welded later).
+        let n = m.face_normal(f);
+        let p = o.verts[f[0].to_u64()];
+        let s: f64 = 0.0;
+        let i = 1u64;
+        while (i + 1) < f.len() {
+            let a = (o.verts[(f[i]).to_u64()]);
+            let b = o.verts[f[i + 1].to_u64()];
+            s += bleedner.math.tri_normal(p, a, b).dot_far(n);
+            i = (i + 1);
+        }
+        all += s.abs();
+        if s < -tol * tol {
+            bad -= s;
+        }
+    }
+    bad / all
+}
+
+fn raw_corner(m: bleedner.mesh.Mesh, vn: Vec<Vec<bleedner.math.V3>>, adj_off: Vec<u32>, adj_data: Vec<u32>, ns: Vec<bleedner.math.V3>, start: u64, d: bleedner.math.V3, n: u64) -> Option<u64> {
+    let cur = start;
+    let steps = 0u64;
+    let cos2_lo = 1.0 - 1e-8;
+    let thresh = 1.0 - 1e-9;
+    while steps < n {
+        steps = steps + 1;
+        let pc = m.verts[cur];
+        let nxt = std.u64.MAX;
+        let ai = adj_off[cur].to_u64();
+        let aend = adj_off[cur + 1].to_u64();
+        while ai < aend {
+            let b = adj_data[ai].to_u64();
+            ai += 1;
+            let v = m.verts[b].sub(pc);
+            let dp = v.dot(d);
+            if dp > 0.0 {
+                let l2 = v.len2();
+                if dp * dp > cos2_lo * l2 && v.norm_in().dot(d) > thresh {
+                    nxt = b;
+                }
+            } else if v.len2() <= 1e-300 && d.z > thresh {
+                nxt = b;
+            }
+        }
+        if nxt == std.u64.MAX {
+            return .None;
+        }
+        let nb: view Vec<bleedner.math.V3> = vn[nxt];
+        let ok = nb.len() != 2;
+        let k = 0u64;
+        while k < nb.len() && !ok {
+            if nb[k].dot(ns[0]) < 0.9999 && nb[k].dot(ns[1]) < 0.9999 {
+                ok = true;
+            }
+            k = k + 1;
+        }
+        if ok {
+            return .Some(nxt);
+        }
+        cur = nxt;
+    }
+    .None
+}
+
+/// Like offset_inward, but keeps the vertex order of `m`. A flat top face at
+/// height `top` (within `tol`) moves up by t in place of down (open shells),
+/// so the walls beside it stay parallel to the outside. Above `most`, the average normal gets no more
+/// weight: the wall of a shell keeps its thickness or is left out, so there it only settles rounding.
+fn offset_raw(m: bleedner.mesh.Mesh, t: f64, top: f64, tol: f64, most: f64) -> bleedner.mesh.Mesh {
+    let n = m.verts.len();
+    let vn: Vec<Vec<bleedner.math.V3>> = bleedner.math.room(n);
+    for _ in 0..n {
+        vn.push(Vec.new());
+    }
+    for f in m.faces {
+        let fnrm = m.face_normal(f);
+        for vi in f {
+            let idx = vi.to_u64();
+            let dup = false;
+            let k = 0u64;
+            while k < vn[idx].len() && !dup {
+                if vn[idx][k].dot(fnrm) > 0.9999 {
+                    dup = true;
+                }
+                k = k + 1;
+            }
+            if !dup {
+                vn[idx].push(fnrm);
+            }
+        }
+    }
+    let out = m.dup();
+    let has_two = false;
+    for i in 0..n {
+        let p = m.verts[i];
+        let ns: view Vec<bleedner.math.V3> = vn[i];
+        if ns.is_empty() {
+            continue;
+        }
+        if ns.len() == 2 {
+            has_two = true;
+        }
+        // Least squares: sum n n^T x = sum n (n.p - t), regularized toward the
+        // average-normal offset. Normals that are nearly in one plane, as round a
+        // thin limb, or nearly one send it far along the surface; then it has more weight.
+        let avg = bleedner.math.V3.zero();
+        let ni = 0u64;
+        while ni < ns.len() {
+            avg = avg.add(ns[ni]);
+            ni += 1;
+        }
+        // Twice as far as the average normal has to go to meet the offset planes, squared.
+        let far = 4.0 * t * t * ((ns.len() * ns.len()).to_f64()) / bleedner.math.fmax(avg.len2(), (0.01));
+        let guess = p.sub(avg.norm_in().mul(t));
+        // Accumulate normal equations once; only the diagonal regularization term changes across retries.
+        let a0: [[f64; 3]; 3] = [[0.0f64; 3]; 3];
+        let r0: [f64; 3] = [0.0f64; 3];
+        let ni = 0u64;
+        while ni < ns.len() {
+            let q = ns[ni];
+            let d = if q.z > (0.999) && (p.z - top).abs() < tol { q.dot(p) + t } else { q.dot(p) - t };
+            a0[0][0] += q.x * q.x;
+            a0[0][1] += q.x * q.y;
+            a0[0][2] += q.x * q.z;
+            a0[1][0] += q.y * q.x;
+            a0[1][1] += q.y * q.y;
+            a0[1][2] += q.y * q.z;
+            a0[2][0] += q.z * q.x;
+            a0[2][1] += q.z * q.y;
+            a0[2][2] += q.z * q.z;
+            r0[0] += q.x * d;
+            r0[1] += q.y * d;
+            r0[2] += q.z * d;
+            ni += 1;
+        }
+        let reg = (1e-10);
+        loop {
+            let a = a0;
+            let r = r0;
+            a[0][0] += reg;
+            a[1][1] += reg;
+            a[2][2] += reg;
+            r[0] += reg * guess.x;
+            r[1] += reg * guess.y;
+            r[2] += reg * guess.z;
+            let x = match solve3(a, r) { .Some(x) => x, .None => guess };
+            out.verts[i] = x;
+            if reg > most || x.sub(p).len2() <= far {
+                break;
+            }
+            reg = reg * 100.0;
+        }
+    }
+    if !has_two {
+        return out;
+    }
+    // A vertex inside a straight edge sees only the two normals beside it,
+    // so the solve keeps its place along the edge while the corners at the
+    // ends slide; on a short wall they pass it and the surface folds. Put
+    // it back between its corners, in proportion.
+    // Build a flat CSR adjacency list (no per-vertex heap allocations).
+    let adj_off: Vec<u32> = bleedner.math.filled32(n + 1, 0u32);
+    for f in m.faces {
+        let a = f[f.len() - 1];
+        for b in f {
+            adj_off[a.to_u64() + 1] += 1;
+            adj_off[b.to_u64() + 1] += 1;
+            a = b;
+        }
+    }
+    bleedner.math.add_up(mut adj_off);
+    let adj_data: Vec<u32> = bleedner.math.filled32(adj_off[n].to_u64(), 0u32);
+    let cur = adj_off.clone();
+    for f in m.faces {
+        let a = f[f.len() - 1];
+        for b in f {
+            let pa = cur[a.to_u64()];
+            adj_data[pa.to_u64()] = b;
+            cur[a.to_u64()] = pa + 1;
+            let pb = cur[b.to_u64()];
+            adj_data[pb.to_u64()] = a;
+            cur[b.to_u64()] = pb + 1;
+            a = b;
+        }
+    }
+    let moved: Vec<(u64, bleedner.math.V3)> = Vec.new();
+    let i = 0;
+    while i < n {
+        if vn[i].len() == 2 {
+            let ns = vn[i];
+            let e = (ns[0]).cross_far((ns[1])).norm();
+            let p = m.verts[i];
+            // The corner reached walking along d through such vertices.
+            let ca = raw_corner(m, vn, adj_off, adj_data, ns, i, e.neg(), n);
+            let cb = raw_corner(m, vn, adj_off, adj_data, ns, i, e, n);
+            if ca is .Some(cav) {
+                if cb is .Some(cbv) {
+                    let pa = m.verts[cav];
+                    let ab = m.verts[cbv].sub(pa);
+                    let l2 = ab.len2();
+                    if l2 > 1e-24 {
+                        let s = p.sub(pa).dot(ab) / l2;
+                        let qa = out.verts[cav];
+                        moved.push((i, qa.add(out.verts[cbv].sub(qa).mul(s))));
+                    }
+                }
+            }
+        }
+        i = (i + 1);
+    }
+    for (vi, q) in moved {
+        out.verts[vi] = q;
+    }
+    out
+}
+
+fn det3(a: [[f64; 3]; 3]) -> f64 {
+    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+}
+
+/// Cramer's rule: x of a x = r.
+fn solve3(a: [[f64; 3]; 3], r: [f64; 3]) -> Option<bleedner.math.V3> {
+    let det = det3(a);
+    if det.abs() < (1e-12) {
+        return .None;
+    }
+    let dx = r[0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (r[1] * a[2][2] - a[1][2] * r[2])
+        + a[0][2] * (r[1] * a[2][1] - a[1][1] * r[2]);
+    let dy = a[0][0] * (r[1] * a[2][2] - a[1][2] * r[2])
+        - r[0] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * r[2] - r[1] * a[2][0]);
+    let dz = a[0][0] * (a[1][1] * r[2] - r[1] * a[2][1])
+        - a[0][1] * (a[1][0] * r[2] - r[1] * a[2][0])
+        + r[0] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    .Some(bleedner.math.v3(dx / det, dy / det, dz / det))
+}
+
+/// True if every edge of the mesh is convex (or flat).
+pub fn is_convex_solid(m: bleedner.mesh.Mesh) -> bool {
+    convex_planes(m) is .Some(_)
+}
+
+/// The face planes of a convex solid: every vertex lies behind each. .None for other solids.
+@inline(never)
+fn convex_planes(m: bleedner.mesh.Mesh) -> Option<Vec<(bleedner.math.V3, f64)>> {
+    let planes = face_planes(m);
+    let (lo, hi) = m.bbox();
+    let tol = 1e-7 * bleedner.math.fmax((1.0), hi.to(lo));
+    // Neighbours in the list are mostly neighbours in space: boxes of 16 corners, then of 4 boxes
+    // of the level below, up to one of all. Most are behind a plane as a whole.
+    let tree: Vec<Vec<(bleedner.math.V3, bleedner.math.V3)>> = [Vec.new()];
+    let vi = 0u64;
+    while vi < m.verts.len() {
+        let end = std.num.min(vi + 16, m.verts.len());
+        tree[0].push(box_with((m.verts[vi], m.verts[vi]), m.verts[vi..end]));
+        vi = end;
+    }
+    while tree[tree.len() - 1].len() > 1 {
+        let up: Vec<(bleedner.math.V3, bleedner.math.V3)> = Vec.new();
+        let i = 0u64;
+        for b in tree[tree.len() - 1] {
+            if i % 4 == 0 {
+                up.push(b);
+            }
+            let k = up.len() - 1;
+            up[k] = (up[k].0.min(b.0), up[k].1.max(b.1));
+            i = i + 1;
+        }
+        tree.push(up);
+    }
+    let work: Vec<(u64, u64)> = Vec.new();
+    for pl in planes {
+        work.push((tree.len() - 1, 0));
+        while work.try_pop() is .Some(at) {
+            let (l, i) = at;
+            if i >= tree[l].len() || box_behind(tree[l][i], pl.0, pl.1) {
+                continue;
+            }
+            if l > 0 {
+                let k = 0u64;
+                while k < 4 {
+                    work.push((l - 1, i * 4 + k));
+                    k = k + 1;
+                }
+                continue;
+            }
+            for p in m.verts[i * 16..std.num.min(i * 16 + 16, m.verts.len())] {
+                if pl.0.dot(p) - pl.1 > tol {
+                    return .None;
+                }
+            }
+        }
+    }
+    .Some(planes)
+}
+
+/// Distinct face planes of a mesh.
+fn face_planes(m: bleedner.mesh.Mesh) -> Vec<(bleedner.math.V3, f64)> {
+    let planes: Vec<(bleedner.math.V3, f64)> = Vec.new();
+    // Equal normals are found by cell: ones with a cosine over 1 - 1e-9 are under 5e-5 apart.
+    let grid = bleedner.mesh.PGrid.with_capacity((2e-4), m.faces.len());
+    for f in m.faces {
+        let n = m.face_normal(f);
+        let w = n.dot((m.verts[(f[0]).to_u64()]));
+        let (a, b) = (grid.key(n.sub(bleedner.math.V3.splat((5e-5)))), grid.key(n.add(bleedner.math.V3.splat((5e-5)))));
+        let dup = false;
+        let cx = a.0;
+        while cx <= b.0 && !dup {
+            let cy = a.1;
+            while cy <= b.1 && !dup {
+                let cz = a.2;
+                while cz <= b.2 && !dup {
+                    let at = grid.first((cx, cy, cz));
+                    while at != std.u32.MAX && !dup {
+                        let (id, more) = grid.next(at);
+                        at = more;
+                        let (pn, pw) = planes[id.to_u64()];
+                        dup = pn.dot(n) > (1.0) - 1e-9 && (pw - w).abs() < (1e-7);
+                    }
+                    cz += 1;
+                }
+                cy += 1;
+            }
+            cx += 1;
+        }
+        if !dup {
+            grid.insert(n, planes.len().to_u32());
+            planes.push((n, w));
+        }
+    }
+    planes
+}
+
+/// The corners of each face.
+@inline(never)
+fn sides(m: bleedner.mesh.Mesh) -> Vec<Vec<bleedner.math.V3>> {
+    let out = Vec.new();
+    for f in m.faces {
+        let v = bleedner.math.room(f.len());
+        for i in f {
+            v.push(m.verts[(i).to_u64()]);
+        }
+        out.push(v);
+    }
+    out
+}
+
+/// The faces of a convex solid that is being clipped, in order. One that is gone has no corners.
+struct Hull {
+    faces: Vec<Vec<bleedner.math.V3>>,
+    /// Per-face bounding box, updated when a face is added or clipped.
+    fboxes: Vec<(bleedner.math.V3, bleedner.math.V3)>,
+    /// How many are left.
+    left: u64,
+    /// Reusable scratch buffers for clip_convex.
+    room: Vec<bleedner.math.V3>,
+    cut_pts: Vec<bleedner.math.V3>,
+    pts: Vec<bleedner.math.V3>,
+    ks: Vec<u64>,
+    /// A box that holds each 16 faces in a row: a plane passes most of them by.
+    boxes: Vec<(bleedner.math.V3, bleedner.math.V3)>,
+    /// And one that holds each 16 of those.
+    tops: Vec<(bleedner.math.V3, bleedner.math.V3)>,
+}
+
+/// The faces with three corners or more, with their boxes.
+@inline(never)
+fn hull_of(move faces: Vec<Vec<bleedner.math.V3>>) -> Hull {
+    let h = Hull {
+        faces: bleedner.math.room(faces.len()),
+        fboxes: bleedner.math.room(faces.len()),
+        left: 0,
+        room: Vec.new(),
+        cut_pts: Vec.new(),
+        pts: Vec.new(),
+        ks: Vec.new(),
+        boxes: Vec.new(),
+        tops: Vec.new(),
+    }
+    for f in move faces {
+        if f.len() >= 3 { h.put(f) }
+    }
+    h
+}
+
+fn Hull.put(mut h: Hull, move f: Vec<bleedner.math.V3>) {
+    let fb = box_with((f[0], f[0]), f)
+    if h.faces.len() % 16 == 0 {
+        if h.boxes.len() % 16 == 0 {
+            h.tops.push(fb)
+        }
+        h.boxes.push(fb)
+    } else {
+        let k = h.boxes.len() - 1
+        h.boxes[k] = (h.boxes[k].0.min(fb.0), h.boxes[k].1.max(fb.1))
+    }
+    let t = (h.boxes.len() - 1) / 16
+    h.tops[t] = (h.tops[t].0.min(fb.0), h.tops[t].1.max(fb.1))
+    h.fboxes.push(fb)
+    h.faces.push(f)
+    h.left += 1
+}
+
+/// Fits box k from its faces' boxes (without updating tops[k / 16], which is batched per 16 blocks).
+@inline
+fn Hull.fit_box(mut h: Hull, k: u64) {
+    let any = false
+    let lo = bleedner.math.V3.zero()
+    let hi = bleedner.math.V3.zero()
+    let end = std.num.min(k * 16 + 16, h.faces.len())
+    let i = k * 16
+    while i < end {
+        if !h.faces[i].is_empty() {
+            let fb = h.fboxes[i]
+            if !any {
+                lo = fb.0
+                hi = fb.1
+                any = true
+            } else {
+                lo = lo.min(fb.0)
+                hi = hi.max(fb.1)
+            }
+        }
+        i += 1
+    }
+    if any {
+        h.boxes[k] = (lo, hi)
+    }
+}
+
+/// Fits top box t from its 16 block boxes.
+@inline
+fn Hull.fit_top(mut h: Hull, t: u64) {
+    let start = t * 16
+    let end = std.num.min(start + 16, h.boxes.len())
+    let (lo, hi) = h.boxes[start]
+    let i = start + 1
+    while i < end {
+        lo = lo.min(h.boxes[i].0)
+        hi = hi.max(h.boxes[i].1)
+        i += 1
+    }
+    h.tops[t] = (lo, hi)
+}
+
+/// The box with some points in it too; it has no bounds once one of them is not finite.
+fn box_with(b: (bleedner.math.V3, bleedner.math.V3), v: [bleedner.math.V3]) -> (bleedner.math.V3, bleedner.math.V3) {
+    let (lo, hi) = b
+    for p in v {
+        if !(p.x + p.y + p.z).is_finite() {
+            return (bleedner.math.V3.splat(-1.0 / 0.0), bleedner.math.V3.splat(1.0 / 0.0))
+        }
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    (lo, hi)
+}
+
+/// Whether the box tells that all in it lies more than 1e-10 behind the plane, with room for
+/// rounding. Never for one without bounds.
+@inline(always)
+fn box_behind(b: (bleedner.math.V3, bleedner.math.V3), n: bleedner.math.V3, w: f64) -> bool {
+    let x = if n.x > 0.0 { b.1.x } else { b.0.x }
+    let y = if n.y > 0.0 { b.1.y } else { b.0.y }
+    let z = if n.z > 0.0 { b.1.z } else { b.0.z }
+    n.x * x + n.y * y + n.z * z - w < -1e-10 - 1e-9 * (x.abs() + y.abs() + z.abs() + w.abs())
+}
+
+/// Clips a convex solid (its faces) by the half-space n.p <= w, capping the cut.
+@inline(never)
+fn clip_convex(mut hull: Hull, n: bleedner.math.V3, w: f64) {
+    let eps = 1e-10;
+    let cut_pts = std.mem.take(mut hull.cut_pts);
+    cut_pts.clear();
+    let np = std.mem.take(mut hull.room);
+    let nb = hull.boxes.len();
+    let g = 0u64;
+    let top_dirty = false;
+    while g < nb {
+        if g % 16 == 0 {
+            if top_dirty {
+                hull.fit_top(g / 16 - 1);
+                top_dirty = false;
+            }
+            if box_behind(hull.tops[g / 16], n, w) {
+                g = g + 16;
+                continue;
+            }
+        }
+        let at = g * 16;
+        let end = if at + 16 < hull.faces.len() { at + 16 } else { hull.faces.len() };
+        if box_behind(hull.boxes[g], n, w) {
+            at = end;
+        }
+        g = g + 1;
+        let less = false;
+        while at < end {
+            let k = hull.faces[at].len();
+            if k == 0 || box_behind(hull.fboxes[at], n, w) {
+                at = at + 1;
+                continue;
+            }
+            // Keep points within eps on the clipping path since they also contribute to the cap.
+            let all_inside = true;
+            for p in hull.faces[at] {
+                if !(n.dot(p) - w < -eps) {
+                    all_inside = false;
+                    break;
+                }
+            }
+            if !all_inside {
+                np.clear();
+                let cut_from = cut_pts.len();
+                let first = hull.faces[at][0];
+                let a = first;
+                let da = n.dot(a) - w;
+                let i = 1u64;
+                while i <= k {
+                    let b = if i < k { hull.faces[at][i] } else { first };
+                    let db = n.dot(b) - w;
+                    if da <= eps {
+                        np.push(a);
+                        if da.abs() <= eps {
+                            cut_pts.push(a);
+                        }
+                    }
+                    if (da < -eps && db > eps) || (da > eps && db < -eps) {
+                        let t = da / (da - db);
+                        let p = a.lerp(b, t);
+                        np.push(p);
+                        cut_pts.push(p);
+                    }
+                    a = b;
+                    da = db;
+                    i = i + 1;
+                }
+                // Fitting to a face of many corners costs more than a box too large.
+                less = less || k <= 64;
+                if np.len() >= 3 {
+                    if k <= 16 {
+                        hull.faces[at].clear();
+                        for p in np {
+                            hull.faces[at].push(p);
+                        }
+                        hull.fboxes[at] = box_with((hull.faces[at][0], hull.faces[at][0]), hull.faces[at]);
+                    } else {
+                        std.mem.swap(mut hull.faces[at], mut np);
+                        if k <= 64 {
+                            hull.fboxes[at] = box_with((hull.faces[at][0], hull.faces[at][0]), hull.faces[at]);
+                        } else {
+                            // A cut point can lie a rounding error outside the box.
+                            hull.fboxes[at] = box_with(hull.fboxes[at], cut_pts[cut_from..cut_pts.len()]);
+                            hull.boxes[g - 1] = box_with(hull.boxes[g - 1], cut_pts[cut_from..cut_pts.len()]);
+                            hull.tops[(g - 1) / 16] = box_with(hull.tops[(g - 1) / 16], cut_pts[cut_from..cut_pts.len()]);
+                        }
+                    }
+                } else {
+                    hull.faces[at].clear();
+                    hull.left = hull.left - 1;
+                }
+            }
+            at = at + 1;
+        }
+        if less {
+            hull.fit_box(g - 1);
+            top_dirty = true;
+        }
+    }
+    if top_dirty {
+        hull.fit_top((nb - 1) / 16);
+    }
+    hull.room = np;
+    // The rest close up once half of them are gone.
+    if hull.left * 2 < hull.faces.len() {
+        let all = std.mem.take(mut hull.faces);
+        let save_room = std.mem.take(mut hull.room);
+        let save_pts = std.mem.take(mut hull.pts);
+        let save_ks = std.mem.take(mut hull.ks);
+        hull = hull_of(all);
+        hull.room = save_room;
+        hull.pts = save_pts;
+        hull.ks = save_ks;
+    }
+    // Cap: order the cut points around their centroid.
+    if cut_pts.len() >= 3 {
+        let c = bleedner.math.V3.zero();
+        for p in cut_pts {
+            c = c.add(p);
+        }
+        c = c.mul(1.0 / cut_pts.len().to_f64());
+        let u = bleedner.math.perp(n);
+        let v = n.cross(u);
+        let pts = std.mem.take(mut hull.pts);
+        let ks = std.mem.take(mut hull.ks);
+        pts.clear();
+        ks.clear();
+        for p in cut_pts {
+            let d = p.sub(c);
+            // From the last one back: the face before has often left the same point.
+            let j = pts.len();
+            while j > 0 && !(pts[j - 1].sub(p).len2() < 1e-18) {
+                j = j - 1;
+            }
+            if j == 0 {
+                pts.push(p);
+                ks.push(bleedner.math.fkey(bleedner.elementary.atan2(d.dot(v), d.dot(u))));
+            }
+        }
+        if pts.len() >= 3 {
+            // Counter-clockwise around n seen from outside: angle increases about n... cap normal must be +n.
+            let cap: Vec<bleedner.math.V3> = bleedner.math.room(pts.len());
+            let ord = bleedner.math.sort_order(ks);
+            for i in ord {
+                cap.push(pts[i]);
+            }
+            // Area-weighted (Newell-style) normal: the first three points can
+            // be collinear (cut points from T-junction vertices), whose
+            // cross product is pure rounding noise.
+            let nn = bleedner.math.V3.zero();
+            let i = 1u64;
+            while i + 1 < cap.len() {
+                nn = nn.add(cap[i].sub(cap[0]).cross(cap[i + 1].sub(cap[0])));
+                i = i + 1;
+            }
+            if nn.dot(n) < 0.0 {
+                bleedner.math.back(mut cap);
+            }
+            hull.put(cap);
+        }
+        hull.pts = pts;
+        hull.ks = ks;
+    }
+    hull.cut_pts = cut_pts;
+}
+
+/// Erosion of a convex solid by t (exact): intersect its face planes moved
+/// inward. Planes in `skip` are left out (open shells).
+fn erode_convex(m: bleedner.mesh.Mesh, planes: Vec<(bleedner.math.V3, f64)>, t: f64, open_top: bool) -> bleedner.mesh.Mesh {
+    let (lo, hi) = m.bbox();
+    let d = hi.to(lo) + t * 4.0 + 1.0;
+    let big = bleedner.mesh.make_box((1.0), (1.0), (1.0)).transformed(bleedner.math.Mat.translate(lo.add(hi).mul((0.5))).mul(bleedner.math.Mat.scale(bleedner.math.V3.splat(d * 2.0))));
+    let polys = hull_of(sides(big));
+    let tol = 1e-6 * bleedner.math.fmax((1.0), hi.to(lo));
+    for (n, w) in planes {
+        if open_top && n.z > (0.999) && (w - hi.z).abs() < tol {
+            continue;
+        }
+        clip_convex(mut polys, n, w - t);
+        if polys.left == 0 {
+            break;
+        }
+    }
+    faces_of(polys)
+}
+
+/// The mesh of some faces that close.
+@inline(never)
+fn faces_of(polys: Hull) -> bleedner.mesh.Mesh {
+    let out = bleedner.mesh.Mesh.new();
+    for p in polys.faces {
+        if !p.is_empty() {
+            add_face(mut out, p);
+        }
+    }
+    bleedner.csg.cleanup(mut out);
+    out
+}
+
+/// Hollows a solid, leaving walls of thickness t; open_top removes the top cap.
+/// .None when a convex solid has no room inside the walls, or a face is narrower
+/// than the wall: its offset turns over, and the inner surface passes through itself.
+pub fn shell(m0: bleedner.mesh.Mesh, t: f64, open_top: bool) -> Option<bleedner.mesh.Mesh> {
+    // Without face planes, erode_convex would return its entire starting box.
+    if m0.faces.is_empty() {
+        return .Some(m0.clone());
+    }
+    // Warped quads are offset as the two triangles they are drawn as, so the
+    // inner surface is split the same way as the outer one.
+    let split = bleedner.mesh.split_warped(m0);
+    let m = split;
+    let (lo, hi) = m.bbox();
+    let cp = convex_planes(m);
+    if cp is .Some(planes) {
+        let inner = erode_convex(m, planes, t, open_top);
+        let out: Option<bleedner.mesh.Mesh> = if inner.faces.is_empty() {
+            .None
+        } else if open_top || t < 1e-4 * hi.to(lo) {
+            .Some(bleedner.csg.boolean(m, inner, bleedner.csg.Op.Subtract))
+        } else {
+            // All of it is inside: a hollow, with no face cut.
+            inner.invert();
+            let out = m.dup();
+            out.take(mut inner);
+            .Some(out)
+        };
+        return out;
+    }
+    let tol = 1e-6 * bleedner.math.fmax(hi.to(lo), (1.0));
+    let inner = offset_raw(m, t, hi.z, if open_top { tol } else { (-1.0) }, (1e-9));
+    // The boolean can still close such a surface, with folds of zero
+    // thickness that break the next boolean, so look at the faces themselves.
+    if turned(m, inner, tol) > (0.0) {
+        return .None;
+    }
+    // Below this height the wall has to be whole.
+    let below = (1e300);
+    if open_top {
+        let i = 0;
+        while i < m.verts.len() {
+            let z = (m.verts[i]).z;
+            // The faces that open can slope by 0.0448, see offset_raw.
+            if hi.z - z < 0.045 * hi.to(lo) {
+                below = bleedner.math.fmin(below, z - tol);
+            }
+            // Top vertices off a flat top face (a peak) still go straight up, out through
+            // the faces beside them.
+            if (z - hi.z).abs() < tol && (inner.verts[i]).z < hi.z + 0.5 * t {
+                inner.verts[i].z = hi.z + t + 0.1 * hi.to(lo);
+                below = (-1e300);
+            }
+            i = (i + 1);
+        }
+    }
+    // Corners whose fillet radius shrank to zero collapse into one point.
+    let (ilo, ihi) = inner.bbox();
+    bleedner.mesh.weld(mut inner, 1e-6 * bleedner.math.fmax((1.0), ihi.to(ilo)));
+    // Walls that meet in a notch can pass through one another without a face turning over. The
+    // boolean takes the inside of such a surface for outside, or not, by how the part is turned.
+    if bleedner.csg.pierced(inner) {
+        let clean = bleedner.csg.untangle(inner);
+        inner = clean;
+    }
+    // Where the wall shrinks to a point on an edge, that point is no corner of the edge any more, but
+    // its place is still there twice.
+    let out = bleedner.csg.boolean_try(m, inner, bleedner.csg.Op.Subtract, true);
+    let thin = no_wall(m, inner, out, below, 1e-6 * hi.to(lo));
+    if thin {
+        return .None;
+    }
+    bleedner.csg.drop_unused(mut out);
+    .Some(out)
+}
+
+/// Whether the wall between `m` and the inner surface is gone somewhere in `out`, the one less the
+/// other. Where it shrinks to a point or an edge, the boolean gives each side its own copy of the
+/// corners, but whoever reads the file joins them again. Where the inside comes out, the two cross
+/// in corners that neither has, but that lie on both (within `eps`). Not so the corners that some
+/// booleans add in the middle of a face.
+@inline(never)
+fn no_wall(m: bleedner.mesh.Mesh, inner: bleedner.mesh.Mesh, out: bleedner.mesh.Mesh, below: f64, eps: f64) -> bool {
+    let cap = 64u64;
+    // Room for all: `out` can be the smallest.
+    while cap / 2 < ((m.verts.len() + inner.verts.len()) + out.verts.len()) {
+        cap = (cap * 2);
+    }
+    let set = bleedner.math.filled(cap, 0);
+    let new = Vec.new();
+    let touching = visit(mut set, m, 1, (-1e300), mut new);
+    visit(mut set, inner, 2, (-1e300), mut new);
+    let twice = visit(mut set, out, 3, below, mut new);
+    only_on(mut new, m, eps);
+    only_on(mut new, inner, eps);
+    let crossed = !new.is_empty();
+    crossed || twice > touching
+}
+
+/// Takes the points away that are not within `eps` of the surface of `m`.
+@inline(never)
+fn only_on(mut ps: Vec<bleedner.math.V3>, m: bleedner.mesh.Mesh, eps: f64) {
+    if ps.is_empty() {
+        return;
+    }
+    let ts = bleedner.csg.tri_list(m);
+    if ts.is_empty() {
+        ps.clear();
+        return;
+    }
+    let pad = bleedner.math.V3.splat(eps);
+    if ps.len() * ts.len() > 32768 {
+        // Spatial grid over triangles (expanded by eps) to avoid O(|ps| * |ts|).
+        let (lo, hi) = m.bbox();
+        let lo = lo.sub(pad);
+        let ext = hi.add(pad).sub(lo).max(bleedner.math.V3.splat(1e-9));
+        let gn = 1u64;
+        while gn < 48 && gn * gn * gn < ts.len() { gn += 1; }
+        let gf = gn.to_f64();
+        let last = gf - 1.0;
+        let per = bleedner.math.v3(gf / ext.x, gf / ext.y, gf / ext.z);
+        let ncells = gn * gn * gn;
+        let off = bleedner.math.filled32(ncells + 1, 0u32);
+        let boxes: Vec<(bleedner.math.V3, bleedner.math.V3)> = bleedner.math.room(ts.len());
+        let ti = 0u64;
+        while ti < ts.len() {
+            let t = ts[ti];
+            let blo = t.0.min(t.1).min(t.2).sub(pad);
+            let bhi = t.0.max(t.1).max(t.2).add(pad);
+            boxes.push((blo, bhi));
+            let x0 = bleedner.math.fmin(bleedner.math.fmax((blo.x - lo.x) * per.x, 0.0), last).to_u64();
+            let y0 = bleedner.math.fmin(bleedner.math.fmax((blo.y - lo.y) * per.y, 0.0), last).to_u64();
+            let z0 = bleedner.math.fmin(bleedner.math.fmax((blo.z - lo.z) * per.z, 0.0), last).to_u64();
+            let x1 = bleedner.math.fmin(bleedner.math.fmax((bhi.x - lo.x) * per.x, 0.0), last).to_u64();
+            let y1 = bleedner.math.fmin(bleedner.math.fmax((bhi.y - lo.y) * per.y, 0.0), last).to_u64();
+            let z1 = bleedner.math.fmin(bleedner.math.fmax((bhi.z - lo.z) * per.z, 0.0), last).to_u64();
+            let z = z0;
+            while z <= z1 {
+                let zy = z * gn;
+                let y = y0;
+                while y <= y1 {
+                    let row = (zy + y) * gn;
+                    let x = x0;
+                    while x <= x1 { off[row + x + 1] += 1; x += 1; }
+                    y += 1;
+                }
+                z += 1;
+            }
+            ti += 1;
+        }
+        bleedner.math.add_up(mut off);
+        let data = bleedner.math.filled32(off[ncells].to_u64(), 0u32);
+        let cur = off.clone();
+        let ti = 0u64;
+        while ti < ts.len() {
+            let (blo, bhi) = boxes[ti];
+            let x0 = bleedner.math.fmin(bleedner.math.fmax((blo.x - lo.x) * per.x, 0.0), last).to_u64();
+            let y0 = bleedner.math.fmin(bleedner.math.fmax((blo.y - lo.y) * per.y, 0.0), last).to_u64();
+            let z0 = bleedner.math.fmin(bleedner.math.fmax((blo.z - lo.z) * per.z, 0.0), last).to_u64();
+            let x1 = bleedner.math.fmin(bleedner.math.fmax((bhi.x - lo.x) * per.x, 0.0), last).to_u64();
+            let y1 = bleedner.math.fmin(bleedner.math.fmax((bhi.y - lo.y) * per.y, 0.0), last).to_u64();
+            let z1 = bleedner.math.fmin(bleedner.math.fmax((bhi.z - lo.z) * per.z, 0.0), last).to_u64();
+            let t32 = ti.to_u32();
+            let z = z0;
+            while z <= z1 {
+                let zy = z * gn;
+                let y = y0;
+                while y <= y1 {
+                    let row = (zy + y) * gn;
+                    let x = x0;
+                    while x <= x1 {
+                        let c = row + x;
+                        let pos = cur[c];
+                        data[pos.to_u64()] = t32;
+                        cur[c] = pos + 1;
+                        x += 1;
+                    }
+                    y += 1;
+                }
+                z += 1;
+            }
+            ti += 1;
+        }
+        let n = 0u64;
+        let i = 0u64;
+        while i < ps.len() {
+            let p = ps[i];
+            i += 1;
+            let cx = bleedner.math.fmin(bleedner.math.fmax((p.x - lo.x) * per.x, 0.0), last).to_u64();
+            let cy = bleedner.math.fmin(bleedner.math.fmax((p.y - lo.y) * per.y, 0.0), last).to_u64();
+            let cz = bleedner.math.fmin(bleedner.math.fmax((p.z - lo.z) * per.z, 0.0), last).to_u64();
+            let cell = (cz * gn + cy) * gn + cx;
+            let k = off[cell].to_u64();
+            let end = off[cell + 1].to_u64();
+            while k < end {
+                let idx = data[k].to_u64();
+                k += 1;
+                let (blo, bhi) = boxes[idx];
+                if p.x >= blo.x && p.x <= bhi.x && p.y >= blo.y && p.y <= bhi.y && p.z >= blo.z && p.z <= bhi.z {
+                    let t = ts[idx];
+                    if bleedner.lang.point_tri_dist(p, t.0, t.1, t.2) < eps {
+                        ps[n] = p;
+                        n += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        ps.truncate(n);
+        return;
+    }
+    let n = 0u64;
+    let i = 0u64;
+    while i < ps.len() {
+        let p = ps[i];
+        i = (i + 1);
+        for t in ts {
+            if bleedner.lang.point_tri_dist(p, t.0, t.1, t.2) < eps {
+                ps[n] = p;
+                n = (n + 1);
+                break;
+            }
+        }
+    }
+    ps.truncate(n);
+}
+
+/// Puts the places of the corners of `m` in a hashed set, with `who` in the lowest bits, and those
+/// not there yet and under `below` in `new`. Returns how many `who` had put there before. The
+/// boolean copies places bit by bit.
+@inline(never)
+fn visit(mut set: Vec<u64>, m: bleedner.mesh.Mesh, who: u64, below: f64, mut new: Vec<bleedner.math.V3>) -> u64 {
+    let twice = 0u64;
+    for p in m.verts {
+        let h = 0u64;
+        for c in [p.x, p.y, p.z] {
+            h = (h ^ (c + 0.0).to_bits()).wrapping_mul(0x9E3779B97F4A7C15);
+            h ^= h >> 32;
+        }
+        h = (h & (std.u64.MAX - 3)) | who;
+        let i = h >> 8;
+        let old = 0u64;
+        loop {
+            i = i % set.len();
+            old = set[i];
+            if old == 0 || (old ^ h) < 4 {
+                break;
+            }
+            i = i + 1;
+        }
+        set[i] = h;
+        if old == 0 && p.z < below {
+            new.push(p);
+        }
+        if old == h {
+            twice = twice + 1;
+        }
+    }
+    twice
+}
+
+/// Catmull-Clark subdivision on a closed polygon mesh. Edges whose faces meet at more than
+/// `crease` degrees (none if 0) stay sharp, by Sculta's rules.
+pub fn subsurf(m: bleedner.mesh.Mesh, levels: u64, crease: f64) -> bleedner.mesh.Mesh {
+    let cur = m.dup();
+    for l in 0..levels {
+        let next = catmull_clark(cur, crease);
+        cur = next;
+    }
+    cur
+}
+
+@inline(never)
+fn catmull_clark(m: bleedner.mesh.Mesh, crease: f64) -> bleedner.mesh.Mesh {
+    let nv = m.verts.len();
+    let nf = m.faces.len();
+    // Two faces meeting at more than `crease` have normals whose dot is below ct; -2 never is.
+    let ct = if crease > (0.0) { bleedner.elementary.cos(bleedner.math.deg(crease)) } else { (-2.0) };
+    // At each vertex the sum of the middles, and how many: of its faces, of its edges and of its sharp
+    // edges (on the boundary, or creased).
+    let near: Vec<[(bleedner.math.V3, u64); 3]> = bleedner.math.filled(nv, [(bleedner.math.V3.zero(), 0); 3]);
+    let fpts: Vec<bleedner.math.V3> = bleedner.math.room(nf);
+    let fnrms: Vec<bleedner.math.V3> = if crease > 0.0 { bleedner.math.room(nf) } else { Vec.new() };
+    let face_off: Vec<u32> = bleedner.math.room(nf);
+    let deg: Vec<u32> = bleedner.math.filled32(nv + 1, 0u32);
+    let nh = 0u64;
+    let fi = 0u64;
+    while fi < nf {
+        let f: view Vec<u32> = m.faces[fi];
+        let k = f.len();
+        face_off.push(nh.to_u32());
+        let c = bleedner.math.V3.zero();
+        let i = 0u64;
+        while i < k {
+            let a = f[i];
+            let b = f[if i + 1 < k { i + 1 } else { 0 }];
+            c = c.add(m.verts[a.to_u64()]);
+            let u = std.num.min(a, b).to_u64();
+            deg[u + 1] += 1;
+            i += 1;
+        }
+        let c = c.mul((1.0) / k.to_f64());
+        let i = 0u64;
+        while i < k {
+            let idx = f[i].to_u64();
+            let to = near[idx][0];
+            near[idx][0] = (to.0.add(c), to.1 + 1);
+            i += 1;
+        }
+        fpts.push(c);
+        if crease > 0.0 {
+            fnrms.push(m.face_normal(m.faces[fi]));
+        }
+        nh += k;
+        fi += 1;
+    }
+    // Bucket-sort half-edges by u = min(a, b) in O(E + V), then sort each tiny per-vertex bucket by v.
+    bleedner.math.add_up(mut deg);
+    let cur = deg.clone();
+    let b_v: Vec<u32> = bleedner.math.filled32(nh, 0u32);
+    let b_f: Vec<u32> = bleedner.math.filled32(nh, 0u32);
+    let b_h: Vec<u32> = bleedner.math.filled32(nh, 0u32);
+    let fi = 0u64;
+    while fi < nf {
+        let f: view Vec<u32> = m.faces[fi];
+        let k = f.len();
+        let off = face_off[fi];
+        let fi32 = fi.to_u32();
+        let i = 0u64;
+        while i < k {
+            let a = f[i];
+            let b = f[if i + 1 < k { i + 1 } else { 0 }];
+            let u = std.num.min(a, b).to_u64();
+            let v = std.num.max(a, b);
+            let pos = cur[u].to_u64();
+            cur[u] = (pos + 1).to_u32();
+            b_v[pos] = v;
+            b_f[pos] = fi32;
+            b_h[pos] = off + i.to_u32();
+            i += 1;
+        }
+        fi += 1;
+    }
+    // Group unique edges in ascending (u, v) order and record each half-edge's edge vertex index directly.
+    let ebase = nv + nf;
+    let epts: Vec<bleedner.math.V3> = bleedner.math.room(nh / 2 + 1);
+    let he_edge: Vec<u32> = bleedner.math.filled32(nh, 0u32);
+    let u = 0u64;
+    while u < nv {
+        let start = deg[u].to_u64();
+        let end = deg[u + 1].to_u64();
+        // Stable insertion sort on this vertex's bucket (typically 2-6 edges).
+        let p = start + 1;
+        while p < end {
+            let kv = b_v[p];
+            let kf = b_f[p];
+            let kh = b_h[p];
+            let q = p;
+            while q > start && b_v[q - 1] > kv {
+                b_v[q] = b_v[q - 1];
+                b_f[q] = b_f[q - 1];
+                b_h[q] = b_h[q - 1];
+                q -= 1;
+            }
+            b_v[q] = kv;
+            b_f[q] = kf;
+            b_h[q] = kh;
+            p += 1;
+        }
+        let pu = m.verts[u];
+        let prev_v = std.u32.MAX;
+        let prev_eid = 0u32;
+        let p = start;
+        while p < end {
+            let v32 = b_v[p];
+            let f0 = b_f[p].to_u64();
+            let h0 = b_h[p].to_u64();
+            p += 1;
+            let v = v32.to_u64();
+            let both = pu.add(m.verts[v]);
+            let mid = both.mul(0.5);
+            let at = mid;
+            let sharp = true;
+            let eid = if v32 == prev_v {
+                prev_eid
+            } else {
+                let id = (ebase + epts.len()).to_u32();
+                prev_v = v32;
+                prev_eid = id;
+                id
+            };
+            he_edge[h0] = eid;
+            if p < end && b_v[p] == v32 {
+                let f1 = b_f[p].to_u64();
+                let h1 = b_h[p].to_u64();
+                p += 1;
+                he_edge[h1] = eid;
+                if !(crease > 0.0 && fnrms[f0].dot(fnrms[f1]) < ct) {
+                    at = both.add(fpts[f0]).add(fpts[f1]).mul(0.25);
+                    sharp = false;
+                }
+            }
+            let e_u = near[u][1];
+            near[u][1] = (e_u.0.add(mid), e_u.1 + 1);
+            let e_v = near[v][1];
+            near[v][1] = (e_v.0.add(mid), e_v.1 + 1);
+            if sharp {
+                let b_u = near[u][2];
+                near[u][2] = (b_u.0.add(mid), b_u.1 + 1);
+                let b_v2 = near[v][2];
+                near[v][2] = (b_v2.0.add(mid), b_v2.1 + 1);
+            }
+            epts.push(at);
+        }
+        u += 1;
+    }
+    let out = bleedner.mesh.Mesh.new();
+    out.verts = bleedner.math.room(nv + nf + epts.len());
+    out.faces = bleedner.math.room(nh);
+    out.mat = m.mat.clone();
+    out.smooth = if m.smooth > 0.0 { m.smooth } else { 180.0 };
+    out.pivot = m.pivot.clone();
+    let vi = 0u64;
+    while vi < nv {
+        let p = m.verts[vi];
+        let f = near[vi][0];
+        let e = near[vi][1];
+        let b = near[vi][2];
+        out.add_vert(if f.1 == 0 || b.1 > 2 || (b.1 > 0 && crease <= 0.0) {
+            p
+        } else if b.1 == 2 {
+            b.0.mul(0.25).add(p.mul(0.5))
+        } else if b.1 == 1 {
+            b.0.add(p).mul(0.5)
+        } else {
+            let n = f.1.to_f64();
+            let r = e.0.mul(1.0 / e.1.to_f64());
+            f.0.mul(1.0 / n).add(r.mul(2.0)).add(p.mul(n - 3.0)).mul(1.0 / n)
+        });
+        vi = vi + 1;
+    }
+    let fbase = out.verts.len();
+    for p in fpts {
+        out.add_vert(p);
+    }
+    for p in epts {
+        out.add_vert(p);
+    }
+    let fi = 0u64;
+    while fi < nf {
+        let f: view Vec<u32> = m.faces[fi];
+        let k = f.len();
+        let off = face_off[fi].to_u64();
+        let fvert = (fbase + fi).to_u32();
+        let last = he_edge[off + k - 1];
+        let i = 0u64;
+        while i < k {
+            let cur = f[i];
+            let next = he_edge[off + i];
+            out.quad(cur, next, fvert, last);
+            last = next;
+            i = i + 1;
+        }
+        fi = fi + 1;
+    }
+    out
+}
+
+/// `v` with coordinate `a` (0, 1, 2) set to `x`.
+@inline(never)
+pub fn put(v: bleedner.math.V3, a: u64, x: f64) -> bleedner.math.V3 {
+    bleedner.math.v3(if a == 0 { x } else { v.x }, if a == 1 { x } else { v.y }, if a == 2 { x } else { v.z })
+}
+
+/// Point (i, j) of triangle a b c cut into n x n: a + (b - a) i / n + (c - a) j / n.
+@inline(always)
+fn grid_in(a: bleedner.math.V3, ab: bleedner.math.V3, ac: bleedner.math.V3, nf: f64, i: u64, j: u64) -> bleedner.math.V3 {
+    a.add(ab.mul(i.to_f64() / nf)).add(ac.mul(j.to_f64() / nf))
+}
+
+/// Cuts every triangle of `m` into `n` x `n` pieces and welds the shared vertices.
+@inline(never)
+pub fn deform_grid(m: bleedner.mesh.Mesh, tv: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, n: u64, tol: f64) -> bleedner.mesh.Mesh {
+    let o = m.dup();
+    o.verts = Vec.new();
+    o.faces = Vec.new();
+    if n == 1 {
+        let seen = bleedner.math.filled32(tv.len(), std.u32.MAX);
+        o.verts.reserve(tv.len());
+        o.faces.reserve(ts.len());
+        for t in ts {
+            let v0 = t[0].to_u64();
+            let v1 = t[1].to_u64();
+            let v2 = t[2].to_u64();
+            let a = tv[v0];
+            let p = seen[v0];
+            if p == std.u32.MAX {
+                p = o.verts.len().to_u32();
+                o.verts.push(a);
+                seen[v0] = p;
+            }
+            let q = seen[v1];
+            if q == std.u32.MAX {
+                q = o.verts.len().to_u32();
+                o.verts.push(a.add(tv[v1].sub(a)));
+                seen[v1] = q;
+            }
+            let r = seen[v2];
+            if r == std.u32.MAX {
+                r = o.verts.len().to_u32();
+                o.verts.push(a.add(tv[v2].sub(a)));
+                seen[v2] = r;
+            }
+            o.faces.push([p, q, r].to_vec());
+        }
+        bleedner.mesh.weld(mut o, tol);
+        return o;
+    }
+    let stride = n + 1;
+    let nf = n.to_f64();
+    let ids = bleedner.math.filled32(stride * stride, std.u32.MAX);
+    o.verts.reserve(ts.len() * (n + 1) * (n + 2) / 2);
+    o.faces.reserve(ts.len() * n * n);
+    for t in ts {
+        let a = tv[t[0].to_u64()];
+        let ab = tv[t[1].to_u64()].sub(a);
+        let ac = tv[t[2].to_u64()].sub(a);
+        let i = 0u64;
+        while i < n {
+            let j = 0u64;
+            while j + i < n {
+                let i00 = i * stride + j;
+                if ids[i00] == std.u32.MAX {
+                    ids[i00] = o.verts.len().to_u32();
+                    o.verts.push(grid_in(a, ab, ac, nf, i, j));
+                }
+                let p = ids[i00];
+                let i10 = (i + 1) * stride + j;
+                if ids[i10] == std.u32.MAX {
+                    ids[i10] = o.verts.len().to_u32();
+                    o.verts.push(grid_in(a, ab, ac, nf, i + 1, j));
+                }
+                let q = ids[i10];
+                let i01 = i * stride + j + 1;
+                if ids[i01] == std.u32.MAX {
+                    ids[i01] = o.verts.len().to_u32();
+                    o.verts.push(grid_in(a, ab, ac, nf, i, j + 1));
+                }
+                let r = ids[i01];
+                let sp = p;
+                if (j + i) + 1 < n {
+                    let i11 = (i + 1) * stride + j + 1;
+                    if ids[i11] == std.u32.MAX {
+                        ids[i11] = o.verts.len().to_u32();
+                        o.verts.push(grid_in(a, ab, ac, nf, i + 1, j + 1));
+                    }
+                    sp = ids[i11];
+                }
+                o.faces.push([p, q, r].to_vec());
+                if sp != p {
+                    o.faces.push([q, sp, r].to_vec());
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        // Reset only the triangle's slots in `ids` for the next triangle.
+        let ri = 0u64;
+        while ri <= n {
+            let rj = 0u64;
+            let row = ri * stride;
+            while rj + ri <= n {
+                ids[row + rj] = std.u32.MAX;
+                rj += 1;
+            }
+            ri += 1;
+        }
+    }
+    bleedner.mesh.weld(mut o, tol);
+    o
+}
+
+/// How `deform` cuts a part with the triangles `tris`: in how many layers across axis `dir`, in what
+/// pieces an edge could stay besides, and into how many that cuts the longest. Halved up to four times, as Sculta splits, no triangle's edge would
+/// be longer than 1.15 times the part's length `len` over `steps`. A layer across the axis stays flat and a
+/// line in it straight, so layers do, as thin as those pieces of the edge that goes farthest along the axis.
+@inline(never)
+fn layers(m: bleedner.mesh.Mesh, tris: (Vec<bleedner.math.V3>, Vec<[u32; 3]>), dir: bleedner.math.V3, len: f64, steps: u64) -> (f64, f64, u64) {
+    let long = longest_edge(tris.0, tris.1);
+    let steps: f64 = steps.to_f64();
+    let count: f64 = tris.1.len().to_f64();
+    let n: f64 = 1.0;
+    while n < (16.0) && long > bleedner.math.fmax(len / steps, (1e-4)) * 1.15 && n * n * count <= (1e4) {
+        n = n * 2.0;
+        long = long * 0.5;
+    }
+    let far = 1e-6;
+    for f in m.faces {
+        let a = m.verts[f[0].to_u64()].dot(dir);
+        for v in f {
+            let b = m.verts[v.to_u64()].dot(dir);
+            far = bleedner.math.fmax(far, (b - a).abs());
+            a = b;
+        }
+    }
+    (bleedner.math.fmin(bleedner.math.fmax(len / far * 1.2 * n, (steps)), (64.0)), long, n.to_u64())
+}
+
+/// The length of the longest edge.
+@inline(never)
+pub fn longest_edge(tv: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>) -> f64 {
+    let most = 0.0f64;
+    for t in ts {
+        let a = tv[t[2].to_u64()];
+        let i = 0u64;
+        while i < 3 {
+            let b = tv[(t[i]).to_u64()];
+            most = bleedner.math.fmax(most, b.sub(a).len2());
+            a = b;
+            i = (i + 1);
+        }
+    }
+    most.sqrt()
+}
+
+/// Sculta's deform: mode `md` 0 bend, 1 twist or 2 taper along axis `ax` by `ang` degrees or
+/// factor `k`, or 4 lattice the part's box into the 8 corners in `c8`, in (x, y, z) bit order. The
+/// faces are cut first, as `layers` says for `steps` (0: 8 for a taper, 6 for a lattice, else one for
+/// each 12 degrees, 8 to 24).
+@inline(never)
+pub fn deform(m: bleedner.mesh.Mesh, md: u64, ax: u64, ang: f64, k: f64, steps: u64, c8: Vec<bleedner.math.V3>) -> bleedner.mesh.Mesh {
+    let tris = m.tri_mesh();
+    let (lo, hi) = m.bbox();
+    let sz = hi.sub_far(lo);
+    let ax = if md == 4 { 2 } else { ax % 3 };
+    let len = sz.axis(ax);
+    let st = if md == 4 {
+        6u64
+    } else if steps > 0 {
+        if steps < 2 { 2u64 } else { steps }
+    } else if md == 2 {
+        8u64
+    } else {
+        let c = (ang.abs() / 12.0).ceil().to_u64();
+        if c < 8 { 8u64 } else if c > 24 { 24u64 } else { c }
+    };
+    let c = lo.lerp(hi, 0.5);
+    let span = bleedner.math.fmax(len, 1e-6);
+    let g = bleedner.math.deg(ang);
+    // Along the axis, the two across it, and of these the one that a bend goes to.
+    let da = put(bleedner.math.V3.zero(), ax, 1.0);
+    let di = put(bleedner.math.V3.zero(), (ax + 1) % 3, 1.0);
+    let dj = put(bleedner.math.V3.zero(), (ax + 2) % 3, 1.0);
+    let (db, dz) = if ax == 0 { (dj, di) } else { (di, dj) };
+    let (l, long, n) = layers(m, tris, da, len, st);
+    // What turns from one layer to the next is in pieces too: all of a twist, and in a bend the faces
+    // that neither go along its middle axis nor stand square to it. These bulge no more than the layers do.
+    let arm = sz.sub_far(da.mul(len)).len() * 0.5;
+    // The one way that is cut like that, if not all are.
+    let only = bleedner.math.V3.zero();
+    if md == 0 {
+        arm = span / g.abs() + sz.dot(db) * 0.5;
+        only = da;
+        for t in tris.1 {
+            let a0 = tris.0[t[0].to_u64()];
+            let a1 = tris.0[t[1].to_u64()];
+            let a2 = tris.0[t[2].to_u64()];
+            let n = bleedner.math.tri_normal(a0, a1, a2);
+            let (z, all) = (n.dot(dz) * n.dot(dz), n.len2());
+            if z * (all - z) > 1e-12 * all * all {
+                only = db;
+            }
+        }
+    } else if md == 2 {
+        only = da;
+    }
+    let cells = sz.mul(1.0 / bleedner.math.fmax(long, arm * g.abs() / l * 0.9));
+    if only.len2() > (0.0) {
+        cells = only.mul(cells.dot(only));
+    }
+    if md < 3 {
+        cells = put(cells, ax, l);
+    }
+    let o = bleedner.csg.cut_cells(m, tris, n, lo, sz, cells);
+    o.hold();
+    for v in mut o.verts {
+        let p = v;
+        let r = p.sub_far(c);
+        let u = r.dot(da) / span + 0.5;
+        v = if md == 0 {
+            if g.abs() <= (1e-5) {
+                p
+            } else {
+                // Arc radius length / angle keeps the length along the centre line.
+                let rad = span / g;
+                let (x, y) = (r.dot(da), r.dot(db));
+                let q = rad - y;
+                let (s, k) = (bleedner.elementary.sin((x / rad)), bleedner.elementary.cos((x / rad)));
+                p.add(da.mul(q * s - x)).add(db.mul(q - q * k))
+            }
+        } else if md < 3 {
+            let (turn, sc): (f64, f64) = if md == 1 { (g * (u - 0.5), 1.0) } else { (0.0, bleedner.math.fmax(1.0 + bleedner.math.clamp(k, -0.95, 4.0) * u, 0.05)) };
+            let (s, cs) = (bleedner.elementary.sin(turn), bleedner.elementary.cos(turn));
+            let (x, y) = (r.dot(di), r.dot(dj));
+            p.add(di.mul((x * cs - y * s) * sc - x)).add(dj.mul((x * s + y * cs) * sc - y))
+        } else {
+            let h0 = bleedner.math.clamp(r.axis(0) / bleedner.math.fmax(sz.axis(0), 1e-6) + 0.5, 0.0, 1.0);
+            let h1 = bleedner.math.clamp(r.axis(1) / bleedner.math.fmax(sz.axis(1), 1e-6) + 0.5, 0.0, 1.0);
+            let h2 = bleedner.math.clamp(r.axis(2) / bleedner.math.fmax(sz.axis(2), 1e-6) + 0.5, 0.0, 1.0);
+            let e0 = c8[0].lerp(c8[1], h0).lerp(c8[2].lerp(c8[3], h0), h1);
+            let e4 = c8[4].lerp(c8[5], h0).lerp(c8[6].lerp(c8[7], h0), h1);
+            e0.lerp(e4, h2)
+        };
+    }
+    o.drape(.None);
+    o.orient();
+    o
+}
+
+/// Sculta's deform("curve"): bend a part along a 3D polyline `path` by `ax` (the part's length
+/// along that axis maps to the path's arc length).
+@inline(never)
+pub fn deform_curve(m: bleedner.mesh.Mesh, path: Vec<bleedner.math.V3>, ax: u64, steps: u64) -> Result<bleedner.mesh.Mesh, str> {
+    // The points that are not the one before again, and how far along the path they are.
+    let cln: Vec<bleedner.math.V3> = Vec.new();
+    let cum: Vec<f64> = Vec.new();
+    let total = (0.0);
+    let last = bleedner.math.V3.zero();
+    for q in path {
+        let d = q.to(last);
+        if cum.is_empty() || d > (1e-12) {
+            total = if cum.is_empty() { total } else { total + d };
+            cln.push(q);
+            cum.push(total);
+            last = q;
+        }
+    }
+    let np = cln.len();
+    if np < 2 {
+        return .Err(bleedner.text.st("deform: curve path needs at least 2 points"));
+    }
+    if total < (1e-6) {
+        return .Err(bleedner.text.st("deform: curve path has zero length"));
+    }
+    let frames: Vec<(bleedner.math.V3, bleedner.math.V3)> = bleedner.math.room(np);
+    let t = (cln[1]).sub(cln[0]).norm();
+    let n = t.cross_far(if t.z.abs() < (0.9) { bleedner.math.vf(0.0, 0.0, 1.0) } else { bleedner.math.vf(0.0, 1.0, 0.0) }).norm();
+    for i in 0..np {
+        if i > 0 {
+            let i1 = if i + 1 < np - 1 { i + 1 } else { np - 1 };
+            let next = cln[i1].sub(cln[i - 1]).norm();
+            n = bleedner.mesh.turn(n, t, next);
+            t = next;
+        }
+        frames.push((n, t.cross_far(n).norm()));
+    }
+    let tris = m.tri_mesh();
+    let (lo, hi) = m.bbox();
+    let sz = hi.sub(lo);
+    let ax = ax % 3;
+    // The axis, and the middle of the lowest layer across it.
+    let da = put(bleedner.math.V3.zero(), ax, (1.0));
+    let len = sz.dot(da);
+    let mid = lo.lerp(hi, (0.5)).sub(da.mul(len * 0.5));
+    let st_cnt = if steps > 0 {
+        if steps < 2 { 2 } else { steps }
+    } else if np < 8 {
+        8
+    } else if np > 24 {
+        24
+    } else {
+        np
+    };
+    let (l, long, n) = layers(m, tris, da, len, st_cnt);
+    let o = bleedner.csg.cut_cells(m, tris, n, lo, sz, put(sz.mul((1.0) / long), ax, l * 1.25));
+    let span_t = bleedner.math.fmax(len, (1e-6));
+    o.hold();
+    for v in mut o.verts {
+        let rel = v.sub(mid);
+        let u = rel.dot(da) / span_t;
+        let (lx, ly) = (if ax == 0 { rel.y } else { rel.x }, if ax == 2 { rel.y } else { rel.z });
+        let target = bleedner.math.clamp(u, (0.0), (1.0)) * total;
+        // The first of cum[1..np - 1] that is not before the target.
+        let idx = 0u64;
+        let end = np - 2;
+        while idx < end {
+            let half = (idx + end) / 2;
+            if cum[half + 1] < target {
+                idx = half + 1;
+            } else {
+                end = half;
+            }
+        }
+        let seg = bleedner.math.fmax((cum[(idx + 1)]) - (cum[idx]), (1e-9));
+        let frac = bleedner.math.clamp((target - (cum[idx])) / seg, (0.0), (1.0));
+        let pp = (cln[idx]).lerp(cln[(idx + 1)], frac);
+        let f0 = frames[idx];
+        let f1 = frames[(idx + 1)];
+        let nn = f0.0.lerp(f1.0, frac).norm_in();
+        let nb = f0.1.lerp(f1.1, frac).norm_in();
+        v = pp.add(nn.mul(lx)).add(nb.mul(ly));
+    }
+    o.drape(.None);
+    o.orient();
+    .Ok(o)
+}
+
+pub fn array(m: bleedner.mesh.Mesh, n: u64, step: bleedner.math.V3) -> bleedner.mesh.Mesh {
+    let parts = Vec.new();
+    for i in 0..n {
+        parts.push(m.transformed(bleedner.math.Mat.translate(step.mul_far((i.to_f64())))));
+    }
+    bleedner.csg.union_all(parts)
+}
+
+pub fn radial(m: bleedner.mesh.Mesh, n: u64, r: f64, axis: u64) -> bleedner.mesh.Mesh {
+    let parts = Vec.new();
+    for i in 0..n {
+        let a = 2.0 * bleedner.math.PI * (i.to_f64()) / (n.to_f64());
+        // The offset must be perpendicular to the axis (+y for x, as in Sculta); along
+        // the axis every copy would land in the same place.
+        let off = bleedner.math.Mat.translate(if axis == 0 { bleedner.math.v3((0.0), r, (0.0)) } else { bleedner.math.v3(r, (0.0), (0.0)) });
+        let rot = if axis == 0 {
+            bleedner.math.Mat.rot_x(a)
+        } else if axis == 1 {
+            bleedner.math.Mat.rot_y(a)
+        } else {
+            bleedner.math.Mat.rot_z(a)
+        };
+        parts.push(m.transformed(rot.mul(off)));
+    }
+    bleedner.csg.union_all(parts)
+}
+
+/// Moves the part so that its low side (mode 0), middle or high side (2) along `axis` is at `val`.
+@inline(never)
+pub fn align(m: bleedner.mesh.Mesh, axis: u64, mode: u64, val: f64) -> bleedner.mesh.Mesh {
+    let (lo, hi) = m.bbox();
+    let cur = match mode {
+        0 => lo.axis(axis),
+        2 => hi.axis(axis),
+        _ => (lo.axis(axis) + hi.axis(axis)) * 0.5,
+    };
+    let d = val - cur;
+    let t = if axis == 0 {
+        bleedner.math.v3(d, (0.0), (0.0))
+    } else if axis == 1 {
+        bleedner.math.v3((0.0), d, (0.0))
+    } else {
+        bleedner.math.v3((0.0), (0.0), d)
+    };
+    m.transformed(bleedner.math.Mat.translate(t))
+}
+
+/// Cross-section of a mesh at height z: total enclosed area and loop count.
+/// At a flat face this is the cut just below it: a box has its full area at the top and none at the bottom.
+@inline(never)
+pub fn section(m: bleedner.mesh.Mesh, z: f64) -> (f64, u64) {
+    let (vs, ts) = m.tri_mesh();
+    // The corners that cuts left on a flat face are on it but for rounding.
+    let (lo, hi) = bleedner.mesh.extent(vs);
+    let near = 1e-9 * (hi.z - lo.z);
+    for v in mut vs {
+        if (v.z - z).abs() <= near { v.z = z; }
+    }
+    let pts: Vec<bleedner.math.V3> = Vec.new();
+    let keys: Vec<u64> = Vec.new();
+    let flat = Vec.new();
+    let flat_seg = Vec.new();
+    for t in ts {
+        // Order the crossings by winding: down starts the segment, up ends it.
+        // An endpoint belongs to a mesh edge, or to the vertex itself at z.
+        let ends = [(bleedner.math.V3.zero(), 0u32, 0u32); 2];
+        let i = 0u64;
+        while i < 3 {
+            let a = t[i];
+            let b = t[(i + 1) % 3];
+            let up = (vs[(a).to_u64()]).z < z;
+            if up != ((vs[(b).to_u64()]).z < z) {
+                let (low, high) = if up { (a, b) } else { (b, a) };
+                let lo = vs[(low).to_u64()];
+                let hi = vs[(high).to_u64()];
+                ends[if up { 1u64 } else { 0u64 }] = if hi.z == z {
+                    (hi, high, high)
+                } else {
+                    (lo.lerp(hi, (z - lo.z) / (hi.z - lo.z)), low, high)
+                };
+            }
+            i = (i + 1);
+        }
+        let a = ends[0].0;
+        let u = ends[0].1;
+        let v = ends[0].2;
+        let b = ends[1].0;
+        let x = ends[1].1;
+        let y = ends[1].2;
+        // No cut, or both hits are the same corner.
+        if u == x && v == y { continue; }
+        if u == v && x == y {
+            flat.push(bleedner.math.ekey(u, x));
+            flat_seg.push((pts.len() / 2));
+        }
+        pts.push(a);
+        pts.push(b);
+        keys.push(bleedner.math.pkey(u, v));
+        keys.push(bleedner.math.pkey(x, y));
+    }
+    // A ridge with both incident triangles below z appears in both directions.
+    // Cancel it before joining the contours, even if it connects two loops.
+    let n = (pts.len() / 2);
+    let skip = bleedner.math.filled(n, false);
+    let previous: Option<u64> = .None;
+    for b in bleedner.math.sort_order(flat) {
+        if previous is .Some(a) {
+            if flat[a] == flat[b] {
+                let (j, k) = (flat_seg[a], flat_seg[b]);
+                if keys[j * 2] != keys[k * 2] {
+                    skip[j] = true;
+                    skip[k] = true;
+                }
+            }
+        }
+        previous = .Some(b);
+    }
+    // Union segments that share an endpoint. Sorting the keys avoids an
+    // all-pairs distance test and keeps arbitrarily close contours separate.
+    let parent = bleedner.math.iota32(n.to_u32());
+    let order = bleedner.math.sort_order(keys);
+    let prev: Option<(u64, u64)> = .None;
+    for j in order {
+        let k = (j / 2);
+        if skip[k] { continue; }
+        let key = keys[j];
+        if prev is .Some(lastp) {
+            if key == lastp.0 {
+                bleedner.mesh.fuse(mut parent, lastp.1, k);
+            }
+        }
+        prev = .Some((key, k));
+    }
+    // Take the signed area about a point on each contour. World coordinates
+    // can be many orders of magnitude larger than the cross-section.
+    let area = (0.0);
+    let loops = 0u64;
+    let i = 0u64;
+    while i < parent.len() {
+        let j = (i * 2);
+        if !skip[i] {
+            let r = bleedner.mesh.find(mut parent, i);
+            if r == i { loops = (loops + 1); }
+            let p = pts[(r * 2)];
+            let a = (pts[j]).sub(p);
+            let b = (pts[(j + 1)]).sub(p);
+            area += a.x * b.y - a.y * b.x;
+        }
+        i = (i + 1);
+    }
+    ((area * 0.5).abs(), loops)
+}
+
+/// Rasterize the oriented triangles along one grid axis. Accumulate crossings
+/// before taking the winding sum, so overlaps fill and reversed cavities stay empty.
+pub fn voxel_sweep(tris: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, dims: [u64; 3], step: [u64; 3], axis: u64,
+               mut votes: Vec<u8>, mut dist: Vec<f64>) -> bool {
+    let simple = true;
+    let u = (axis + 1) % 3;
+    let v = (axis + 2) % 3;
+    let (du, dv, dw) = (step[u], step[v], step[axis]);
+    // Each ray contributes one vote. The nearest crossing along any axis
+    // estimates distance for interpolating the edge intersections.
+    let delta = bleedner.math.filled(votes.len(), 0i32);
+    // Project once per triangle. In this frame every ray goes along z.
+    for (ta, tb, tc) in tris {
+        let a = bleedner.math.v3(ta.axis(u), ta.axis(v), ta.axis(axis));
+        let b = bleedner.math.v3(tb.axis(u), tb.axis(v), tb.axis(axis));
+        let c = bleedner.math.v3(tc.axis(u), tc.axis(v), tc.axis(axis));
+        let ab = b.sub(a);
+        let ac = c.sub(a);
+        let det = ab.x * ac.y - ab.y * ac.x;
+        if det.abs() < (1e-15) { continue; }
+        let lo = a.min(b).min(c);
+        let hi = a.max(b).max(c);
+        let j = lo.y.ceil().to_u64();
+        let hi_j = hi.y.to_u64();
+        let lo_i = lo.x.ceil().to_u64();
+        let hi_i = hi.x.to_u64();
+        let sign = if det < (0.0) { 1i32 } else { -1i32 };
+        while j <= hi_j {
+            let y = (j.to_u32().to_f64()) - a.y;
+            let y_acx = y * ac.x;
+            let y_abx = y * ab.x;
+            let j_dv = j * dv;
+            let i = lo_i;
+            while i <= hi_i {
+                let x = (i.to_u32().to_f64()) - a.x;
+                let s = (x * ac.y - y_acx) / det;
+                if s >= (0.0) {
+                    let t = (y_abx - x * ab.y) / det;
+                    if t >= (0.0) && s + t <= (1.0) {
+                        let w = a.z + s * ab.z + t * ac.z;
+                        let k = w.floor().to_u64();
+                        let p = ((i * du) + j_dv) + (k * dw);
+                        let q = p + dw;
+                        let d = w - k.to_u32().to_f64();
+                        dist[p] = bleedner.math.fmin(dist[p], d);
+                        dist[q] = bleedner.math.fmin(dist[q], 1.0 - d);
+                        delta[q] = delta[q] + sign;
+                    }
+                }
+                i = i + 1;
+            }
+            j = j + 1;
+        }
+    }
+    // Walk `delta` and `votes` in contiguous stride-1 order along X for every sweep axis.
+    if axis == 0 {
+        let j = 0u64;
+        while j < dims[v] {
+            let i = 0u64;
+            while i < dims[u] {
+                let p = (i * du) + (j * dv);
+                let winding = 0i32;
+                let k = 0u64;
+                while k < dims[0] {
+                    winding = winding + delta[p];
+                    if winding > 1 || winding < -1 { simple = false; }
+                    if winding != 0 && k > 0 && (k + 1) < dims[0] {
+                        votes[p] = votes[p] + 1;
+                    }
+                    p = p + dw;
+                    k = k + 1;
+                }
+                if winding != 0 { simple = false; }
+                i = i + 1;
+            }
+            j = j + 1;
+        }
+    } else if axis == 1 {
+        let dx = dims[0];
+        let dy = dims[1];
+        let dz = dims[2];
+        let w_row = bleedner.math.filled(dx, 0i32);
+        let z = 0u64;
+        while z < dz {
+            let x = 0u64;
+            while x < dx { w_row[x] = 0i32; x += 1; }
+            let z_off = z * step[2];
+            let y = 0u64;
+            while y < dy {
+                let row = z_off + y * step[1];
+                let interior = y > 0 && (y + 1) < dy;
+                let x = 0u64;
+                while x < dx {
+                    let p = row + x;
+                    let w = w_row[x] + delta[p];
+                    w_row[x] = w;
+                    if w > 1 || w < -1 { simple = false; }
+                    if interior && w != 0 { votes[p] = votes[p] + 1; }
+                    x += 1;
+                }
+                y += 1;
+            }
+            let x = 0u64;
+            while x < dx {
+                if w_row[x] != 0 { simple = false; }
+                x += 1;
+            }
+            z += 1;
+        }
+    } else {
+        let slice = step[2];
+        let dz = dims[2];
+        let w_slice = bleedner.math.filled(slice, 0i32);
+        let z = 0u64;
+        while z < dz {
+            let base = z * slice;
+            let interior = z > 0 && (z + 1) < dz;
+            let i = 0u64;
+            while i < slice {
+                let p = base + i;
+                let w = w_slice[i] + delta[p];
+                w_slice[i] = w;
+                if w > 1 || w < -1 { simple = false; }
+                if interior && w != 0 { votes[p] = votes[p] + 1; }
+                i += 1;
+            }
+            z += 1;
+        }
+        let i = 0u64;
+        while i < slice {
+            if w_slice[i] != 0 { simple = false; }
+            i += 1;
+        }
+    }
+    simple
+}
+
+// Most cells of a fine grid are completely inside or outside. Since votes are in 0..=3,
+// `votes[i] >= 2` is bit 1; scan 32 cells at a time with SIMD to skip uniform runs.
+@inline
+fn next_mixed(v: [u8], p0: u64, end: u64, sy: u64, sz: u64) -> u64 {
+    let syz = sy + sz;
+    let bit2 = std.simd.u8x32.splat(2u8);
+    let zero = std.simd.u8x32.splat(0u8);
+    let p = p0;
+    while p + 32 <= end {
+        let a0 = std.simd.u8x32.load_slice(v, p);
+        let a1 = std.simd.u8x32.load_slice(v, p + 1);
+        let b0 = std.simd.u8x32.load_slice(v, p + sy);
+        let b1 = std.simd.u8x32.load_slice(v, p + sy + 1);
+        let c0 = std.simd.u8x32.load_slice(v, p + sz);
+        let c1 = std.simd.u8x32.load_slice(v, p + sz + 1);
+        let d0 = std.simd.u8x32.load_slice(v, p + syz);
+        let d1 = std.simd.u8x32.load_slice(v, p + syz + 1);
+        let hi = a0 | a1 | b0 | b1 | c0 | c1 | d0 | d1;
+        let lo = a0 & a1 & b0 & b1 & c0 & c1 & d0 & d1;
+        let m = (((hi ^ lo) & bit2) != zero).bitmask();
+        if m != 0u32 {
+            return p + m.trailing_zeros().to_u64();
+        }
+        p += 32;
+    }
+    while p < end {
+        let a0 = v[p];
+        let a1 = v[p + 1];
+        let b0 = v[p + sy];
+        let b1 = v[p + sy + 1];
+        let c0 = v[p + sz];
+        let c1 = v[p + sz + 1];
+        let d0 = v[p + syz];
+        let d1 = v[p + syz + 1];
+        if (((a0 | a1 | b0 | b1 | c0 | c1 | d0 | d1) ^ (a0 & a1 & b0 & b1 & c0 & c1 & d0 & d1)) & 2u8) != 0u8 {
+            return p;
+        }
+        p += 1;
+    }
+    end
+}
+
+/// Diagonal contact across a grid face would make four quads share
+/// an edge. Two opposite corners in an otherwise uniform cell would
+/// also pinch two separate fans into one vertex. Fill the outside sample
+/// nearest the surface. Each pass only adds samples, never removes them.
+pub fn separate_cells(step: [u64; 3], mut votes: Vec<u8>, dist: Vec<f64>) -> bool {
+    let end = (((votes.len() - step[0]) - step[1]) - step[2]);
+    let sy = step[1];
+    let sz = step[2];
+    for pass in 0..8 {
+        let changed = false;
+        let p = 0u64;
+        while p < end {
+            p = next_mixed(votes.view_of(), p, end, sy, sz);
+            if p >= end { break; }
+            let k = 0u64;
+            while k < 3 {
+                let a = (p + step[k]);
+                let b = (p + step[(k + 1) % 3]);
+                let c = (a + step[(k + 1) % 3]);
+                let on = votes[p] >= 2;
+                if on == (votes[c] >= 2) && on != (votes[a] >= 2) && on != (votes[b] >= 2) {
+                    let (i, j) = if on { (a, b) } else { (p, c) };
+                    votes[if dist[i] < dist[j] { i } else { j }] = 3;
+                    changed = true;
+                }
+                k = (k + 1);
+            }
+            let high = (((p + step[0]) + step[1]) + step[2]);
+            let n = 0u64;
+            let nearest = p;
+            let best = (2.0);
+            let same = true;
+            for d in [0u64, step[0], step[1], step[2]] {
+                let a = (p + d);
+                let b = (high - d);
+                if (votes[a] >= 2) != (votes[b] >= 2) { same = false; break; }
+                if votes[a] >= 2 {
+                    n = (n + 1);
+                } else {
+                    for t in [a, b] {
+                        if dist[t] < best { best = dist[t]; nearest = t; }
+                    }
+                }
+            }
+            if same && (n == 1 || n == 3) {
+                votes[nearest] = 3;
+                changed = true;
+            }
+            p = (p + 1);
+        }
+        if !changed { return true; }
+    }
+    false
+}
+
+// Each grid axis has at most 128 samples and four padding cells.
+pub fn grid_point(x: u64, y: u64, z: u64) -> bleedner.math.V3 {
+    bleedner.math.vf(x.to_u32().to_f64(), y.to_u32().to_f64(), z.to_u32().to_f64())
+}
+
+/// One vertex at the mean of the crossings in each mixed cell. A crossing
+/// at the low corner joins that cell to three already visited neighbours.
+/// Crossings stay `rim` away from the samples.
+pub fn surface_net(dims: [u64; 3], step: [u64; 3], votes: Vec<u8>, dist: Vec<f64>, rim: f64) -> bleedner.mesh.Mesh {
+    let out = bleedner.mesh.Mesh.new();
+    // A quad only refers to the current and previous z slices.
+    let window = (step[2] * 2);
+    let ids = bleedner.math.filled32(window, 0);
+    let p = 0u64;
+    let end = (((votes.len() - step[0]) - step[1]) - step[2]);
+    let sy = step[1];
+    let sz = step[2];
+    let vslice = votes.view_of();
+    let unit = [bleedner.math.vf(1.0, 0.0, 0.0), bleedner.math.vf(0.0, 1.0, 0.0), bleedner.math.vf(0.0, 0.0, 1.0)];
+    while p < end {
+        p = next_mixed(vslice, p, end, sy, sz);
+        if p >= end { break; }
+        let x = (p % dims[0]);
+        let y = ((p / dims[0]) % dims[1]);
+        let z = (p / step[2]);
+        let sum = bleedner.math.V3.zero();
+        let n = 0u64;
+        let id = out.verts.len().to_u32();
+        // Four parallel edges per axis, indexed by the other two coordinates.
+        let edge = 0u64;
+        while edge < 12 {
+            let axis = edge / 4;
+            let corner = edge % 4;
+            edge += 1;
+            let b = (axis + 1) % 3;
+            let c = (axis + 2) % 3;
+            let db = step[b];
+            let dc = step[c];
+            let off = [0u64, db, dc, (db + dc)][corner];
+            let i = (p + off);
+            let j = (i + step[axis]);
+            let inside = votes[i] >= 2;
+            if inside == (votes[j] >= 2) { continue; }
+            // Leave room at both ends. Near a thin wall two adjacent cells
+            // can otherwise fold across one another during volume recovery.
+            let t = bleedner.math.clamp(dist[i] / (dist[i] + dist[j]), rim, 1.0 - rim);
+            let pt = unit[axis].mul(t);
+            if corner == 1 || corner == 3 { pt = pt.add(unit[b]); }
+            if corner >= 2 { pt = pt.add(unit[c]); }
+            sum = sum.add(pt);
+            n = (n + 1);
+            if corner == 0 {
+                let r = ids[(((p - db) - dc) % window)];
+                let s = ids[((p - dc) % window)];
+                let t = ids[((p - db) % window)];
+                if inside { out.quad(r, s, id, t); } else { out.quad(t, id, s, r); }
+            }
+        }
+        // A mixed cell has at least one crossing.
+        ids[p % window] = out.add_vert(grid_point(x, y, z).add(sum.mul(1.0 / n.to_u32().to_f64())));
+        p += 1;
+    }
+    out
+}
+
+fn remesh_count(d: f64, h: f64) -> u64 {
+    bleedner.math.fmax(1.0, (d / h + 0.499999999).floor()).to_u64() + 4
+}
+
+fn remesh_grid(p: bleedner.math.V3, lo: bleedner.math.V3, span: bleedner.math.V3, h: f64, shift: bleedner.math.V3) -> bleedner.math.V3 {
+    p.sub(lo).sub(span.mul(0.5)).mul(1.0 / h).add(shift)
+}
+
+/// The voxel size asked for, or 1/128 of the `long` side and a warning if it is finer.
+@inline(never)
+pub fn voxel(size: f64, long: f64, mut warn: Vec<str>) -> f64 {
+    let least = long / 128.0;
+    if size < least {
+        warn.push(bleedner.text.st("voxel_size is too fine, 1/128 of the part is used"));
+        return least;
+    }
+    size
+}
+
+/// Surface Nets in voxel coordinates. Cap the longest axis at 128 samples. Warns of a voxel size
+/// that was raised to that cap, and of parts too thin for it.
+pub fn remesh(m: bleedner.mesh.Mesh, size: f64, mut warn: Vec<str>) -> Result<bleedner.mesh.Mesh, str> {
+    let (lo, hi) = m.bbox();
+    let span = hi.sub(lo);
+    let diag = span.len();
+    if !size.is_finite() || size < (0.0) { return .Err(bleedner.text.st("remesh: voxel_size must be finite and nonnegative")); }
+    if !diag.is_finite() || diag <= (0.0) || m.faces.is_empty() { return .Err(bleedner.text.st("remesh: needs a nonempty part")); }
+    let h = if size == (0.0) { diag / 28.0 } else { voxel(size, span.max_comp(), mut warn) };
+    if !((1.0) / h).is_finite() || h > diag { return .Err(bleedner.text.st("remesh: voxel size out of range")); }
+    // Centre the lattice, rounding half-cell ties down. Two empty samples
+    // on either side keep the net away from row and slice boundaries.
+    let dims = [remesh_count(span.x, h), remesh_count(span.y, h), remesh_count(span.z, h)];
+    let step = [1u64, dims[0], (dims[0] * dims[1])];
+    let n = (step[2] * dims[2]);
+    let votes = bleedner.math.filled(n, 0u8);
+    let dist = bleedner.math.filled(n, (1.0));
+    let center = lo.add(span.mul((0.5)));
+    let origin = grid_point(dims[0], dims[1], dims[2]).sub(bleedner.math.V3.splat((1.0))).mul((0.5));
+    // Move the sample lattice off shared diagonals and vertices.
+    let shift = origin.add(bleedner.math.vf(1.13e-8, 2.79e-8, 3.71e-8));
+    let tris = bleedner.csg.tri_list(m);
+    let closed = bleedner.mesh.is_watertight(m) || bleedner.csg.cap_openings(m, mut tris);
+    let ti = 0u64;
+    while ti < tris.len() {
+        let tt = tris[ti];
+        tris[ti] = (
+            remesh_grid(tt.0, lo, span, h, shift),
+            remesh_grid(tt.1, lo, span, h, shift),
+            remesh_grid(tt.2, lo, span, h, shift),
+        );
+        ti = ti + 1;
+    }
+    // Majority vote keeps a hole parallel to one ray from extending a whole row.
+    let simple = true;
+    let a = 0u64;
+    while a < 3 {
+        if !voxel_sweep(tris, dims, step, a, mut votes, mut dist) { simple = false; }
+        a = (a + 1);
+    }
+    if !separate_cells(step, mut votes, dist) {
+        return .Err(bleedner.text.st("remesh: ambiguous cells, try a smaller voxel_size"));
+    }
+    let thin = closed && !sampled(tris, step, votes);
+    let out = surface_net(dims, step, votes, dist, (0.2));
+    if out.faces.is_empty() || !bleedner.mesh.is_watertight(out) {
+        return .Err(bleedner.text.st("remesh: no closed surface at this voxel size, try a smaller voxel_size"));
+    }
+    for p in mut out.verts { p = p.sub(shift); }
+    // Averaging crossings rounds off corners. Move vertices along local normals
+    // to restore volume while keeping disconnected components in place.
+    // Overlaps and unresolved boundaries make the signed volume unreliable.
+    if simple && closed {
+        let target = (0.0);
+        for (a, b, c) in tris {
+            target += a.sub(shift).dot(b.sub(shift).cross(c.sub(shift)));
+        }
+        let target = target.abs() / 6.0;
+        let normals = bleedner.math.filled(out.verts.len(), bleedner.math.V3.zero());
+        for f in out.faces {
+            let unit = out.face_normal(f);
+            for i in f {
+                normals[i.to_u64()] = normals[i.to_u64()].add(unit);
+            }
+        }
+        let budget: f64 = 0.45;
+        let iter = 0u64;
+        while iter < 4 && budget > 1e-7 {
+            let (vs, ts) = out.tri_mesh();
+            let volume = bleedner.mesh.tri_volume(vs, ts);
+            // Swelled to the width of a voxel.
+            thin = thin || iter == 0 && volume > target * 2.0;
+            let delta = bleedner.math.clamp((target - volume) / bleedner.mesh.tri_area(vs, ts), -budget, budget);
+            if delta.abs() < (1e-7) { break; }
+            for i in 0..out.verts.len() {
+                out.verts[i] = out.verts[i].add(normals[i].norm().mul(delta));
+            }
+            budget = budget - delta.abs();
+            iter += 1;
+        }
+    }
+    out.look_of(m);
+    for p in mut out.verts { p = p.mul(h).add(center); }
+    if thin {
+        warn.push(bleedner.text.st("remesh: what is thinner than a voxel is lost or swollen"));
+    }
+    .Ok(out)
+}
+
+/// Whether each triangle has a sample inside the solid within two voxels of its second corner, all
+/// in voxel coordinates. One that has none was on something thinner than a voxel.
+fn sampled(tris: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, step: [u64; 3], votes: Vec<u8>) -> bool {
+    let n = votes.len();
+    let s1 = step[1];
+    let s2 = step[2];
+    for t in tris {
+        let p = t.1;
+        if p.x >= 1.5 && p.y >= 1.5 && p.z >= 1.5 {
+            let bx = (p.x - 1.5).to_u64();
+            let by = (p.y - 1.5).to_u64();
+            let bz = (p.z - 1.5).to_u64();
+            let base = bx + by * s1 + bz * s2;
+            let mid = base + 2 + 2 * s1 + 2 * s2;
+            // Almost every surface triangle hits the center or one of its 6 face neighbors.
+            if (mid < n && votes[mid] > 1)
+                || (mid + 1 < n && votes[mid + 1] > 1)
+                || (mid >= 1 && mid - 1 < n && votes[mid - 1] > 1)
+                || (mid + s1 < n && votes[mid + s1] > 1)
+                || (mid >= s1 && mid - s1 < n && votes[mid - s1] > 1)
+                || (mid + s2 < n && votes[mid + s2] > 1)
+                || (mid >= s2 && mid - s2 < n && votes[mid - s2] > 1) {
+                continue;
+            }
+            let found = false;
+            let dz = 0u64;
+            while dz < 5 && !found {
+                let oz = base + dz * s2;
+                let dy = 0u64;
+                while dy < 5 && !found {
+                    let oy = oz + dy * s1;
+                    let dx = 0u64;
+                    while dx < 5 {
+                        let at = oy + dx;
+                        if at < n && votes[at] > 1 {
+                            found = true;
+                            break;
+                        }
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                dz += 1;
+            }
+            if !found { return false; }
+        } else {
+            let i = 0u64;
+            loop {
+                let q = p.add(grid_point(i % 5, i / 5 % 5, i / 25)).sub(bleedner.math.V3.splat((1.5)));
+                let at = ((q.x.to_u64() + (q.y.to_u64() * s1)) + (q.z.to_u64() * s2));
+                if at < n && votes[at] > 1 {
+                    break;
+                }
+                i = i + 1;
+                if i == 125 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}

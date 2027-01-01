@@ -1,0 +1,1828 @@
+namespace bleedner.fall
+
+// What drop() lets fall: rigid bodies under gravity.
+//
+// A part that falls is the convex hull of its corners, a ball one point with a thick skin. What stands still is all its
+// triangles, each a body with three points that nothing moves. Two touch along the way in which they are farthest apart, or
+// least in each other: tried are the one of the last step, those that lead to their nearest points (Gilbert 1966), and across
+// their faces. The outlines of what looks that way are clipped to the patch that they share.
+//
+// Time goes in steps of equal length, and each in a few parts. In each part every touch takes away the speed at which its
+// bodies come nearer, the last answer first; one that is not there yet lets them come as near as it is. The path of every
+// body is kept, so what a frame shows does not depend on the frames before it.
+//
+// Upstream's `Lane` is simd<f32, 4>, its `Four` (the columns of a matrix: what turns, and the place) [simd<f32, 4>; 4] and its
+// `Eight` (eight points: all x, all y, all z, NaN where there is none) [[f32; 8]; 3]. Points have a 1 in the last lane, ways a 0.
+
+/// The most corners a body has.
+const MANY: u64 = 200
+
+/// When it has taken too long: how many looks at pairs, touches and points in the path there may be, about a microsecond each.
+const MOST: u64 = 2_000_000
+
+@derive(Copy)
+struct Body {
+    /// How many corners there are, and how thick the skin around them is.
+    many: u64,
+    skin: f32,
+    /// 1 / its mass.
+    light: f32,
+    /// The distances from the middle of the mass to the farthest point and to the nearest face.
+    size: f32,
+    thin: f32,
+    bounce: f32,
+    rub: f32,
+    /// Gravity.
+    g: f32,
+    /// How far it may get in this step.
+    reach: f32,
+    /// Where it was when it last got somewhere, and for how long it has not.
+    spot: simd<f32, 4>,
+    calm: f32,
+    /// Where its touches start.
+    touch: u64,
+    /// Whether it did not move in the last step.
+    slept: bool,
+    /// Whether it sleeps, and whether it lies on something.
+    idle: bool,
+    held: bool,
+    /// Whether it is in another body.
+    deep: bool,
+    /// How fast the middle of the mass moves and how fast it turns, how far it did both in this step, and the momentum of the turning,
+    /// which it keeps.
+    go: [simd<f32, 4>; 5],
+    /// How it is turned and where it is, and where it was at first.
+    out: [simd<f32, 4>; 4],
+    from: simd<f32, 4>,
+    /// The inverse of its inertia, now and as it was at first.
+    easy: [simd<f32, 4>; 4],
+    free: [simd<f32, 4>; 4],
+    /// The corners about the middle of the mass.
+    pts: [[[f32; 8]; 3]; 25],
+}
+
+/// A point where two bodies touch. The last body is what stands still.
+@derive(Copy)
+struct Touch {
+    /// The way from the second to the first and how hard they push.
+    n: simd<f32, 4>,
+    j: simd<f32, 4>,
+    /// The place, as it is from the middle of each.
+    arm: [simd<f32, 4>; 2],
+    who: [u64; 2],
+    /// Which triangle it is, or after those which body.
+    id: u64,
+    /// While neither body moves, the pair has the same touches if the way that they may get lies between these two.
+    most: [f32; 2],
+    /// How far apart they are, at first and now.
+    gap: f32,
+    now: f32,
+    /// The mass that a push along `n` moves, in this part of the step.
+    mass: f32,
+    /// How fast they leave each other once they hit.
+    back: f32,
+}
+
+/// All that falls and what it falls on.
+pub struct Tumble {
+    /// The names of the parts that fall.
+    pub who: Vec<str>,
+    bodies: Vec<Body>,
+    /// The triangles that stand still. The last is the ground, which is not in the grid.
+    walls: Vec<[simd<f32, 4>; 4]>,
+    boxes: Vec<(bleedner.math.V3, bleedner.math.V3)>,
+    grid: bleedner.csg.Grid,
+    touches: Vec<Touch>,
+    /// The same, eight at a time, while they push.
+    queue: Queue,
+    /// For each body at the start and after each step: where it is and the first two columns of how it is turned.
+    path: Vec<[simd<f32, 4>; 4]>,
+    /// The steps made and the pairs looked at.
+    steps: u64,
+    work: u64,
+    /// The length of a step and that of a unit in metres.
+    h: f32,
+    unit: f64,
+    /// Where the lowest part starts, the floor=, and what drop() was told.
+    floor: f32,
+    ways: Vec<[simd<f32, 4>; 4]>,
+    /// Whether nothing moves any more.
+    pub rest: bool,
+    /// The clip that it is for.
+    pub clip: u64,
+}
+
+@inline(always)
+fn lane(x: f32, y: f32, z: f32, w: f32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([x, y, z, w])
+}
+
+@inline(always)
+fn all(x: f32) -> simd<f32, 4> {
+    std.simd.f32x4.splat(x)
+}
+
+@inline(always)
+fn low(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline(always)
+fn high(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// The lanes of `v`.
+@inline(always)
+fn parts(v: simd<f32, 4>) -> [f32; 4] {
+    std.simd.f32x4.to_array(v)
+}
+
+/// The point `p`.
+@inline(never)
+pub fn wide(p: bleedner.math.V3) -> simd<f32, 4> {
+    lane(p.x.to_f32(), p.y.to_f32(), p.z.to_f32(), 1.0)
+}
+
+@inline(always)
+fn thin(p: simd<f32, 4>) -> bleedner.math.V3 {
+    let a = parts(p)
+    bleedner.math.vf(a[0].to_f64(), a[1].to_f64(), a[2].to_f64())
+}
+
+@inline(always)
+fn dot(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
+    let p = parts(a * b)
+    p[0] + p[1] + p[2]
+}
+
+/// The first three lanes one place on.
+@inline(always)
+fn one_on(a: simd<f32, 4>) -> simd<f32, 4> {
+    let p = parts(a)
+    lane(p[1], p[2], p[0], p[3])
+}
+
+@inline(always)
+fn cross(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
+    one_on(a * one_on(b) - one_on(a) * b)
+}
+
+/// `a` and `k` of `b`.
+@inline(always)
+fn mad(a: simd<f32, 4>, b: simd<f32, 4>, k: f32) -> simd<f32, 4> {
+    a + b * all(k)
+}
+
+/// `a` without `k` of `b`.
+@inline(always)
+fn less(a: simd<f32, 4>, b: simd<f32, 4>, k: f32) -> simd<f32, 4> {
+    a - b * all(k)
+}
+
+/// Whether `v` is not all 0.
+@inline(always)
+fn some(v: simd<f32, 4>) -> bool {
+    let p = parts(v)
+    p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0 || p[3] != 0.0
+}
+
+@inline(always)
+fn len(v: simd<f32, 4>) -> f32 {
+    dot(v, v).sqrt()
+}
+
+/// Makes `v` long as 1.
+@inline(always)
+fn unit(mut v: simd<f32, 4>) {
+    // The last lane stays 0, also after numbers that are rounded.
+    let k = 1.0f32 / high(len(v), 1e-30)
+    v = v * lane(k, k, k, 0.0)
+}
+
+/// Makes of `v` what `m` makes of it.
+@inline(always)
+fn turn(m: [simd<f32, 4>; 4], mut v: simd<f32, 4>) {
+    let p = parts(v)
+    v = m[0] * all(p[0]) + m[1] * all(p[1]) + m[2] * all(p[2]) + m[3] * all(p[3])
+}
+
+/// The same for a way.
+@inline(always)
+fn bend(m: [simd<f32, 4>; 4], mut v: simd<f32, 4>) {
+    let p = parts(v)
+    v = m[0] * all(p[0]) + m[1] * all(p[1]) + m[2] * all(p[2])
+}
+
+/// The same the other way. The last lane is left over.
+@inline(always)
+fn unturn(m: [simd<f32, 4>; 4], mut v: simd<f32, 4>) {
+    let a = parts(m[0] * v)
+    let b = parts(m[1] * v)
+    let c = parts(m[2] * v)
+    v = lane(a[0], b[0], c[0], c[3]) + lane(a[1], b[1], c[1], c[3]) + lane(a[2], b[2], c[2], c[3])
+}
+
+/// Makes the columns long as 1 and square to each other again.
+@inline(never)
+fn square(mut m: [simd<f32, 4>; 4]) {
+    let a = m[0]
+    unit(mut a)
+    let c = cross(a, m[1])
+    unit(mut c)
+    m[0] = a
+    m[2] = c
+    m[1] = cross(c, a)
+}
+
+/// The inverse of `m`.
+@inline(always)
+fn inverse(m: [simd<f32, 4>; 4]) -> [simd<f32, 4>; 4] {
+    let a = cross(m[1], m[2])
+    let b = cross(m[2], m[0])
+    let c = cross(m[0], m[1])
+    let k = all(1.0f32 / dot(m[0], a))
+    [a * k, b * k, c * k, all(0.0)]
+}
+
+/// A way across `n`.
+@inline(always)
+fn across(n: simd<f32, 4>) -> simd<f32, 4> {
+    let e = cross(n, lane(0.36, 0.48, 0.8, 0.0))
+    unit(mut e)
+    e
+}
+
+/// `c`, turned by a small turn `w`.
+@inline(always)
+fn rolled(c: simd<f32, 4>, w: simd<f32, 4>) -> simd<f32, 4> {
+    c + cross(w, mad(c, cross(w, c), 0.5))
+}
+
+/// Turns `e` by a twelfth round `n`, across which it is.
+@inline(always)
+fn spin(mut e: simd<f32, 4>, n: simd<f32, 4>) {
+    e = mad(e * all(0.8660254), cross(n, e), 0.5)
+}
+
+/// Eight vectors side by side: all x, all y, all z.
+@derive(Copy)
+struct V8 {
+    x: simd<f32, 8>,
+    y: simd<f32, 8>,
+    z: simd<f32, 8>,
+}
+
+@inline(always)
+fn all8(x: f32) -> simd<f32, 8> {
+    std.simd.f32x8.splat(x)
+}
+
+@inline(always)
+fn wide8(a: [f32; 8]) -> simd<f32, 8> {
+    std.simd.f32x8.from_array(a)
+}
+
+@inline(always)
+fn high8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(a > b, a, b)
+}
+
+@inline(always)
+fn low8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(a < b, a, b)
+}
+
+@inline(always)
+fn three(a: [[f32; 8]; 3]) -> V8 {
+    V8 { x: wide8(a[0]), y: wide8(a[1]), z: wide8(a[2]) }
+}
+
+@inline(always)
+fn flat(a: V8) -> [[f32; 8]; 3] {
+    [std.simd.f32x8.to_array(a.x), std.simd.f32x8.to_array(a.y), std.simd.f32x8.to_array(a.z)]
+}
+
+/// The same vector eight times.
+@inline(always)
+fn same8(v: simd<f32, 4>) -> V8 {
+    let p = parts(v)
+    V8 { x: all8(p[0]), y: all8(p[1]), z: all8(p[2]) }
+}
+
+@inline(always)
+fn dot8(a: V8, b: V8) -> simd<f32, 8> {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline(always)
+fn cross8(a: V8, b: V8) -> V8 {
+    V8 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+@inline(always)
+fn plus8(a: V8, b: V8) -> V8 {
+    V8 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@inline(always)
+fn minus8(a: V8, b: V8) -> V8 {
+    V8 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@inline(always)
+fn times8(a: V8, k: simd<f32, 8>) -> V8 {
+    V8 { x: a.x * k, y: a.y * k, z: a.z * k }
+}
+
+/// `a` where `m` holds, else `b`.
+@inline(always)
+fn pick8(m: simd<bool, 8>, a: V8, b: V8) -> V8 {
+    V8 { x: std.simd.f32x8.select(m, a.x, b.x), y: std.simd.f32x8.select(m, a.y, b.y), z: std.simd.f32x8.select(m, a.z, b.z) }
+}
+
+/// Where `x` is 0.
+@inline(always)
+fn none8(x: simd<f32, 8>) -> simd<bool, 8> {
+    (x >= all8(0.0)) & (x <= all8(0.0))
+}
+
+/// `bend` for eight, each with a matrix of its own.
+@inline(always)
+fn bend8(m: [V8; 3], v: V8) -> V8 {
+    plus8(plus8(times8(m[0], v.x), times8(m[1], v.y)), times8(m[2], v.z))
+}
+
+/// Makes of `d` the first of the `n` points of `ps` farthest along it.
+@inline(never)
+fn top(ps: [[[f32; 8]; 3]], n: u64, mut d: simd<f32, 4>) {
+    let p = parts(d)
+    let a = std.simd.f32x8.splat(p[0])
+    let b = std.simd.f32x8.splat(p[1])
+    let c = std.simd.f32x8.splat(p[2])
+    let far: f32 = -1e30
+    let (bi, bj): (u64, u64) = (std.u64.MAX, 0)
+    let i: u64 = 0
+    while i < ps.len() && i * 8 < n {
+        let w = a * std.simd.f32x8.from_array(ps[i][0]) + b * std.simd.f32x8.from_array(ps[i][1]) + c * std.simd.f32x8.from_array(ps[i][2])
+        if std.simd.boolx8.bitmask(w > std.simd.f32x8.splat(far)) != 0 {
+            let w = std.simd.f32x8.to_array(w)
+            let j: u64 = 0
+            while j < 8 {
+                if w[j] > far {
+                    far = w[j]
+                    bi = i
+                    bj = j
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    d = if bi < ps.len() { lane(ps[bi][0][bj], ps[bi][1][bj], ps[bi][2][bj], 1.0) } else { all(0.0) }
+}
+
+/// `top` of the points of a body.
+@inline(always)
+fn peak(ps: [[[f32; 8]; 3]; 25], n: u64, mut d: simd<f32, 4>) {
+    let v = same8(d)
+    let most = all8(-1e30)
+    let ws: [simd<f32, 8>; 25] = [most; 25]
+    let end = std.num.min((n + 7) / 8, 25)
+    let i: u64 = 0
+    while i < end {
+        let w = dot8(v, three(ps[i]))
+        ws[i] = w
+        most = high8(w, most)
+        i += 1
+    }
+    let m = std.simd.f32x8.to_array(most)
+    let far = high(high(high(m[0], m[1]), high(m[2], m[3])), high(high(m[4], m[5]), high(m[6], m[7])))
+    d = all(0.0)
+    if !(far > -1e30) {
+        return
+    }
+    let i: u64 = 0
+    while i < end {
+        let bits = std.simd.boolx8.bitmask(ws[i] >= all8(far))
+        if bits != 0 {
+            let j = bits.trailing_zeros().to_u64() % 8
+            d = lane(ps[i][0][j], ps[i][1][j], ps[i][2][j], 1.0)
+            return
+        }
+        i += 1
+    }
+}
+
+/// Puts `p` after the `n` points of `ps`.
+@inline(never)
+fn point(mut ps: [[[f32; 8]; 3]], n: u64, p: simd<f32, 4>) {
+    let k = n / 8
+    if k >= ps.len() {
+        return
+    }
+    if n % 8 == 0 {
+        ps[k] = [[std.f32.NAN; 8]; 3]
+    }
+    let p = parts(p)
+    ps[k][0][n % 8] = p[0]
+    ps[k][1][n % 8] = p[1]
+    ps[k][2][n % 8] = p[2]
+}
+
+/// Adds `p` to the columns of `c`, times the lanes of `q`.
+@inline(always)
+fn gather(mut c: [simd<f32, 4>; 4], p: simd<f32, 4>, q: simd<f32, 4>) {
+    let q = parts(q)
+    c[0] = c[0] + p * all(q[0])
+    c[1] = c[1] + p * all(q[1])
+    c[2] = c[2] + p * all(q[2])
+    c[3] = c[3] + p * all(q[3])
+}
+
+/// Takes away from the `n` points in `ps` what is not on the side of `p` that `d` points to. `out` is what it may use.
+@inline(always)
+fn cut(mut ps: Vec<[[f32; 8]; 3]>, mut n: u64, mut out: Vec<[[f32; 8]; 3]>, p: simd<f32, 4>, d: simd<f32, 4>) {
+    // Mostly all are.
+    let q = same8(p)
+    let e = same8(d)
+    let whole = true
+    let i: u64 = 0
+    while i * 8 < n {
+        let bits = std.simd.boolx8.bitmask(dot8(minus8(three(ps[i]), q), e) >= all8(0.0))
+        let left = n - i * 8
+        let want: u32 = if left >= 8 { 255u32 } else { (1u32 << left.to_u32()) - 1u32 }
+        whole = whole && (bits & want) == want
+        i += 1
+    }
+    if !whole {
+        clip(mut ps, mut n, mut out, p, d)
+    }
+}
+
+/// Point `i` of `ps`.
+@inline(always)
+fn nth(ps: [[[f32; 8]; 3]], i: u64) -> simd<f32, 4> {
+    let k = i / 8
+    lane(ps[k][0][i % 8], ps[k][1][i % 8], ps[k][2][i % 8], 1.0)
+}
+
+/// Puts `p` after the `n` points of `ps`, which gets longer.
+@inline(always)
+fn put(mut ps: Vec<[[f32; 8]; 3]>, mut n: u64, p: simd<f32, 4>) {
+    if n / 8 >= ps.len() {
+        ps.push([[std.f32.NAN; 8]; 3])
+    }
+    let p = parts(p)
+    let k = n / 8
+    ps[k][0][n % 8] = p[0]
+    ps[k][1][n % 8] = p[1]
+    ps[k][2][n % 8] = p[2]
+    n += 1
+}
+
+/// `cut` where some are not.
+@inline(never)
+fn clip(mut ps: Vec<[[f32; 8]; 3]>, mut n: u64, mut out: Vec<[[f32; 8]; 3]>, p: simd<f32, 4>, d: simd<f32, 4>) {
+    let m: u64 = 0
+    let a = if n == 0 { p } else { nth(ps, n - 1) }
+    let x = dot(a - p, d)
+    let i: u64 = 0
+    while i < n {
+        let b = nth(ps, i)
+        let y = dot(b - p, d)
+        if x * y < 0.0 {
+            put(mut out, mut m, mad(a, b - a, x / (x - y)))
+        }
+        if y >= 0.0 {
+            put(mut out, mut m, b)
+        }
+        a = b
+        x = y
+        i += 1
+    }
+    std.mem.swap(mut ps, mut out)
+    n = m
+}
+
+/// One that nothing moves.
+@inline(never)
+fn Body.new() -> Body {
+    let o = all(0.0)
+    let i = [lane(1.0, 0.0, 0.0, 0.0), lane(0.0, 1.0, 0.0, 0.0), lane(0.0, 0.0, 1.0, 0.0), lane(0.0, 0.0, 0.0, 1.0)]
+    Body { go: [o; 5], out: i, from: i[3], easy: [o; 4], free: [o; 4], light: 0.0, pts: [[[0.0; 8]; 3]; 25], many: 3, skin: 0.0, size: 0.0, thin: 0.0, g: 0.0, bounce: 0.0, rub: 1e30, reach: 0.0, spot: o, calm: 0.0, touch: 0, slept: true, idle: false, held: false, deep: false }
+}
+
+/// Makes of `d` its point farthest along it, without the skin.
+@inline(never)
+fn Body.far(b: Body, mut d: simd<f32, 4>) {
+    unturn(b.out, mut d)
+    peak(b.pts, b.many, mut d)
+    turn(b.out, mut d)
+}
+
+/// The outline of the face that looks against `n` or leans from it by up to `tilt`, clockwise as seen along `n`. Puts in `sum` a
+/// way across that face, into the body, and gives how far it leans from `n`.
+@inline(never)
+fn Body.face(b: Body, n: simd<f32, 4>, tilt: f32, mut out: [simd<f32, 4>; 12], mut sum: simd<f32, 4>) -> f32 {
+    let m = all(0.0) - n
+    let e = across(n)
+    // The ways to look, in lanes; the last four are not used.
+    let ways: [[[f32; 8]; 3]; 2] = [[[0.0; 8]; 3]; 2]
+    let k: u64 = 0
+    while k < 12 {
+        let p = parts(less(m, e, tilt))
+        ways[k / 8][0][k % 8] = p[0]
+        ways[k / 8][1][k % 8] = p[1]
+        ways[k / 8][2][k % 8] = p[2]
+        spin(mut e, m)
+        k += 1
+    }
+    let c = [same8(b.out[0]), same8(b.out[1]), same8(b.out[2])]
+    let at = same8(b.out[3])
+    let g: u64 = 0
+    while g < 2 {
+        let v = three(ways[g])
+        let v = V8 { x: dot8(c[0], v), y: dot8(c[1], v), z: dot8(c[2], v) }
+        // The first of its points farthest along each, as `top` finds it.
+        let far = all8(-1e30)
+        let zero = all8(0.0)
+        let best = V8 { x: zero, y: zero, z: zero }
+        let some = zero
+        let i: u64 = 0
+        while i < 25 && i * 8 < b.many {
+            let ps = b.pts[i]
+            let left = std.num.min(b.many - i * 8, 8)
+            let j: u64 = 0
+            while j < left {
+                let p = V8 { x: all8(ps[0][j]), y: all8(ps[1][j]), z: all8(ps[2][j]) }
+                let w = dot8(v, p)
+                let more = w > far
+                far = std.simd.f32x8.select(more, w, far)
+                best = pick8(more, p, best)
+                some = std.simd.f32x8.select(more, all8(1.0), some)
+                j += 1
+            }
+            i += 1
+        }
+        let p = plus8(bend8(c, best), times8(at, some))
+        let x = std.simd.f32x8.to_array(p.x)
+        let y = std.simd.f32x8.to_array(p.y)
+        let z = std.simd.f32x8.to_array(p.z)
+        let j: u64 = 0
+        while j < 8 && g * 8 + j < 12 {
+            out[g * 8 + j] = lane(x[j], y[j], z[j], 1.0)
+            j += 1
+        }
+        g += 1
+    }
+    let first = out[0]
+    let last = all(0.0)
+    let lean: f32 = 0.0
+    let k: u64 = 0
+    while k < 12 {
+        // From the first to this one.
+        let d = out[k] - first
+        let x = dot(d, m)
+        lean = high(lean, x * x)
+        sum = sum + cross(last, d)
+        last = d
+        k += 1
+    }
+    unit(mut sum)
+    lean
+}
+
+/// How far it is from `b` along `n`, which points from there to here, but for the skins, and the way between the points that say so.
+@inline(never)
+fn Body.apart(a: Body, b: Body, n: simd<f32, 4>, mut way: simd<f32, 4>) -> f32 {
+    let p = n
+    b.far(mut p)
+    let w = all(0.0) - n
+    a.far(mut w)
+    way = w - p
+    dot(way, n)
+}
+
+/// Makes it what the mesh `m` falls as: its hull, or a ball if it has nearly the volume of one. For `way` see `Tumble.new`.
+@inline(never)
+fn Body.fill(mut b: Body, m: bleedner.mesh.Mesh, way: [simd<f32, 4>; 4], unit: f64) -> f32 {
+    let (lo, hi) = m.bbox()
+    let thick = all(lo.to(hi).to_f32() * 0.01)
+    let (vs, ts) = m.tri_mesh()
+    let one = b.from
+    let lo = wide(lo) - one
+    let ps: Vec<simd<f32, 4>> = bleedner.math.room(vs.len())
+    let corners: Vec<[[f32; 8]; 3]> = bleedner.math.filled(vs.len() / 8 + 1, [[0.0f32; 8]; 3])
+    let i: u64 = 0
+    while i < vs.len() {
+        let p = wide(vs[i]) - lo
+        point(mut corners, i, p)
+        ps.push(p)
+        i += 1
+    }
+    // The sums of x x, x y, ... over the volume. With the 1 in the last lane of each point they have the middle and the volume too.
+    let c: [simd<f32, 4>; 4] = [all(0.0); 4]
+    for t in ts {
+        let x = ps[t[0].to_u64()]
+        let y = ps[t[1].to_u64()]
+        let z = ps[t[2].to_u64()]
+        // The solid up to the middle of the box, and a little of the skin for what is flat.
+        let k = len(cross(y - x, z - x) * thick) * 0.001 + dot(cross(x, y), z)
+        let k = all(k)
+        gather(mut c, x, x * k)
+        gather(mut c, y, y * k)
+        gather(mut c, z, z * k)
+        gather(mut c, one, one * k)
+        let s = x + y + z + one
+        gather(mut c, s, s * k)
+    }
+    let k = parts(c[3])[3]
+    let mid = c[3] * all(1.0f32 / k)
+    gather(mut c, mid, mid * all(-k))
+    b.from = lo + mid
+    b.out[3] = b.from
+    let vol = high(k, -k) / 120.0
+    let u = unit.to_f32()
+    let w = parts(way[3])
+    b.light = 1.0f32 / if w[1] > 0.0 { w[1] } else { w[0] * u * u * u * vol }
+    // Its inertia.
+    let sum = parts(c[0])[0] + parts(c[1])[1] + parts(c[2])[2]
+    let j: u64 = 0
+    while j < 3 {
+        c[j] = (b.out[j] * all(sum) - c[j]) * all(1.0f32 / k)
+        j += 1
+    }
+    b.free = inverse(c)
+    b.go[1] = (way[1] - one) * all(0.017453293)
+    let l = b.go[1]
+    turn(c, mut l)
+    b.go[4] = l * all(1.0f32 / b.light)
+    b.go[0] = (way[0] - one) * all(1.0f32 / u)
+    let w = parts(way[2])
+    b.bounce = w[0]
+    b.rub = w[1]
+    b.g = w[2] / u
+    // As many of its corners as show it to a few thousandths, tried in ways all round.
+    b.many = 0
+    b.thin = 1e30
+    let axis = b.out[2]
+    let e = across(axis)
+    let x: f32 = 0.0
+    let i: u64 = 0
+    while i < 1000 {
+        e = mad(e * all(0.9055), cross(axis, e), 0.42434)
+        x += 1.50976
+        if x > 1.0 {
+            x -= 2.0
+        }
+        let d = mad(e * all((1.0f32 - x * x).sqrt()), axis, x)
+        let p = d
+        top(corners, ps.len(), mut p)
+        p = p + one - mid
+        let far = dot(p, d)
+        b.size = high(b.size, len(p))
+        b.thin = low(b.thin, far)
+        let q = d
+        top(b.pts, b.many, mut q)
+        if b.many < MANY && far - dot(q, d) > far * 0.004 {
+            point(mut b.pts, b.many, p)
+            b.many += 1
+        }
+        i += 1
+    }
+    if vol > b.size * b.size * b.size * 3.9 {
+        // A ball.
+        point(mut b.pts, 0, one)
+        b.many = 1
+        b.skin = b.size
+    }
+    // Small things are quick: how long a step may be.
+    let h = high(((b.size * b.thin).sqrt() / b.g).sqrt() * 0.15, 1e-3)
+    b.fall(0.0)
+    let _ = b.end(1.0f32 / 60.0)
+    h
+}
+
+/// Leaves it `k` of its spin.
+@inline(always)
+fn Body.slow(mut b: Body, k: f32) {
+    b.go[1] = b.go[1] * all(k)
+    b.go[4] = b.go[4] * all(k)
+}
+
+/// Lets it fall for the time `h`.
+@inline(never)
+fn Body.fall(mut b: Body, h: f32) {
+    b.go[0] = b.go[0] + lane(0.0, 0.0, -b.g * h, 0.0)
+    let easy: [simd<f32, 4>; 4] = [all(0.0); 4]
+    let i: u64 = 0
+    while i < 3 {
+        let c = b.free[i]
+        turn(b.out, mut c)
+        gather(mut easy, c * all(b.light), b.out[i])
+        i += 1
+    }
+    b.easy = easy
+    let s = b.go[4]
+    turn(easy, mut s)
+    b.go[1] = s
+    let w = 1.0f32 / high(len(s), 1e-30)
+    // More than a third of a radian would look like less. What rolls or rocks is slowed a little.
+    let k: f32 = if b.held { b.g * h * b.rub * 0.2 / b.size } else { 0.0 }
+    b.slow(high(low(1.0f32 - k * w, w / (h * 3.0)), 0.0))
+}
+
+/// Moves it for the time `h`. Upstream's `go`, which is a field too.
+@inline(always)
+fn Body.advance(mut b: Body, h: f32) {
+    let v = b.go[0] * all(h)
+    let w = b.go[1] * all(h)
+    b.go[2] = b.go[2] + v
+    b.go[3] = b.go[3] + w
+    if !b.idle {
+        b.out[3] = b.out[3] + v
+        b.out[0] = rolled(b.out[0], w)
+        b.out[1] = rolled(b.out[1], w)
+        square(mut b.out)
+    }
+}
+
+/// Ends a step of `h`. Gives whether it lies.
+@inline(never)
+fn Body.end(mut b: Body, h: f32) -> bool {
+    let e = len(b.go[0]) + len(b.go[1]) * b.size
+    let fast = e * e > b.g * b.size * 0.1
+    // It lies when it got nowhere for a while; that takes longer for what trembles, turns or is in another. A push wakes it, or
+    // when nothing holds it any more.
+    if len(b.out[3] - b.spot) > b.size * 0.05 || (b.idle && fast) || !b.held {
+        b.spot = b.out[3]
+        b.calm = 0.0
+    }
+    b.calm += if b.deep || fast { h * 0.1 } else { h }
+    let calm = b.calm * b.calm * b.g / b.size
+    let lies = calm > 25.0
+    b.slept = b.idle
+    b.idle = lies
+    // It comes to rest little by little. Asleep it does not even creep.
+    let k: f32 = if b.idle { 0.0 } else if calm > 4.0 { 0.96 } else { 1.0 }
+    b.go[0] = b.go[0] * all(k)
+    b.slow(k)
+    // And ready for the next one.
+    b.go[2] = all(0.0)
+    b.go[3] = all(0.0)
+    b.reach = (e + b.g * h) * h + b.size * 0.002
+    b.held = false
+    b.deep = false
+    lies
+}
+
+/// The touch in `ts`, from `i` on as long as the first body is that of `o`, that has the same bodies as `o`, is at most `far` from
+/// that, the nearest first, and has the same way to within what `least` says. Its place, or std.u64.MAX.
+@inline(never)
+fn find(ts: [Touch], i: u64, o: Touch, far: f32, least: f32) -> u64 {
+    let best = std.u64.MAX
+    let far = far
+    let i = i
+    while i < ts.len() && ts[i].who[0] == o.who[0] {
+        if ts[i].id == o.id {
+            let x = len(ts[i].arm[0] - o.arm[0])
+            if x < far && dot(ts[i].n, o.n) > least {
+                best = i
+                far = x
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+/// A world for `n` parts, where a unit is `unit` metres long. `ways` has four vectors for each line with drop(): the speed in m/s,
+/// the spin in radians per second, (bounce, friction, gravity in m/s2) and (density in kg/m3, mass in kg, where the ground is).
+@inline(never)
+pub fn Tumble.new(unit: f64, n: u64, move ways: Vec<[simd<f32, 4>; 4]>) -> Tumble {
+    Tumble { who: Vec.new(), bodies: bleedner.math.filled(n + 1, Body.new()), walls: Vec.new(), boxes: Vec.new(), grid: bleedner.csg.Grid.new(Vec.new()), touches: Vec.new(), queue: Queue { rows: Vec.new(), ones: Vec.new(), plan: Vec.new() }, path: Vec.new(), steps: 0, work: 0, h: 1.0f32 / 60.0, unit, floor: 0.0, ways: move ways, rest: false, clip: 0 }
+}
+
+/// Adds the part `m`, which falls if there is a `line` for it.
+@inline(never)
+pub fn Tumble.add(mut w: Tumble, name: str, m: bleedner.mesh.Mesh, line: Option<u64>) {
+    let (lo, _) = m.bbox()
+    w.floor = low(w.floor, lo.z.to_f32())
+    let .Some(k) = line else {
+        let (vs, ts) = m.tri_mesh()
+        for t in ts {
+            let a = vs[t[0].to_u64()]
+            let b = vs[t[1].to_u64()]
+            let c = vs[t[2].to_u64()]
+            w.boxes.push(bleedner.csg.tri_box(a, b, c))
+            w.walls.push([wide(a), wide(b), wide(c), all(0.0)])
+        }
+        return
+    }
+    let way = w.ways[k]
+    w.floor = low(w.floor, parts(way[3])[2])
+    let i = w.who.len()
+    let unit = w.unit
+    let h = Body.fill(mut w.bodies[i], m, way, unit)
+    w.h = low(w.h, h)
+    w.who.push(name.clone())
+}
+
+/// Works it out up to the time `t`, or until all is at rest, or until it has taken too long.
+@inline(never)
+pub fn Tumble.run(mut w: Tumble, t: f64) needs { std.tasks.Tasks } {
+    let z = w.floor
+    w.walls.push([lane(-1e6, -1e6, z, 1.0), lane(4e6, -1e6, z, 1.0), lane(-1e6, 4e6, z, 1.0), all(0.0)])
+    w.grid = bleedner.csg.Grid.new(std.mem.take(mut w.boxes))
+    w.keep()
+    // The step that `t` is in must have an end.
+    while !w.rest && w.time() < t + w.h.to_f64() && w.path.len() + w.work < MOST {
+        w.step()
+    }
+}
+
+/// Where the middle of body `i` was at first.
+pub fn Tumble.middle(w: Tumble, i: u64) -> bleedner.math.V3 {
+    thin(w.bodies[i].from)
+}
+
+/// The time worked out so far.
+pub fn Tumble.time(w: Tumble) -> f64 {
+    w.h.to_f64() * w.steps.to_f64()
+}
+
+/// Notes where all are.
+@inline(never)
+fn Tumble.keep(mut w: Tumble) {
+    let i: u64 = 0
+    while i < w.who.len() {
+        w.path.push(w.bodies[i].out)
+        i += 1
+    }
+}
+
+/// How body `i` has moved after `t`.
+@inline(never)
+pub fn Tumble.moved(w: Tumble, i: u64, t: f64) -> bleedner.math.Mat {
+    let f = bleedner.math.fmin(t, w.time()) / w.h.to_f64()
+    let k = std.num.min(f.floor().to_u64(), w.steps)
+    let x = (f - k.to_f64()).to_f32()
+    let k = k * w.who.len() + i
+    let a = w.path[k]
+    let b = if k + w.who.len() < w.path.len() { w.path[k + w.who.len()] } else { a }
+    let f: [simd<f32, 4>; 4] = [mad(a[0], b[0] - a[0], x), mad(a[1], b[1] - a[1], x), all(0.0), all(0.0)]
+    square(mut f)
+    let o = w.bodies[i].from
+    turn(f, mut o)
+    f[3] = mad(a[3], b[3] - a[3], x) - o
+    let a = thin(f[0])
+    let b = thin(f[1])
+    let c = thin(f[2])
+    let d = thin(f[3])
+    bleedner.math.Mat { m: [a.x, b.x, c.x, d.x, a.y, b.y, c.y, d.y, a.z, b.z, c.z, d.z] }
+}
+
+/// What the search for touches works in.
+struct Desk {
+    /// What stands still, as a body with the triangle that is looked at.
+    wall: Body,
+    got: Vec<Touch>,
+    ps: Vec<[[f32; 8]; 3]>,
+    out: Vec<[[f32; 8]; 3]>,
+}
+
+fn Desk.new() -> Desk {
+    Desk { wall: Body.new(), got: Vec.new(), ps: bleedner.math.room(4), out: bleedner.math.room(4) }
+}
+
+/// Finds where the bodies `x` and `y` of `t` touch or may within `reach` and adds that to `got`. The way in `t` from the second to the
+/// first is where the search starts.
+@inline(never)
+fn meet(x: Body, y: Body, mut t: Touch, reach: f32, mut got: Vec<Touch>, mut rim: Vec<[[f32; 8]; 3]>, mut spare: Vec<[[f32; 8]; 3]>) {
+    let size = (x.size + y.size) * 0.002
+    let skin = x.skin + y.skin
+    let from = t.n
+    // What is more on the edge of a triangle than on it is for the next one.
+    let least = dot(t.j, t.j) * 0.5
+    let best: f32 = -1e30
+    // Both a little smaller, so that they are apart also when they lie on each other.
+    let n = from
+    let v = all(0.0)
+    let e = all(0.0)
+    let k: f32 = 1.0
+    let i: u64 = 0
+    while i < 8 {
+        let gap = x.apart(y, n, mut e)
+        if gap - skin > reach {
+            return
+        }
+        t.most[0] = high(t.most[0], gap - skin)
+        if gap > best && dot(n, from) > least {
+            best = gap
+            t.n = n
+        }
+        if len(v) - gap < size && k < 1.0 {
+            break
+        }
+        // The nearest point on the way from v to the new one.
+        e = mad(e, n, size) - v
+        if k < 1.0 {
+            k = low(high(-dot(v, e) / high(dot(e, e), 1e-30), 0.0), 0.9999)
+        }
+        v = mad(v, e, k)
+        k = 0.0
+        n = v
+        unit(mut n)
+        i += 1
+    }
+    let ps: [simd<f32, 4>; 12] = [all(0.0); 12]
+    let base = ps
+    let a = all(0.0)
+    let b = all(0.0)
+    // More of it the deeper they are in each other, for then the way is far from right.
+    let tilt = -low((best - skin) / x.size, 0.0) + 0.05
+    let lean = x.face(t.n, tilt, mut ps, mut a)
+    let deep = y.face(all(0.0) - t.n, tilt, mut base, mut b)
+    // A face is better than an edge if they are as good.
+    best -= size
+    for c in [all(0.0) - a, b] {
+        let gap = x.apart(y, c, mut e)
+        if gap > best && dot(c, from) > least {
+            best = gap
+            t.n = c
+        }
+    }
+    // What lies better across n carries the other.
+    let swapped = lean < deep
+    let m = if swapped { all(0.0) - t.n } else { t.n }
+    if swapped {
+        std.mem.swap(mut ps, mut base)
+    }
+    let many: u64 = 0
+    for p in ps {
+        put(mut rim, mut many, p)
+    }
+    let e = m
+    if swapped { x.far(mut e) } else { y.far(mut e) }
+    let most = skin + dot(e, m)
+    // Its outline a little wider, for edges and corners, and more so while they are apart, for then the way is not exact.
+    let e = across(m) * all(size + high(best - skin, 0.0) * 0.3)
+    let i: u64 = 0
+    while i < 12 {
+        let p = base[i]
+        let to = e
+        spin(mut e, m)
+        cut(mut rim, mut many, mut spare, p + to, cross(p - base[(i + 1) % 12] + (to - e), m))
+        i += 1
+    }
+    if many == 0 && dot(t.j, t.j) == 0.0 {
+        // Two that are round, seen from a little aside.
+        let e = all(0.0) - m
+        if swapped { y.far(mut e) } else { x.far(mut e) }
+        put(mut rim, mut many, e)
+    }
+    let by_skin = if swapped { y.skin } else { x.skin }
+    let i: u64 = 0
+    while i < many {
+        let p = nth(rim, i)
+        i += 1
+        let gap = dot(p, m) - most
+        t.gap = gap
+        if gap < reach {
+            t.most[0] = high(t.most[0], gap)
+            let q = less(p, m, by_skin + gap * 0.5)
+            t.arm = [q - x.out[3], q - y.out[3]]
+            got.push(t)
+        } else {
+            t.most[1] = low(t.most[1], gap)
+        }
+    }
+}
+
+/// Adds to `new` where body `a` touches what has the number `id`, or may within the step.
+@inline(never)
+fn Tumble.pair(w: Tumble, a: u64, id: u64, mut desk: Desk, mut new: Vec<Touch>) {
+    let last = w.bodies.len() - 1
+    let b = if id < w.walls.len() { last } else { id - w.walls.len() }
+    let at = w.bodies[a].out[3]
+    let slept = w.bodies[a].slept
+    let touch = w.bodies[a].touch
+    let size = w.bodies[a].size
+    let thin = w.bodies[a].thin
+    let up = all(0.0)
+    // Straight up if the two are in the same place.
+    let t = Touch { n: at - w.bodies[b].out[3] + lane(0.0, 0.0, 1e-12, 0.0), j: up, arm: [up; 2], who: [a, b], id, most: [-1e30f32, 1e30], gap: 0.0, now: 0.0, mass: 0.0, back: 0.0 }
+    let reach = w.bodies[a].reach + w.bodies[b].reach
+    desk.got.clear()
+    if slept && w.bodies[b].slept {
+        let i = touch
+        while i < w.touches.len() && w.touches[i].who[0] == a {
+            let most = w.touches[i].most
+            if w.touches[i].id == id && most[0] < reach && reach < most[1] {
+                t.most = most
+                desk.got.push(w.touches[i])
+            }
+            i += 1
+        }
+    }
+    if desk.got.is_empty() {
+        if b == last {
+            let wall = w.walls[id]
+            let i: u64 = 0
+            while i < 3 {
+                point(mut desk.wall.pts, i, wall[i])
+                i += 1
+            }
+            up = cross(wall[1] - wall[0], wall[2] - wall[0])
+            unit(mut up)
+            // The side on which it is, and always above the ground.
+            if dot(at - wall[0], up) < 0.0 && id + 1 < w.walls.len() {
+                up = all(0.0) - up
+            }
+            t.n = up
+        }
+        let n = t.n
+        unit(mut n)
+        t.n = n
+        t.j = up
+        if b == last {
+            meet(w.bodies[a], desk.wall, mut t, reach, mut desk.got, mut desk.ps, mut desk.out)
+        } else {
+            meet(w.bodies[a], w.bodies[b], mut t, reach, mut desk.got, mut desk.ps, mut desk.out)
+        }
+    }
+    let first = new.len()
+    let i: u64 = 0
+    while i < desk.got.len() {
+        let o = desk.got[i]
+        // Each once.
+        if find(new, first, o, thin * 0.02, 0.9) == std.u64.MAX {
+            // The last one that was near and pushed the same way.
+            let k = find(w.touches, touch, o, size * 0.2, 0.9)
+            o.j = if k < w.touches.len() { w.touches[k].j } else { all(0.0) }
+            o.most = t.most
+            o.back = 0.0
+            new.push(o)
+        }
+        i += 1
+    }
+}
+
+/// How many pairs a thread takes at a time, and from how many on there are several.
+const SOME: u64 = 16
+const LOTS: u64 = 128
+
+/// Finds all touches for the next step. What they pushed in the last one is where they start.
+@inline(never)
+fn Tumble.touch(mut w: Tumble) needs { std.tasks.Tasks } {
+    let last = w.who.len()
+    // Where the bodies are, how large and how far they get.
+    let spots: Vec<[[f32; 8]; 5]> = bleedner.math.filled(last / 8 + 1, [[std.f32.NAN; 8]; 5])
+    let a: u64 = 0
+    while a < last {
+        let p = parts(w.bodies[a].out[3])
+        spots[a / 8][0][a % 8] = p[0]
+        spots[a / 8][1][a % 8] = p[1]
+        spots[a / 8][2][a % 8] = p[2]
+        spots[a / 8][3][a % 8] = w.bodies[a].size
+        spots[a / 8][4][a % 8] = w.bodies[a].reach
+        a += 1
+    }
+    let pairs: Vec<(u32, u32)> = bleedner.math.room(w.touches.len() + 16)
+    // How many of them must be looked at anew.
+    let fresh: u64 = 0
+    let near: Vec<u32> = Vec.new()
+    let a: u64 = 0
+    while a < last {
+        let at = w.bodies[a].out[3]
+        let far = w.bodies[a].size + w.bodies[a].reach
+        let slept = w.bodies[a].slept
+        let r = all(far)
+        // The triangles and the ground, then the bodies after this one.
+        w.grid.query(thin(at - r), thin(at + r), 0.0, mut near)
+        near.push((w.walls.len() - 1).to_u32())
+        // Some of them, all over, if there are very many.
+        let k = near.len()
+        while k > 0 {
+            pairs.push((a.to_u32(), near[k - 1]))
+            fresh += if slept { 0 } else { 1 }
+            k = k.saturating_sub(near.len() / 256 + 1)
+        }
+        let looks = near.len()
+        let here = same8(at)
+        let k = (a + 1) / 8
+        while k < spots.len() {
+            let s = spots[k]
+            let d = minus8(here, V8 { x: wide8(s[0]), y: wide8(s[1]), z: wide8(s[2]) })
+            let bits = std.simd.boolx8.bitmask(dot8(d, d).sqrt() < all8(far) + wide8(s[3]) + wide8(s[4]))
+            while bits != 0 {
+                let b = k * 8 + bits.trailing_zeros().to_u64()
+                bits = bits & (bits - 1u32)
+                if b > a && b < last {
+                    looks += 1
+                    pairs.push((a.to_u32(), (w.walls.len() + b).to_u32()))
+                    fresh += if slept && w.bodies[b].slept { 0 } else { 1 }
+                }
+            }
+            k += 1
+        }
+        w.work += looks
+        a += 1
+    }
+    let new = w.meets(pairs, fresh)
+    let i: u64 = 0
+    let a: u64 = 0
+    while a < last {
+        w.bodies[a].touch = i
+        while i < new.len() && new[i].who[0] == a {
+            i += 1
+        }
+        a += 1
+    }
+    w.touches = new
+}
+
+/// The touches of `pairs`, in their order, of which `fresh` are more than a look at the last step. No pair knows of another, so it
+/// does not matter which thread works one out.
+@inline(never)
+fn Tumble.meets(w: Tumble, pairs: Vec<(u32, u32)>, fresh: u64) -> Vec<Touch> needs { std.tasks.Tasks } {
+    let new: Vec<Touch> = bleedner.math.room(w.touches.len() + 16)
+    let workers = if fresh < LOTS { 1 } else { std.num.min(std.num.min(std.tasks.Tasks.width(), fresh / (LOTS / 2)), 8) }
+    if workers < 2 {
+        let desk = Desk.new()
+        for (a, id) in pairs {
+            w.pair(a.to_u64(), id.to_u64(), mut desk, mut new)
+        }
+        return new
+    }
+    let jobs = (pairs.len() + SOME - 1) / SOME
+    let next = std.sync.Atomic.new<u64>(0)
+    let lists = std.tasks.run_workers(workers) { r: u64 =>
+        let desk = Desk.new()
+        let out: Vec<Touch> = Vec.new()
+        // Which jobs, and where the touches of each end.
+        let ends: Vec<(u64, u64)> = Vec.new()
+        loop {
+            let j = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if j >= jobs {
+                break
+            }
+            let i = j * SOME
+            while i < pairs.len() && i < (j + 1) * SOME {
+                let (a, id) = pairs[i]
+                w.pair(a.to_u64(), id.to_u64(), mut desk, mut out)
+                i += 1
+            }
+            ends.push((j, out.len()))
+        }
+        (out, ends)
+    }
+    let whose: Vec<(u64, u64, u64)> = bleedner.math.filled(jobs, (0, 0, 0))
+    let r: u64 = 0
+    while r < lists.len() {
+        let from: u64 = 0
+        for (j, end) in lists[r].1 {
+            whose[j] = (r, from, end)
+            from = end
+        }
+        r += 1
+    }
+    for (r, from, end) in whose {
+        let i = from
+        while i < end {
+            new.push(lists[r].0[i])
+            i += 1
+        }
+    }
+    new
+}
+
+
+/// Eight touches that push at the same time, in lanes: no two of them move the same body. Where there is none, both bodies are the
+/// last one, which stands still, and all else is 0 but for a mass.
+@derive(Copy)
+struct Row {
+    who: [[u32; 8]; 2],
+    /// Which touches.
+    from: [u32; 8],
+    /// As in `Touch`.
+    n: [[f32; 8]; 3],
+    j: [[f32; 8]; 3],
+    arm: [[[f32; 8]; 3]; 2],
+    gap: [f32; 8],
+    now: [f32; 8],
+    mass: [f32; 8],
+    back: [f32; 8],
+    /// Gravity and size of the first body, the larger bounce and the lower friction of both.
+    g: [f32; 8],
+    size: [f32; 8],
+    bounce: [f32; 8],
+    rub: [f32; 8],
+    /// Of each body, for this part of the step.
+    light: [[f32; 8]; 2],
+    easy: [[[[f32; 8]; 3]; 3]; 2],
+    /// Not 0 if one was in the other.
+    deep: [f32; 8],
+}
+
+fn Row.new(last: u64) -> Row {
+    let o: [f32; 8] = [0.0; 8]
+    let l = [last.to_u32(); 8]
+    Row { who: [l, l], from: [std.u32.MAX; 8], n: [o; 3], j: [o; 3], arm: [[o; 3]; 2], gap: o, now: o, mass: o, back: o, g: o, size: o, bounce: o, rub: o, light: [[1.0; 8], o], easy: [[[o; 3]; 3]; 2], deep: o }
+}
+
+/// The speeds of all bodies while they push each other, close together.
+struct Rush {
+    /// How fast each moves and turns, and how far it did both.
+    go: Vec<simd<f32, 8>>,
+    way: Vec<simd<f32, 8>>,
+    /// The momentum of the turning.
+    spin: Vec<simd<f32, 4>>,
+    easy: Vec<[simd<f32, 4>; 3]>,
+}
+
+@inline(always)
+fn join(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 8> {
+    let a = parts(a)
+    let b = parts(b)
+    wide8([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+fn front(v: simd<f32, 8>) -> simd<f32, 4> {
+    let a = std.simd.f32x8.to_array(v)
+    lane(a[0], a[1], a[2], a[3])
+}
+
+@inline(always)
+fn rear(v: simd<f32, 8>) -> simd<f32, 4> {
+    let a = std.simd.f32x8.to_array(v)
+    lane(a[4], a[5], a[6], a[7])
+}
+
+// Lanes of two in turn, in each half: the first two and the last two; then pairs of lanes.
+@inline(always)
+fn mix_lo(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(a)
+    let b = std.simd.f32x8.to_array(b)
+    wide8([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])
+}
+
+@inline(always)
+fn mix_hi(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(a)
+    let b = std.simd.f32x8.to_array(b)
+    wide8([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])
+}
+
+@inline(always)
+fn two_lo(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(a)
+    let b = std.simd.f32x8.to_array(b)
+    wide8([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+
+@inline(always)
+fn two_hi(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(a)
+    let b = std.simd.f32x8.to_array(b)
+    wide8([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+
+/// Rows to columns.
+@inline(always)
+fn flip(r: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let a = mix_lo(r[0], r[1])
+    let b = mix_hi(r[0], r[1])
+    let c = mix_lo(r[2], r[3])
+    let d = mix_hi(r[2], r[3])
+    let e = mix_lo(r[4], r[5])
+    let f = mix_hi(r[4], r[5])
+    let g = mix_lo(r[6], r[7])
+    let h = mix_hi(r[6], r[7])
+    let p = [two_lo(a, c), two_hi(a, c), two_lo(b, d), two_hi(b, d)]
+    let q = [two_lo(e, g), two_hi(e, g), two_lo(f, h), two_hi(f, h)]
+    [join(front(p[0]), front(q[0])), join(front(p[1]), front(q[1])), join(front(p[2]), front(q[2])), join(front(p[3]), front(q[3])),
+        join(rear(p[0]), rear(q[0])), join(rear(p[1]), rear(q[1])), join(rear(p[2]), rear(q[2])), join(rear(p[3]), rear(q[3]))]
+}
+
+/// The two vectors that each of the bodies `who` has in `v`.
+@inline(always)
+fn fetch(v: [simd<f32, 8>], who: [u32; 8]) -> [V8; 2] {
+    let c = flip([v[who[0].to_u64()], v[who[1].to_u64()], v[who[2].to_u64()], v[who[3].to_u64()], v[who[4].to_u64()], v[who[5].to_u64()], v[who[6].to_u64()], v[who[7].to_u64()]])
+    [V8 { x: c[0], y: c[1], z: c[2] }, V8 { x: c[4], y: c[5], z: c[6] }]
+}
+
+/// Puts them back.
+@inline(always)
+fn store(mut v: [simd<f32, 8>], who: [u32; 8], a: V8, b: V8) {
+    let o = all8(0.0)
+    let r = flip([a.x, a.y, a.z, o, b.x, b.y, b.z, o])
+    v[who[0].to_u64()] = r[0]
+    v[who[1].to_u64()] = r[1]
+    v[who[2].to_u64()] = r[2]
+    v[who[3].to_u64()] = r[3]
+    v[who[4].to_u64()] = r[4]
+    v[who[5].to_u64()] = r[5]
+    v[who[6].to_u64()] = r[6]
+    v[who[7].to_u64()] = r[7]
+}
+
+/// The vectors in the rows of `r`.
+@inline(always)
+fn columns(r: [simd<f32, 4>; 8]) -> V8 {
+    let a = join(r[0], r[4])
+    let b = join(r[1], r[5])
+    let c = join(r[2], r[6])
+    let d = join(r[3], r[7])
+    let p = mix_lo(a, b)
+    let q = mix_lo(c, d)
+    V8 { x: two_lo(p, q), y: two_hi(p, q), z: two_lo(mix_hi(a, b), mix_hi(c, d)) }
+}
+
+@inline(always)
+fn fetch_one(v: [simd<f32, 4>], who: [u32; 8]) -> V8 {
+    columns([v[who[0].to_u64()], v[who[1].to_u64()], v[who[2].to_u64()], v[who[3].to_u64()], v[who[4].to_u64()], v[who[5].to_u64()], v[who[6].to_u64()], v[who[7].to_u64()]])
+}
+
+@inline(always)
+fn store_one(mut v: [simd<f32, 4>], who: [u32; 8], a: V8) {
+    let o = all8(0.0)
+    let p = mix_lo(a.x, a.y)
+    let q = mix_lo(a.z, o)
+    let r = mix_hi(a.x, a.y)
+    let s = mix_hi(a.z, o)
+    let b = two_lo(p, q)
+    let c = two_hi(p, q)
+    let d = two_lo(r, s)
+    let e = two_hi(r, s)
+    v[who[0].to_u64()] = front(b)
+    v[who[1].to_u64()] = front(c)
+    v[who[2].to_u64()] = front(d)
+    v[who[3].to_u64()] = front(e)
+    v[who[4].to_u64()] = rear(b)
+    v[who[5].to_u64()] = rear(c)
+    v[who[6].to_u64()] = rear(d)
+    v[who[7].to_u64()] = rear(e)
+}
+
+/// 1 / the mass that a push at `arm` along `d` moves.
+@inline(always)
+fn ease(light: simd<f32, 8>, easy: [V8; 3], arm: V8, d: V8) -> simd<f32, 8> {
+    let l = cross8(arm, d)
+    light + dot8(l, bend8(easy, l))
+}
+
+/// The touches of `t` push: with `pass` 0 as they did before, else to take away the speeds at which their bodies slide (1 and 3) and
+/// come nearer (2 and 4); with 2, those that are in each other also go apart.
+@inline(always)
+fn press(mut t: Row, mut w: Rush, h: f32, pass: u64) {
+    let zero = all8(0.0)
+    let none = V8 { x: zero, y: zero, z: zero }
+    let who = t.who
+    if pass == 0 {
+        let s: u64 = 0
+        while s < 2 {
+            let i: u64 = 0
+            while i < 3 {
+                let q = who[s]
+                t.easy[s][i] = flat(columns([w.easy[q[0].to_u64()][i], w.easy[q[1].to_u64()][i], w.easy[q[2].to_u64()][i], w.easy[q[3].to_u64()][i], w.easy[q[4].to_u64()][i], w.easy[q[5].to_u64()][i], w.easy[q[6].to_u64()][i], w.easy[q[7].to_u64()][i]]))
+                i += 1
+            }
+            s += 1
+        }
+    }
+    let n = three(t.n)
+    let was = three(t.j)
+    let arm = [three(t.arm[0]), three(t.arm[1])]
+    let light = [wide8(t.light[0]), wide8(t.light[1])]
+    let easy = [[three(t.easy[0][0]), three(t.easy[0][1]), three(t.easy[0][2])], [three(t.easy[1][0]), three(t.easy[1][1]), three(t.easy[1][2])]]
+    let size = wide8(t.size)
+    let g = wide8(t.g)
+    // They move only between the third pass and the fourth, which does not ask.
+    if pass % 4 == 0 {
+        let a = fetch(w.way, who[0])
+        let b = fetch(w.way, who[1])
+        let d = minus8(plus8(a[0], cross8(a[1], arm[0])), plus8(b[0], cross8(b[1], arm[1])))
+        let now = wide8(t.gap) + dot8(d, n)
+        t.now = std.simd.f32x8.to_array(now)
+        // What is in another gets out before it lies.
+        t.deep = std.simd.f32x8.to_array(std.simd.f32x8.select(now < size.neg() * all8(0.02), all8(1.0), wide8(t.deep)))
+    }
+    let gap = wide8(t.now)
+    let a = fetch(w.go, who[0])
+    let b = fetch(w.go, who[1])
+    let u = minus8(plus8(a[0], cross8(a[1], arm[0])), plus8(b[0], cross8(b[1], arm[1])))
+    let v = dot8(u, n)
+    let old = dot8(was, n)
+    // Which way it pushes, across for the friction, and the mass that this moves.
+    let d = n
+    if pass % 2 > 0 {
+        d = minus8(u, times8(n, v))
+        d = times8(d, all8(1.0) / high8(dot8(d, d).sqrt(), all8(1e-30)))
+    }
+    let k = wide8(t.mass)
+    if pass % 2 > 0 || pass == 0 {
+        k = all8(1.0) / (ease(light[0], easy[0], arm[0], d) + ease(light[1], easy[1], arm[1], d))
+        if pass == 0 {
+            t.mass = std.simd.f32x8.to_array(k)
+        }
+    }
+    let back = wide8(t.back)
+    let to = was
+    if pass == 0 {
+        // It has bounced, or it hits. Without what it gained in this part, as it turns back a little early.
+        let up = back > zero
+        let hit = none8(old) & (v < zero) & (v * v > g * size * all8(0.1)) & (gap + v * all8(h) <= zero)
+        let next = std.simd.f32x8.select(hit, (v + g * all8(h)).neg() * wide8(t.bounce), back)
+        t.back = std.simd.f32x8.to_array(std.simd.f32x8.select(up, zero, next))
+        to = pick8(up, none, was)
+        d = to
+    } else {
+        if pass % 2 > 0 {
+            // Sliding, up to what the friction can hold; without a push there is none.
+            let c = minus8(was, times8(d, dot8(u, d) * k))
+            let c = minus8(c, times8(n, dot8(c, n)))
+            let hold = low8(old * wide8(t.rub) / high8(dot8(c, c).sqrt(), all8(1e-30)), all8(1.0))
+            to = plus8(times8(n, old), times8(c, hold))
+            to = pick8(none8(was.x) & none8(was.y) & none8(was.z), was, to)
+        } else {
+            let still = none8(back)
+            let need = back - v
+            if pass == 2 {
+                // As a stiff spring that does not swing.
+                let soft = high8(gap, size.neg() * all8(0.1)).neg() * all8(0.07) / all8(h) - v - old * all8(0.03) / k
+                need = std.simd.f32x8.select(still, soft, need)
+            }
+            // Later it may come as near as it is.
+            let come = gap.neg() / all8(h) - v
+            if pass > 2 {
+                come = std.simd.f32x8.select(none8(old), zero, come)
+            }
+            need = std.simd.f32x8.select(still & (gap > zero), come, need)
+            to = plus8(was, times8(n, high8(need * k, old.neg())))
+        }
+        d = minus8(to, was)
+    }
+    t.j = flat(to)
+    // The push `d`, on the second the other way.
+    let not = none8(d.x) & none8(d.y) & none8(d.z)
+    let c = cross8(arm[0], d)
+    let go = pick8(not, a[0], plus8(a[0], times8(d, light[0])))
+    store(mut w.go, who[0], go, pick8(not, a[1], plus8(a[1], bend8(easy[0], c))))
+    let l = fetch_one(w.spin, who[0])
+    store_one(mut w.spin, who[0], pick8(not, l, plus8(l, c)))
+    let d = minus8(none, d)
+    let c = cross8(arm[1], d)
+    let go = pick8(not, b[0], plus8(b[0], times8(d, light[1])))
+    store(mut w.go, who[1], go, pick8(not, b[1], plus8(b[1], bend8(easy[1], c))))
+    let l = fetch_one(w.spin, who[1])
+    store_one(mut w.spin, who[1], pick8(not, l, plus8(l, c)))
+}
+
+/// How many of a row's lanes must push for it to be worth it; else they go one by one.
+const WORTH: u64 = 4
+
+/// A touch by itself, as in `Row`.
+@derive(Copy)
+struct One {
+    n: simd<f32, 4>,
+    j: simd<f32, 4>,
+    arm: [simd<f32, 4>; 2],
+    who: [u32; 2],
+    from: u32,
+    /// Whether the second body can move.
+    both: bool,
+    deep: bool,
+    gap: f32,
+    now: f32,
+    mass: f32,
+    back: f32,
+    g: f32,
+    size: f32,
+    bounce: f32,
+    rub: f32,
+    light: [f32; 2],
+}
+
+/// 1 / the mass that a push at `arm` along `d` moves.
+@inline(always)
+fn ease_one(light: f32, easy: [simd<f32, 4>; 3], arm: simd<f32, 4>, d: simd<f32, 4>) -> f32 {
+    let l = cross(arm, d)
+    let p = parts(l)
+    light + dot(l, easy[0] * all(p[0]) + easy[1] * all(p[1]) + easy[2] * all(p[2]))
+}
+
+/// Pushes body `i`, which moves as `a` says, by `d` at `arm`.
+@inline(always)
+fn shove(mut w: Rush, i: u64, a: simd<f32, 8>, arm: simd<f32, 4>, d: simd<f32, 4>, light: f32) {
+    let c = cross(arm, d)
+    let p = parts(c)
+    let e = w.easy[i]
+    w.go[i] = join(mad(front(a), d, light), rear(a) + (e[0] * all(p[0]) + e[1] * all(p[1]) + e[2] * all(p[2])))
+    w.spin[i] = w.spin[i] + c
+}
+
+/// `press` for one.
+@inline(always)
+fn press_one(mut t: One, mut w: Rush, h: f32, pass: u64) {
+    let (x, y) = (t.who[0].to_u64(), t.who[1].to_u64())
+    if pass % 4 == 0 {
+        let a = w.way[x]
+        let b = w.way[y]
+        t.now = t.gap + dot(front(a) + cross(rear(a), t.arm[0]) - (front(b) + cross(rear(b), t.arm[1])), t.n)
+        t.deep = t.deep || t.now < -t.size * 0.02
+    }
+    let gap = t.now
+    let was = t.j
+    // Without a push there is no friction.
+    if pass % 2 > 0 && !some(was) {
+        return
+    }
+    let a = w.go[x]
+    let b = w.go[y]
+    let u = front(a) + cross(rear(a), t.arm[0]) - (front(b) + cross(rear(b), t.arm[1]))
+    let v = dot(u, t.n)
+    let old = dot(was, t.n)
+    let d = t.n
+    if pass % 2 > 0 {
+        d = less(u, d, v)
+        unit(mut d)
+    }
+    let k = t.mass
+    if pass % 2 > 0 || pass == 0 {
+        k = ease_one(t.light[0], w.easy[x], t.arm[0], d)
+        if t.both {
+            k += ease_one(t.light[1], w.easy[y], t.arm[1], d)
+        }
+        k = 1.0f32 / k
+        if pass == 0 {
+            t.mass = k
+        }
+    }
+    if pass == 0 {
+        was = all(0.0)
+        if t.back > 0.0 {
+            t.back = 0.0
+            t.j = was
+        } else if old == 0.0 && v < 0.0 && v * v > t.g * t.size * 0.1 && gap + v * h <= 0.0 {
+            t.back = -(v + t.g * h) * t.bounce
+        }
+    } else if pass % 2 > 0 {
+        let c = less(was, d, dot(u, d) * k)
+        c = less(c, t.n, dot(c, t.n))
+        t.j = mad(t.n * all(old), c, low(old * t.rub / high(len(c), 1e-30), 1.0))
+    } else {
+        let to = t.back - v
+        if t.back == 0.0 && gap > 0.0 {
+            to = if pass > 2 && old == 0.0 { 0.0 } else { -gap / h - v }
+        } else if t.back == 0.0 && pass == 2 {
+            to = -high(gap, -t.size * 0.1) * 0.07 / h - v - old * 0.03 / k
+        }
+        t.j = mad(was, t.n, high(to * k, -old))
+    }
+    d = t.j - was
+    if !some(d) {
+        return
+    }
+    shove(mut w, x, a, t.arm[0], d, t.light[0])
+    if t.both {
+        shove(mut w, y, b, t.arm[1], all(0.0) - d, t.light[1])
+    }
+}
+
+/// All touches of a step in the order in which they push: `plan` has the end of each run of rows, then of ones, by turns.
+@derive(Default)
+struct Queue {
+    rows: Vec<Row>,
+    ones: Vec<One>,
+    plan: Vec<[u64; 2]>,
+}
+
+/// One pass over all touches.
+@inline(always)
+fn press_each(mut q: Queue, mut w: Rush, h: f32, pass: u64) {
+    let i: u64 = 0
+    let j: u64 = 0
+    let k: u64 = 0
+    while k < q.plan.len() {
+        let end = q.plan[k]
+        while i < end[0] {
+            press(mut q.rows[i], mut w, h, pass)
+            i += 1
+        }
+        while j < end[1] {
+            press_one(mut q.ones[j], mut w, h, pass)
+            j += 1
+        }
+        k += 1
+    }
+}
+
+@inline(never)
+fn press_all(mut q: Queue, mut w: Rush, h: f32, pass: u64) {
+    if pass == 0 {
+        press_each(mut q, mut w, h, 0)
+    } else if pass == 2 {
+        press_each(mut q, mut w, h, 2)
+    } else if pass == 4 {
+        press_each(mut q, mut w, h, 4)
+    } else {
+        press_each(mut q, mut w, h, 1)
+    }
+}
+
+/// Puts the touches in rows of eight. Each comes after all earlier ones of its two bodies, so that every body gets the same pushes in
+/// the same order as if they came one by one, and all sums are the same.
+@inline(never)
+fn Tumble.line_up(mut w: Tumble, mut q: Queue) {
+    let last = w.who.len()
+    q.rows.clear()
+    q.ones.clear()
+    q.plan.clear()
+    // For each body, the first row that it may be in. For each row, how many it has, which, and once it is full, one after it to try.
+    let ready: Vec<u32> = bleedner.math.filled32(last + 1, 0u32)
+    let count: Vec<u32> = Vec.new()
+    let skip: Vec<u32> = Vec.new()
+    let lanes: Vec<[u32; 8]> = Vec.new()
+    let i: u64 = 0
+    while i < w.touches.len() {
+        let (a, b) = (w.touches[i].who[0], w.touches[i].who[1])
+        let r = std.num.max(ready[a], if b < last { ready[b] } else { 0 }).to_u64()
+        while r < count.len() && count[r] == 8 {
+            let s = skip[r].to_u64()
+            if s < count.len() && count[s] == 8 {
+                skip[r] = skip[s]
+            }
+            r = s
+        }
+        if r == count.len() {
+            count.push(0)
+            skip.push((r + 1).to_u32())
+            lanes.push([0u32; 8])
+        }
+        lanes[r][count[r].to_u64() % 8] = i.to_u32()
+        count[r] = count[r] + 1
+        ready[a] = (r + 1).to_u32()
+        if b < last {
+            ready[b] = (r + 1).to_u32()
+        }
+        i += 1
+    }
+    // Whether there are ones in the last run.
+    let lone = false
+    let r: u64 = 0
+    while r < count.len() {
+        let many = count[r].to_u64()
+        if many < WORTH {
+            lone = true
+            let k: u64 = 0
+            while k < many {
+                let i = lanes[r][k]
+                let t = w.touches[i.to_u64()]
+                let (a, b) = (t.who[0], t.who[1])
+                let bounce = high(w.bodies[a].bounce, w.bodies[b].bounce)
+                let rub = low(w.bodies[a].rub, w.bodies[b].rub)
+                q.ones.push(One { n: t.n, j: t.j, arm: t.arm, who: [a.to_u32(), b.to_u32()], from: i, both: b < last, deep: false, gap: t.gap, now: 0.0, mass: 0.0, back: t.back, g: w.bodies[a].g, size: w.bodies[a].size, bounce, rub, light: [w.bodies[a].light, w.bodies[b].light] })
+                k += 1
+            }
+        } else {
+            if lone {
+                q.plan.push([0, 0])
+                lone = false
+            }
+            let o = Row.new(w.bodies.len() - 1)
+            let k: u64 = 0
+            while k < many && k < 8 {
+                w.put_in(mut o, k, lanes[r][k])
+                k += 1
+            }
+            q.rows.push(o)
+        }
+        // The last run ends here so far.
+        if q.plan.is_empty() {
+            q.plan.push([0, 0])
+        }
+        let e = q.plan.len() - 1
+        q.plan[e] = [q.rows.len(), q.ones.len()]
+        r += 1
+    }
+}
+
+/// Makes touch `i` lane `k` of `o`.
+@inline(always)
+fn Tumble.put_in(w: Tumble, mut o: Row, k: u64, i: u32) {
+    let t = w.touches[i.to_u64()]
+    let (a, b) = (t.who[0], t.who[1])
+    let n = parts(t.n)
+    let j = parts(t.j)
+    let x = parts(t.arm[0])
+    let y = parts(t.arm[1])
+    let c: u64 = 0
+    while c < 3 {
+        o.n[c][k] = n[c]
+        o.j[c][k] = j[c]
+        o.arm[0][c][k] = x[c]
+        o.arm[1][c][k] = y[c]
+        c += 1
+    }
+    o.who[0][k] = a.to_u32()
+    o.who[1][k] = b.to_u32()
+    o.from[k] = i
+    o.gap[k] = t.gap
+    o.back[k] = t.back
+    o.g[k] = w.bodies[a].g
+    o.size[k] = w.bodies[a].size
+    o.bounce[k] = high(w.bodies[a].bounce, w.bodies[b].bounce)
+    o.rub[k] = low(w.bodies[a].rub, w.bodies[b].rub)
+    o.light[0][k] = w.bodies[a].light
+    o.light[1][k] = w.bodies[b].light
+}
+
+
+/// One step.
+@inline(never)
+fn Tumble.step(mut w: Tumble) needs { std.tasks.Tasks } {
+    let last = w.who.len()
+    // Six parts of five passes.
+    let h = w.h / 6.0
+    w.touch()
+    let q = std.mem.take(mut w.queue)
+    w.line_up(mut q)
+    let o = all(0.0)
+    let fast = Rush { go: bleedner.math.filled(w.bodies.len(), all8(0.0)), way: bleedner.math.filled(w.bodies.len(), all8(0.0)), spin: bleedner.math.filled(w.bodies.len(), o), easy: bleedner.math.filled(w.bodies.len(), [o; 3]) }
+    let k: u64 = 0
+    while k < 30 {
+        let pass = k % 5
+        let i: u64 = 0
+        while i < last && pass % 3 == 0 {
+            if k > 0 {
+                w.bodies[i].go[0] = front(fast.go[i])
+                w.bodies[i].go[1] = rear(fast.go[i])
+                w.bodies[i].go[4] = fast.spin[i]
+            }
+            if pass == 0 {
+                Body.fall(mut w.bodies[i], h)
+                fast.go[i] = join(w.bodies[i].go[0], w.bodies[i].go[1])
+                fast.spin[i] = w.bodies[i].go[4]
+                fast.easy[i] = [w.bodies[i].easy[0], w.bodies[i].easy[1], w.bodies[i].easy[2]]
+            } else {
+                Body.advance(mut w.bodies[i], h)
+                fast.way[i] = join(w.bodies[i].go[2], w.bodies[i].go[3])
+            }
+            i += 1
+        }
+        press_all(mut q, mut fast, h, pass)
+        if k == 0 {
+            // What touches something is held.
+            for t in w.touches {
+                w.bodies[t.who[0]].held = true
+                w.bodies[t.who[1]].held = true
+            }
+        }
+        k += 1
+    }
+    for t in q.ones {
+        w.touches[t.from.to_u64()].j = t.j
+        if t.deep {
+            w.bodies[t.who[0].to_u64()].deep = true
+            w.bodies[t.who[1].to_u64()].deep = true
+        }
+    }
+    for r in q.rows {
+        let k: u64 = 0
+        while k < 8 {
+            let i = r.from[k].to_u64()
+            if i < w.touches.len() {
+                w.touches[i].j = lane(r.j[0][k], r.j[1][k], r.j[2][k], 0.0)
+                if r.deep[k] > 0.0 {
+                    w.bodies[r.who[0][k].to_u64()].deep = true
+                    w.bodies[r.who[1][k].to_u64()].deep = true
+                }
+            }
+            k += 1
+        }
+    }
+    w.queue = q
+    w.rest = true
+    let h = w.h
+    let i: u64 = 0
+    while i < last {
+        w.bodies[i].go[0] = front(fast.go[i])
+        w.bodies[i].go[1] = rear(fast.go[i])
+        w.bodies[i].go[4] = fast.spin[i]
+        let lies = Body.end(mut w.bodies[i], h)
+        w.rest = lies && w.rest
+        if !(w.bodies[i].reach < 1e12) {
+            // Off to where numbers end: this step does not count.
+            w.rest = false
+            w.work = MOST
+            return
+        }
+        i += 1
+    }
+    w.steps += 1
+    w.keep()
+}
+

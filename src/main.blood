@@ -1,0 +1,17 @@
+// Bleedner: a headless 3D modeling, lighting and rendering engine for AI agents.
+
+namespace bleedner
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { std.Unsafe } {
+        provide { std.tasks.PoolTasks, bleedner.gpu.C, bleedner.gpu.Card, bleedner.view.Sdl, bleedner.gpu.Gpu.Live } {
+            let args = std.os.args()
+            if args.len() > 0 && args[0] == "mcp" {
+                return bleedner.mcp.run(args[1..args.len()].to_vec(), bleedner.cli.VERSION)
+            }
+            let code = if args.len() > 0 && args[0] == "view" { bleedner.view.run(args[1..args.len()].to_vec()) } else { bleedner.cli.run() }
+            bleedner.gpu.Gpu.leave(code)
+            code
+        }
+    }
+}

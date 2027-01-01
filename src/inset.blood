@@ -1,0 +1,575 @@
+// The flat sides of a part, each of all its faces in one plane, and their outlines; and inset():
+// borders on them, and the faces inside raised or sunk.
+
+namespace bleedner.inset
+
+/// Maps a selector string to a small code so it is parsed once per call instead of once per face.
+@inline
+fn sel_code(sel: str) -> u64 {
+    if sel.is_empty() {
+        return 99u64
+    }
+    bleedner.text.which(sel, "all top bottom left right front back sides side")
+}
+
+/// Whether selector code `k` picks a face with normal `n`.
+@inline
+fn picked_code(k: u64, n: bleedner.math.V3) -> bool {
+    if k == 99u64 {
+        return true
+    }
+    let along = match k {
+        // all
+        0 => 1.0,
+        // top
+        1 => n.z,
+        // bottom
+        2 => -n.z,
+        // left
+        3 => -n.x,
+        // right
+        4 => n.x,
+        // front
+        5 => -n.y,
+        // back
+        6 => n.y,
+        // sides side
+        7 | 8 => 1.0 - n.z.abs(),
+        _ => 0.0,
+    }
+    along > 0.7 && n.len2() > 0.0
+}
+
+/// Whether sel picks a face with the normal n; "" picks each one.
+@inline(never)
+pub fn picked(sel: str, n: bleedner.math.V3) -> bool {
+    picked_code(sel_code(sel), n)
+}
+
+/// Builds half-edges along with per-face normals and selection flags using O(E + V) bucket sort.
+@inline(never)
+fn build_half_edges(m: bleedner.mesh.Mesh, sel: str) -> (Vec<Rim>, bool, Vec<bleedner.math.V3>, Vec<bool>) {
+    let sc = sel_code(sel)
+    let nv = m.verts.len()
+    let nf = m.faces.len()
+    let e: Vec<Rim> = Vec.new()
+    let norm: Vec<bleedner.math.V3> = bleedner.math.room(nf)
+    let sel_f: Vec<bool> = bleedner.math.room(nf)
+    let deg: Vec<u32> = bleedner.math.filled32(nv + 1, 0u32)
+    let he_u: Vec<u32> = Vec.new()
+    let he_v: Vec<u32> = Vec.new()
+    let fi = 0u64
+    while fi < nf {
+        let f: view Vec<u32> = m.faces[fi]
+        let b = e.len()
+        let n = m.face_normal(m.faces[fi])
+        let hit = picked_code(sc, n)
+        norm.push(n)
+        sel_f.push(hit)
+        if hit {
+            let flen = f.len()
+            let j = 0u64
+            while j < flen {
+                let k = if j + 1 < flen { j + 1 } else { 0 }
+                let p = f[j]
+                let q = f[k]
+                let u = std.num.min(p, q)
+                let v = std.num.max(p, q)
+                e.push(Rim { start: p.to_u64(), next: b + k, side: fi, other: 0 })
+                he_u.push(u)
+                he_v.push(v)
+                deg[u.to_u64() + 1] += 1
+                j += 1
+            }
+        }
+        fi += 1
+    }
+    let nh = e.len()
+    bleedner.math.add_up(mut deg)
+    let cur = deg.clone()
+    let b_v: Vec<u32> = bleedner.math.filled32(nh, 0u32)
+    let b_h: Vec<u32> = bleedner.math.filled32(nh, 0u32)
+    let hi = 0u64
+    while hi < nh {
+        let u = he_u[hi].to_u64()
+        let pos = cur[u].to_u64()
+        cur[u] = (pos + 1).to_u32()
+        b_v[pos] = he_v[hi]
+        b_h[pos] = hi.to_u32()
+        hi += 1
+    }
+    let side: Vec<u32> = bleedner.math.iota32(nf.to_u32())
+    let ok = true
+    let u = 0u64
+    while u < nv {
+        let start = deg[u].to_u64()
+        let end = deg[u + 1].to_u64()
+        // Insertion sort small per-vertex bucket by v.
+        let p = start + 1
+        while p < end {
+            let kv = b_v[p]
+            let kh = b_h[p]
+            let q = p
+            while q > start && b_v[q - 1] > kv {
+                b_v[q] = b_v[q - 1]
+                b_h[q] = b_h[q - 1]
+                q -= 1
+            }
+            b_v[q] = kv
+            b_h[q] = kh
+            p += 1
+        }
+        let i = start
+        while i < end {
+            let v = b_v[i]
+            let j = i + 1
+            while j < end && b_v[j] == v {
+                j += 1
+            }
+            let a = b_h[i].to_u64()
+            let b = b_h[j - 1].to_u64()
+            if j - i == 2 && e[a].start != e[b].start {
+                e[a].other = b
+                e[b].other = a
+                let f = e[a].side
+                let g = e[b].side
+                if norm[f].dot(norm[g]) > 1.0 - 1e-9 {
+                    bleedner.mesh.fuse(mut side, f, g)
+                }
+            } else {
+                ok = false
+                let t = i
+                while t < j {
+                    e[b_h[t].to_u64()].other = nh
+                    t += 1
+                }
+            }
+            i = j
+        }
+        u += 1
+    }
+    for h in mut e {
+        h.side = bleedner.mesh.find(mut side, h.side)
+    }
+    e.push(Rim { start: std.u64.MAX, next: nh, side: std.u64.MAX, other: nh })
+    (e, ok, norm, sel_f)
+}
+
+/// The half-edges of the faces that sel picks, "" for each one, with their flat sides (faces of one
+/// plane that share an edge are one side) and the same edges beside them; and whether every edge
+/// is between two faces that run along it opposite ways. An edge that is not has the last
+/// half-edge, which is on no side, beside it.
+@inline(never)
+pub fn half_edges(m: bleedner.mesh.Mesh, sel: str) -> (Vec<Rim>, bool) {
+    let (e, ok, _, _) = build_half_edges(m, sel)
+    (e, ok)
+}
+
+/// A half-edge along the outline of a flat side: its start, the next one along the outline,
+/// its side, and the same edge on the side beside it. Start and side are std.u64.MAX if unused.
+pub struct Rim {
+    pub start: u64,
+    pub next: u64,
+    pub side: u64,
+    pub other: u64,
+}
+
+/// The next half-edge that leaves the start of h, turning over h.
+@inline
+pub fn around(e: Vec<Rim>, h: u64) -> u64 {
+    e[e[h].other].next
+}
+
+/// The edge from the start to the end of h.
+@inline
+pub fn along(m: bleedner.mesh.Mesh, e: Vec<Rim>, h: u64) -> bleedner.math.V3 {
+    m.verts[e[e[h].next].start].sub((m.verts[e[h].start]))
+}
+
+/// The next edge between two sides after h, along the outline of the side of h.
+@inline
+pub fn next_rim(e: Vec<Rim>, h: u64) -> u64 {
+    let k = e[h].next
+    while e[k].side == e[e[k].other].side {
+        k = around(e, k)
+    }
+    k
+}
+
+/// Whether the start of h is a point along a straight edge between two sides.
+@inline(never)
+fn straight(m: bleedner.mesh.Mesh, e: Vec<Rim>, h: u64) -> bool {
+    let c = next_rim(e, e[h].other)
+    c != h && next_rim(e, e[c].other) == h && along(m, e, h).norm().dot(along(m, e, c).norm()) < 1e-12 - 1.0
+}
+
+/// n zero vectors.
+@inline(never)
+pub fn zeros(n: u64) -> Vec<bleedner.math.V3> {
+    let v: Vec<bleedner.math.V3> = bleedner.math.room(n)
+    while v.len() < n {
+        v.push(bleedner.math.V3.zero())
+    }
+    v
+}
+
+/// The outlines of the flat sides of a closed solid, and the sides' normals. A point along a
+/// straight edge between two sides is left out.
+@inline(never)
+pub fn flat_sides(m: bleedner.mesh.Mesh) -> Option<(Vec<Rim>, Vec<bleedner.math.V3>)> {
+    let (e, ok) = half_edges(m, "")
+    let nh = e.len() - 1
+    let norm: Vec<bleedner.math.V3> = zeros(m.faces.len())
+    // Each side's normal from the areas of its faces.
+    let h = 0u64
+    while h < nh && ok {
+        let s = e[h].side
+        let p = m.verts[e[h].start].sub((m.verts[0]))
+        norm[s] = norm[s].add(p.cross(along(m, e, h)))
+        h += 1
+    }
+    let out: Vec<Rim> = bleedner.math.room(nh)
+    while out.len() < nh && ok {
+        let hh = out.len()
+        let r = Rim { start: std.u64.MAX, next: 0, side: std.u64.MAX, other: 0 }
+        if e[hh].side != e[e[hh].other].side && !straight(m, e, hh) {
+            let j = hh
+            r = Rim { start: e[hh].start, next: next_rim(e, hh), side: e[hh].side, other: 0 }
+            while straight(m, e, r.next) {
+                j = r.next
+                r.next = next_rim(e, j)
+            }
+            r.other = e[j].other
+        }
+        out.push(r)
+    }
+    for n in mut norm {
+        n = n.norm()
+    }
+    if ok { .Some((out, norm)) } else { .None }
+}
+
+/// Reusable scratch buffers across inset_side and border calls to avoid per-face allocations.
+struct Scratch {
+    pts: Vec<(f64, f64)>,
+    at: Vec<u64>,
+    ring: Vec<(f64, f64)>,
+    inner: Vec<(f64, f64)>,
+    lines: Vec<((f64, f64), (f64, f64))>,
+    lbox: Vec<(f64, f64, f64, f64)>,
+}
+
+/// Insets each selected flat side in its own plane; faces of one plane that share an edge are
+/// one side. The old boundary stays in place, so two adjacent sides can both get borders
+/// without a seam.
+@inline(never)
+pub fn inset_faces(mut m: bleedner.mesh.Mesh, sel: str, amt: f64, depth: f64) -> Result<(), str> {
+    if !amt.is_finite() || amt <= 0.0 || !depth.is_finite() {
+        return .Err(bleedner.text.st("inset: expected a positive amount and a finite depth"))
+    }
+    let nf = m.faces.len()
+    let (e, _, norm, sel_f) = build_half_edges(m, sel)
+    // Build flat CSR of outline edges per side instead of one Vec per face.
+    let rim_off: Vec<u32> = bleedner.math.filled32(nf + 1, 0u32)
+    let h0 = 0u64
+    let nh = e.len() - 1
+    while h0 < nh {
+        let s = e[h0].side
+        if e[e[h0].other].side != s {
+            rim_off[s + 1] += 1
+        }
+        h0 += 1
+    }
+    bleedner.math.add_up(mut rim_off)
+    let rim_data: Vec<u32> = bleedner.math.filled32(rim_off[nf].to_u64(), 0u32)
+    let rim_cur = rim_off.clone()
+    let h0 = 0u64
+    while h0 < nh {
+        let s = e[h0].side
+        if e[e[h0].other].side != s {
+            let pos = rim_cur[s].to_u64()
+            rim_data[pos] = h0.to_u32()
+            rim_cur[s] = (pos + 1).to_u32()
+        }
+        h0 += 1
+    }
+    let side_done: Vec<bool> = bleedner.math.filled(nf, false)
+    let count = m.verts.len()
+    let area = m.area()
+    let seen: Vec<bool> = bleedner.math.filled(e.len(), false)
+    let loop_v: Vec<u32> = Vec.new()
+    let sc = Scratch {
+        pts: Vec.new(),
+        at: Vec.new(),
+        ring: Vec.new(),
+        inner: Vec.new(),
+        lines: Vec.new(),
+        lbox: Vec.new(),
+    }
+    let ok = true
+    // A side goes where the first of its faces was.
+    let h = 0u64
+    let fi = 0u64
+    let old_faces = std.mem.take(mut m.faces)
+    m.faces = bleedner.math.room(old_faces.len() + rim_data.len())
+    for f in move old_faces {
+        if sel_f[fi] {
+            let s = e[h].side
+            h += f.len()
+            if !side_done[s] {
+                side_done[s] = true
+                let r0 = rim_off[s].to_u64()
+                let r1 = rim_off[s + 1].to_u64()
+                if r0 < r1 {
+                    ok = ok && inset_side(mut m, e, rim_data, r0, r1, mut seen, norm[fi], amt, depth, mut loop_v, mut sc)
+                }
+            }
+        } else {
+            m.faces.push(f)
+        }
+        fi += 1
+    }
+    // Borders that overlap with their sides in line, as in a neck narrower than two of them, do not
+    // cross: the side lies over itself there.
+    let bad = if !ok || depth == 0.0 && m.area() > area * (1.0 + 1e-6) {
+        "inset: a flat side has no room for a border this wide; use a smaller amount"
+    } else if m.verts.len() == count {
+        "inset: no faces match the selector"
+    } else if depth != 0.0 && bleedner.csg.pierced(m) {
+        "inset: faces intersect at this depth"
+    } else {
+        // A deep recess can turn a closed shell inside out without a crossing.
+        if depth < 0.0 && m.volume() < 0.0 && bleedner.mesh.is_watertight(m) {
+            m.orient()
+        }
+        return .Ok(())
+    }
+    .Err(bleedner.text.st(bad))
+}
+
+/// Hash of a 3D point's exact IEEE-754 bit pattern.
+@inline
+@overflow(wrap)
+fn pt_hash(p: bleedner.math.V3) -> u64 {
+    let h = p.x.to_bits() * 0x9E37_79B9_7F4A_7C15u64
+    h = (h ^ p.y.to_bits()) * 0xBF58_476D_1CE4_E5B9u64
+    h = (h ^ p.z.to_bits()) * 0x94D0_49BB_1331_11EBu64
+    h ^ (h >> 31)
+}
+
+/// The borders and the inner faces of the side with outline edges rim_data[r0..r1]; false without room.
+@inline(never)
+fn inset_side(
+    mut m: bleedner.mesh.Mesh,
+    e: Vec<Rim>,
+    rim_data: Vec<u32>,
+    r0: u64,
+    r1: u64,
+    mut seen: Vec<bool>,
+    n: bleedner.math.V3,
+    amt: f64,
+    depth: f64,
+    mut l: Vec<u32>,
+    mut sc: Scratch,
+) -> bool {
+    let first = m.verts.len()
+    sc.lines.clear()
+    sc.lbox.clear()
+    let o = m.verts[e[rim_data[r0].to_u64()].start]
+    // Trace the first loop directly; most sides have a single loop and never need rings/triangulation.
+    let k0 = rim_data[r0].to_u64()
+    l.clear()
+    while !seen[k0] {
+        seen[k0] = true
+        l.push(e[k0].start.to_u32())
+        k0 = next_rim(e, k0)
+    }
+    let single_loop = l.len() == r1 - r0
+    if single_loop {
+        let dummy: Vec<bleedner.math.V3> = Vec.new()
+        let ok = border(mut m, l, false, mut dummy, mut sc, o, n, amt, depth)
+        let count = m.verts.len() - first
+        bleedner.ops.close(mut m, count)
+        return ok
+    }
+    let rings: Vec<Vec<bleedner.math.V3>> = Vec.new()
+    let ok = true
+    if !l.is_empty() {
+        let r: Vec<bleedner.math.V3> = Vec.new()
+        ok = ok && border(mut m, l, true, mut r, mut sc, o, n, amt, depth)
+        rings.push(r)
+    }
+    let ri = r0 + 1
+    while ri < r1 {
+        let k = rim_data[ri].to_u64()
+        ri += 1
+        if seen[k] { continue }
+        l.clear()
+        while !seen[k] {
+            seen[k] = true
+            l.push(e[k].start.to_u32())
+            k = next_rim(e, k)
+        }
+        if !l.is_empty() {
+            let r: Vec<bleedner.math.V3> = Vec.new()
+            ok = ok && border(mut m, l, true, mut r, mut sc, o, n, amt, depth)
+            rings.push(r)
+        }
+    }
+    if !ok || rings.len() == 1 {
+        let count = m.verts.len() - first
+        bleedner.ops.close(mut m, count)
+    } else if bleedner.csg.triangulate_loops(move rings, n, 0.0) is .Some(caps) {
+        // With holes: find each cap vertex by exact coordinates (hash table when many vertices).
+        let nv_new = m.verts.len() - first
+        if nv_new > 32 {
+            let cap = 64u64
+            while cap < nv_new * 2 { cap = cap * 2 }
+            let mask = cap - 1
+            let tab = bleedner.math.filled32(cap, std.u32.MAX)
+            let vi = first
+            while vi < m.verts.len() {
+                let s = pt_hash(m.verts[vi]) & mask
+                while tab[s] != std.u32.MAX { s = (s + 1) & mask }
+                tab[s] = vi.to_u32()
+                vi += 1
+            }
+            for c in caps {
+                let f: Vec<u32> = bleedner.math.room(c.len())
+                for p in c {
+                    let s = pt_hash(p) & mask
+                    let idx = tab[s].to_u64()
+                    while m.verts[idx] != p {
+                        s = (s + 1) & mask
+                        idx = tab[s].to_u64()
+                    }
+                    f.push(idx.to_u32())
+                }
+                m.faces.push(f)
+            }
+        } else {
+            for c in caps {
+                let f: Vec<u32> = bleedner.math.room(c.len())
+                for p in c {
+                    let i = first
+                    while m.verts[i] != p { i += 1 }
+                    f.push(i.to_u32())
+                }
+                m.faces.push(f)
+            }
+        }
+    } else {
+        ok = false
+    }
+    ok
+}
+
+/// The border along the outline l, with its inner corners in `corners` (when `save_corners`) and as
+/// the last vertices of m; false when it has no room. `sc.lines` has the inner edges of the side's
+/// other outlines, and o is the origin of the side's plane.
+@inline(never)
+fn border(
+    mut m: bleedner.mesh.Mesh,
+    l: Vec<u32>,
+    save_corners: bool,
+    mut corners: Vec<bleedner.math.V3>,
+    mut sc: Scratch,
+    o: bleedner.math.V3,
+    n: bleedner.math.V3,
+    amt: f64,
+    depth: f64,
+) -> bool {
+    let x = bleedner.math.perp(n)
+    let y = n.cross(x)
+    sc.pts.clear()
+    for j in l {
+        let p = m.verts[j.to_u64()].sub(o)
+        sc.pts.push((p.dot(x), p.dot(y)))
+    }
+    // Intersect consecutive offset lines. A doubled-back corner has no finite miter and
+    // cannot take a uniform border. A point along a straight edge is no corner.
+    sc.at.clear()
+    sc.ring.clear()
+    sc.inner.clear()
+    for k in 0..sc.pts.len() {
+        let (p, a, b, _, _) = bleedner.ops.corner(sc.pts, k)
+        let den = 1.0 - a.0 * b.0 - a.1 * b.1
+        if den < 2.0 - 1e-12 {
+            let t = amt / den
+            sc.at.push(k)
+            sc.ring.push(p)
+            sc.inner.push((p.0 + (a.1 - b.1) * t, p.1 + (b.0 - a.0) * t))
+        }
+    }
+    let ok = true
+    let v = m.verts.len()
+    let c = sc.at.len()
+    let old = sc.lines.len()
+    let i = 0u64
+    while i < c {
+        let j = if i + 1 < c { i + 1 } else { 0 }
+        let s = sc.ring[i]
+        let t = sc.ring[j]
+        let a = sc.inner[i]
+        let b = sc.inner[j]
+        // Opposite sides can pass each other and leave a simple polygon again. Require
+        // every edge to keep its direction, and to stay clear of the other outlines.
+        let (dx, dy) = (t.0 - s.0, t.1 - s.1)
+        let advance = (b.0 - a.0) * dx + (b.1 - a.1) * dy
+        let aminx = bleedner.math.fmin(a.0, b.0)
+        let amaxx = bleedner.math.fmax(a.0, b.0)
+        let aminy = bleedner.math.fmin(a.1, b.1)
+        let amaxy = bleedner.math.fmax(a.1, b.1)
+        ok = ok && advance.is_finite() && advance > 1e-9 * (dx * dx + dy * dy)
+            && (old == 0 || !hits(a, b, aminx, amaxx, aminy, amaxy, sc.lines, sc.lbox, old))
+        if save_corners {
+            sc.lines.push((a, b))
+            sc.lbox.push((aminx, amaxx, aminy, amaxy))
+        }
+        let d = x.mul(a.0 - s.0).add(y.mul(a.1 - s.1)).add(n.mul(depth))
+        let k = sc.at[i]
+        let p = m.verts[l[k].to_u64()].add(d)
+        if save_corners {
+            corners.push(p)
+        }
+        m.add_vert(p)
+        let q: Vec<u32> = bleedner.math.room(4)
+        q.push(l[k])
+        while k != sc.at[j] {
+            k += 1
+            if k == l.len() { k = 0 }
+            q.push(l[k])
+        }
+        q.push((v + j).to_u32())
+        q.push((v + i).to_u32())
+        m.faces.push(q)
+        i += 1
+    }
+    ok = ok && c > 2 && !bleedner.ops.crosses(sc.inner)
+    ok
+}
+
+/// Whether the line from a to b crosses one of the first n lines.
+@inline(never)
+fn hits(
+    a: (f64, f64),
+    b: (f64, f64),
+    aminx: f64,
+    amaxx: f64,
+    aminy: f64,
+    amaxy: f64,
+    lines: Vec<((f64, f64), (f64, f64))>,
+    lbox: Vec<(f64, f64, f64, f64)>,
+    n: u64,
+) -> bool {
+    let i = 0u64
+    while i < n {
+        let bx = lbox[i]
+        if amaxx >= bx.0 && bx.1 >= aminx && amaxy >= bx.2 && bx.3 >= aminy {
+            let q = lines[i]
+            if bleedner.csg.seg_cross(a, b, q.0, q.1) { return true }
+        }
+        i += 1
+    }
+    false
+}

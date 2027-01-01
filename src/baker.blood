@@ -1,0 +1,128 @@
+// What a part looks like at each of its points, for bake.blood. In the namespace of render.blood, as it asks the
+// renderer's own code: the parts are made ready by `Made.add` and seen by `look_at`.
+
+namespace bleedner.render
+
+/// A part as the renderer has it, with its triangles in the order of `export.shade`.
+pub struct Skin {
+    tris: Vec<Tri>,
+    attrs: Vec<TriAttr>,
+    mats: Vec<bleedner.mesh.Material>,
+    tex: Vec<(bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3)>,
+    edges: Vec<bleedner.math.V3>,
+}
+
+/// The look of one point, with the normal of the smooth surface there and the one that bumps make of it.
+@derive(Copy)
+pub struct Look {
+    pub base: bleedner.math.V3,
+    pub rough: f64,
+    pub metal: f64,
+    pub emit: bleedner.math.V3,
+    pub n: bleedner.math.V3,
+    pub bumped: bleedner.math.V3,
+}
+
+/// The part `m`, which has its UVs.
+pub fn Skin.new(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh) -> Skin needs { std.tasks.Tasks } {
+    let made = Made.new()
+    let lo = bleedner.math.V3.splat(1e300)
+    let hi = bleedner.math.V3.splat(-1e300)
+    made.add(m, false, sc, bleedner.export.unit_mm(sc.units) * 0.001, mut lo, mut hi)
+    let mats = made.looks(false)
+    // Pieces of one part that are alike differ a little, as in a picture of it alone.
+    let rank: Vec<u32> = Vec.new()
+    differ(mut mats, made.like, rank)
+    for x in mut mats {
+        // Photos lie boxed on it: the UVs are for what is made here.
+        x.tscale = m.mat.view().tscale
+    }
+    Skin { tris: std.mem.take(mut made.bvh.tris), attrs: std.mem.take(mut made.bvh.attrs), mats, tex: std.mem.take(mut made.tex), edges: std.mem.take(mut made.edges) }
+}
+
+pub fn Skin.len(s: Skin) -> u64 {
+    s.tris.len()
+}
+
+/// The corners of triangle t, as they were before bind() or rot(), where patterns are laid.
+fn Skin.rest(s: Skin, t: u64) -> [bleedner.math.V3; 3] {
+    let a = s.attrs[t]
+    let m = s.mats[a.mat.to_u64()]
+    if m.rest > 0u32 {
+        return bleedner.uv.three(s.edges[0..s.edges.len()], a.edge.to_u64() * 3 + m.rest.to_u64())
+    }
+    let q = s.tris[t]
+    [q.p0, q.p0.add(q.e1), q.p0.add(q.e2)]
+}
+
+/// Twice the area of triangle t.
+pub fn Skin.area(s: Skin, t: u64) -> f64 {
+    let c = s.rest(t)
+    c[1].sub(c[0]).cross(c[2].sub(c[0])).len()
+}
+
+/// The place (u, v) of triangle t, seen straight on in a spot `fp` wide. `near` is of the looks before, at this part.
+@inline(never)
+pub fn Skin.at(s: Skin, mut near: Kept, imgs: Vec<bleedner.mesh.Img>, t: u64, u: f64, v: f64, fp: f64) -> Look {
+    let q = s.tris[t]
+    let a = s.attrs[t]
+    let k = a.mat.to_u64()
+    let m = s.mats[k]
+    let n = a.n0.mul(1.0 - u - v).add(a.n1.mul(u)).add(a.n2.mul(v)).norm_in()
+    let zero = bleedner.math.V3.zero()
+    let none: [bleedner.math.V3; 3] = [zero, zero, zero]
+    if m.rest == 0u32 {
+        let r = look_at(mut near, m, q.p0.add(q.e1.mul(u)).add(q.e2.mul(v)), n, s.tex[k], n.neg(), fp, imgs, none)
+        return Look { base: r.0.base, rough: r.0.rough, metal: r.0.metallic, emit: r.0.emit, n, bumped: r.1 }
+    }
+    if near.on != t {
+        let c = s.rest(t)
+        let e1 = c[1].sub(c[0])
+        let e2 = c[2].sub(c[0])
+        near.bent = Bent { p: c[0], e1, e2, from: frame(q.e1, q.e2), to: frame(e1, e2) }
+        near.on = t
+    }
+    let b = near.bent
+    let there = turned(n, b.from, b.to)
+    let r = look_at(mut near, m, b.p.add(b.e1.mul(u)).add(b.e2.mul(v)), there, s.tex[k], there.neg(), fp, imgs, none)
+    Look { base: r.0.base, rough: r.0.rough, metal: r.0.metallic, emit: r.0.emit, n, bumped: turned(r.1, b.to, b.from) }
+}
+
+/// A number for the looks of `m`, the same for a copy of it elsewhere, or turned with rot(), if its look goes with it. 0: it
+/// cannot tell.
+pub fn like(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh) -> u64 {
+    let mt = m.mat.view()
+    if m.verts.is_empty() || mt.bind().is_some() {
+        return 0
+    }
+    let ax = if mt.turns() { mt.axes() } else { bleedner.math.AXES }
+    let o = m.clone()
+    let i = 0u64
+    while i < o.verts.len() {
+        let p = m.verts[i]
+        o.verts[i] = bleedner.math.v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2]))
+        i += 1
+    }
+    let (lo, hi) = bleedner.mesh.extent(o.verts)
+    // Dirt, land, lit windows and boxed photos go by the place in the world.
+    let k = mt.sk
+    let here = mt.ti != [0u8; 6] || k == bleedner.mesh.SH_ALPINE || k == bleedner.mesh.SH_WINDOWS || k == bleedner.mesh.SH_RIPPLE || mt.snow > 0.0 && (k == bleedner.mesh.SH_BRICK || k == bleedner.mesh.SH_NOISE)
+    let step = 1048576.0 / bleedner.math.fmax(hi.sub(lo).max_comp(), 1e-300)
+    for p in mut o.verts {
+        let q = p.sub(lo).mul(step)
+        p = bleedner.math.v3(q.x.round(), q.y.round(), q.z.round())
+    }
+    let mb = o.mat.view_of_mut()
+    mb[0].more = .None
+    let h = part_shape(o, sc, step)
+    let zero = bleedner.math.V3.zero()
+    tally(mut h, zero, m.uvs())
+    h = bleedner.rig.mix(h, bleedner.math.v3(mt.fin_k, 0.0, if here { 1.0 } else { 0.0 }))
+    if here {
+        h = bleedner.rig.mix(h, lo)
+        for a in ax {
+            h = bleedner.rig.mix(h, a)
+        }
+    }
+    std.num.max(h, 1u64)
+}

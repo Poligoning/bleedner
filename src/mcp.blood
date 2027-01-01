@@ -1,0 +1,582 @@
+// `bleedner mcp`: Bleedner as a server of the Model Context Protocol (https://modelcontextprotocol.io), so that an AI can read
+// the language, check its scripts, look at pictures of them and write files. One JSON message a line comes in on standard
+// input, and one goes out on standard output. Revision 2026-07-28, where each request stands for itself, and those with
+// `initialize` before it.
+//
+// Every call runs this same program once more, with a time limit: a script that never ends or a fault ends that run only.
+// What is written stays inside one folder, the current one or that of --dir.
+
+namespace bleedner.mcp
+
+/// The revision whose requests bring all they need, and those that begin with `initialize`, the newest first.
+const MODERN: str = "2026-07-28"
+const OLDER: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// The longest message that is read, and the longest report that is given back, in bytes.
+const MESSAGE: u64 = 8u64 << 20
+const REPORT: u64 = 24000
+/// Seconds that a check, and that a picture or an export may take.
+const QUICK: u64 = 60
+const LONG: u64 = 300
+/// The most pixels a side of a picture, which goes into the message whole.
+const WIDEST: u64 = 1600
+
+const ABOUT: str = "Bleedner makes 3D models from short scripts: props, buildings and maps for Roblox and other games, and pictures of them. Call guide first, and guide with topic kit for walls, roofs, stairs and the like. Then write a script, use check until there are no errors or warnings, look at it with render from more than one side, and use export at the end. For Roblox set roblox: the numbers of the script are metres unless it says units(\"stud\")."
+
+const TOOLS: str = r#"[{"name":"guide","title":"How to write scripts","description":"The language of Bleedner's scripts, in short. Without a topic: shapes, operations, looks, lights and an example. Read it before the first script. Topics: kit (walls, floors, roofs, stairs, windows, fences that fit together), roblox (exports for Roblox Studio), materials, scene (lights, camera, render), anim, rig, cli, or the name of an operation such as bevel or loft.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","description":"kit, roblox, materials, scene, anim, rig, cli, or the name of an operation"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"check","title":"Check a script","description":"Runs a script and reports each part: faces, whether it is closed (WT=ok), volume and box, with warnings and errors by line. Writes nothing. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"render","title":"Look at a script's model","description":"A picture of what a script makes, to look at. Drawn at once by default; good: true traces light, which takes seconds. Look from several sides before you call a model done. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"},"view":{"type":"string","enum":["iso","front","back","left","right","top"],"description":"The side to look from, with the whole model in the picture. Without it: the script's own camera, or iso"},"width":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, 768 if not given"},"height":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, 576 if not given"},"good":{"type":"boolean","description":"Trace light and shadows properly instead of drawing"},"gpu":{"type":"boolean","description":"Use the graphics card. An error if there is none that will do"},"save":{"type":"string","description":"Also keep the picture, as this PNG file in the folder"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}},{"name":"export","title":"Write a model file","description":"Writes what a script makes to a file in the folder: glb, obj, stl, 3mf, step, usdz, ply and others, by the ending. An older file of that name is replaced. With roblox: true a GLB in studs for Roblox Studio, with its patterns as pictures, and a .luau beside it that sets colours, anchors and collision boxes once it is run in Studio's command bar after the import. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"},"out":{"type":"string","description":"The file to write, such as props/crate.glb. Its folder has to be there"},"roblox":{"type":"boolean","description":"For Roblox Studio (.glb or .obj)"},"texture":{"type":"integer","minimum":16,"maximum":4096,"description":"With roblox: pixels a side of each picture. 256 is quick to try; leave it out for the final file"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With roblox: the most collision boxes for one part, 16 if not given, 0 for none"},"save_script":{"type":"string","description":"Also keep script, as this file in the folder, such as props/crate.pipe"}},"required":["out"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}},{"name":"inspect","title":"Measure a model file","description":"Reports the parts of a model file in the folder (glb, gltf, obj, stl, 3mf, ply, off, step): faces, whether they are closed, volume and box.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The model file"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
+
+struct Server {
+    /// The folder, without links in its path, and this program.
+    dir: str,
+    program: str,
+    version: str,
+    /// Whether the client began with `initialize`.
+    older: bool,
+}
+
+/// What a tool gives back: a text, whether it is an error, and a PNG.
+struct Answer {
+    text: str,
+    bad: bool,
+    image: Vec<u8>,
+}
+
+fn Answer.error(text: str) -> Answer { Answer { text: text.clone(), bad: true, image: Vec.new() } }
+
+// ------------------------------------------------------------------ JSON
+
+/// The value of `key` in the object `s`, as it stands there.
+fn field(s: str, key: str) -> Option<str> {
+    let r: Result<str, std.json.Bad> = try {
+        let all = std.json.Cursor.new(s)
+        let v = all.field(key)?
+        let raw = v.raw()?
+        std.text.from_utf8_slice(raw) ?? ""
+    }
+    match r {
+        .Ok(t) => if t.is_empty() { .None } else { .Some(t) },
+        .Err(_) => .None,
+    }
+}
+
+fn as_text(s: str) -> Option<str> {
+    let r: Result<str, std.json.Bad> = try { std.json.Cursor.new(s).as_str()? }
+    r.ok()
+}
+
+fn is_object(s: str) -> bool { s.starts_with("{") }
+
+/// Whether `s` is one whole JSON value and nothing more.
+fn sound(s: str) -> bool {
+    let r: Result<bool, std.json.Bad> = try {
+        let c = std.json.Cursor.new(s)
+        c.skip_value()?
+        c.at_end()
+    }
+    r.ok() ?? false
+}
+
+fn quoted(s: str) -> str { bleedner.text.cat2("", bleedner.text.quoted(s, true)) }
+
+// ------------------------------------------------------------------ messages
+
+fn failure(id: str, code: i64, message: str, data: str) -> str {
+    bleedner.text.cat8("{\"jsonrpc\":\"2.0\",\"id\":", id.clone(), ",\"error\":{\"code\":", code, ",\"message\":", bleedner.text.quoted(message, true), if data.is_empty() { bleedner.text.st("") } else { bleedner.text.cat2(",\"data\":", data.clone()) }, "}}")
+}
+
+fn success(id: str, result: str) -> str { bleedner.text.cat5("{\"jsonrpc\":\"2.0\",\"id\":", id.clone(), ",\"result\":", result.clone(), "}") }
+
+/// The members that every result of the newer revision has.
+fn Server.stamp(s: Server, older: bool) -> str {
+    if older { "" } else { bleedner.text.cat3(",\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":", s.name(), "}") }
+}
+
+fn Server.name(s: Server) -> str { bleedner.text.cat3("{\"name\":\"bleedner\",\"title\":\"Bleedner\",\"version\":", bleedner.text.quoted(s.version, true), "}") }
+
+/// The answer to a message, if it wants one.
+fn Server.answer(mut s: Server, line: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !sound(line) {
+        return .Some(failure("null", -32700, "this is no JSON", ""))
+    }
+    if !is_object(line) {
+        return .Some(failure("null", -32600, "one request a line, please: an object", ""))
+    }
+    let method: Option<str> = if field(line, "method") is .Some(m) { as_text(m) } else { .None }
+    let id = field(line, "id")
+    let .Some(id) = id else { return .None }
+    let first = id.byte(0)
+    if first != 34u8 && first != 45u8 && !(first >= 48u8 && first <= 57u8) {
+        return .Some(failure("null", -32600, "the id has to be a text or a number", ""))
+    }
+    let .Some(method) = method else {
+        // An answer to a question that was never asked.
+        if field(line, "result").is_some() || field(line, "error").is_some() {
+            return .None
+        }
+        return .Some(failure(id, -32600, "no method", ""))
+    }
+    let params = field(line, "params") ?? "{}"
+    if !is_object(params) {
+        return .Some(failure(id, -32602, "params has to be an object", ""))
+    }
+    if method == "initialize" {
+        let asked: str = if field(params, "protocolVersion") is .Some(v) { as_text(v) ?? "" } else { "" }
+        let take = OLDER[0].clone()
+        for v in OLDER {
+            if v == asked {
+                take = v.clone()
+            }
+        }
+        s.older = true
+        return .Some(success(id, bleedner.text.cat7("{\"protocolVersion\":\"", take, "\",\"capabilities\":{\"tools\":{}},\"serverInfo\":", s.name(), ",\"instructions\":", bleedner.text.quoted(ABOUT, true), "}")))
+    }
+    let meta = field(params, "_meta") ?? "{}"
+    let older = true
+    if field(meta, "io.modelcontextprotocol/protocolVersion") is .Some(v) {
+        older = false
+        let asked = as_text(v) ?? ""
+        if asked != MODERN {
+            return .Some(failure(id, -32022, "Unsupported protocol version", bleedner.text.cat5("{\"supported\":[\"", MODERN.clone(), "\"],\"requested\":", bleedner.text.quoted(asked, true), "}")))
+        }
+        if !is_object(field(meta, "io.modelcontextprotocol/clientCapabilities") ?? "") {
+            return .Some(failure(id, -32602, "_meta has no io.modelcontextprotocol/clientCapabilities", ""))
+        }
+    } else if !s.older {
+        return .Some(failure(id, -32602, bleedner.text.cat3("_meta has no io.modelcontextprotocol/protocolVersion (", MODERN.clone(), "), and there was no initialize"), ""))
+    }
+    let more = s.stamp(older)
+    // For an hour, as nothing of it changes while the program runs.
+    let keep = if older { "" } else { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" }
+    if method == "server/discover" && !older {
+        return .Some(success(id, bleedner.text.cat7("{\"supportedVersions\":[\"", MODERN.clone(), "\"],\"capabilities\":{\"tools\":{}},\"instructions\":", bleedner.text.quoted(ABOUT, true), bleedner.text.st(keep), more, "}")))
+    }
+    if method == "ping" && older {
+        return .Some(success(id, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(success(id, bleedner.text.cat5("{\"tools\":", TOOLS.clone(), bleedner.text.st(keep), more, "}")))
+    }
+    if method != "tools/call" {
+        return .Some(failure(id, -32601, bleedner.text.cat2("no method ", method), ""))
+    }
+    let name: str = if field(params, "name") is .Some(n) { as_text(n) ?? "" } else { "" }
+    let given = field(params, "arguments") ?? "{}"
+    if !is_object(given) {
+        return .Some(failure(id, -32602, "arguments has to be an object", ""))
+    }
+    let known: [str] = match name {
+        "guide" => ["topic"],
+        "check" => ["script", "file"],
+        "render" => ["script", "file", "view", "width", "height", "good", "gpu", "save"],
+        "export" => ["script", "file", "out", "roblox", "texture", "collide", "save_script"],
+        "inspect" => ["file"],
+        _ => return .Some(failure(id, -32602, bleedner.text.cat2("Unknown tool: ", name), "")),
+    }
+    let a: Answer = match s.call(name, given, known) {
+        .Ok(x) => x,
+        .Err(e) => Answer.error(e),
+    }
+    let out = bleedner.text.cat2("{\"content\":[{\"type\":\"text\",\"text\":", bleedner.text.quoted(a.text, true))
+    out.push("}")
+    if !a.image.is_empty() {
+        out.push(",{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"")
+        out.push(std.enc.base64_str(a.image, .Standard))
+        out.push("\"}")
+    }
+    out.push(if a.bad { "],\"isError\":true" } else { "],\"isError\":false" })
+    out.push(more)
+    out.push("}")
+    .Some(success(id, out))
+}
+
+// ------------------------------------------------------------------ tools
+
+/// What a call was given, each under its name.
+struct Given { s: str }
+
+fn Given.text(g: Given, key: str) -> Result<Option<str>, str> {
+    let .Some(v) = field(g.s, key) else { return .Ok(.None) }
+    if v == "null" {
+        return .Ok(.None)
+    }
+    match as_text(v) {
+        .Some(t) => .Ok(.Some(t)),
+        .None => .Err(bleedner.text.cat2(key.clone(), " has to be a text")),
+    }
+}
+
+fn Given.flag(g: Given, key: str) -> Result<bool, str> {
+    let v = field(g.s, key) ?? "false"
+    if v == "true" {
+        .Ok(true)
+    } else if v == "false" || v == "null" {
+        .Ok(false)
+    } else {
+        .Err(bleedner.text.cat2(key.clone(), " has to be true or false"))
+    }
+}
+
+fn Given.whole(g: Given, key: str, lo: u64, hi: u64) -> Result<Option<u64>, str> {
+    let .Some(v) = field(g.s, key) else { return .Ok(.None) }
+    if v == "null" {
+        return .Ok(.None)
+    }
+    if bleedner.num.parse_f64(v) is .Some(x) && x == x.floor() && x >= lo.to_f64() && x <= hi.to_f64() {
+        return .Ok(.Some(x.to_u64()))
+    }
+    .Err(bleedner.text.cat6(key.clone(), " has to be a whole number from ", lo, " to ", hi, ""))
+}
+
+/// An argument that the tool does not know.
+fn Given.stranger(g: Given, known: [str]) -> Option<str> {
+    let r: Result<Option<str>, std.json.Bad> = try {
+        let c = std.json.Cursor.new(g.s)
+        let found: Option<str> = .None
+        while c.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            let fine = false
+            for k in known {
+                fine = fine || k == key
+            }
+            if !fine && found.is_none() {
+                found = .Some(key)
+            }
+        }
+        found
+    }
+    r.ok() ?? .None
+}
+
+/// A folder of its own for one call, that nobody else can read.
+struct Room { path: str }
+
+fn Room.new() -> Result<Room, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let base = std.sys.temp_dir()
+    for k in 0..100u64 {
+        let path = bleedner.text.cat6(base.clone(), "/bleedner-", std.sys.Process.pid().to_u64(), "-", std.perf.now_ns() + k, "")
+        let r: Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir_mode(path, 448u32)? }
+        if r.is_ok() {
+            return .Ok(Room { path })
+        }
+    }
+    .Err(bleedner.text.cat2("no folder could be made in ", base))
+}
+
+fn Room.leave(r: Room) needs { std.sys.Fs } {
+    let gone: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(r.path)? }
+    let _ = gone.is_ok()
+}
+
+/// Whether `p`, which has no links in it, is `dir` or in it.
+fn within(p: str, dir: str) -> bool { p == dir || dir == "/" || p.starts_with(bleedner.text.cat2(dir.clone(), "/")) }
+
+/// The whole path of `p`, which has to lie in the folder, also by the links on the way; the file itself need not be there.
+fn Server.place(s: Server, p: str) -> Result<str, str> needs { std.sys.Fs } {
+    let whole = std.path.normalize(std.path.join(s.dir, p))
+    let out = bleedner.text.cat5("'", p.clone(), "' is not in the folder of this server, ", s.dir.clone(), "")
+    if p.is_empty() || p.contains("\0") || !within(whole, s.dir) || whole == s.dir {
+        return .Err(out)
+    }
+    let leaf = std.path.file_name(whole) catch { std.NotFound => return .Err(out) }
+    let above = std.path.parent(whole) catch { std.NotFound => return .Err(out) }
+    let real: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(above)? }
+    let .Ok(real) = real else { return .Err(bleedner.text.cat3("the folder of '", p.clone(), "' is not there")) }
+    if !within(real, s.dir) {
+        return .Err(out)
+    }
+    let path = std.path.join(real, leaf)
+    // What is there already may itself be a link to somewhere else, or to nowhere.
+    let there: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(path)? }
+    if there is .Ok(st) {
+        let to: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(path)? }
+        match to {
+            .Ok(t) => {
+                if !within(t, s.dir) {
+                    return .Err(out)
+                }
+            }
+            .Err(_) => return .Err(out),
+        }
+    }
+    .Ok(path)
+}
+
+fn ends(p: str, with: [str]) -> bool {
+    let low = std.text.ascii_lower_str(p)
+    for w in with {
+        if low.ends_with(w) {
+            return true
+        }
+    }
+    false
+}
+
+/// The script of a call, from `script` or from the file `file`.
+fn Server.script(s: Server, g: Given) -> Result<str, str> needs { std.sys.Fs } {
+    let text = g.text("script")?
+    let file = g.text("file")?
+    if text is .Some(t) {
+        if file.is_some() {
+            return .Err("give script or file, not both")
+        }
+        return .Ok(t)
+    }
+    let .Some(f) = file else { return .Err("give script, the text of a script, or file, one in the folder") }
+    let path = s.place(f)?
+    let r: Result<std.bytes.Bytes, std.sys.IoError> = try { std.sys.Fs.read_regular_bounded(path, MESSAGE)? }
+    let .Ok(b) = r else { return .Err(bleedner.text.cat3("'", f, "' cannot be read")) }
+    let t: Result<str, std.Malformed> = try { b.to_str()? }
+    let .Ok(t) = t else { return .Err(bleedner.text.cat3("'", f, "' is no text")) }
+    .Ok(t)
+}
+
+/// Runs this program with `args` in the folder: what it said, and whether all went well.
+fn Server.run(s: Server, args: Vec<str>, seconds: u64, room: str) -> (str, bool) needs { std.sys.Process } {
+    let cmd = std.sys.command(s.program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, s.dir)
+    std.sys.timeout(mut cmd, seconds * 1000000000)
+    let r: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(o) = r else { return ("the program could not be started again", false) }
+    let text = o.stderr.clone()
+    if !text.is_empty() && !text.ends_with("\n") {
+        text.push("\n")
+    }
+    text.push(o.stdout)
+    // The names of files that are gone by now tell nobody anything.
+    let out = ""
+    for l in text.lines() {
+        if l.is_empty() || l.starts_with("wrote ") && !room.is_empty() && l.contains(room) {
+            continue
+        }
+        if out.len() + l.len() > REPORT {
+            out.push("... and more\n")
+            break
+        }
+        out.push(if room.is_empty() { l } else { l.replace(bleedner.text.cat2(room.clone(), "/script.pipe"), "the script") })
+        out.push("\n")
+    }
+    let well = o.status is .Code { code: 0 } && !o.timed_out
+    if o.timed_out {
+        out.push(bleedner.text.cat3("error: stopped after ", seconds, " s: make the model simpler, or the picture smaller\n"))
+    } else if o.status is .Signal { number: n } {
+        out.push("error: the program broke off\n")
+    }
+    (out, well)
+}
+
+fn Server.call(s: Server, name: str, given: str, known: [str]) -> Result<Answer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let g = Given { s: given.clone() }
+    if g.stranger(known) is .Some(k) {
+        return .Err(bleedner.text.cat5(name.clone(), " has no '", k, "'; it takes: ", std.text.join(known.to_vec(), ", ")))
+    }
+    if name == "guide" {
+        let topic = g.text("topic")? ?? ""
+        let args: Vec<str> = ["spec"]
+        if topic.starts_with("-") {
+            return .Err("topic is a word, such as kit")
+        }
+        if !topic.is_empty() {
+            args.push(topic)
+        }
+        let (text, well) = s.run(args, QUICK, "")
+        return .Ok(Answer { text, bad: !well, image: Vec.new() })
+    }
+    if name == "inspect" {
+        let .Some(f) = g.text("file")? else { return .Err("inspect needs file") }
+        let (text, well) = s.run(["inspect", s.place(f)?], QUICK, "")
+        return .Ok(Answer { text, bad: !well, image: Vec.new() })
+    }
+    let script = s.script(g)?
+    let room = Room.new()?
+    let r = s.work(name, g, script, room.path)
+    room.leave()
+    r
+}
+
+/// The tools that run a script, with their files in `room`.
+fn Server.work(s: Server, name: str, g: Given, script: str, room: str) -> Result<Answer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let text = script.clone()
+    let from = std.path.join(room, "script.pipe")
+    let args: Vec<str> = Vec.new()
+    let picture = std.path.join(room, "picture.png")
+    let notes = ""
+    let seconds = QUICK
+    if name == "check" {
+        args.push("eval")
+    } else if name == "render" {
+        args.push("render")
+        if g.text("view")? is .Some(v) {
+            // The program itself knows which there are.
+            args.push("--view")
+            args.push(v)
+        }
+        let w = g.whole("width", 64, WIDEST)? ?? 768
+        let h = g.whole("height", 64, WIDEST)? ?? 576
+        args.push("--size")
+        args.push(bleedner.text.cat3(w, "x", h))
+        if !g.flag("good")? {
+            args.push("--fast")
+        } else {
+            seconds = LONG
+        }
+        if g.flag("gpu")? {
+            args.push("--gpu")
+        }
+        args.push("--out")
+        args.push(picture.clone())
+    } else {
+        let .Some(o) = g.text("out")? else { return .Err("export needs out, the file to write") }
+        if !ends(o, [".glb", ".stl", ".obj", ".3mf", ".step", ".usdz", ".usda", ".ply", ".off", ".amf", ".dae", ".x3d", ".wrl", ".svg"]) {
+            return .Err("out has to end in .glb, .obj, .stl, .3mf, .step, .usdz, .usda, .ply, .off, .amf, .dae, .x3d, .wrl or .svg")
+        }
+        let to = s.place(o)?
+        args.push("eval")
+        args.push("--scene")
+        seconds = LONG
+        if g.flag("roblox")? {
+            if !ends(o, [".glb", ".obj"]) {
+                return .Err("for Roblox out has to end in .glb or .obj")
+            }
+            // The script for Studio goes beside it, so that has to be a place to write to as well.
+            s.place(bleedner.text.cat2(o[0..o.len() - 4].clone(), ".luau"))?
+            args = ["eval", "--roblox"]
+            for k in [("texture", "--texture", 16u64, 4096u64), ("collide", "--collide", 0u64, 256u64)] {
+                if g.whole(k.0, k.2, k.3)? is .Some(n) {
+                    args.push(k.1.clone())
+                    args.push(bleedner.text.cat1(n))
+                }
+            }
+        } else if g.whole("texture", 16, 4096)?.is_some() || g.whole("collide", 0, 256)?.is_some() {
+            return .Err("texture and collide are for exports with roblox: true")
+        }
+        args.push("--out")
+        args.push(to)
+        if g.text("save_script")? is .Some(p) {
+            if !ends(p, [".pipe"]) {
+                return .Err("save_script has to end in .pipe")
+            }
+            put(s.place(p)?, script)?
+            notes = bleedner.text.cat3("kept the script as ", p, "\n")
+        }
+    }
+    let keep: Option<str> = if name == "render" { g.text("save")? } else { .None }
+    let keep_at = ""
+    if keep is .Some(p) {
+        if !ends(p, [".png"]) {
+            return .Err("save has to end in .png")
+        }
+        keep_at = s.place(p)?
+    }
+    put(from, text)?
+    args.push(from)
+    let (said, well) = s.run(args, seconds, room)
+    said.push(notes)
+    let a = Answer { text: said, bad: !well, image: Vec.new() }
+    if name == "render" && well {
+        let r: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(picture)? }
+        let .Ok(png) = r else { return .Err("there is no picture") }
+        if !keep_at.is_empty() {
+            let w: Result<(), std.sys.IoError> = try { std.sys.Fs.write(keep_at, png.clone())? }
+            if w.is_err() {
+                return .Err("the picture could not be kept in the folder")
+            }
+            a.text.push(bleedner.text.cat3("kept the picture as ", keep ?? "", "\n"))
+        }
+        a.image = png
+    }
+    .Ok(a)
+}
+
+fn put(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+    if r.is_ok() { .Ok(()) } else { .Err(bleedner.text.cat3("'", path.clone(), "' could not be written")) }
+}
+
+// ------------------------------------------------------------------ the loop
+
+enum Next { Line { text: str }, Long, End }
+
+/// Standard input by lines.
+struct Lines {
+    got: std.bytes.Bytes,
+    /// Up to where there is no end of a line in it.
+    looked: u64,
+    /// Whether the rest of a line that is too long is still to come.
+    skip: bool,
+}
+
+/// The next line. Of one that is too long nothing is kept, and the one after it is read as ever.
+fn Lines.next(mut l: Lines) -> Next needs { std.sys.Stdio } {
+    loop {
+        let all: [u8] = l.got.view_of()
+        while l.looked < all.len() && all[l.looked] != 10u8 {
+            l.looked += 1
+        }
+        if l.looked < all.len() {
+            let text: str = std.text.from_utf8_slice(all[0..l.looked]) catch { std.Malformed { .. } => "?" }
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(all[l.looked + 1..all.len()])
+            l.got = rest
+            l.looked = 0
+            if std.mem.replace(mut l.skip, false) {
+                continue
+            }
+            return Next.Line { text }
+        }
+        let long = l.got.len() > MESSAGE && !l.skip
+        if l.got.len() > MESSAGE || l.skip {
+            l.skip = true
+            l.got.clear()
+            l.looked = 0
+        }
+        if long {
+            return Next.Long
+        }
+        let n: Result<u64, std.sys.IoError> = try { std.sys.Stdio.read_in(mut l.got)? }
+        if (n.ok() ?? 0) == 0 {
+            return Next.End
+        }
+    }
+}
+
+/// `args` come after `mcp`.
+pub fn run(args: Vec<str>, version: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dir = "."
+    if args.len() == 2 && args[0] == "--dir" {
+        dir = args[1].clone()
+    } else if !args.is_empty() {
+        std.sys.Stdio.eprintln("error: mcp takes nothing, or --dir FOLDER: where it reads scripts and writes files")
+        return 1u8
+    }
+    let real: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(dir)? }
+    let here: Result<str, std.sys.IoError> = try { std.sys.Process.self_path()? }
+    let (.Ok(real), .Ok(here)) = (real, here) else {
+        std.sys.Stdio.eprintln(bleedner.text.cat3("error: no folder ", dir, ""))
+        return 1u8
+    }
+    std.sys.Process.ignore_sigpipe()
+    let s = Server { dir: real, program: here, version: version.clone(), older: false }
+    let lines = Lines { got: std.bytes.Bytes.new(), looked: 0, skip: false }
+    loop {
+        let reply: Option<str> = .None
+        match lines.next() {
+            .End => return 0u8,
+            .Long => reply = .Some(failure("null", -32600, "the message is too long", "")),
+            .Line { text } => {
+                let line = text.trim()
+                if !line.is_empty() {
+                    reply = s.answer(line)
+                }
+            }
+        }
+        if reply is .Some(r) {
+            let out: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(bleedner.text.cat2(r, "\n"))? }
+            if out.is_err() {
+                return 0u8
+            }
+        }
+    }
+}

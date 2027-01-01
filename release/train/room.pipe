@@ -1,0 +1,11 @@
+# Most kinds of surface and light in one picture. {pic} becomes a picture made before.
+floor = box(6, 6, 0.1, z0=-0.1) | mat("wood")
+glass = sphere(0.4, at=(-1,0,0.4)) | mat("glass")
+metal = sphere(0.4, at=(0,0,0.4)) | mat("brushed_steel")
+photo_cube = box(0.7, at=(1,0,0.35)) | mat(texture="{pic}", tscale=0.7)
+paint = torus(0.3, 0.1, at=(0,-1,0.1)) | mat("red_plastic")
+stone = box(0.5, at=(-1,-1.1,0.25)) | bevel(all, 0.04) | mat("marble")
+lamp = sphere(0.1, at=(1,1,1.2)) | mat("neon")
+light("area", at=(-2,-3,4), look=(0,0,0), power=500, size=1)
+light("spot", at=(2,-2,3), look=(0,0,0), power=200)
+camera((2.5,-3.2,2), (0,0,0.3), fov=38)

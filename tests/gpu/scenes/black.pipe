@@ -1,0 +1,6 @@
+# Nothing gives light at all.
+ball = sphere(0.4, segs=24, at=(0,0,0.4)) | mat("clay")
+world(color=(0,0,0))
+light("point", at=(0,0,-50), power=0.000001)
+camera((0,-3,1.2), (0,0,0.3), fov=36)
+render(size=(480,270), spp=16, exposure=0)

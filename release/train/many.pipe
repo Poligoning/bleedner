@@ -1,0 +1,5 @@
+# A scene of many parts, some of them copies.
+_post = cyl(0.05, 1, z0=0) | add(sphere(0.09, at=(0,0,1)))
+_slab = box(0.5, 0.5, 0.1) | bevel(all, 0.01)
+inst(_post, name="post", at=[(i%20, i//20, 0) for i in range(300)])
+inst(_slab, name="slab", at=[(i%20+0.5, i//20+0.5, 0) for i in range(300)])

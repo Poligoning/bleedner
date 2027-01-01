@@ -1,0 +1,16 @@
+# A wooden crate of 4 studs with a frame, planks and iron corners.
+units("stud")
+pivot(base)
+
+_planks = box(3.6, 3.6, 3.6, z0=0.2)
+_beam = box(0.5, 0.5, 4, z0=0)
+_post = [_beam | move(x, y, 0) for x in (-1.75, 1.75) for y in (-1.75, 1.75)]
+_low = [box(3, 0.5, 0.5, z0=z) | move(0, y, 0) for z in (0, 3.5) for y in (-1.75, 1.75)]
+_side = [box(0.5, 3, 0.5, z0=z) | move(x, 0, 0) for z in (0, 3.5) for x in (-1.75, 1.75)]
+planks = _planks | mat("wood", color="#a8763e")
+frame = add(_post + _low + _side) | bevel(all, 0.06) | mat("wood", color="#7a5230")
+iron = box(0.8, 0.8, 0.8) | move(1.68, 1.68, 0.32) | bevel(all, 0.05) | mirror(x) | mirror(y) | add(box(0.8, 0.8, 0.8) | move(1.68, 1.68, 3.68) | bevel(all, 0.05) | mirror(x) | mirror(y)) | mat("steel", color="#3b3f45")
+group("Crate", ["planks", "frame", "iron"])
+
+camera((7, -9, 6.5), (0, 0, 1.8), fov=35)
+render(size=(640, 480), spp=48)

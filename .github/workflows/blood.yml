@@ -1,0 +1,44 @@
+name: blood
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+          clang --version | head -1
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check and test the Blood project
+        run: |
+          blood check
+          blood test
+      - name: Build release binary
+        run: blood build --release --lto=full bleedner.main -o "$RUNNER_TEMP/bleedner"
+      - name: Smoke test
+        run: |
+          "$RUNNER_TEMP/bleedner" version
+          printf 'p = box(1, 1, 1)\n' | "$RUNNER_TEMP/bleedner" eval --json - | grep -q '"watertight":true'
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bleedner-linux-x86_64
+          path: ${{ runner.temp }}/bleedner

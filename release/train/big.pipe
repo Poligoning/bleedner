@@ -1,0 +1,2 @@
+# A large mesh, for the writers and readers of files.
+a = sphere(1, segs=400, rings=200) | mat("clay")

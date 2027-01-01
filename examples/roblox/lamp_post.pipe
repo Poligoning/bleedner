@@ -1,0 +1,11 @@
+# A street lamp, 14 studs high; the lit part is one of its own, for a PointLight in Studio.
+units("stud")
+pivot(base)
+
+post = revolve([(0, 0), (1, 0), (1, 0.5), (0.7, 0.8), (0.55, 1.8), (0.3, 2.2), (0.25, 11.2), (0.45, 11.4), (0.45, 11.7), (0, 11.7)], segs=16) | mat("steel", color="#26302e")
+glass = cone(0.55, 0.85, 1.6, segs=6, z0=11.7) | mat("glowing", color="#ffe2a8", emission=2)
+cap = cone(1.15, 0.15, 0.8, segs=6, z0=13.3) | add(sphere(0.2, segs=12, at=(0, 0, 14.15))) | mat("steel", color="#26302e")
+group("LampPost", ["post", "glass", "cap"])
+
+camera((14, -20, 11), (0, 0, 7), fov=38)
+render(size=(480, 640), spp=48)

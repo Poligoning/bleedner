@@ -1,0 +1,8 @@
+# Triangles a thousand times longer than wide, fans that meet in one point, and boxes in the tree that overlap.
+rods = [cyl(0.004,3, segs=6, at=(-1.4+0.07*i,0.2,0.2+0.02*i)) | rot(80,0,0) for i in range(40)] | mat("steel")
+disc = cyl(0.6,0.01, segs=720, at=(-0.6,-0.6,0.01)) | mat("gold")
+cones = cone(0.4,0,1.2, segs=720, at=(0.8,-0.3,0.6)) | mat("red_plastic")
+stick = box(4,0.002,0.002, at=(0,-1,0.3)) | rot(0,20,15) | mat("copper")
+light("area", at=(-1.5,-2.5,3), look=(0,0,0.4), size=1, power=250)
+camera((0.3,-3.6,1.6), (0,0,0.4), fov=38)
+render(size=(480,270), spp=64)

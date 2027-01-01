@@ -1,0 +1,1710 @@
+// Patterns, materials and lights: how light leaves what a ray meets. Part of upstream's render.rt, in the namespace of render.blood.
+
+namespace bleedner.render
+
+/// `bleedner spec sampling`.
+pub const SAMPLING: str = r#"@sampling
+bleedner render --better --out a.png a.pipe    or in the script: render(better=true)
+Less noise for the same time in most scenes: samples are spread evenly at every bounce, the sky picture of world(hdri=) is picked
+better, and with denoise=false, where much of it is hidden, the first samples teach the others where light comes from.
+Helps most: rooms lit through windows by world(hdri=), skies with a sun, porcelain. Not: lamps, fur.
+Off unless asked for. Pictures differ from those without it, as with another seed. On the CPU only so far; no use with --fast."#
+
+fn bright(e: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(1.0 - e.x * e.x, 1.0 - e.y * e.y, 1.0 - e.z * e.z)
+}
+
+/// Medium of a material with an absorption depth: (colour, 1 / depth), else depth 0.
+@inline(never)
+fn medium(m: bleedner.mesh.Material) -> (bleedner.math.V3, f64) {
+    if m.depth > 0.0 && m.transmission > 0.0 {
+        (m.color.max(bleedner.math.V3.splat(1e-4)), 1.0 / m.depth)
+    } else {
+        (bleedner.math.V3.zero(), 0.0)
+    }
+}
+
+/// Beer-Lambert transmittance over distance t of medium (c, k): c^(t k).
+@inline(never)
+fn absorb(md: (bleedner.math.V3, f64), t: f64) -> bleedner.math.V3 {
+    let e = md.1 * t
+    bleedner.math.v3(bleedner.elementary.powf(md.0.x, e), bleedner.elementary.powf(md.0.y, e), bleedner.elementary.powf(md.0.z, e))
+}
+
+// ------------------------------------------------------------------ shading
+
+struct Surf {
+    p: bleedner.math.V3,
+    n: bleedner.math.V3,  // shading normal, facing the ray's side
+    ng: bleedner.math.V3, // geometric normal, facing the ray's side
+    front: bool,
+    mat: u64,
+    /// The triangle hit (none for the ground) and where on it.
+    on: (u64, f64, f64),
+}
+
+const SPREAD: [i64; 3] = [73856093, 19349663, 83492791]
+
+/// The three parts of what `mix` takes for a place.
+@overflow(wrap)
+fn spread(x: i64, y: i64, z: i64) -> [i64; 3] {
+    [x.wrapping_mul(SPREAD[0]), y.wrapping_mul(SPREAD[1]), z.wrapping_mul(SPREAD[2])]
+}
+
+@overflow(wrap)
+fn mix(h0: i64) -> f64 {
+    let h = h0.to_u64()
+    h ^= h >> 33
+    h = h.wrapping_mul(0xff51afd7ed558ccd)
+    h ^= h >> 33
+    h = h.wrapping_mul(0xc4ceb9fe1a85ec53)
+    h ^= h >> 33
+    (h & 0xffffff).to_f64() / 16777216.0
+}
+
+@overflow(wrap)
+fn hash3(x: i64, y: i64, z: i64) -> f64 {
+    let s = spread(x, y, z)
+    mix(s[0] ^ s[1] ^ s[2])
+}
+
+/// `hash3` out of line, for where it is not called all the time.
+@inline(never)
+fn hash(x: i64, y: i64, z: i64) -> f64 {
+    hash3(x, y, z)
+}
+
+fn smooth_t(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Noise in one cell of the lattice, whose lowest corner is (x, y, z): the number of that corner, and what the others
+/// add to it.
+@derive(Copy)
+struct Cell {
+    x: f64,
+    y: f64,
+    z: f64,
+    k: [f64; 8],
+}
+
+/// `hash3` of the eight corners, with what they share worked out once.
+@inline(always)
+fn Cell.new(xi: f64, yi: f64, zi: f64) -> Cell {
+    let sp = spread(bleedner.math.sat_i64(xi), bleedner.math.sat_i64(yi), bleedner.math.sat_i64(zi))
+    let x = sp[0]
+    let y = sp[1]
+    let z = sp[2]
+    let x1 = x.wrapping_add(SPREAD[0])
+    let y1 = y.wrapping_add(SPREAD[1])
+    let z1 = z.wrapping_add(SPREAD[2])
+    let a = y ^ z
+    let b = y1 ^ z
+    let c = y ^ z1
+    let d = y1 ^ z1
+    let c000 = mix(x ^ a)
+    let c100 = mix(x1 ^ a)
+    let c010 = mix(x ^ b)
+    let c110 = mix(x1 ^ b)
+    let c001 = mix(x ^ c)
+    let c101 = mix(x1 ^ c)
+    let c011 = mix(x ^ d)
+    let c111 = mix(x1 ^ d)
+    let k1 = c100 - c000
+    let k2 = c010 - c000
+    let k3 = c001 - c000
+    let k4 = c110 - c010 - k1
+    let k5 = c011 - c001 - k2
+    let k6 = c101 - c001 - k1
+    let k7 = c111 - c011 - c101 + c001 - k4
+    Cell { x: xi, y: yi, z: zi, k: [c000, k1, k2, k3, k4, k5, k6, k7] }
+}
+
+/// `Cell.new` by a call, for where few are new.
+@inline(never)
+fn Cell.far(x: f64, y: f64, z: f64) -> Cell {
+    Cell.new(x, y, z)
+}
+
+/// Where noise has its cells from. `at` says which noise of a look it is, below `NOISES`.
+trait Lattice {
+    fn cell(mut l: Self, at: u64, x: f64, y: f64, z: f64) -> Cell;
+    /// `noise_v` and `value_noise`.
+    fn v(mut l: Self, at: u64, p: bleedner.math.V3) -> f64;
+    fn d(mut l: Self, at: u64, p: bleedner.math.V3) -> (f64, bleedner.math.V3);
+    /// `grain`, which is the same all over a part.
+    fn axes(mut l: Self, x: bleedner.math.V3, up: bleedner.math.V3) -> [bleedner.math.V3; 3];
+}
+
+/// Each worked out where it is asked for: rays meet one place here and the next elsewhere.
+struct Fresh {}
+
+impl Lattice for Fresh {
+    @inline(always)
+    fn cell(mut l: Self, at: u64, x: f64, y: f64, z: f64) -> Cell {
+        Cell.new(x, y, z)
+    }
+    @inline(always)
+    fn v(mut l: Self, at: u64, p: bleedner.math.V3) -> f64 {
+        noise_v(p)
+    }
+    @inline(always)
+    fn d(mut l: Self, at: u64, p: bleedner.math.V3) -> (f64, bleedner.math.V3) {
+        value_noise(p)
+    }
+    @inline(always)
+    fn axes(mut l: Self, x: bleedner.math.V3, up: bleedner.math.V3) -> [bleedner.math.V3; 3] {
+        grain(x, up)
+    }
+}
+
+const NOISES: u64 = 32
+
+/// The last cell of each noise, for looks at one place after another close by, most of which are in the same.
+pub struct Kept {
+    cells: [Cell; 32],
+    /// What `axes` was asked for last, and gave.
+    of: (bleedner.math.V3, bleedner.math.V3),
+    axes: [bleedner.math.V3; 3],
+    /// The triangle seen last, if it is of a bent or turned part: see `Skin.at`.
+    on: u64,
+    bent: Bent,
+}
+
+/// A triangle where its patterns are laid, its first corner and sides, and the directions that turn with it, from where it
+/// is and there.
+@derive(Copy)
+struct Bent {
+    p: bleedner.math.V3,
+    e1: bleedner.math.V3,
+    e2: bleedner.math.V3,
+    from: [bleedner.math.V3; 3],
+    to: [bleedner.math.V3; 3],
+}
+
+/// Before looks at another part: the triangle is not one of its own.
+pub fn Kept.leave(mut l: Kept) {
+    l.on = std.u64.MAX
+}
+
+pub fn Kept.new() -> Kept {
+    // No number is as NaN.
+    let none = 0.0 / 0.0
+    let zero = bleedner.math.V3.zero()
+    Kept { cells: [Cell { x: none, y: none, z: none, k: [0.0; 8] }; 32], of: (bleedner.math.V3.splat(none), bleedner.math.V3.splat(none)), axes: bleedner.math.AXES, on: std.u64.MAX, bent: Bent { p: zero, e1: zero, e2: zero, from: bleedner.math.AXES, to: bleedner.math.AXES } }
+}
+
+impl Lattice for Kept {
+    @inline(always)
+    fn cell(mut l: Self, at: u64, x: f64, y: f64, z: f64) -> Cell {
+        let i = at % NOISES
+        if l.cells[i].x != x || l.cells[i].y != y || l.cells[i].z != z {
+            l.cells[i] = Cell.far(x, y, z)
+        }
+        l.cells[i]
+    }
+    @inline(always)
+    fn v(mut l: Self, at: u64, p: bleedner.math.V3) -> f64 {
+        noise_at(mut l, at, p, false).0
+    }
+    @inline(always)
+    fn d(mut l: Self, at: u64, p: bleedner.math.V3) -> (f64, bleedner.math.V3) {
+        noise_at(mut l, at, p, true)
+    }
+    @inline(always)
+    fn axes(mut l: Self, x: bleedner.math.V3, up: bleedner.math.V3) -> [bleedner.math.V3; 3] {
+        if l.of.0 != x || l.of.1 != up {
+            l.axes = grain(x, up)
+            l.of = (x, up)
+        }
+        l.axes
+    }
+}
+
+/// Value noise and, with `slope`, its gradient.
+@inline(always)
+fn noise_at<L: Lattice>(mut l: L, at: u64, p: bleedner.math.V3, slope: bool) -> (f64, bleedner.math.V3) {
+    let xi = p.x.floor()
+    let yi = p.y.floor()
+    let zi = p.z.floor()
+    let tx = p.x - xi
+    let ty = p.y - yi
+    let tz = p.z - zi
+    let fx = smooth_t(tx)
+    let fy = smooth_t(ty)
+    let fz = smooth_t(tz)
+    let k = l.cell(at, xi, yi, zi).k
+    let v = k[0] + k[1] * fx + k[2] * fy + k[3] * fz + k[4] * fx * fy + k[5] * fy * fz + k[6] * fz * fx + k[7] * fx * fy * fz
+    if !slope {
+        return (v, bleedner.math.V3.zero())
+    }
+    let g = bleedner.math.v3(
+        6.0 * tx * (1.0 - tx) * (k[1] + k[4] * fy + k[6] * fz + k[7] * fy * fz),
+        6.0 * ty * (1.0 - ty) * (k[2] + k[4] * fx + k[5] * fz + k[7] * fx * fz),
+        6.0 * tz * (1.0 - tz) * (k[3] + k[5] * fy + k[6] * fx + k[7] * fx * fy),
+    )
+    (v, g)
+}
+
+/// Value noise and its gradient.
+@inline(never)
+pub fn value_noise(p: bleedner.math.V3) -> (f64, bleedner.math.V3) {
+    let l = Fresh {}
+    noise_at(mut l, 0, p, true)
+}
+
+/// Scalar value noise in [0, 1], without the gradient.
+@inline(never)
+fn noise_v(p: bleedner.math.V3) -> f64 {
+    let l = Fresh {}
+    noise_at(mut l, 0, p, false).0
+}
+
+/// Fractal noise in [0, 1] and its gradient. Of what is finer than the footprint `fp` only the mean counts.
+/// Its octaves are the noises from `at` on.
+@inline(never)
+fn fbm_d<L: Lattice>(mut l: L, at: u64, p: bleedner.math.V3, oct: u64, fp: f64) -> (f64, bleedner.math.V3) {
+    let s: f64 = 0.0
+    let g = bleedner.math.V3.zero()
+    let a: f64 = 0.5
+    let f: f64 = 1.0
+    let q = p
+    let i = 0u64
+    while i < oct {
+        let use_v = f * fp <= 2.0
+        let vd: (f64, bleedner.math.V3) = if use_v { l.d(at + i, q) } else { (0.5, bleedner.math.V3.zero()) }
+        s += a * vd.0
+        g = g.add(vd.1.mul(a * f))
+        q = q.mul(2.03).add(bleedner.math.vf(1.7, 9.2, 3.1))
+        a *= 0.5
+        f *= 2.03
+        i += 1
+    }
+    let k = 1.0 / (1.0 - 2.0 * a)
+    (s * k, g.mul(k))
+}
+
+/// `fbm_d` without the gradient.
+@inline(never)
+fn fbm_v<L: Lattice>(mut l: L, at: u64, p: bleedner.math.V3, oct: u64, fp: f64) -> f64 {
+    let s: f64 = 0.0
+    let a: f64 = 0.5
+    let f: f64 = 1.0
+    let q = p
+    let i = 0u64
+    while i < oct {
+        s += a * if f * fp <= 2.0 { l.v(at + i, q) } else { 0.5 }
+        q = q.mul(2.03).add(bleedner.math.vf(1.7, 9.2, 3.1))
+        a *= 0.5
+        f *= 2.03
+        i += 1
+    }
+    s * (1.0 / (1.0 - 2.0 * a))
+}
+
+pub fn fbm(p: bleedner.math.V3, oct: u64) -> f64 {
+    let l = Fresh {}
+    fbm_v(mut l, 0, p, oct, 0.0)
+}
+
+/// The square of how far the points of a cell that starts at `lo` along an axis are from x at least. Rounded as the
+/// distance itself is in `voronoi`, it is never above that.
+fn cell_gap(lo: f64, x: f64) -> f64 {
+    let a = lo - x
+    let b = lo + 1.0 - x
+    if a > 0.0 { a * a } else if b < 0.0 { b * b } else { 0.0 }
+}
+
+fn voronoi(p: bleedner.math.V3) -> f64 {
+    let xi = bleedner.math.sat_i64(p.x.floor())
+    let yi = bleedner.math.sat_i64(p.y.floor())
+    let zi = bleedner.math.sat_i64(p.z.floor())
+    let gx: [f64; 3] = [cell_gap((xi - 1).to_f64(), p.x), cell_gap(xi.to_f64(), p.x), cell_gap((xi + 1).to_f64(), p.x)]
+    let gy: [f64; 3] = [cell_gap((yi - 1).to_f64(), p.y), cell_gap(yi.to_f64(), p.y), cell_gap((yi + 1).to_f64(), p.y)]
+    let gz: [f64; 3] = [cell_gap((zi - 1).to_f64(), p.z), cell_gap(zi.to_f64(), p.z), cell_gap((zi + 1).to_f64(), p.z)]
+    let best: f64 = 1e9
+    // The middle cell first: with its point known, most of the others are too far off to look at.
+    let n: u64 = 0
+    while n < 27 {
+        let i = (n + 13) % 27
+        n += 1
+        let a = i / 9
+        let b = i / 3 % 3
+        let c = i % 3
+        if gx[a] + gy[b] + gz[c] >= best {
+            continue
+        }
+        let cx = xi + a.to_i64() - 1
+        let cy = yi + b.to_i64() - 1
+        let cz = zi + c.to_i64() - 1
+        let fp = bleedner.math.v3(
+            cx.to_f64() + hash3(cx, cy, cz),
+            cy.to_f64() + hash3(cy, cz, cx + 7),
+            cz.to_f64() + hash3(cz, cx, cy + 13),
+        )
+        best = bleedner.math.fmin(best, fp.sub(p).len2())
+    }
+    bleedner.math.fmin(best.sqrt(), 1.0)
+}
+
+/// Mortar lines of the brick pattern, in pattern space.
+fn mortar(q: bleedner.math.V3) -> bool {
+    let row = q.z.floor()
+    let off = if imod(row.to_i64(), 2) == 0 { 0.0 } else { 0.5 }
+    let bx = q.x * 0.5 + off
+    let by = q.y * 0.5 + off
+    let m = 0.06
+    bx - bx.floor() < m || q.z - row < m * 2.0 || (by - by.floor() < m && (q.y.abs() > 1e-9))
+}
+
+/// The point p in pattern space. Of bricks, a flat face with the normal n that lies exactly on a
+/// joint is moved half a brick along n: all of the face, say the ground at z = 0, would be mortar.
+/// A brick is 2 units long and lies flat: its height with the joint is 0.31 of its length.
+fn pattern_at(p: bleedner.math.V3, scale: f64, n: bleedner.math.V3, brick: bool) -> bleedner.math.V3 {
+    let q = p.mul(scale).add(bleedner.math.V3.splat(1.234e-4))
+    let qz = if brick { q.z * 1.6 } else { q.z }
+    bleedner.math.v3(pattern_axis(q.x, n.x, brick), pattern_axis(q.y, n.y, brick), pattern_axis(qz, n.z, brick))
+}
+
+fn pattern_axis(x: f64, n: f64, brick: bool) -> f64 {
+    if brick && n.abs() > 0.99999 && x - x.floor() < 2.5e-4 { x + 0.5 } else { x }
+}
+
+/// Scalar pattern in [0, 1] for shader kind `kind` (an SH_ constant), seen with the footprint `fp`: from afar
+/// the fibres of wood are not told apart, and it takes their mean.
+fn pattern<L: Lattice>(mut l: L, kind: u8, p: bleedner.math.V3, scale: f64, fp0: f64) -> f64 {
+    // The tiny offset keeps faces lying exactly on a cell boundary (the
+    // ground plane at z = 0) from flickering between two cells.
+    let q = p.mul(scale).add(bleedner.math.V3.splat(1.234e-4))
+    let fp = fp0 * scale
+    if kind == bleedner.mesh.SH_CHECKER {
+        let s = bleedner.math.sat_i64(q.x.floor() + q.y.floor() + q.z.floor())
+        if imod(s, 2) == 0 { 0.0 } else { 1.0 }
+    } else if kind == bleedner.mesh.SH_NOISE {
+        fbm_v(mut l, 0, q, 5, fp)
+    } else if kind == bleedner.mesh.SH_MARBLE {
+        // Thin dark veins where the turbulent phase crosses zero.
+        let t = q.x * 0.6 + q.z * 0.4 + 6.0 * fbm_v(mut l, 0, q.mul(0.8), 6, fp * 0.8)
+        bleedner.elementary.powi(1.0 - bleedner.elementary.sin(t).abs(), 6) * 0.85 + 0.15 * fbm_v(mut l, 6, q.mul(3.0), 3, fp * 3.0)
+    } else if kind == bleedner.mesh.SH_WOOD {
+        // Rings around an axis along x, offset from the part: boards show long flat-sawn grain
+        // instead of a target pattern. The rings wander slowly, which draws the pointed arches.
+        let r = ((q.y + 3.7) * (q.y + 3.7) + (q.z * 1.6 + 2.3) * (q.z * 1.6 + 2.3)).sqrt() + 0.8 * fbm_v(mut l, 0, q.hadamard(bleedner.math.vf(0.35, 0.7, 0.7)), 3, fp * 0.7)
+        let f = r * 8.0
+        let ring = f - f.floor()
+        // Wood darkens toward the end of each ring and starts pale again; no two rings are the
+        // same. Along the grain run fibres and short dark pores.
+        let late = ring * ring * ring * bleedner.mesh.smooth_step(1.0, 0.9, ring) * (0.4 + 0.6 * hash(bleedner.math.sat_i64(f.floor()), 5, 9))
+        if fp > 0.08 {
+            return 0.75 * late + 0.16
+        }
+        let fibre = l.v(3, q.hadamard(bleedner.math.vf(0.8, 24.0, 24.0))) * 0.6 + l.v(4, q.hadamard(bleedner.math.vf(2.0, 80.0, 80.0))) * 0.4
+        let pore = bleedner.mesh.smooth_step(0.7, 0.85, l.v(5, q.hadamard(bleedner.math.vf(7.0, 130.0, 130.0))))
+        bleedner.math.clamp(0.75 * late + 0.55 * (fibre - 0.25) + 0.3 * pore, 0.0, 1.0)
+    } else if kind == bleedner.mesh.SH_BRICK {
+        if mortar(q) {
+            1.0
+        } else {
+            0.15 * fbm_v(mut l, 0, q.mul(3.0), 3, fp * 3.0)
+        }
+    } else if kind == bleedner.mesh.SH_VORONOI {
+        voronoi(q)
+    } else if kind == bleedner.mesh.SH_WAVE {
+        0.5 + 0.5 * bleedner.elementary.sin(q.x * 2.0 + 2.0 * fbm_v(mut l, 0, q.mul(0.5), 3, fp * 0.5))
+    } else if kind == bleedner.mesh.SH_STRIPES {
+        let s = bleedner.math.sat_i64(q.z.floor())
+        if imod(s, 2) == 0 { 0.0 } else { 1.0 }
+    } else {
+        0.0
+    }
+}
+
+struct Mat {
+    base: bleedner.math.V3,
+    metallic: f64,
+    rough: f64,
+    transmission: f64,
+    ior: f64,
+    f0: f64, // share of light a non-metal mirrors head on
+    clearcoat: f64,
+    sheen: f64,
+    emit: bleedner.math.V3,
+    cc_a: f64, // clearcoat GGX alpha
+    edge: bleedner.math.V3,   // metal edge tint, zero = Schlick
+    asp: f64,  // anisotropy: alpha along the brush frame's t is a / asp, along b a * asp
+    bt: bleedner.math.V3,     // brush: the rough direction t before projection, zero = the default frame
+    lam: u8, // 1: plain Lambert (where a subsurface walk leaves the surface), 2: a strand (see `strand`), 3: a flake or a drop
+}
+
+/// Floor boards `w` wide along x, 7 times as long, rows staggered: each board shifts the grain
+/// (returned point) and its tone; joints are thin dark lines blended over the pixel footprint. With
+/// `w` below 0 the boards are glued to one piece: as long as that, hardly a joint, and closer in tone.
+@inline(never)
+fn planks(p: bleedner.math.V3, w: f64, fp: f64) -> (bleedner.math.V3, f64, f64) {
+    let glued = w < 0.0
+    let w = w.abs()
+    let len = w * if glued { 1e4 } else { 7.0 }
+    let j = (p.y / w).floor()
+    let u = p.x / len + hash(bleedner.math.sat_i64(j), 3, 11)
+    let h = hash(bleedner.math.sat_i64(u.floor()), bleedner.math.sat_i64(j), 5)
+    let fy = (p.y / w - j) * w
+    let fx = (u - u.floor()) * len
+    let e = bleedner.math.fmin(bleedner.math.fmin(fy, w - fy), bleedner.math.fmin(fx, len - fx))
+    let h7 = h * 7.0
+    let gap = 1.0 - bleedner.mesh.smooth_step(0.0008, 0.0008 + fp + 1e-4, e)
+    let p2 = p.add(bleedner.math.v3(h * 40.0, (h7 - h7.floor()) * 4.0, h))
+    if glued { (p2, 0.88 + 0.24 * h, gap * 0.25) } else { (p2, 0.8 + 0.35 * h, gap) }
+}
+
+/// The axes of a pattern whose x runs along `x`, a unit vector, and its z near `up`.
+@inline(never)
+fn grain(x: bleedner.math.V3, up: bleedner.math.V3) -> [bleedner.math.V3; 3] {
+    let y = up.cross(x).norm()
+    [x, y, x.cross(y)]
+}
+
+fn brick_bump_at(q: bleedner.math.V3, ax: bleedner.math.V3, d: f64, iv: f64, gn: bleedner.math.V3, s: f64, e: f64) -> f64 {
+    let qq = q.add(ax.mul(d))
+    ((if mortar(qq) { 1.0 } else { iv + gn.dot(ax) * d }) - s) / e
+}
+
+/// `tex` = (part centre, half height): patterns live in object space so
+/// they stick to the part, and the gradient spans the part's height.
+fn look_at<L: Lattice>(mut l: L, m: bleedner.mesh.Material, pw: bleedner.math.V3, n: bleedner.math.V3, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), d: bleedner.math.V3, fp: f64, imgs: Vec<bleedner.mesh.Img>, uv: [bleedner.math.V3; 3]) -> (Mat, bleedner.math.V3) {
+    let base = m.color
+    let rough = m.roughness
+    let metallic = m.metallic
+    let emit = m.emissive.mul(m.emission_strength)
+    let nn = n
+    // How much of the surface is a window pane.
+    let gloss: f64 = 0.0
+    if m.sk != 0u8 {
+        let k = m.sk
+        let far: f64 = 0.0
+        let lean = bleedner.math.V3.zero()
+        let p = pw.sub(tex.0)
+        // Wood and marble run along the piece, however it lies.
+        let ax = if k == bleedner.mesh.SH_WOOD || k == bleedner.mesh.SH_MARBLE { l.axes(tex.2, tex.3) } else { bleedner.math.AXES }
+        if k == bleedner.mesh.SH_WOOD || k == bleedner.mesh.SH_MARBLE {
+            p = bleedner.math.v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2]))
+        }
+        let pt: f64 = 1.0
+        let gap: f64 = 0.0
+        if m.snow != 0.0 && k == bleedner.mesh.SH_WOOD {
+            let pl = planks(p, m.snow, fp)
+            p = pl.0
+            pt = pl.1
+            gap = pl.2
+        }
+        // Noise, and the stone inside bricks, come with exact gradients for the bump below.
+        let q = pattern_at(p, m.shader_scale, n, k == bleedner.mesh.SH_BRICK)
+        let iv: f64 = 0.0
+        let sgn = if k == bleedner.mesh.SH_GRADIENT {
+            (bleedner.math.clamp(0.5 + 0.5 * p.z / bleedner.math.fmax(tex.1, 1e-9), 0.0, 1.0), bleedner.math.V3.zero())
+        } else if k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_ALPINE {
+            // Bumps too fine to see still spread what a surface mirrors.
+            if m.bump > 0.0 { fbm_d(mut l, 0, q, 5, 0.0) } else { (fbm_v(mut l, 0, q, 5, fp * m.shader_scale), bleedner.math.V3.zero()) }
+        } else if k == bleedner.mesh.SH_RIPPLE {
+            if m.bump > 0.0 {
+                // Water: wave crests run across the view, so slopes tilt toward the eye and
+                // reflections stretch into long vertical streaks.
+                let f = bleedner.math.v3(d.x, d.y + 1e-9, 0.0).norm_in()
+                let sd = bleedner.math.v3(-f.y, f.x, 0.0)
+                // Only level faces ripple, not the sides of a body of water.
+                let fg = fbm_d(mut l, 0, bleedner.math.v3(q.dot(f), q.dot(sd) * 0.25, q.z), 4, 0.0)
+                (0.0f64, f.mul(fg.1.x).add(sd.mul(fg.1.y * 0.25)).mul(n.z.abs()))
+            } else {
+                (0.0f64, bleedner.math.V3.zero())
+            }
+        } else if k == bleedner.mesh.SH_BRICK {
+            let bv = fbm_d(mut l, 0, q.mul(3.0), 3, fp * m.shader_scale * 3.0)
+            iv = 0.15 * bv.0
+            (if mortar(q) { 1.0 } else { iv }, bv.1.mul(0.45))
+        } else {
+            (pattern(mut l, k, p, m.shader_scale, fp), bleedner.math.V3.zero())
+        }
+        let s = sgn.0
+        let gn = sgn.1
+        base = m.color.lerp(m.color2, s).mul(pt * (1.0 - 0.8 * gap))
+        rough += (0.9 - rough) * gap
+        if k == bleedner.mesh.SH_ALPINE {
+            // Grass on gentle low ground, rock on steep faces, snow above the snow line
+            // except where it is too steep to stay; the noise breaks up every border.
+            let line = if m.snow != 0.0 { m.snow } else { tex.0.z + tex.1 * 0.35 }
+            let rock = bleedner.mesh.smooth_step(0.8, 0.62, n.z + (s - 0.5) * 0.3)
+            let snow = bleedner.mesh.smooth_step(-0.03, 0.03, (pw.z - line) / bleedner.math.fmax(tex.1, 1e-9) + (s - 0.5) * 0.2) * bleedner.mesh.smooth_step(0.45, 0.65, n.z + (s - 0.5) * 0.2)
+            let grain_v = fbm_v(mut l, 25, q.mul(5.0), 3, 0.0)
+            base = m.color.mul(0.7 + 0.6 * s).lerp(m.color2.mul(0.6 + 0.8 * grain_v), rock).lerp(bleedner.math.vf(0.9, 0.92, 0.96), snow)
+            rough = 0.9 - 0.45 * snow
+        }
+        if m.lit > 0.0 {
+            emit = emit.mul(s)
+        }
+        // Bricks, stone and wall frames are never clean or even. Lengths go by the pattern of the preset.
+        let sm = m.shader_scale / if k == bleedner.mesh.SH_BRICK { 9.0 } else if k == bleedner.mesh.SH_WINDOWS { 0.3 } else { 4.0 }
+        if k == bleedner.mesh.SH_BRICK {
+            far = bleedner.mesh.smooth_step(0.3, 1.5, fp * m.shader_scale)
+            let bk = brick(m, q, s, iv * 3.0, far)
+            base = bk.0
+            lean = bk.1
+        }
+        if m.snow > 0.0 && (k == bleedner.mesh.SH_BRICK || k == bleedner.mesh.SH_WINDOWS || k == bleedner.mesh.SH_NOISE) {
+            base = base.mul(grime(mut l, pw.mul(sm), (p.z + tex.1) * sm, (tex.1 - p.z) * sm, n, m.snow))
+        }
+        if k == bleedner.mesh.SH_WINDOWS && n.z.abs() < 0.5 {
+            let wr = windows(m, p, tex, n, d, fp * m.shader_scale, base)
+            base = wr.0
+            emit = wr.1
+            lean = wr.2
+            gloss = wr.3
+            metallic *= 1.0 - gloss
+            rough += (0.03 - rough) * gloss
+        }
+        if lean != bleedner.math.V3.zero() {
+            nn = n.add(lean).norm_in()
+        }
+        if k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_WOOD {
+            rough = bleedner.math.clamp(rough + (s - 0.5) * 0.1, 0.02, 1.0)
+        }
+        // The grain of wood is too fine to be felt from afar, or in light scattered from it.
+        if m.bump > 0.0 && k != bleedner.mesh.SH_WINDOWS && (k != bleedner.mesh.SH_WOOD || fp * m.shader_scale < 0.2) {
+            let e = 0.5 / bleedner.math.fmax(m.shader_scale, 1e-3) * 0.05
+            let g = if k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_ALPINE || k == bleedner.mesh.SH_RIPPLE {
+                gn.mul(m.shader_scale)
+            } else if k == bleedner.mesh.SH_BRICK {
+                // Differences across the mortar edges, the stone linearised.
+                let dstep = e * m.shader_scale
+                bleedner.math.v3(
+                    brick_bump_at(q, bleedner.math.vf(1.0, 0.0, 0.0), dstep, iv, gn, s, e),
+                    brick_bump_at(q, bleedner.math.vf(0.0, 1.0, 0.0), dstep, iv, gn, s, e),
+                    brick_bump_at(q, bleedner.math.vf(0.0, 0.0, 1.0), dstep, iv, gn, s, e),
+                )
+            } else {
+                bleedner.math.v3(
+                    (pattern(mut l, k, p.add(bleedner.math.v3(e, 0.0, 0.0)), m.shader_scale, fp) - s) / e,
+                    (pattern(mut l, k, p.add(bleedner.math.v3(0.0, e, 0.0)), m.shader_scale, fp) - s) / e,
+                    (pattern(mut l, k, p.add(bleedner.math.v3(0.0, 0.0, e)), m.shader_scale, fp) - s) / e,
+                )
+            }
+            let gv = ax[0].mul(g.x).add(ax[1].mul(g.y)).add(ax[2].mul(g.z))
+            let gt = gv.sub(n.mul(gv.dot(n)))
+            nn = nn.sub(gt.mul((1.0 - far) * m.bump * 0.02 / bleedner.math.fmax(m.shader_scale, 1e-3) * m.shader_scale)).norm_in()
+        }
+    }
+    if m.fin > bleedner.mesh.FN_NONE && fp * m.fin_k < 0.3 {
+        let fr = finish(mut l, m, pw.sub(tex.0), tex, fp, base, rough, nn)
+        base = fr.0
+        rough = fr.1
+        nn = fr.2
+    }
+    if m.fx.y > 0.0 {
+        let wr = wear(mut l, m.fx.y, pw.sub(tex.0), fp, base, rough, nn)
+        base = wr.0
+        rough = wr.1
+        nn = wr.2
+    }
+    if m.rough_var > 0.0 {
+        // Smudges a few cm across with finer streaks inside, on a lattice off the axes.
+        rough += m.rough_var * 0.3 * bleedner.mesh.smooth_step(0.3, 0.85, if fp > 0.1 { 0.515 } else { fbm_v(mut l, 20, turn(pw.sub(tex.0)).mul(30.0), 5, 0.0) })
+    }
+    let coat = m.clearcoat
+    if m.ti != [0u8; 6] {
+        let pr = photo(m, imgs, pw, nn, base, rough, uv, mut emit, mut metallic)
+        base = pr.0
+        rough = pr.1
+        nn = pr.2
+        coat = pr.3
+    }
+    let bt = if m.brush == 1u8 {
+        bleedner.math.v3(pw.x - tex.0.x, pw.y - tex.0.y, 0.0)
+    } else if m.brush == 2u8 {
+        bleedner.math.vf(0.0, 0.0, 1.0).cross(bleedner.math.v3(pw.x - tex.0.x, pw.y - tex.0.y, 0.0))
+    } else {
+        bleedner.math.V3.zero()
+    }
+    (
+        Mat {
+            base,
+            metallic: bleedner.math.clamp(metallic, 0.0, 1.0),
+            rough: bleedner.math.clamp(rough, 0.02, 1.0),
+            transmission: bleedner.math.clamp(m.transmission, 0.0, 1.0),
+            ior: bleedner.math.fmax(m.ior, 1.0001),
+            // Coated glass mirrors more than plain, by how light it is.
+            f0: head_on(m.ior) + gloss * 0.6 * m.color2.lum(),
+            clearcoat: bleedner.math.clamp(coat, 0.0, 1.0),
+            sheen: bleedner.math.clamp(m.sheen, 0.0, 1.0),
+            emit,
+            cc_a: 0.0025,
+            edge: m.edge,
+            asp: if m.aniso <= 0.0 { 1.0 } else { (1.0 - 0.9 * bleedner.math.clamp(m.aniso, 0.0, 1.0)).sqrt() },
+            bt,
+            lam: 0u8,
+        },
+        nn,
+    )
+}
+
+/// `look_at` for one place alone.
+@inline(always)
+fn eval_material(m: bleedner.mesh.Material, pw: bleedner.math.V3, n: bleedner.math.V3, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), d: bleedner.math.V3, fp: f64, imgs: Vec<bleedner.mesh.Img>, uv: [bleedner.math.V3; 3]) -> (Mat, bleedner.math.V3) {
+    let l = Fresh {}
+    look_at(mut l, m, pw, n, tex, d, fp, imgs, uv)
+}
+
+/// Another number from 0 to 1 out of the one that `hash` gave.
+fn again(x: f64) -> f64 {
+    fract(x * 61.0)
+}
+
+fn fract(x: f64) -> f64 {
+    x - x.floor()
+}
+
+/// `hash` of whole numbers.
+@inline(never)
+fn chance(x: f64, y: f64, z: f64) -> f64 {
+    hash(bleedner.math.sat_i64(x), bleedner.math.sat_i64(y), bleedner.math.sat_i64(z))
+}
+
+/// The colour of bricks at q in pattern space, where the pattern has the value s (1: mortar) and its
+/// noise the value v, and how the normal leans: each brick has its own tone, some burnt dark, and
+/// lies a little askew. From `far` away they are one tone.
+fn brick(m: bleedner.mesh.Material, q: bleedner.math.V3, s: f64, v: f64, far: f64) -> (bleedner.math.V3, bleedner.math.V3) {
+    let row = q.z.floor()
+    let ax = ((q.x + row) * 0.5).floor()
+    let ay = ((q.y + row) * 0.5).floor()
+    let a = chance(ax, ay, row)
+    let b = again(a)
+    let k = if s >= 1.0 { 0.5 + v } else if b > 0.95 { 0.7 } else { 0.86 + 0.24 * a }
+    let s2 = bleedner.math.fmin(s + 0.12 * b, 1.0)
+    let near = 1.0 - far
+    (m.color.lerp(m.color2, s2 * near + 0.2 * far).mul(k * near + far), bleedner.math.v3(a - 0.5, b - 0.5, a - b).mul(near * 0.05))
+}
+
+/// How much is left of the light on a wall at p, in metres, `up` above the foot of the part and `down`
+/// below its top: patches, streaks that rain draws from the top, and dirt splashed up at the foot.
+fn grime<L: Lattice>(mut l: L, p: bleedner.math.V3, up: f64, down: f64, n: bleedner.math.V3, k: f64) -> f64 {
+    let v = l.v(9, p.mul(0.4)) - 0.5
+    let t = -v * 0.6
+    if n.z.abs() < 0.5 {
+        let s = bleedner.mesh.smooth_step(0.45, 0.9, l.v(10, bleedner.math.v3(p.x * 3.0, p.y * 3.0, p.z * 0.15)))
+        t += 0.55 * s * (0.25 + 1.0 / (1.0 + down * down)) + 0.4 * bleedner.mesh.smooth_step(1.5, 0.0, up + 2.0 * v)
+    }
+    1.0 - k * t
+}
+
+/// A wall of windows seen along d, for the windows shader; `fp` is the ray's footprint in floors.
+/// Floors count from the foot of the part, a bay is `bump` floors wide. The glass lies a little
+/// back from its frame, and behind it are rooms of 1 to 5 bays. A room is lit or dark as a whole, a
+/// few floors from end to end. From afar each room turns into its mean, so that bands of lit floors
+/// stay. Gives colour, light, lean of the normal, and how much of it is glass.
+fn windows(m: bleedner.mesh.Material, p: bleedner.math.V3, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), n: bleedner.math.V3, d: bleedner.math.V3, fp: f64, wall: bleedner.math.V3) -> (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, f64) {
+    let side = n.x.abs() > n.y.abs()
+    let xpos = if side { p.y } else { p.x }
+    let ex = if side { d.y } else { d.x }
+    let nx = if side { n.x } else { n.y * 2.0 }
+    let bay = if m.bump > 0.0 { m.bump } else { 1.0 }
+    // In bays along the wall, floors up, and floors in from it.
+    let deep = bleedner.math.fmax(-d.dot(n), 0.05)
+    let o = bleedner.math.v3(xpos / bay * m.shader_scale, (p.z + tex.1) * m.shader_scale, 0.0)
+    let e = bleedner.math.v3(ex / bay / deep + 1e-9, d.z / deep + 1e-9, 1.0)
+    let fl = o.y.floor()
+    let half = (o.x * 2.0).floor()
+    let hole = open(o, fl, half)
+    o = o.add(e.mul(0.03))
+    let gl0: f64 = 0.0
+    if hole && open(o, fl, half) {
+        gl0 = 1.0
+    }
+    let f = (tex.0.x * 7.3 + tex.0.y * 3.1 + nx.signum() * 5.0).trunc()
+    let lit = if m.lit > 0.0 { m.lit } else { 0.5 }
+    let all = chance(fl, f, 7.0)
+    let wide = (1.0 + 5.0 * all).floor()
+    let g = (o.x / wide).floor()
+    let on = chance(g, fl, f)
+    let r = again(on)
+    let bright = if on < lit || again(all) < lit * 0.3 { 0.2 + 0.8 * r * r } else { 0.0 }
+    let h = chance(half, fl, f)
+    // How the pane hangs and bends: no two quite alike.
+    let x = (h - 0.5) * 0.016 + (o.x * 2.0 - half - 0.5) * 0.006
+    o.x = o.x - g * wide
+    o.y = o.y - fl
+    // Blinds, much alike in one room, most of them up.
+    let ci: (f64, f64) = if fl > 0.0 && 1.0 - o.y < 0.68 * r + 0.45 * h - 0.54 {
+        (0.45f64, 0.35f64)
+    } else {
+        inside(o, e, wide, bay, r)
+    }
+    let c = ci.0
+    let light = ci.1
+    let a = bleedner.mesh.smooth_step(0.05, 0.7, fp)
+    let gl = gl0 * (1.0 - a)
+    let light2 = bright * (light * gl + 0.37 * a)
+    let c2 = c * gl + 0.05 * a
+    let gl2 = gl + 0.64 * a
+    let t = 0.4 * again(f * 0.017) + 0.5 * again(r)
+    let tint = bleedner.math.v3(1.0 - 0.18 * t, 0.72 + 0.2 * t, 0.45 + 0.55 * t).mul(light2 * m.emission_strength)
+    let wall2 = wall.mul((1.0 - gl2) * if hole { 0.5 } else { 1.0 })
+    (wall2.add(m.color2.mul(c2 * 5.0)), m.emissive.hadamard(tint), bleedner.math.v3(x, x, (again(h) - 0.5) * 0.016).mul(gl2), gl2)
+}
+
+/// Whether o lies in the pane `half` of floor `fl`: two to a bay, down to the ground on the lowest.
+@inline(never)
+fn open(o: bleedner.math.V3, fl: f64, half: f64) -> bool {
+    let up = o.y - fl
+    (o.x * 2.0 - half - 0.5).abs() < 0.47 && up < 1.0 && up > (if fl > 0.0 { 0.3 } else { 0.05 })
+}
+
+/// What a ray from o on the glass along e meets in a room `wide` bays wide, one floor high: a wall,
+/// the ceiling with its lamps, the floor, the back, or the things that stand about. Gives its
+/// colour by day and its light when the lamps are on.
+@inline(never)
+fn inside(o: bleedner.math.V3, e: bleedner.math.V3, wide: f64, bay: f64, r: f64) -> (f64, f64) {
+    let up = e.y > 0.0
+    let tu = ((if e.x > 0.0 { wide } else { 0.0 }) - o.x) / e.x
+    let tv = ((if up { 0.96 } else { 0.1 }) - o.y) / e.y
+    let t = bleedner.math.fmin(bleedner.math.fmin(tu, tv), 1.0 + 1.5 * r)
+    let shade = 0.45 + 0.35 * r
+    if t == tv {
+        shade = if up { 0.75 } else { 0.2 }
+        if up && bleedner.math.fmax((fract((o.x + e.x * t) * bay * 2.0) - 0.5).abs() * 3.0, (fract(t * 1.6) - 0.5).abs()) < 0.36 {
+            shade = 5.0
+        }
+    }
+    let deep = 0.25 + 0.4 * again(r)
+    let k = again(((o.x + e.x * deep) * bay * 5.0).floor() * 0.0137 + r)
+    if t > deep && o.y + e.y * deep < 0.13 + 0.25 * k * k {
+        t = deep
+        shade = 0.1 + 0.4 * again(k)
+    }
+    (bleedner.math.fmin(shade, 1.0) * 0.4 / (1.0 + 4.0 * t * t), shade * (0.4 + 0.8 * bleedner.math.fmax(o.y + e.y * t, 0.0)))
+}
+
+/// Photo textures on material m at world point p with normal n: colour times `color`,
+/// roughness, clearcoat weight, and heights one texel apart along the two tangents or a normal map
+/// tilting the normal. They lie by `uv` (see `Ctx::uv`) if the surface has it, else boxed.
+/// The light the surface gives off, `emit`, shows the picture too.
+fn photo(m: bleedner.mesh.Material, imgs: Vec<bleedner.mesh.Img>, p: bleedner.math.V3, n: bleedner.math.V3, base: bleedner.math.V3, rough: f64, uv: [bleedner.math.V3; 3], mut emit: bleedner.math.V3, mut metal: f64) -> (bleedner.math.V3, f64, bleedner.math.V3, f64) {
+    let ts = m.tscale
+    let r_base = base
+    let r_rough = rough
+    let r_n = n
+    let r_coat = m.clearcoat
+    if m.ti[0] > 0u8 {
+        let c = tri(imgs, p, n, ts, uv, m.ti[0].to_u64(), bleedner.math.V3.zero())
+        r_base = c.hadamard(m.color)
+        if m.gl == 0 {
+            emit = emit.hadamard(c)
+        }
+    }
+    if m.ti[1] > 0u8 {
+        let c = tri(imgs, p, n, ts, uv, m.ti[1].to_u64(), bleedner.math.V3.zero())
+        r_rough = c.lum()
+        if m.gl > 0 {
+            r_rough = c.y * m.roughness
+            metal = metal * c.z
+        }
+    }
+    if m.ti[5] > 0u8 {
+        emit = emit.hadamard(tri(imgs, p, n, ts, uv, m.ti[5].to_u64(), bleedner.math.V3.zero()))
+    }
+    if m.ti[3] > 0u8 {
+        r_coat = tri(imgs, p, n, ts, uv, m.ti[3].to_u64(), bleedner.math.V3.zero()).lum()
+    }
+    let k = if m.ti[4] > 0u8 { 4u64 } else { 2u64 }
+    if m.ti[k] > 0u8 {
+        let t12 = if uv[0].z > 0.0 { (uv[1], uv[2]) } else { onb(n) }
+        let t1 = t12.0
+        let t2 = t12.1
+        let c = tri(imgs, p, n, ts, uv, m.ti[k].to_u64(), bleedner.math.V3.zero())
+        // Slopes along the tangents: of a normal map (OpenGL style, v up), or of the heights.
+        let g = if k == 4 {
+            let s = (if m.bump > 0.0 { m.bump } else { 1.0 }) / bleedner.math.fmax(c.z - 0.5, 1e-3)
+            bleedner.math.v3((0.5 - c.x) * s, (0.5 - c.y) * s, 1.0)
+        } else {
+            bleedner.math.v3(tri(imgs, p, n, ts, uv, m.ti[k].to_u64(), t1).lum() - c.lum(), tri(imgs, p, n, ts, uv, m.ti[k].to_u64(), t2).lum() - c.lum(), m.bump)
+        }
+        r_n = n.sub(t1.mul(g.x).add(t2.mul(g.y)).mul(g.z)).norm()
+    }
+    (r_base, r_rough, r_n, r_coat)
+}
+
+/// Triplanar (box) lookup of picture i (1-based) at world point p moved by `off` texels: one
+/// planar projection per axis, tiles s metres wide and as tall as the picture's aspect, blended
+/// by the normal so seams fade where faces turn. A surface with UVs has it by those.
+/// `imgs`, p, the normal n, `s` (`Material::tscale`) and `uv` (`Ctx::uv`) say where it is looked up.
+@inline(never)
+fn tri(imgs: Vec<bleedner.mesh.Img>, p: bleedner.math.V3, n: bleedner.math.V3, s: f64, uv: [bleedner.math.V3; 3], i: u64, off: bleedner.math.V3) -> bleedner.math.V3 {
+    let im = imgs[i - 1]
+    if uv[0].z > 0.0 {
+        return bleedner.uv.sheet(im, uv, off)
+    }
+    let p0 = p.mul(1.0 / if s < 0.0 { 1.0 } else { s })
+    // Scattered light sees each picture at 31 x 31 places only, which stay in the processor's cache.
+    let q = p0.mul(31.0)
+    let p1 = if uv[0].z < 0.0 { bleedner.math.v3(q.x.floor(), q.y.floor(), q.z.floor()).mul(1.0 / 31.0) } else { p0 }
+    let p2 = p1.add(off.mul(1.0 / im.w.to_f64()))
+    let a0 = n.hadamard(n)
+    let a = a0.hadamard(a0)
+    let c = bleedner.math.V3.zero()
+    let k = 0u64
+    while k < 3 {
+        if a.axis(k) > 1e-3 {
+            c = c.add(texel(im, p2.axis(if k == 0 { 1 } else { 0 }), p2.axis(if k == 2 { 1 } else { 2 })).mul(a.axis(k)))
+        }
+        k += 1
+    }
+    c.mul(1.0 / (a.x + a.y + a.z))
+}
+
+/// Bilinear lookup of a tiling picture at (u, v) tile widths, v up.
+@inline(never)
+fn texel(im: bleedner.mesh.Img, u: f64, v: f64) -> bleedner.math.V3 {
+    let w = im.w.to_f64()
+    let h = im.h.to_f64()
+    let v2 = v * w / h
+    let x = (u - u.floor()) * w
+    let y = (v2.floor() + 1.0 - v2) * h
+    im.blend((0u64, im.w, im.h), bleedner.math.clamp(x - 0.5, 0.0, w - 1.001), bleedner.math.clamp(y - 0.5, 0.0, h - 1.001))
+}
+
+/// q turned by a fixed rotation, so noise lattices run off the axes of flat faces.
+@inline(never)
+fn turn(q: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(0.8 * q.y + 0.6 * q.z, 0.36 * q.y - 0.8 * q.x - 0.48 * q.z, 0.64 * q.z - 0.6 * q.x - 0.48 * q.y)
+}
+
+/// A gradient on the lattice of `turn`, back on the axes of the surface.
+fn unturn(g: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(-0.8 * g.y - 0.6 * g.z, 0.8 * g.x + 0.36 * g.y - 0.48 * g.z, 0.6 * g.x - 0.48 * g.y + 0.64 * g.z)
+}
+
+/// What keeps a real surface from looking computed. All are a little uneven: in lumps, `fin_k` to a
+/// unit of length, the colour and gloss drift and the surface swells, so that reflections waver. Cloth has its
+/// threads, over and under, each a little different.
+/// `fp` is the pixel's footprint, which hides what is finer.
+fn finish<L: Lattice>(mut l: L, m: bleedner.mesh.Material, p: bleedner.math.V3, at: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), fp: f64, base: bleedner.math.V3, rough: f64, n: bleedner.math.V3) -> (bleedner.math.V3, f64, bleedner.math.V3) {
+    let q = turn(p).mul(m.fin_k)
+    let fd = fbm_d(mut l, 11, q, 3, fp * m.fin_k)
+    let v = fd.0 - 0.5
+    let g = fd.1
+    if m.fin == bleedner.mesh.FN_SOLID {
+        let gt = unturn(g).mul(0.02)
+        return (base.mul(1.0 + 0.4 * v), rough + (0.2 + rough) * bleedner.math.fmax(v, -0.1), n.sub(gt).norm_in())
+    }
+    let tone = 1.0 + 0.5 * v
+    // Threads to a unit of length, and how far off a pixel can tell them apart.
+    let k = m.fin_k * 40.0
+    let near = bleedner.math.clamp(1.5 - fp * k * 6.0, 0.0, 1.0)
+    // The threads run along the piece and across it, on the side the surface faces most.
+    let s = at.2
+    let t = at.3.cross(at.2)
+    let up = s.cross(t)
+    if n.dot(s).abs() > 0.7 {
+        s = up
+    } else if n.dot(t).abs() > 0.7 {
+        t = up
+    }
+    let x = p.dot(s) * k
+    let y = p.dot(t) * k
+    let i = x.floor()
+    let j = y.floor()
+    // Every other crossing the thread along t lies on top. c goes across the upper thread, -1/2 to
+    // 1/2, and d along it.
+    let c = x - i - 0.5
+    let d = y - j - 0.5
+    let id = i
+    if (i + j) * 0.5 != ((i + j) * 0.5).floor() {
+        let tc = d
+        d = c
+        c = tc
+        id = j + 0.5
+        std.mem.swap(mut s, mut t)
+    }
+    let cc = 1.0 - 4.0 * c * c
+    let dd = 1.0 - 1.6 * d * d
+    let g2 = unturn(g).mul(0.02).sub(s.mul(4.0 * c * dd).add(t.mul(1.6 * d * cc)).mul(near))
+    let tone2 = tone + near * (0.5 * cc * dd - 0.3 + 0.3 * (hash(bleedner.math.sat_i64(id * 2.0), 1, 23) - 0.5))
+    (base.mul(tone2), rough, n.sub(g2.sub(n.mul(g2.dot(n)))).norm_in())
+}
+
+/// Use marks: smudges dull the gloss and tone in patches; a fine ripple, three octaves of noise
+/// from 4 mm to 1 mm on a lattice turned off the axes (no square cells on flat faces), tilts the
+/// normal a little, fading once a pixel's footprint `fp` covers it (no moire far away).
+fn wear<L: Lattice>(mut l: L, w: f64, q: bleedner.math.V3, fp: f64, base: bleedner.math.V3, rough: f64, n: bleedner.math.V3) -> (bleedner.math.V3, f64, bleedner.math.V3) {
+    // From afar, or in light scattered from it, neither the marks nor the scratches can be told apart:
+    // the marks count with the noise that gives their mean roughness.
+    let sm = if fp > 0.1 { 0.534 } else { fbm_v(mut l, 14, q.mul(25.0).add(bleedner.math.vf(3.1, 7.7, 1.3)), 4, fp * 25.0) }
+    let near = w * 0.02 * (1.0 - fp * 500.0)
+    let gt = if near > 0.0 { unturn(fbm_d(mut l, 28, turn(q).mul(250.0), 3, 0.0).1).mul(near) } else { bleedner.math.V3.zero() }
+    (base.mul(1.0 - 0.12 * w * sm), rough + w * 0.25 * bleedner.mesh.smooth_step(0.4, 0.8, sm), n.sub(gt.sub(n.mul(gt.dot(n)))).norm_in())
+}
+
+@inline(never)
+fn onb(n: bleedner.math.V3) -> (bleedner.math.V3, bleedner.math.V3) {
+    let sign = if n.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (sign + n.z)
+    let b = n.x * n.y * a
+    (bleedner.math.v3(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x), bleedner.math.v3(b, sign + n.y * n.y * a, -n.y))
+}
+
+/// The point `u` of the way round a circle of radius r: from the nearest quarter on, by the first terms of the
+/// series for sine and cosine.
+@inline(never)
+@overflow(wrap)
+fn circle(u: f64, r: f64) -> (f64, f64) {
+    let q = (u * 4.0 + 0.5).to_u64()
+    let x = (u * 4.0 - q.to_f64()) * (bleedner.math.PI * 0.5)
+    let s = x * x
+    let c = r * (1.0 - s * (0.5 - s * (1.0 / 24.0 - s * (1.0 / 720.0 - s * (1.0 / 40320.0)))))
+    let d = r * x * (1.0 - s * (1.0 / 6.0 - s * (1.0 / 120.0 - s * (1.0 / 5040.0 - s * (1.0 / 362880.0)))))
+    // Which quarter it is cannot be foreseen, so there is no branch: in every other one the two change places, and
+    // the signs are the top bits.
+    let cb = c.to_bits()
+    let db = d.to_bits()
+    let swap = (cb ^ db) & (0u64 - (q & 1))
+    (std.f64.from_bits(cb ^ swap ^ (((q + 1) & 2) << 62)), std.f64.from_bits(db ^ swap ^ ((q & 2) << 62)))
+}
+
+@inline(never)
+fn cosine_sample(n: bleedner.math.V3, r1: f64, r2: f64) -> bleedner.math.V3 {
+    let xy = circle(r1, r2.sqrt())
+    let tb = onb(n)
+    let t = tb.0
+    let b = tb.1
+    t.mul(xy.0).add(b.mul(xy.1)).add(n.mul((1.0 - r2).sqrt())).norm_in()
+}
+
+
+fn smith_g1(nv: f64, a: f64) -> f64 {
+    let a2 = a * a
+    2.0 * nv / (nv + (a2 + (1.0 - a2) * nv * nv).sqrt())
+}
+
+/// Reflectance of a non-metal head on, by its ior: 4 % from the default 1.45 to 1.5, exact above,
+/// and down to nothing at ior 1, where no surface shows.
+@inline(never)
+fn head_on(ior: f64) -> f64 {
+    let i = bleedner.math.fmax(ior, 1.0)
+    let r = (i - 1.0) / (i + 1.0)
+    bleedner.math.fmax(bleedner.math.fmin(1.186 * r * r, 0.04), r * r)
+}
+
+/// What Schlick's Fresnel adds at grazing angles: up to white unless metallic `me` is 0 and f0 under 2 %.
+fn lift(f0: bleedner.math.V3, me: f64) -> bleedner.math.V3 {
+    bleedner.math.V3.splat(bleedner.math.fmin(50.0 * f0.max_comp() + me, 1.0)).sub(f0)
+}
+
+@inline(never)
+fn fresnel_dielectric(cos_i: f64, eta: f64) -> f64 {
+    // eta = n_t / n_i
+    let c = bleedner.math.clamp(cos_i, 0.0, 1.0)
+    let s2 = 1.0 - c * c
+    let st2 = s2 / (eta * eta)
+    if st2 >= 1.0 {
+        return 1.0
+    }
+    let ct = (1.0 - st2).sqrt()
+    let rs = (c - eta * ct) / (c + eta * ct)
+    let rp = (eta * c - ct) / (eta * c + ct)
+    0.5 * (rs * rs + rp * rp)
+}
+
+/// Microfacet normal for a dielectric: n itself when smooth, else one visible from wo.
+@inline(never)
+fn micro_n(smooth: bool, n: bleedner.math.V3, wo: bleedner.math.V3, a: f64, mut rng: bleedner.math.Rng) -> bleedner.math.V3 {
+    if smooth {
+        n
+    } else {
+        ggx_sample_vndf(n, onb(n), wo, a, a, rng.f(), rng.f())
+    }
+}
+
+/// What the Fresnel of a conductor needs of its reflectivity and edge tint, a channel to a lane (see `conductor`):
+/// n n - k k and 4 n n k k of its complex IOR n + i k.
+@derive(Copy)
+struct Conductor {
+    a: simd<f64, 4>,
+    b: simd<f64, 4>,
+}
+
+fn lanes(v: bleedner.math.V3) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([v.x, v.y, v.z, v.z])
+}
+
+fn not_below_0(x: simd<f64, 4>) -> simd<f64, 4> {
+    let zero = std.simd.f64x4.splat(0.0)
+    std.simd.f64x4.select(x > zero, x, zero)
+}
+
+/// From reflectivity `base` and edge tint `edge` (Gulbrandsen 2014) the complex IOR they map to.
+@inline(never)
+fn conductor(base: bleedner.math.V3, edge: bleedner.math.V3) -> Conductor {
+    let one = std.simd.f64x4.splat(1.0)
+    let r = lanes(bleedner.math.v3(bleedner.math.clamp(base.x, 0.0, 0.99), bleedner.math.clamp(base.y, 0.0, 0.99), bleedner.math.clamp(base.z, 0.0, 0.99)))
+    let g = lanes(edge)
+    let sr = std.simd.f64x4.sqrt(r)
+    let n = g * (one - r) / (one + r) + (one - g) * (one + sr) / (one - sr)
+    let k2 = not_below_0(((n + one) * (n + one) * r - (n - one) * (n - one)) / (one - r))
+    Conductor { a: n * n - k2, b: std.simd.f64x4.splat(4.0) * n * n * k2 }
+}
+
+/// The exact unpolarised Fresnel term of a conductor at cosine c.
+@inline(never)
+fn fresnel_metal(m: Conductor, c0: f64) -> bleedner.math.V3 {
+    let half = std.simd.f64x4.splat(0.5)
+    let c = std.simd.f64x4.splat(c0)
+    let c2 = std.simd.f64x4.splat(c0 * c0)
+    let s2 = std.simd.f64x4.splat(1.0 - c0 * c0)
+    let t0 = m.a - s2
+    let ab = std.simd.f64x4.sqrt(t0 * t0 + m.b)
+    let a = std.simd.f64x4.sqrt(not_below_0(half * (ab + t0)))
+    let t1 = ab + c2
+    let t2 = std.simd.f64x4.splat(2.0) * a * c
+    let rs = (t1 - t2) / (t1 + t2)
+    let t3 = c2 * ab + s2 * s2
+    let t4 = t2 * s2
+    let f = std.simd.f64x4.to_array(half * rs * (std.simd.f64x4.splat(1.0) + (t3 - t4) / (t3 + t4)))
+    bleedner.math.v3(f[0], f[1], f[2])
+}
+
+/// Brush frame of an anisotropic surface: t, the rough direction, runs around vertical faces
+/// (the grooves run up them) and along x on flat tops and bottoms (grooves along y).
+@inline(never)
+fn brush_frame(n: bleedner.math.V3, bt: bleedner.math.V3) -> (bleedner.math.V3, bleedner.math.V3) {
+    let c = bleedner.math.vf(0.0, 0.0, 1.0).cross(n)
+    let t0 = c.add(bleedner.math.vf(0.3, 0.0, 0.0).mul(bleedner.math.fmax(1.0 - c.len() * 5.0, 0.0)))
+    let bp = bt.sub(n.mul(bt.dot(n)))
+    let t = if bp.len() > 1e-9 { bp } else { t0 }
+    let t2 = t.sub(n.mul(t.dot(n))).norm_in()
+    (t2, n.cross(t2))
+}
+
+/// Anisotropic GGX: D(h) and Smith G1(v) with alphas a / asp along t and a * asp along b.
+@inline(never)
+fn aniso_dg(n: bleedner.math.V3, h: bleedner.math.V3, v: bleedner.math.V3, a: f64, asp: f64, bt: bleedner.math.V3) -> (f64, f64) {
+    let tb = brush_frame(n, bt)
+    let t = tb.0
+    let b = tb.1
+    let ax = bleedner.math.fmin(a / asp, 1.0)
+    let ay = a * asp
+    let hx = h.dot(t) / ax
+    let hy = h.dot(b) / ay
+    let hz = n.dot(h)
+    let k = hx * hx + hy * hy + hz * hz
+    let vz = n.dot(v)
+    let vx = v.dot(t) * ax
+    let vy = v.dot(b) * ay
+    (1.0 / (bleedner.math.PI * ax * ay * k * k + 1e-30), 2.0 * vz / (vz + (vx * vx + vy * vy + vz * vz).sqrt()))
+}
+
+/// A surface of `m` that faces n, seen from wo, and what of the light that it sends there does not depend on where
+/// that comes from: the cosine to wo, how likely each lobe is picked (diffuse, specular, clearcoat), what it mirrors
+/// head on and how much more at grazing angles, its colour for dull light, how much rough metal gains by light that
+/// is mirrored on, `smith` of both glossy lobes, and a half, less where it is seen nearly edge on.
+struct Side {
+    m: view Mat,
+    n: bleedner.math.V3,
+    wo: bleedner.math.V3,
+    nv: f64,
+    lp: (f64, f64, f64),
+    f0: bleedner.math.V3,
+    lift: bleedner.math.V3,
+    dull: bleedner.math.V3,
+    gain: bleedner.math.V3,
+    rough: f64,
+    coat: f64,
+    half: f64,
+    /// Of metal with an edge tint, else of no use.
+    metal: Conductor,
+}
+
+/// 2 nv / G1 of GGX, whose alpha squared is a2.
+fn smith(nv: f64, a2: f64) -> f64 {
+    nv + (a2 + (1.0 - a2) * nv * nv).sqrt()
+}
+
+fn side_q(nv: f64, c0: f64, c1: f64, c2: f64) -> f64 {
+    c0 + nv * (c1 + nv * c2)
+}
+
+@inline(never)
+fn Side.new(m: Mat, n: bleedner.math.V3, wo: bleedner.math.V3) -> Side from { m } {
+    let nv = n.dot(wo)
+    let f0 = bleedner.math.V3.splat(m.f0).lerp(m.base, m.metallic)
+    let gain = bleedner.math.V3.splat(1.0)
+    if m.metallic > 0.0 {
+        // Multiple scattering (Turquin 2019): single-scatter GGX loses up to 70% of the light
+        // on rough metal. e = directional albedo for F = 1, a polynomial fit (7%) in r and nv.
+        let r = m.rough
+        let e = bleedner.math.clamp(1.0 - r * r * (side_q(nv, 2.297, -5.805, 2.597) + r * (side_q(nv, -4.639, 16.53, -8.45) + r * side_q(nv, 2.77, -10.374, 5.775))), 0.25, 1.0)
+        gain = gain.add(f0.mul(1.0 / e - 1.0))
+    }
+    let a = m.rough * m.rough
+    Side {
+        m,
+        n,
+        wo,
+        nv,
+        lp: lobe_probs(m, nv),
+        f0,
+        lift: lift(f0, m.metallic),
+        dull: m.base.mul((1.0 - m.metallic) / bleedner.math.PI),
+        gain,
+        rough: smith(nv, a * a),
+        coat: smith(nv, m.cc_a * m.cc_a),
+        half: 0.5 * nv / bleedner.math.fmax(nv, 1e-6),
+        metal: if m.metallic > 0.0 && m.edge.max_comp() > 0.0 { conductor(m.base, m.edge) } else { Conductor { a: std.simd.f64x4.splat(0.0), b: std.simd.f64x4.splat(0.0) } },
+    }
+}
+
+/// A lobe of alpha squared a2, with `smith` as `side`: twice its pdf, and all of it but what it mirrors, over cos.
+@inline(always)
+fn lobe(nh: f64, nl: f64, cos: f64, a2: f64, side: f64) -> (f64, f64) {
+    let d = nh * nh * (a2 - 1.0) + 1.0
+    let x = a2 / (bleedner.math.PI * d * d * side)
+    (x, x * cos / (smith(nl, a2) * (cos + 1e-12)))
+}
+
+/// Opaque BSDF value * cos for the direction wi (to light), and the pdf of wi when the lobes are sampled.
+fn eval_opaque(s: Side, wi: bleedner.math.V3) -> (bleedner.math.V3, f64) {
+    let m = s.m
+    let nv = s.nv
+    if m.lam > 1u8 {
+        return (strand_eval(m, s.wo, wi).0, 0.0)
+    }
+    let nl = s.n.dot(wi)
+    if nl <= 0.0 {
+        return (bleedner.math.V3.zero(), 0.0)
+    }
+    let pd = s.lp.0
+    let ps = s.lp.1
+    let pc = s.lp.2
+    let pdf = pd * nl / bleedner.math.PI
+    if nv <= 0.0 {
+        return (bleedner.math.V3.zero(), pdf + pc)
+    }
+    if m.lam > 0u8 {
+        return (bleedner.math.V3.splat(nl / bleedner.math.PI), pdf)
+    }
+    let h = s.wo.add(wi).norm_in()
+    let nh = bleedner.math.fmax(s.n.dot(h), 0.0)
+    let vh = bleedner.math.fmax(s.wo.dot(h), 0.0)
+    let k = pow5(1.0 - vh)
+    let f = s.f0.add(s.lift.mul(k))
+    if m.metallic > 0.0 && m.edge.max_comp() > 0.0 {
+        let f0 = bleedner.math.V3.splat(m.f0)
+        f = f0.add(lift(f0, m.metallic).mul(k)).lerp(fresnel_metal(s.metal, vh), m.metallic)
+    }
+    let cos = 4.0 * nv * nl
+    let a = m.rough * m.rough
+    let pm = if m.asp < 1.0 {
+        let dg = aniso_dg(s.n, h, s.wo, a, m.asp, m.bt)
+        (dg.0 * dg.1 / nv * 0.5, dg.0 * (aniso_dg(s.n, h, wi, a, m.asp, m.bt).1 * dg.1) / (cos + 1e-12))
+    } else {
+        lobe(nh, nl, cos, a * a, s.rough)
+    }
+    pdf = pdf + ps * pm.0 * s.half
+    // Transmission is chosen stochastically before this lobe is evaluated,
+    // so it must not scale the diffuse weight again.
+    let out = s.dull.hadamard(bleedner.math.V3.splat(1.0).sub(f)).add(f.hadamard(s.gain).mul(pm.1))
+    if m.sheen > 0.0 {
+        // Fuzz (Estevez and Kulla's distribution, alpha 0.5): fibres that stand off the cloth catch
+        // light from behind and at its edge.
+        let sh = (1.0 - nh * nh) / (bleedner.math.PI * (nl + nv - nl * nv))
+        out = out.add(m.base.lerp(bleedner.math.V3.splat(1.0), 0.1).mul(sh * m.sheen * 0.45))
+    }
+    if m.clearcoat > 0.0 {
+        let cm = lobe(nh, nl, cos, m.cc_a * m.cc_a, s.coat)
+        pdf += pc * cm.0 * 0.5
+        let c = m.clearcoat * (0.04 + 0.96 * k)
+        out = out.mul(1.0 - c).add(bleedner.math.V3.splat(c * cm.1))
+    }
+    (out.mul(nl), pdf)
+}
+
+/// Lobe selection probabilities (diffuse, specular, clearcoat) for sampling.
+@inline(always)
+fn lobe_probs(m: Mat, nv: f64) -> (f64, f64, f64) {
+    if m.lam > 0u8 {
+        return (1.0, 0.0, 0.0)
+    }
+    let f0 = bleedner.math.V3.splat(m.f0).lerp(m.base, m.metallic).lum()
+    let fw = pow5(1.0 - bleedner.math.clamp(nv, 0.0, 1.0))
+    let ws = f0 + (1.0 - f0) * fw
+    let wd = (1.0 - m.metallic) * m.base.lum()
+    let wc = m.clearcoat * (0.04 + 0.96 * fw)
+    let ps = bleedner.math.clamp(ws / (ws + wd + wc + 1e-6), 0.1, 0.95)
+    let pc = if m.clearcoat > 0.0 { bleedner.math.clamp(wc / (ws + wd + wc + 1e-6), 0.05, 0.5) } else { 0.0 }
+    let pd = bleedner.math.fmax(1.0 - ps - pc, 0.0)
+    (pd, ps, pc)
+}
+
+
+/// Heitz 2018: sample a microfacet normal from the GGX distribution of
+/// normals visible from wo; the weight f/pdf stays bounded at grazing angles.
+@inline(always)
+fn ggx_sample_vndf(n: bleedner.math.V3, tb: (bleedner.math.V3, bleedner.math.V3), wo: bleedner.math.V3, a: f64, ay: f64, u1: f64, u2: f64) -> bleedner.math.V3 {
+    let t = tb.0
+    let b = tb.1
+    let vh = bleedner.math.v3(a * wo.dot(t), ay * wo.dot(b), bleedner.math.fmax(wo.dot(n), 1e-6)).norm_in()
+    let l2 = vh.x * vh.x + vh.y * vh.y
+    let t1 = if l2 > 0.0 { bleedner.math.v3(-vh.y, vh.x, 0.0).mul(1.0 / l2.sqrt()) } else { bleedner.math.vf(1.0, 0.0, 0.0) }
+    let t2 = vh.cross(t1)
+    let c = circle(u2, u1.sqrt())
+    let p1 = c.0
+    let y = c.1
+    let s = 0.5 * (1.0 + vh.z)
+    let p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * y
+    let nh = t1.mul(p1).add(t2.mul(p2)).add(vh.mul((1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt()))
+    let ne = bleedner.math.v3(a * nh.x, ay * nh.y, bleedner.math.fmax(nh.z, 0.0)).norm_in()
+    t.mul(ne.x).add(b.mul(ne.y)).add(n.mul(ne.z)).norm_in()
+}
+
+
+/// How strongly things in the air send light on ahead (Henyey and Greenstein's g).
+const HG: f64 = 0.8
+
+/// The share of the light met in the air that goes a way at cosine `c` from the one it had, for each unit
+/// of solid angle: `k` of it goes on ahead, the rest all round.
+fn ahead(c: f64, k: f64) -> f64 {
+    let q = 1.0 + HG * HG - 2.0 * HG * c
+    (1.0 - k + k * (1.0 - HG * HG) / (q * q.sqrt())) / (4.0 * bleedner.math.PI)
+}
+
+/// The share of what enters a strand that is scattered all round in it.
+const DULL: f64 = 0.6
+/// The share of light that goes on ahead through a white strand, on the average over its width.
+const THROUGH: f64 = 0.5
+
+fn strand_of(p: u64, m: Mat, so: f64, co: f64, go: f64) -> (f64, f64, f64) {
+    let k = p.to_f64()
+    (so + co * (k * 0.105 - 0.07), m.rough * 0.12 * (k + 1.0), (1.2 * go + bleedner.math.PI) * k - 2.0 * go)
+}
+
+fn strand_bell_exp(x: f64, w: f64) -> f64 {
+    let e = bleedner.elementary.exp(-x.abs() / w)
+    e / (w * (1.0 + e) * (1.0 + e))
+}
+
+/// The light that a strand along `m.bt` scatters to wo, met `m.cc_a` of its radius off the axis, times
+/// cos: mirrored on it, which is white, with `m.asp` of what goes through it, mirrored inside it, which is
+/// deeper in colour, and scattered in it. All that `m.base` does not absorb leaves again.
+fn strand_eval(m: Mat, wo: bleedner.math.V3, wi: bleedner.math.V3) -> (bleedner.math.V3, bleedner.math.V3) {
+    if m.lam > 2u8 {
+        // In the air: some of the light goes all round, some on ahead.
+        return (m.base.mul(ahead(-wi.dot(wo), m.rough)), wi)
+    }
+    let c = m.base
+    let one: f64 = 1.0
+    // Along the strand, across it to the viewer, and across both.
+    let own = frame(m.bt, wo)
+    let so = wo.dot(own[0])
+    let co = wo.dot(own[1])
+    let h = bleedner.math.clamp(m.cc_a, -0.999, 0.999)
+    let go = bleedner.elementary.asin(h)
+    let fr = fresnel_dielectric(co * bleedner.elementary.cos(go), 1.55)
+    let go_in = 1.0 - fr
+    // The four ways in turn: how much of the light goes each, and what colour that is. For a white strand
+    // it is all of it.
+    let much: [f64; 4] = [fr, go_in * go_in * (1.0 - DULL), go_in * fr, go_in * go_in * DULL]
+    let tint: [bleedner.math.V3; 4] = [bleedner.math.V3.splat(one), c, c.hadamard(c), c]
+    let to = turned(wi, own, bleedner.math.AXES)
+    let si = to.x
+    let phi = bleedner.elementary.atan2(to.z, to.y)
+    let out = bleedner.math.V3.zero()
+    let p = 0u64
+    while p < 4 {
+        let k = if p > 2 {
+            bleedner.math.fmax(1.0 - si * si, 0.0).sqrt() * bleedner.elementary.cos((phi + go) * 0.5).abs() / (bleedner.math.PI * 2.0)
+        } else {
+            let ofv = strand_of(p, m, so, co, go)
+            let s = ofv.0
+            let w = ofv.1
+            let turnv = ofv.2
+            let x = (phi - turnv) / (2.0 * bleedner.math.PI)
+            let kk = strand_bell_exp(si + s, w) * strand_bell_exp((x - (x + 0.5).floor()) * 2.0 * bleedner.math.PI, 0.12)
+            if p == 1 { kk * m.asp } else { kk }
+        }
+        out = out.add(tint[p % 4].mul(much[p % 4] * k))
+        p += 1
+    }
+    (out, wi)
+}
+
+/// The light that a strand scatters toward a way picked at random, which it returns.
+fn strand_pick(m: Mat, wo: bleedner.math.V3, wi: bleedner.math.V3, mut rng: bleedner.math.Rng) -> (bleedner.math.V3, bleedner.math.V3) {
+    if m.lam > 2u8 {
+        // In the air: some of the light goes all round, some on ahead.
+        let u = rng.f()
+        let v = rng.f()
+        let turnv = rng.f()
+        let c = if u < m.rough {
+            let s = (1.0 - HG * HG) / (1.0 - HG + 2.0 * HG * v)
+            (1.0 + HG * HG - s * s) / (2.0 * HG)
+        } else {
+            2.0 * v - 1.0
+        }
+        let tb = onb(wo)
+        let xy = circle(turnv, bleedner.math.fmax(1.0 - c * c, 0.0).sqrt())
+        return (bleedner.math.V3.splat(1.0), tb.0.mul(xy.0).add(tb.1.mul(xy.1)).sub(wo.mul(c)))
+    }
+    let c = m.base
+    let one: f64 = 1.0
+    let own = frame(m.bt, wo)
+    let so = wo.dot(own[0])
+    let co = wo.dot(own[1])
+    let h = bleedner.math.clamp(m.cc_a, -0.999, 0.999)
+    let go = bleedner.elementary.asin(h)
+    let fr = fresnel_dielectric(co * bleedner.elementary.cos(go), 1.55)
+    let go_in = 1.0 - fr
+    let much: [f64; 4] = [fr, go_in * go_in * (1.0 - DULL), go_in * fr, go_in * go_in * DULL]
+    let tint: [bleedner.math.V3; 4] = [bleedner.math.V3.splat(one), c, c.hadamard(c), c]
+    let mut_u = rng.f()
+    let p = 0u64
+    while p < 3 && mut_u > much[p % 4] {
+        mut_u -= much[p % 4]
+        p += 1
+    }
+    let u = rng.f()
+    let v = rng.f()
+    let go2 = go
+    let si: f64 = 0.0
+    let phi: f64 = 0.0
+    if p > 2 {
+        // Even round the point met, as from a rough cylinder.
+        si = circle(rng.f(), u.sqrt()).0
+        phi = 2.0 * bleedner.elementary.asin(2.0 * v - 1.0) - go2
+    } else {
+        let ofv = strand_of(p, m, so, co, go2)
+        let s = ofv.0
+        let w = ofv.1
+        let turnv = ofv.2
+        let bell_u = w * bleedner.elementary.ln(u / (1.0 - u) + 1e-9)
+        let bell_v = 0.12 * bleedner.elementary.ln(v / (1.0 - v) + 1e-9)
+        si = bleedner.math.clamp(bell_u - s, -one, one)
+        phi = turnv + bell_v
+    }
+    let ci = (1.0 - si * si).sqrt()
+    (tint[p % 4], turned(bleedner.math.v3(si, ci * bleedner.elementary.cos(phi), ci * bleedner.elementary.sin(phi)), bleedner.math.AXES, own))
+}
+
+fn power_heuristic(a: f64, b: f64) -> f64 {
+    let a2 = a * a
+    let b2 = b * b
+    if a2 + b2 <= 0.0 {
+        return 1.0
+    }
+    a2 / (a2 + b2)
+}
+
+// ------------------------------------------------------------------ lights
+
+/// Render-time light with precomputed sampling constants.
+struct RLight {
+    kind: u8,
+    pos: bleedner.math.V3,
+    dir: bleedner.math.V3, // direction the light travels (area/spot normal, sun rays)
+    t: bleedner.math.V3,
+    b: bleedner.math.V3,
+    color: bleedner.math.V3,
+    power: f64,
+    radius: f64,
+    size: f64,
+    size2: f64, // area: height along b
+    cos_out: f64,
+    cos_in: f64,
+    cos_max: f64, // sun: cosine of the disk's angular radius (1 = delta)
+    le: bleedner.math.V3, // emitted radiance of area / sun disk
+    camera: bool, // visible to camera rays (world sun disk)
+    soft: u8,     // area: 1 a softbox, brightest in the middle, that fades to its edges; 2 a window with bars
+}
+
+/// How bright an area light is at (u, v), each -1 to 1 across it; 1 on average.
+@inline(never)
+fn glare(l: RLight, u: f64, v: f64) -> f64 {
+    let fu = 1.0 - u * u * u * u
+    let fv = 1.0 - v * v * v * v
+    let k = fu * fv * 1.5625
+    if l.soft == 0u8 {
+        1.0
+    } else if l.soft == 1u8 {
+        k
+    } else if bleedner.math.fmin(u.abs(), v.abs()) < 0.05 {
+        0.05 * k
+    } else {
+        1.13 * k
+    }
+}
+
+fn prep_light(l: bleedner.lang.Light, camera: bool, soft: u8) -> RLight {
+    let kind = l.ty()
+    let dir = l.dir.norm()
+    let tb0 = onb(dir)
+    let t = tb0.0
+    let b = tb0.1
+    if l.size2 > 0.0 {
+        // A rectangle lies level across (t) and as upright as it can (b).
+        let h = bleedner.math.vf(0.0, 0.0, 1.0).cross(dir)
+        t = if h.len() > 1e-6 { h.norm_in() } else { bleedner.math.vf(1.0, 0.0, 0.0) }
+        b = dir.cross(t)
+    }
+    let r = RLight {
+        kind,
+        pos: l.pos,
+        dir,
+        t,
+        b,
+        color: l.color,
+        power: bleedner.math.fmax(l.power, 0.0),
+        radius: bleedner.math.fmax(l.radius, 0.0),
+        size: bleedner.math.fmax(l.size, 1e-6),
+        size2: bleedner.math.fmax(if l.size2 > 0.0 { l.size2 } else { l.size }, 1e-6),
+        cos_out: bleedner.elementary.cos(bleedner.math.deg(l.angle * 0.5)),
+        cos_in: bleedner.elementary.cos(bleedner.math.deg(l.angle * 0.5 * (1.0 - bleedner.math.clamp(l.blend, 0.0, 1.0)))),
+        cos_max: 1.0,
+        le: bleedner.math.V3.zero(),
+        camera,
+        soft,
+    }
+    if kind == bleedner.lang.L_SUN {
+        // radius holds the sun's angular diameter in degrees.
+        r.cos_max = bleedner.elementary.cos(bleedner.math.deg(bleedner.math.clamp(l.radius, 0.0, 180.0) * 0.5))
+        let omega = 2.0 * bleedner.math.PI * (1.0 - r.cos_max)
+        if omega > 1e-9 {
+            r.le = l.color.mul(r.power / omega)
+        } else {
+            r.cos_max = 1.0
+        }
+    } else if kind == bleedner.lang.L_AREA {
+        // Lambertian one-sided emitter of power P and area A: L = P / (pi A).
+        r.le = l.color.mul(r.power / (bleedner.math.PI * r.size * r.size2))
+    }
+    r
+}
+
+struct LightSample {
+    wi: bleedner.math.V3,
+    dist: f64,
+    radiance: bleedner.math.V3, // already divided by the pdf
+    pdf: f64,     // solid-angle pdf, 0 for delta lights (no MIS)
+}
+
+fn LightSample.none() -> LightSample {
+    LightSample { wi: bleedner.math.V3.zero(), dist: 0.0, radiance: bleedner.math.V3.zero(), pdf: 0.0 }
+}
+
+/// Puts in `out` a place on the light `l` picked at random, as seen from p. False: no light comes from there. An `Option`
+/// would be copied at once in larger pieces than it was written in, for which the processor has to wait.
+@inline(never)
+fn sample_light(l: RLight, p: bleedner.math.V3, mut rng: bleedner.math.Rng, mut out: LightSample) -> bool {
+    if l.kind == bleedner.lang.L_SUN {
+        // Uniform cone around -dir; radiance / pdf = color * strength.
+        let z = 1.0 - rng.f() * (1.0 - l.cos_max)
+        let xy = circle(rng.f(), (1.0 - z * z).max(0.0).sqrt())
+        let wi = l.t.mul(xy.0).add(l.b.mul(xy.1)).sub(l.dir.mul(z)).norm_in()
+        let omega = 2.0 * bleedner.math.PI * (1.0 - l.cos_max)
+        let pdf = if omega > 1e-9 { 1.0 / omega } else { 0.0 }
+        out = LightSample { wi, dist: 1e30, radiance: l.color.mul(l.power), pdf }
+        return true
+    }
+    if l.kind == bleedner.lang.L_AREA {
+        let s = l.size
+        let u = rng.f() - 0.5
+        let v = rng.f() - 0.5
+        let q = l.pos.add(l.t.mul(u * s)).add(l.b.mul(v * l.size2))
+        let d = q.sub(p)
+        let dist2 = d.len2()
+        let dist = dist2.sqrt()
+        if dist < 1e-9 {
+            return false
+        }
+        let wi = d.mul(1.0 / dist)
+        let cos_l = -wi.dot(l.dir)
+        if cos_l <= 1e-6 {
+            return false
+        }
+        let pdf = dist2 / (cos_l * s * l.size2)
+        out = LightSample { wi, dist: dist * (1.0 - 1e-6) - 1e-6, radiance: l.le.mul(glare(l, u * 2.0, v * 2.0) / pdf), pdf }
+        return true
+    }
+    // Point or spot, optionally with a spherical radius (soft shadows).
+    let c = l.pos
+    if l.radius > 0.0 {
+        let u = rng.f() * 2.0 - 1.0
+        let xy = circle(rng.f(), (1.0 - u * u).max(0.0).sqrt())
+        c = c.add(bleedner.math.v3(xy.0, xy.1, u).mul(l.radius))
+    }
+    let d = c.sub(p)
+    let dist2 = bleedner.math.fmax(d.len2(), 1e-8)
+    let dist = dist2.sqrt()
+    let wi = d.mul(1.0 / dist)
+    let i = l.power / (4.0 * bleedner.math.PI * dist2)
+    if l.kind == bleedner.lang.L_SPOT {
+        // Blender convention: a spot has the intensity of a point light of
+        // the same power, masked by the cone.
+        let ca = wi.neg().dot(l.dir)
+        if ca <= l.cos_out {
+            return false
+        }
+        let s = bleedner.math.clamp((ca - l.cos_out) / bleedner.math.fmax(l.cos_in - l.cos_out, 1e-6), 0.0, 1.0)
+        i *= smooth_t(s)
+    }
+    out = LightSample { wi, dist: dist - 1e-4, radiance: l.color.mul(i), pdf: 0.0 }
+    true
+}
+
+/// About how much light a source may give at p, against the others, on a surface seen from wo that faces
+/// n, with nothing in the way: never 0 where `sample_light` and the surface could give some. In one that
+/// shines, what it mirrors counts more. The cards pick by the same (light_guess and light_share).
+@inline(never)
+fn share(l: RLight, at: Side, p: bleedner.math.V3) -> f64 {
+    let m = at.m
+    let n = at.n
+    let round = m.lam > 1u8
+    let d = if l.kind == bleedner.lang.L_SUN { l.dir.neg() } else { l.pos.sub(p) }
+    let guess = if l.kind == bleedner.lang.L_SUN {
+        let sumc = l.color.x + l.color.y + l.color.z
+        let one_v = if round { 1.0 } else { bleedner.math.clamp((2.0 * (1.0 - l.cos_max)).sqrt() + n.dot(d), 0.0, 1.0) }
+        sumc * l.power * one_v
+    } else {
+        let mut_reach = l.radius
+        let mut_power = l.power * (l.color.x + l.color.y + l.color.z) / (4.0 * bleedner.math.PI)
+        if l.kind == bleedner.lang.L_AREA {
+            // All of it shines to one side of its plane.
+            let cosv = -d.dot(l.dir)
+            if cosv <= 0.0 {
+                return 0.0
+            }
+            mut_reach = 0.5 * (l.size * l.size + l.size2 * l.size2).sqrt()
+            mut_power = (l.le.x + l.le.y + l.le.z) * l.size * l.size2 * (cosv + 0.1 * mut_reach) / (d.len2() + mut_reach * mut_reach).sqrt()
+        }
+        let dist2 = bleedner.math.fmax(d.len2(), 1e-8) + mut_reach * mut_reach
+        let dist = dist2.sqrt()
+        if l.kind == bleedner.lang.L_SPOT {
+            mut_power *= 0.02 + bleedner.math.clamp((-d.dot(l.dir) / dist - l.cos_out) / bleedner.math.fmax(l.cos_in - l.cos_out, 1e-6), 0.0, 1.0)
+        }
+        mut_power / dist2 * if round { 1.0 } else { bleedner.math.clamp((n.dot(d) + mut_reach) / dist, 0.0, 1.0) }
+    }
+    if m.lam > 0u8 || m.rough > 0.4 || guess <= 0.0 {
+        return guess
+    }
+    let wi = d.norm()
+    guess * (1.0 + 3.0 * eval_opaque(at, wi).0.max_comp() / bleedner.math.fmax(n.dot(wi), 0.05))
+}
+
+/// Ray against an area light or sun disk: (distance, radiance, solid-angle pdf).
+@inline(never)
+fn hit_light(l: RLight, o: bleedner.math.V3, d: bleedner.math.V3, tmax: f64, seg_t: f64) -> Option<(f64, bleedner.math.V3, f64)> {
+    if l.kind == bleedner.lang.L_AREA {
+        let dn = d.dot(l.dir)
+        if dn >= -1e-9 {
+            return .None // back side or parallel
+        }
+        let t = l.pos.sub(o).dot(l.dir) / dn
+        if t <= 1e-6 || t >= tmax {
+            return .None
+        }
+        let q = o.add(d.mul(t)).sub(l.pos)
+        let u = q.dot(l.t) / (l.size * 0.5)
+        let v = q.dot(l.b) / (l.size2 * 0.5)
+        if u.abs() > 1.0 || v.abs() > 1.0 {
+            return .None
+        }
+        let dt = t + seg_t
+        let pdf = dt * dt / (-dn * l.size * l.size2)
+        return .Some((t, l.le.mul(glare(l, u, v)), pdf))
+    }
+    if l.kind == bleedner.lang.L_SUN && l.cos_max < 1.0 && tmax >= 1e29 {
+        if d.dot(l.dir.neg()) > l.cos_max {
+            return .Some((1e30, l.le, 1.0 / (2.0 * bleedner.math.PI * (1.0 - l.cos_max))))
+        }
+    }
+    .None
+}
+
+/// Clear-air transmittance toward elevation cosine z: Rayleigh and Mie (scaled by `k`, for
+/// light that scattered high up) and ozone over a Kasten-Young air mass.
+@inline(never)
+fn sky_tr(w: bleedner.lang.World, z: f64, k: f64) -> bleedner.math.V3 {
+    let z2 = bleedner.math.fmax(z, 0.0) * 800.0
+    let am = (z2 * z2 + 1601.0).sqrt() - z2
+    vexp(bleedner.math.vf(0.046, 0.108, 0.265).add(bleedner.math.V3.splat(0.023 * w.physical)).mul(k).add(bleedner.math.vf(0.03, 0.035, 0.002)).mul(-am))
+}
+
+fn vexp(v: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(bleedner.elementary.exp(v.x), bleedner.elementary.exp(v.y), bleedner.elementary.exp(v.z))
+}
+
+@inline(never)
+fn sky(w: bleedner.lang.World, d: bleedner.math.V3) -> bleedner.math.V3 {
+    let z = d.z
+    let glow = if w.glow == bleedner.math.V3.zero() { w.glow } else { w.glow.mul(bleedner.elementary.exp(-bleedner.math.fmax(z, 0.0) / bleedner.math.fmax(w.glow_height, 1e-3))) }
+    if w.physical > 0.0 {
+        // Single scattering: Rayleigh + Henyey-Greenstein Mie phase, lit by the sun as seen
+        // through the air, fading as the sun sinks into the Earth's shadow.
+        let s = w.sun_dir
+        let cg = d.dot(s)
+        let mie = 0.021 * w.physical
+        let hg = 1.5776 - 1.52 * cg
+        let pm = mie * 0.0337 / (hg * hg.sqrt())
+        let ray = bleedner.math.vf(0.046, 0.108, 0.265)
+        let sc = ray.mul(0.0597 * (1.0 + cg * cg)).add(bleedner.math.V3.splat(pm))
+        let bt = ray.add(bleedner.math.V3.splat(mie * 1.1))
+        let tv = sky_tr(w, z, 1.0)
+        // Light scattered higher up crossed less air; a second, short path stands in for
+        // multiple scattering, which keeps the sky blue as the sun sets.
+        let k = 1.0 - bleedner.math.clamp(z, 0.0, 1.0)
+        let ts = sky_tr(w, s.z, k * k * k * k).add(w.dusk)
+        let c0 = bleedner.math.v3(sc.x / bt.x, sc.y / bt.y, sc.z / bt.z).hadamard(bleedner.math.V3.splat(1.0).sub(tv)).hadamard(ts).mul(4.0 * w.sun_strength * w.strength * bleedner.mesh.smooth_step(-0.12, 0.0, s.z))
+        return c0.lerp(w.bottom.mul(c0.lum()), bleedner.math.fmax(-z, 0.0).sqrt()).add(glow)
+    }
+    let c = if z >= 0.0 {
+        let t = bleedner.elementary.powf(z, 0.6)
+        w.horizon.lerp(w.top, t)
+    } else {
+        let t = bleedner.elementary.powf(-z, 0.4)
+        w.horizon.lerp(w.bottom, t)
+    }
+    let c = c.mul(w.strength).add(glow)
+    if w.room == bleedner.math.V3.zero() {
+        return c
+    }
+    // A room with its window toward `room`: light and cool there, dark and warm on the far side, with
+    // things about that are too far out of focus to tell. Glass, chrome and gloss have them to reflect.
+    let t = 0.5 + 0.5 * d.dot(w.room)
+    let v = noise_v(d.hadamard(bleedner.math.vf(2.5, 2.5, 5.0)).add(bleedner.math.V3.splat(7.3)))
+    c.hadamard(bleedner.math.vf(0.12, 0.09, 0.07).lerp(bleedner.math.vf(2.2, 2.15, 2.1), t * t * t)).mul(0.2 + 1.6 * v * v)
+}
+
+/// Where in a table of rising sums each 65536th of the last one is reached.
+@inline(never)
+fn near(sums: Vec<f64>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    let i = 0u64
+    while out.len() <= 65536 && !sums.is_empty() {
+        while i + 1 < sums.len() && sums[i] < sums[sums.len() - 1] * (out.len().to_f64() / 65536.0) {
+            i += 1
+        }
+        out.push(i.to_u32())
+    }
+    out
+}
+
+/// The first of rising sums that is not below the share u of the last, found from the table `near`.
+@inline(never)
+fn pick(sums: Vec<f64>, near: Vec<u32>, u: f64) -> u64 {
+    let k = (u * 65536.0).to_u64()
+    let uu = u * sums[sums.len() - 1]
+    let lo = near[k].to_u64()
+    let hi = near[k + 1].to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sums[mid] < uu {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}

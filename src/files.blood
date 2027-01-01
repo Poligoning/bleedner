@@ -1,0 +1,2648 @@
+// The file formats beside GLB, OBJ, STL and 3MF. What is fixed of each is a pattern in files.txt, which
+// `fill` goes through; the solids of a STEP file are made here.
+
+namespace bleedner.files
+
+// The patterns, by their numbers for `unpacked`: of STEP the parts around the solids,
+// then its entities; 3MF; then PLY and those that follow it in `cli::WRITES`.
+const STEP: u64 = 7
+const VERTEX: u64 = 12
+const EDGE: u64 = 13
+const SIDE: u64 = 14
+const LOOP: u64 = 15
+const PLANE: u64 = 16
+const FACE: u64 = 17
+const SHELL: u64 = 18
+const HOLLOW: u64 = 19
+const SOLID: u64 = 20
+const VOIDS: u64 = 21
+const STYLED: u64 = 22
+const MF3: u64 = 3
+const PLY: u64 = 23
+// The head of a drawing, then a view and a measure of it.
+const DRAWING: u64 = 30
+// The end of a STEP file.
+const END: u64 = 33
+
+// The lists in `Fill::known`. For each side of the triangles, 3 to one: the side that runs back along it, or
+// `u64::MAX`; the group in one plane that it is in, `ns` has their normals; and the number of the edge
+// that runs back along it, or `u64::MAX` once it is in an outline.
+const TWIN: u64 = 0
+const LISTS: u64 = 8
+const NONE: u32 = std.u32.MAX
+const FLAT: u64 = 1
+const EDGES: u64 = 6
+// For each vertex: its piece, as `find` has it; its number in the file; and how many outlines leave it.
+const PIECE: u64 = 2
+const MADE: u64 = 4
+const LEAVE: u64 = 5
+// For each group: a side of it.
+const FIRST: u64 = 3
+
+/// What a pattern is filled with.
+struct Fill {
+    /// All the packed texts, and the same as text.
+    texts: Vec<u8>,
+    plain: str,
+    out: str,
+    parts: view Vec<(str, bleedner.mesh.Mesh)>,
+    /// The part, and the vector whose numbers come next.
+    part: u64,
+    at: bleedner.math.V3,
+    /// Lists made beforehand, and what is added to the numbers of a STEP file.
+    lists: [str; 2],
+    base: u64,
+    /// What the next entity of a STEP file is made with: numbers of others, a list of more, which
+    /// `fill` empties, and a word.
+    ids: [u64; 3],
+    list: Vec<u64>,
+    word: str,
+    /// What a measure of a drawing says.
+    label: str,
+    /// How many triangles its lines were held against.
+    work: u64,
+    /// The normal of the plane that is looked at.
+    along: bleedner.math.V3,
+    /// The mesh of the part that `load` read last, each vertex with its normal if they are asked for,
+    /// and how many vertices there were in the parts before it, if its triangles count from there.
+    sh: bleedner.export.Shaded,
+    from: u64,
+    /// What is known of the mesh: lists of `wide` numbers each, as `TWIN` and so on say, the first of all, then the
+    /// second. `NONE` is for `u64::MAX`.
+    known: Vec<u32>,
+    wide: u64,
+    /// Lists of entities.
+    lots: Vec<Vec<u64>>,
+    /// Vertices and triangles in all.
+    all: [u64; 2],
+    /// Whether this is the first round of a loop.
+    start: bool,
+    /// How a mesh is read: 0 as it is, 1 with normals, about the pivot of its part and Y up, 2 as a
+    /// closed solid; how large it gets, and that pivot.
+    kind: u64,
+    size: f64,
+    mid: bleedner.math.V3,
+    /// What a number is rounded to, as in `Dot`.
+    fine: f64,
+    /// What went out before `out`.
+    done: Vec<Vec<u8>>,
+    /// Entities of a STEP file that are still to be written: the patterns from `VERTEX` on made ready, for each
+    /// entity what `Fill.put` says, and where about each 8000th number is that starts one.
+    ready: Vec<Row>,
+    queue: Vec<u32>,
+    marks: Vec<u64>,
+}
+
+// ------------------------------------------------------------------ patterns that are filled many times
+
+// What a step of a `Row` does.
+const TEXT: u8 = 0
+const AXIS: u8 = 1
+const COMMA: u8 = 2
+const NEW: u8 = 3
+const BEFORE: u8 = 4
+const OTHER: u8 = 5
+const LIST: u8 = 6
+const WORD: u8 = 7
+const NAME: u8 = 8
+const TINT: u8 = 9
+
+/// A pattern made ready: its letters, and its steps, each with two numbers. For `TEXT` they are the letters that it adds,
+/// for others which one.
+struct Row {
+    text: Vec<u8>,
+    steps: Vec<(u8, u64, u64)>,
+    /// How many entities it is.
+    count: u64,
+    /// Which steps it has, a bit for each, and above 2^16 which of `Fill::ids`.
+    has: u64,
+}
+
+/// What a `Row` is filled with, as in `Fill`.
+struct Now {
+    at: bleedner.math.V3,
+    base: u64,
+    ids: [u64; 3],
+    list: Vec<u64>,
+    start: bool,
+    word: u64,
+    name: str,
+    tint: bleedner.math.V3,
+    fine: f64,
+    point: bool,
+}
+
+fn Now.new(fine: f64, point: bool) -> Now {
+    Now { at: bleedner.math.V3.zero(), base: 0, ids: [0; 3], list: Vec.new(), start: false, word: 0, name: "", tint: bleedner.math.V3.zero(), fine, point }
+}
+
+/// The words of `Fill::word`.
+const WORDS: [str; 4] = ["", "F", "T", "OUTER_"]
+
+fn Row.step(mut r: Row, what: u8, a: u64) {
+    r.steps.push((what, a, 0))
+    r.has |= 1u64 << what
+}
+
+/// The pattern from byte `i0` of `t` to `end`, or to the end of the loop there. None if it has other things than rows do.
+@inline(never)
+fn ready(t: [u8], i0: u64, end: u64) -> Option<Row> {
+    let r = Row { text: Vec.new(), steps: Vec.new(), count: 0, has: 0 }
+    let i = i0
+    while i < end {
+        let c = t[i]
+        i += 1
+        if c == 126u8 {
+            let c2 = t[i]
+            i += 1
+            match c2 {
+                41u8 => break,
+                59u8 => c = 10u8,
+                120u8 | 121u8 | 122u8 => {
+                    r.step(AXIS, (c2 & 3).to_u64())
+                    continue
+                }
+                44u8 => {
+                    r.step(COMMA, 0)
+                    continue
+                }
+                61u8 => {
+                    r.count += 1
+                    r.step(NEW, 0)
+                    continue
+                }
+                45u8 => {
+                    r.step(BEFORE, (t[i] & 15).to_u64())
+                    i += 1
+                    continue
+                }
+                97u8 | 98u8 | 99u8 => {
+                    let k = ((c2 & 31) - 1).to_u64()
+                    r.step(OTHER, k)
+                    r.has |= 1u64 << (16 + k.to_u32())
+                    continue
+                }
+                38u8 => {
+                    r.step(LIST, 0)
+                    continue
+                }
+                113u8 => {
+                    r.step(WORD, 0)
+                    continue
+                }
+                83u8 => {
+                    r.step(NAME, 0)
+                    continue
+                }
+                68u8 => {
+                    r.step(TINT, 0)
+                    continue
+                }
+                _ => return .None,
+            }
+        }
+        let k = r.steps.len()
+        let n = r.text.len()
+        r.text.push(c)
+        if k > 0 && r.steps[k - 1].0 == TEXT {
+            r.steps[k - 1].2 = n + 1
+        } else {
+            r.steps.push((TEXT, n, n + 1))
+        }
+    }
+    .Some(r)
+}
+
+const PAIRS: [u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+/// Writes the digits of `x` ending before `end` in `b`, and returns where they start.
+@inline(always)
+@overflow(wrap)
+fn digits32(mut b: [u8; 32], x: u64, end: u64) -> u64 {
+    let x = x
+    let i = end
+    while x > 9 {
+        let q = x / 100
+        let r = (x - q * 100) * 2
+        x = q
+        i -= 2
+        b[i] = PAIRS[r]
+        b[i + 1] = PAIRS[r + 1]
+    }
+    if x > 0 || i == end {
+        i -= 1
+        b[i] = 48 + x.to_u8()
+    }
+    i
+}
+
+/// Cold fallback for `figure_spare` when `|x * k| >= 1e15` or `places == 0`.
+@inline(never)
+fn figure_fallback(mut w: std.bytes.SpareWriter, x: f64, k: f64, point: bool) {
+    let t: str = ""
+    bleedner.text.put1(mut t, Dot { x, k, point })
+    let tb: [u8] = t
+    w.push_bytes(tb)
+}
+
+/// Appends the decimal digits of `x` into `w` using reusable `b`.
+@inline(always)
+@overflow(wrap)
+fn push_whole_spare(mut w: std.bytes.SpareWriter, mut b: [u8; 32], x: u64) {
+    if x < 10 {
+        w.push(48 + x.to_u8())
+    } else if x < 100 {
+        let r = x * 2
+        w.push(PAIRS[r])
+        w.push(PAIRS[r + 1])
+    } else {
+        let i = digits32(mut b, x, 32)
+        w.push_bytes(b[i..32])
+    }
+}
+
+/// Appends a short text slice into `w`, fast-pathing 0/1/2-byte separators.
+@inline(always)
+fn push_lit_spare(mut w: std.bytes.SpareWriter, s: [u8]) {
+    let n = s.len()
+    if n == 1 {
+        w.push(s[0])
+    } else if n == 2 {
+        w.push(s[0])
+        w.push(s[1])
+    } else if n > 0 {
+        w.push_bytes(s)
+    }
+}
+
+/// Appends `Dot { x, k, point }` into `w` using reusable `b`. `places` matches `k` (9, 6, 4, 2, or 0).
+@inline(never)
+@overflow(wrap)
+fn figure_spare(mut w: std.bytes.SpareWriter, mut b: [u8; 32], x: f64, places: u64, k: f64, point: bool) {
+    let v = (x * k).round()
+    let a = v.abs()
+    if !(a < 1e15) || places == 0 {
+        figure_fallback(mut w, x, k, point)
+        return
+    }
+    let n = a.to_u64()
+    let whole: u64 = 0
+    let rest: u64 = 0
+    if places == 9 {
+        whole = n / 1000000000
+        rest = n - whole * 1000000000
+    } else if places == 6 {
+        whole = n / 1000000
+        rest = n - whole * 1000000
+    } else if places == 4 {
+        whole = n / 10000
+        rest = n - whole * 10000
+    } else {
+        whole = n / 100
+        rest = n - whole * 100
+    }
+    let start: u64 = if whole < 10 {
+        b[15] = 48 + whole.to_u8()
+        15
+    } else if whole < 100 {
+        let r = whole * 2
+        b[14] = PAIRS[r]
+        b[15] = PAIRS[r + 1]
+        14
+    } else {
+        digits32(mut b, whole, 16)
+    }
+    if v < 0.0 {
+        start -= 1
+        b[start] = 45
+    }
+    let end: u64 = 16
+    if rest > 0 {
+        b[16] = 46
+        if places == 9 {
+            let d0 = rest / 100000000
+            let rem = rest - d0 * 100000000
+            let hi = rem / 10000
+            let lo = rem - hi * 10000
+            b[17] = 48 + d0.to_u8()
+            let q1 = hi / 100
+            let r1 = (hi - q1 * 100) * 2
+            let q1p = q1 * 2
+            b[18] = PAIRS[q1p]
+            b[19] = PAIRS[q1p + 1]
+            b[20] = PAIRS[r1]
+            b[21] = PAIRS[r1 + 1]
+            if lo != 0 {
+                let q2 = lo / 100
+                let r2 = (lo - q2 * 100) * 2
+                let q2p = q2 * 2
+                b[22] = PAIRS[q2p]
+                b[23] = PAIRS[q2p + 1]
+                b[24] = PAIRS[r2]
+                b[25] = PAIRS[r2 + 1]
+                end = 26
+            } else {
+                end = 22
+            }
+        } else if places == 6 {
+            let hi = rest / 10000
+            let lo = rest - hi * 10000
+            let hip = hi * 2
+            b[17] = PAIRS[hip]
+            b[18] = PAIRS[hip + 1]
+            if lo != 0 {
+                let q = lo / 100
+                let r = (lo - q * 100) * 2
+                let qp = q * 2
+                b[19] = PAIRS[qp]
+                b[20] = PAIRS[qp + 1]
+                b[21] = PAIRS[r]
+                b[22] = PAIRS[r + 1]
+                end = 23
+            } else {
+                end = 19
+            }
+        } else if places == 4 {
+            let q = rest / 100
+            let r = (rest - q * 100) * 2
+            let qp = q * 2
+            b[17] = PAIRS[qp]
+            b[18] = PAIRS[qp + 1]
+            b[19] = PAIRS[r]
+            b[20] = PAIRS[r + 1]
+            end = 21
+        } else {
+            let rp = rest * 2
+            b[17] = PAIRS[rp]
+            b[18] = PAIRS[rp + 1]
+            end = 19
+        }
+        while b[end - 1] == 48 {
+            end -= 1
+        }
+    } else if point {
+        b[16] = 46
+        end = 17
+    }
+    w.push_bytes(b[start..end])
+}
+
+/// Specialization of a `Row` for mesh loops: `[comma] prefix num0 sep1 num1 sep2 num2 suffix`,
+/// or a constant repeat (`axes == 0`: `[comma] prefix`). Any `~D` tint tail is folded into `suffix`.
+struct FastRow {
+    ok: bool,
+    axes: u64,
+    comma: bool,
+    prefix: Vec<u8>,
+    sep1: Vec<u8>,
+    sep2: Vec<u8>,
+    suffix: Vec<u8>,
+}
+
+/// Compiles a `Row` into a `FastRow` if it has the standard 0-axis or 3-axis (x, y, z) shape.
+@inline(never)
+fn FastRow.of(r: Row, tint: bleedner.math.V3, places: u64, fine: f64, point: bool) -> FastRow {
+    let bad = FastRow { ok: false, axes: 0, comma: false, prefix: Vec.new(), sep1: Vec.new(), sep2: Vec.new(), suffix: Vec.new() }
+    let comma = false
+    let stage = 0u64 // 0=prefix, 1=sep1, 2=sep2, 3=suffix
+    let in_tint = false
+    let prefix: Vec<u8> = Vec.new()
+    let sep1: Vec<u8> = Vec.new()
+    let sep2: Vec<u8> = Vec.new()
+    let suffix: Vec<u8> = Vec.new()
+    let scratch = [0u8; 32]
+    let i = 0u64
+    while i < r.steps.len() {
+        let (what, k, end) = r.steps[i]
+        if what == COMMA && i == 0 {
+            comma = true
+        } else if what == TEXT {
+            if stage == 0 {
+                prefix.push_bytes(r.text[k..end])
+            } else if stage == 1 {
+                sep1.push_bytes(r.text[k..end])
+            } else if stage == 2 {
+                sep2.push_bytes(r.text[k..end])
+            } else {
+                suffix.push_bytes(r.text[k..end])
+            }
+        } else if what == AXIS {
+            if in_tint {
+                let _ = suffix.write_spare_u8(352) { mut w =>
+                    figure_spare(mut w, mut scratch, tint.axis(k), places, fine, point)
+                }
+            } else if stage < 3 && k == stage {
+                stage += 1
+            } else {
+                return bad
+            }
+        } else if what == TINT && stage == 3 {
+            in_tint = true
+        } else {
+            return bad
+        }
+        i += 1
+    }
+    if stage != 0 && stage != 3 {
+        return bad
+    }
+    FastRow { ok: true, axes: stage, comma, prefix, sep1, sep2, suffix }
+}
+
+/// Adds the pattern, filled, into `w` using reusable `b`.
+@inline(never)
+fn Row.put_spare(r: Row, mut now: Now, places: u64, mut w: std.bytes.SpareWriter, mut b: [u8; 32]) {
+    for s in r.steps {
+        let (what, k, end) = s
+        if what == TEXT {
+            push_lit_spare(mut w, r.text[k..end])
+        } else if what == AXIS {
+            figure_spare(mut w, mut b, now.at.axis(k), places, now.fine, now.point)
+        } else if what == COMMA {
+            if !now.start {
+                w.push(44u8)
+            }
+        } else if what == NEW {
+            now.base += 1
+            w.push(35u8)
+            push_whole_spare(mut w, mut b, now.base)
+            w.push(61u8)
+        } else if what == BEFORE {
+            w.push(35u8)
+            push_whole_spare(mut w, mut b, now.base - k)
+        } else if what == OTHER {
+            push_whole_spare(mut w, mut b, now.ids[k])
+        } else if what == LIST {
+            let i = 0u64
+            while i < now.list.len() {
+                if i > 0 {
+                    w.push(44u8)
+                }
+                w.push(35u8)
+                push_whole_spare(mut w, mut b, now.list[i])
+                i += 1
+            }
+        } else if what == WORD {
+            let wb: [u8] = WORDS[now.word]
+            w.push_bytes(wb)
+        } else if what == NAME {
+            let nb: [u8] = now.name
+            w.push_bytes(nb)
+        } else {
+            now.at = now.tint
+        }
+    }
+}
+
+/// Adds what `Dot` does.
+@inline(never)
+fn figure(mut out: Vec<u8>, x: f64, k: f64, point: bool) {
+    let places: u64 = if k == 1e9 { 9 } else if k == 1e6 { 6 } else if k == 1e4 { 4 } else if k == 100.0 { 2 } else { 0 }
+    let scratch = [0u8; 32]
+    let _ = out.write_spare_u8(352) { mut w =>
+        figure_spare(mut w, mut scratch, x, places, k, point)
+    }
+}
+
+/// Where a vertex at `v` goes, as `Fill` has the rest.
+@inline(always)
+fn placed(kind: u64, size: f64, mid: bleedner.math.V3, v: bleedner.math.V3) -> bleedner.math.V3 {
+    (if kind == 1 { bleedner.export.yup(v.sub(mid)) } else { v }).mul(size)
+}
+
+/// The number whose bits are at `i` and after it, the low half first.
+@inline(always)
+fn number_at(q: [u32], i: u64) -> f64 {
+    std.f64.from_bits(q[i].to_u64() | q[i + 1].to_u64() << 32)
+}
+
+/// A text in quotes for STEP: letters outside ASCII are written by their numbers.
+struct Step {
+    s: str,
+}
+
+impl bleedner.text.Piece for Step {
+    @inline(never)
+    fn put_to(st: Self, mut out: str) {
+        out.push("'")
+        for c: u32 in st.s.chars() {
+            if c >= 32u32 && c < 127u32 {
+                if c == 39u32 {
+                    out.push("'")
+                } else if c == 92u32 {
+                    out.push("\\")
+                }
+                std.text.push_scalar(mut out, c)
+            } else {
+                out.push("\\X4\\")
+                let k = 0u32
+                while k < 4 {
+                    bleedner.export.put_hex(mut out, c.to_u64() >> (24u32 - k * 8))
+                    k += 1
+                }
+                out.push("\\X0\\")
+            }
+        }
+        out.push("'")
+    }
+}
+
+/// A number to a part of 1 / `.1`, with a point if `.2`, as STEP wants it.
+struct Dot {
+    x: f64,
+    k: f64,
+    point: bool,
+}
+
+impl bleedner.text.Piece for Dot {
+    @inline(never)
+    fn put_to(d: Self, mut out: str) {
+        let at = out.len()
+        bleedner.text.put_f64((d.x * d.k).round() / d.k + 0.0, mut out)
+        if d.point && bleedner.text.find(out, ".", at).is_none() {
+            out.push(".")
+        }
+    }
+}
+
+    @inline(never)
+    fn Fill.new(parts: Vec<(str, bleedner.mesh.Mesh)>, to: u64) -> Fill from { parts } {
+        // The texts are unpacked from the first on, and 3MF is an early one.
+        let end = if to == 3 { MF3 + 1 } else { bleedner.packed.STARTS.len() - 1 }
+        let texts = bleedner.uv.inflate(bleedner.packed.DATA, bleedner.packed.STARTS[end].to_u64())
+        let plain = bleedner.kernel.text(texts) ?? ""
+        Fill {
+            texts: texts,
+            plain: plain,
+            out: "",
+            parts: parts,
+            part: 0,
+            at: bleedner.math.V3.zero(),
+            lists: ["", ""],
+            base: 0,
+            ids: [0; 3],
+            list: Vec.new(),
+            word: "",
+            label: "",
+            work: 0,
+            along: bleedner.math.V3.zero(),
+            sh: bleedner.export.Shaded.none(),
+            from: 0,
+            known: Vec.new(),
+            wide: 0,
+            lots: Vec.new(),
+            all: [0; 2],
+            start: true,
+            kind: 0,
+            size: 1.0,
+            mid: bleedner.math.V3.zero(),
+            fine: 1e9,
+            done: Vec.new(),
+            ready: Vec.new(),
+            queue: Vec.new(),
+            marks: Vec.new(),
+        }
+    }
+
+    /// Puts `out` with what went out before.
+    @inline(never)
+    fn Fill.apart(mut f: Fill) {
+        if !f.out.is_empty() {
+            f.done.push(std.bytes.of_str(f.out))
+            f.out = ""
+        }
+    }
+
+/// Emits rows `start..end` of `Fill.rows` into a single `Vec<u8>`.
+@inline(never)
+fn emit_rows_chunk(
+    what: u8,
+    r: Row,
+    fr: FastRow,
+    one: Now,
+    places: u64,
+    kind: u64,
+    size: f64,
+    mid: bleedner.math.V3,
+    from: u64,
+    sh: bleedner.export.Shaded,
+    start: u64,
+    end: u64,
+    est_row: u64,
+    row_max: u64,
+    pure_ints: bool,
+) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity_u8((end - start) * est_row + 64)
+    let scratch = [0u8; 32]
+    let win = std.num.max(65536u64, row_max)
+    let k = start
+    if fr.ok {
+        let pfx: [u8] = fr.prefix.view_of()
+        let s1: [u8] = fr.sep1.view_of()
+        let s2: [u8] = fr.sep2.view_of()
+        let sfx: [u8] = fr.suffix.view_of()
+        let comma = fr.comma
+        if fr.axes == 0 {
+            while k < end {
+                let _ = b.write_spare_u8(win) { mut w =>
+                    while k < end && w.remaining() >= row_max {
+                        if comma && k > 0 {
+                            w.push(44u8)
+                        }
+                        push_lit_spare(mut w, pfx)
+                        k += 1
+                    }
+                }
+            }
+        } else if pure_ints {
+            while k < end {
+                let _ = b.write_spare_u8(win) { mut w =>
+                    while k < end && w.remaining() >= row_max {
+                        if comma && k > 0 {
+                            w.push(44u8)
+                        }
+                        push_lit_spare(mut w, pfx)
+                        push_whole_spare(mut w, mut scratch, sh.idx[k * 3].to_u64() + from)
+                        push_lit_spare(mut w, s1)
+                        push_whole_spare(mut w, mut scratch, sh.idx[k * 3 + 1].to_u64() + from)
+                        push_lit_spare(mut w, s2)
+                        push_whole_spare(mut w, mut scratch, sh.idx[k * 3 + 2].to_u64() + from)
+                        push_lit_spare(mut w, sfx)
+                        k += 1
+                    }
+                }
+            }
+        } else if what == 118u8 {
+            let fine = one.fine
+            let point = one.point
+            while k < end {
+                let _ = b.write_spare_u8(win) { mut w =>
+                    while k < end && w.remaining() >= row_max {
+                        let p = placed(kind, size, mid, sh.pos[k])
+                        if comma && k > 0 {
+                            w.push(44u8)
+                        }
+                        push_lit_spare(mut w, pfx)
+                        figure_spare(mut w, mut scratch, p.x, places, fine, point)
+                        push_lit_spare(mut w, s1)
+                        figure_spare(mut w, mut scratch, p.y, places, fine, point)
+                        push_lit_spare(mut w, s2)
+                        figure_spare(mut w, mut scratch, p.z, places, fine, point)
+                        push_lit_spare(mut w, sfx)
+                        k += 1
+                    }
+                }
+            }
+        } else if what == 110u8 {
+            let fine = one.fine
+            let point = one.point
+            while k < end {
+                let _ = b.write_spare_u8(win) { mut w =>
+                    while k < end && w.remaining() >= row_max {
+                        let p = bleedner.export.yup(sh.nrm[k])
+                        if comma && k > 0 {
+                            w.push(44u8)
+                        }
+                        push_lit_spare(mut w, pfx)
+                        figure_spare(mut w, mut scratch, p.x, places, fine, point)
+                        push_lit_spare(mut w, s1)
+                        figure_spare(mut w, mut scratch, p.y, places, fine, point)
+                        push_lit_spare(mut w, s2)
+                        figure_spare(mut w, mut scratch, p.z, places, fine, point)
+                        push_lit_spare(mut w, sfx)
+                        k += 1
+                    }
+                }
+            }
+        } else {
+            let fine = one.fine
+            let point = one.point
+            while k < end {
+                let _ = b.write_spare_u8(win) { mut w =>
+                    while k < end && w.remaining() >= row_max {
+                        let i0 = (sh.idx[k * 3].to_u64() + from).to_f64()
+                        let i1 = (sh.idx[k * 3 + 1].to_u64() + from).to_f64()
+                        let i2 = (sh.idx[k * 3 + 2].to_u64() + from).to_f64()
+                        if comma && k > 0 {
+                            w.push(44u8)
+                        }
+                        push_lit_spare(mut w, pfx)
+                        figure_spare(mut w, mut scratch, i0, places, fine, point)
+                        push_lit_spare(mut w, s1)
+                        figure_spare(mut w, mut scratch, i1, places, fine, point)
+                        push_lit_spare(mut w, s2)
+                        figure_spare(mut w, mut scratch, i2, places, fine, point)
+                        push_lit_spare(mut w, sfx)
+                        k += 1
+                    }
+                }
+            }
+        }
+        return b
+    }
+    let now = one.clone()
+    while k < end {
+        let _ = b.write_spare_u8(win) { mut w =>
+            while k < end && w.remaining() >= row_max {
+                now.start = k == 0
+                now.at = if what == 118u8 {
+                    placed(kind, size, mid, sh.pos[k])
+                } else if what == 110u8 {
+                    bleedner.export.yup(sh.nrm[k])
+                } else {
+                    let i0 = sh.idx[k * 3].to_u64() + from
+                    let i1 = sh.idx[k * 3 + 1].to_u64() + from
+                    let i2 = sh.idx[k * 3 + 2].to_u64() + from
+                    bleedner.math.v3(i0.to_f64(), i1.to_f64(), i2.to_f64())
+                }
+                r.put_spare(mut now, places, mut w, mut scratch)
+                k += 1
+            }
+        }
+    }
+    b
+}
+
+/// Appends `#<id>=` into `w`.
+@inline(always)
+fn step_id_eq(mut w: std.bytes.SpareWriter, mut b: [u8; 32], id: u64) {
+    w.push(35u8)
+    push_whole_spare(mut w, mut b, id)
+    w.push(61u8)
+}
+
+/// Appends `#<id>` into `w`.
+@inline(always)
+fn step_ref(mut w: std.bytes.SpareWriter, mut b: [u8; 32], id: u64) {
+    w.push(35u8)
+    push_whole_spare(mut w, mut b, id)
+}
+
+/// Appends `,`-separated `#id` refs directly from `q[from..from + count]`.
+@inline(never)
+fn step_list(mut w: std.bytes.SpareWriter, mut b: [u8; 32], q: [u32], from: u64, count: u64) {
+    let j = 0u64
+    while j < count {
+        if j > 0 {
+            w.push(44u8)
+        }
+        w.push(35u8)
+        push_whole_spare(mut w, mut b, q[from + j].to_u64())
+        j += 1
+    }
+}
+
+/// Appends `(x,y,z)` formatted with `figure_spare`.
+@inline(always)
+fn step_xyz(mut w: std.bytes.SpareWriter, mut b: [u8; 32], q: [u32], i: u64, places: u64, fine: f64) {
+    figure_spare(mut w, mut b, number_at(q, i), places, fine, true)
+    w.push(44u8)
+    figure_spare(mut w, mut b, number_at(q, i + 2), places, fine, true)
+    w.push(44u8)
+    figure_spare(mut w, mut b, number_at(q, i + 4), places, fine, true)
+}
+
+/// Emits one STEP entity at `q[i]` directly into `w` and returns the next index in `q`.
+@inline(always)
+fn emit_step_one(
+    q: [u32],
+    i0: u64,
+    name: [u8],
+    places: u64,
+    fine: f64,
+    mut w: std.bytes.SpareWriter,
+    mut b: [u8; 32],
+) -> u64 {
+    let head = q[i0]
+    let kind = (head & 255).to_u64()
+    let word = (head >> 8).to_u64()
+    let base = q[i0 + 1].to_u64()
+    let i = i0 + 2
+    if kind == 0 {
+        // VERTEX: CARTESIAN_POINT + VERTEX_POINT
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"CARTESIAN_POINT('',(")
+        step_xyz(mut w, mut b, q, i, places, fine)
+        w.push_bytes(b"));\n")
+        step_id_eq(mut w, mut b, base + 2)
+        w.push_bytes(b"VERTEX_POINT('',")
+        step_ref(mut w, mut b, base + 1)
+        w.push_bytes(b");\n")
+        i + 6
+    } else if kind == 1 {
+        // EDGE: DIRECTION + VECTOR + LINE + EDGE_CURVE
+        let id0 = q[i].to_u64()
+        let id1 = q[i + 1].to_u64()
+        let id2 = q[i + 2].to_u64()
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"DIRECTION('',(")
+        step_xyz(mut w, mut b, q, i + 3, places, fine)
+        w.push_bytes(b"));\n")
+        step_id_eq(mut w, mut b, base + 2)
+        w.push_bytes(b"VECTOR('',")
+        step_ref(mut w, mut b, base + 1)
+        w.push_bytes(b",1.);\n")
+        step_id_eq(mut w, mut b, base + 3)
+        w.push_bytes(b"LINE('',")
+        step_ref(mut w, mut b, id0)
+        w.push(44u8)
+        step_ref(mut w, mut b, base + 2)
+        w.push_bytes(b");\n")
+        step_id_eq(mut w, mut b, base + 4)
+        w.push_bytes(b"EDGE_CURVE('',")
+        step_ref(mut w, mut b, id1)
+        w.push(44u8)
+        step_ref(mut w, mut b, id2)
+        w.push(44u8)
+        step_ref(mut w, mut b, base + 3)
+        w.push_bytes(b",.T.);\n")
+        i + 9
+    } else if kind == 2 {
+        // SIDE: ORIENTED_EDGE
+        let id0 = q[i].to_u64()
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"ORIENTED_EDGE('',*,*,")
+        step_ref(mut w, mut b, id0)
+        w.push_bytes(b",.")
+        let wb: [u8] = WORDS[word]
+        w.push_bytes(wb)
+        w.push_bytes(b".);\n")
+        i + 1
+    } else if kind == 3 {
+        // LOOP: EDGE_LOOP + FACE_[OUTER_]BOUND
+        let cnt = q[i].to_u64()
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"EDGE_LOOP('',(")
+        step_list(mut w, mut b, q, i + 1, cnt)
+        w.push_bytes(b"));\n")
+        step_id_eq(mut w, mut b, base + 2)
+        w.push_bytes(b"FACE_")
+        let wb: [u8] = WORDS[word]
+        w.push_bytes(wb)
+        w.push_bytes(b"BOUND('',")
+        step_ref(mut w, mut b, base + 1)
+        w.push_bytes(b",.T.);\n")
+        i + 1 + cnt
+    } else if kind == 4 {
+        // PLANE: DIRECTION + AXIS2_PLACEMENT_3D + PLANE
+        let id0 = q[i].to_u64()
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"DIRECTION('',(")
+        step_xyz(mut w, mut b, q, i + 1, places, fine)
+        w.push_bytes(b"));\n")
+        step_id_eq(mut w, mut b, base + 2)
+        w.push_bytes(b"AXIS2_PLACEMENT_3D('',")
+        step_ref(mut w, mut b, id0)
+        w.push(44u8)
+        step_ref(mut w, mut b, base + 1)
+        w.push_bytes(b",$);\n")
+        step_id_eq(mut w, mut b, base + 3)
+        w.push_bytes(b"PLANE('',")
+        step_ref(mut w, mut b, base + 2)
+        w.push_bytes(b");\n")
+        i + 7
+    } else if kind == 5 {
+        // FACE: ADVANCED_FACE
+        let id0 = q[i].to_u64()
+        let cnt = q[i + 1].to_u64()
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"ADVANCED_FACE('',(")
+        step_list(mut w, mut b, q, i + 2, cnt)
+        w.push_bytes(b"),")
+        step_ref(mut w, mut b, id0)
+        w.push_bytes(b",.T.);\n")
+        i + 2 + cnt
+    } else if kind == 6 {
+        // SHELL: CLOSED_SHELL
+        let cnt = q[i].to_u64()
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"CLOSED_SHELL('',(")
+        step_list(mut w, mut b, q, i + 1, cnt)
+        w.push_bytes(b"));\n")
+        i + 1 + cnt
+    } else if kind == 7 {
+        // HOLLOW: ORIENTED_CLOSED_SHELL
+        let id0 = q[i].to_u64()
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"ORIENTED_CLOSED_SHELL('',*,")
+        step_ref(mut w, mut b, id0)
+        w.push_bytes(b",.T.);\n")
+        i + 1
+    } else if kind == 8 {
+        // SOLID: MANIFOLD_SOLID_BREP
+        let id0 = q[i].to_u64()
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"MANIFOLD_SOLID_BREP(")
+        w.push_bytes(name)
+        w.push(44u8)
+        step_ref(mut w, mut b, id0)
+        w.push_bytes(b");\n")
+        i + 1
+    } else if kind == 9 {
+        // VOIDS: BREP_WITH_VOIDS
+        let id0 = q[i].to_u64()
+        let cnt = q[i + 1].to_u64()
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"BREP_WITH_VOIDS(")
+        w.push_bytes(name)
+        w.push(44u8)
+        step_ref(mut w, mut b, id0)
+        w.push_bytes(b",(")
+        step_list(mut w, mut b, q, i + 2, cnt)
+        w.push_bytes(b"));\n")
+        i + 2 + cnt
+    } else {
+        // STYLED: STYLED_ITEM
+        let id1 = q[i].to_u64()
+        step_id_eq(mut w, mut b, base + 1)
+        w.push_bytes(b"STYLED_ITEM('',(")
+        step_ref(mut w, mut b, id1)
+        w.push_bytes(b"),")
+        step_ref(mut w, mut b, base)
+        w.push_bytes(b");\n")
+        i + 1
+    }
+}
+
+/// Upper bound on bytes emitted for STEP entity at `q[i]`.
+@inline(always)
+fn step_need(q: [u32], i: u64, name_len: u64) -> u64 {
+    let kind = (q[i] & 255).to_u64()
+    if kind == 3 || kind == 6 {
+        160 + q[i + 2].to_u64() * 24
+    } else if kind == 5 || kind == 9 {
+        160 + name_len + q[i + 3].to_u64() * 24
+    } else if kind == 0 || kind == 1 || kind == 4 {
+        1400
+    } else {
+        160 + name_len
+    }
+}
+
+/// Emits STEP entities in `q[start..end]` directly into a single `Vec<u8>`.
+@inline(never)
+fn emit_flow_chunk(q: [u32], name_str: str, places: u64, fine: f64, start: u64, end: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity_u8((end - start) * 16 + 256)
+    let name: [u8] = name_str
+    let name_len = name.len()
+    let scratch = [0u8; 32]
+    let i = start
+    while i < end {
+        let first_need = step_need(q, i, name_len)
+        let win = std.num.max(65536u64, first_need)
+        let _ = b.write_spare_u8(win) { mut w =>
+            while i < end {
+                let need = step_need(q, i, name_len)
+                if w.remaining() < need {
+                    break
+                }
+                i = emit_step_one(q, i, name, places, fine, mut w, mut scratch)
+            }
+        }
+    }
+    b
+}
+
+    /// Goes through a loop of vertices, normals or triangles, `n` in all, that adds `r` for each.
+    @inline(never)
+    fn Fill.rows(mut f: Fill, what: u8, n: u64, r: Row) needs { std.tasks.Tasks } {
+        let fine = if what == 110u8 { 1e4 } else if f.kind == 2 { 1e6 } else { 1e9 }
+        let places: u64 = if what == 110u8 { 4 } else if f.kind == 2 { 6 } else { 9 }
+        let one = Now.new(fine, f.base > 0)
+        if r.has >> TINT & 1 == 1 {
+            let cc = srgb3(bleedner.export.mean_color(f.parts[f.part].1.mat.view())).mul(255.0)
+            one.tint = bleedner.math.v3(cc.x.round(), cc.y.round(), cc.z.round())
+        }
+        let fr = FastRow.of(r, one.tint, places, fine, one.point)
+        let pure_ints = what == 116u8 && (r.has >> TINT & 1) == 0 && f.base == 0
+        let (est_row, row_max) = if fr.ok {
+            let lit = fr.prefix.len() + fr.sep1.len() + fr.sep2.len() + fr.suffix.len() + 1
+            if fr.axes == 0 {
+                (lit, lit + 8)
+            } else if pure_ints {
+                (lit + 24, lit + 72)
+            } else {
+                (lit + 42, lit + 1056)
+            }
+        } else {
+            let n_axes = 0u64
+            for s in r.steps {
+                if s.0 == AXIS {
+                    n_axes += 1
+                }
+            }
+            (r.text.len() + n_axes * 14 + 2, r.text.len() + n_axes * 352 + 16)
+        }
+        let (kind, size, mid, from) = (f.kind, f.size, f.mid, f.from)
+        let each = 4096u64
+        f.apart()
+        if n <= each || std.tasks.Tasks.width() < 2 {
+            let chunk = emit_rows_chunk(what, r, fr, one, places, kind, size, mid, from, f.sh, 0, n, est_row, row_max, pure_ints)
+            f.done.push(move chunk)
+            return
+        }
+        let sh: view bleedner.export.Shaded = f.sh
+        let got = std.tasks.par_map_dynamic(bleedner.math.iota((n + each - 1) / each), 1) { p: u64 =>
+            let start = p * each
+            let end = std.num.min(start + each, n)
+            emit_rows_chunk(what, r, fr, one, places, kind, size, mid, from, sh, start, end, est_row, row_max, pure_ints)
+        }
+        for b in move got {
+            f.done.push(b)
+        }
+    }
+
+    /// Writes the entities in `queue`.
+    @inline(never)
+    fn Fill.flow(mut f: Fill) needs { std.tasks.Tasks } {
+        let fine = f.fine
+        let places: u64 = if fine == 1e9 { 9 } else if fine == 1e6 { 6 } else if fine == 1e4 { 4 } else if fine == 100.0 { 2 } else { 0 }
+        let name: str = ""
+        bleedner.text.put1(mut name, Step { s: f.parts[f.part].0.clone() })
+        let marks = std.mem.take(mut f.marks)
+        marks.push(f.queue.len())
+        f.apart()
+        let got: Vec<Vec<u8>> = if marks.len() <= 2 || std.tasks.Tasks.width() < 2 {
+            let q: [u32] = f.queue
+            let out: Vec<Vec<u8>> = bleedner.math.room(marks.len())
+            let p = 0u64
+            while p + 1 < marks.len() {
+                out.push(emit_flow_chunk(q, name, places, fine, marks[p], marks[p + 1]))
+                p += 1
+            }
+            out
+        } else {
+            let q: [u32] = f.queue
+            std.tasks.par_map_dynamic(bleedner.math.iota(marks.len() - 1), 1) { p: u64 =>
+                emit_flow_chunk(q, name, places, fine, marks[p], marks[p + 1])
+            }
+        }
+        f.queue.clear()
+        for b in move got {
+            f.done.push(b)
+        }
+    }
+
+    /// Adds pattern `k`.
+    @inline(never)
+    fn Fill.add(mut f: Fill, k: u64) needs { std.tasks.Tasks } {
+        let from = bleedner.packed.STARTS[k].to_u64()
+        let to = bleedner.packed.STARTS[k + 1].to_u64()
+        let _ = f.fill(from, to)
+    }
+
+    /// Goes through the pattern from byte `i` of the texts to `end`, or to the end of the loop there.
+    @inline(never)
+    fn Fill.fill(mut f: Fill, i0: u64, end: u64) -> u64 needs { std.tasks.Tasks } {
+        let i = i0
+        while i < end {
+            let c = f.texts[i]
+            i += 1
+            if c == 126u8 {
+                let c2 = f.texts[i]
+                i += 1
+                if c2 == 41u8 {
+                    return i
+                }
+                if c2 == 112u8 || c2 == 118u8 || c2 == 110u8 || c2 == 116u8 {
+                    i = f.rounds(c2, i, end)
+                } else {
+                    i = f.one(c2, i)
+                }
+            } else {
+                // The patterns are ASCII: what stands up to the next letter goes out in one piece.
+                let from = i - 1
+                while i < end && f.texts[i] != 126u8 {
+                    i += 1
+                }
+                let out = std.mem.take(mut f.out)
+                out.push(f.plain[from..i])
+                f.out = move out
+            }
+        }
+        i
+    }
+
+    /// Adds what letter `c` of a pattern stands for. The digits after some letters are at `i`; returns the
+    /// place after them.
+    @inline(always)
+    fn Fill.one(mut f: Fill, c: u8, i0: u64) -> u64 needs { std.tasks.Tasks } {
+        let i = i0
+        if f.part >= f.parts.len() {
+            return i
+        }
+        match c {
+            59u8 => bleedner.text.put1(mut f.out, "\n"),
+            // Between the names and the files of a zip archive.
+            102u8 => bleedner.text.put1(mut f.out, "\u{1}"),
+            120u8 | 121u8 | 122u8 => {
+                let ax = f.at.axis((c & 3).to_u64())
+                f.number(ax)
+            }
+            105u8 => bleedner.text.put1(mut f.out, f.part),
+            106u8 => bleedner.text.put1(mut f.out, f.part + 1),
+            74u8 => bleedner.text.put1(mut f.out, f.part + 2),
+            109u8 => {
+                let xml = bleedner.export.Xml { s: f.parts[f.part].1.mat.view().name.clone() }
+                bleedner.text.put1(mut f.out, xml)
+            }
+            72u8 => {
+                let cc = bleedner.export.mean_color(f.parts[f.part].1.mat.view())
+                for x in [cc.x, cc.y, cc.z] {
+                    bleedner.export.put_channel(mut f.out, x)
+                }
+            }
+            86u8 => bleedner.text.put1(mut f.out, f.all[0]),
+            84u8 => bleedner.text.put1(mut f.out, f.all[1]),
+            87u8 => bleedner.text.put1(mut f.out, f.all[0] * 3),
+            // The triangles of all parts count on.
+            48u8 => {
+                f.sh.pos.clear()
+                f.from = 0
+            }
+            108u8 | 117u8 => {
+                let ext = bleedner.mesh.extent(f.sh.pos)
+                let a = f.place(ext.0)
+                let b = f.place(ext.1)
+                f.at = if c == 108u8 { a.min(b) } else { a.max(b) }
+            }
+            113u8 => bleedner.text.put1(mut f.out, f.word.clone()),
+            107u8 => bleedner.text.put1(mut f.out, f.label.clone()),
+            97u8 | 98u8 | 99u8 => {
+                let ix = ((c & 31) - 1).to_u64()
+                bleedner.text.put1(mut f.out, f.ids[ix])
+            }
+            38u8 => {
+                let ix = 0u64
+                while ix < f.list.len() {
+                    let k = f.list[ix]
+                    bleedner.text.put2(mut f.out, if ix > 0 { ",#" } else { "#" }, k)
+                    ix += 1
+                }
+                f.list.clear()
+            }
+            61u8 => {
+                f.base = f.base + 1
+                bleedner.text.put3(mut f.out, "#", f.base, "=")
+            }
+            45u8 => {
+                let v = f.base - (f.texts[i] & 15).to_u64()
+                bleedner.text.put2(mut f.out, "#", v)
+                i += 1
+            }
+            44u8 if f.start => {}
+            44u8 => bleedner.text.put1(mut f.out, ","),
+            67u8 => {
+                let mc = bleedner.export.mean_color(f.parts[f.part].1.mat.view())
+                f.at = srgb3(mc)
+            }
+            68u8 => {
+                let mc = bleedner.export.mean_color(f.parts[f.part].1.mat.view())
+                let cc = srgb3(mc).mul(255.0)
+                f.at = bleedner.math.v3(cc.x.round(), cc.y.round(), cc.z.round())
+            }
+            76u8 => {
+                let mc = bleedner.export.mean_color(f.parts[f.part].1.mat.view())
+                f.at = mc
+            }
+            69u8 => {
+                let mt = f.parts[f.part].1.mat.view()
+                let em = mt.emissive
+                let es = mt.emission_strength
+                f.at = em.mul(es)
+            }
+            77u8 => {
+                let mt = f.parts[f.part].1.mat.view()
+                f.at = bleedner.math.v3(mt.metallic, mt.roughness, mt.alpha * (1.0 - 0.8 * mt.transmission))
+            }
+            85u8 => {
+                let mt = f.parts[f.part].1.mat.view()
+                let see = bleedner.math.v3(mt.metallic, mt.roughness, mt.alpha * (1.0 - 0.8 * mt.transmission))
+                f.at = bleedner.math.V3.splat(1.0).sub(see)
+            }
+            80u8 => f.at = bleedner.export.yup(f.mid).mul(f.size),
+            83u8 => {
+                let step = Step { s: f.parts[f.part].0.clone() }
+                bleedner.text.put1(mut f.out, step)
+            }
+            78u8 => {
+                let xml = bleedner.export.Xml { s: f.parts[f.part].0.clone() }
+                bleedner.text.put1(mut f.out, xml)
+            }
+            81u8 => {
+                let nm = f.parts[f.part].0.clone()
+                bleedner.text.put1(mut f.out, bleedner.text.quoted(nm, true))
+            }
+            73u8 => {
+                let nm = f.parts[f.part].0.clone()
+                let ss = f.ident(nm)
+                bleedner.text.put1(mut f.out, ss)
+            }
+            104u8 => {
+                f.load(f.part)
+            }
+            65u8 => bleedner.text.put1(mut f.out, f.lists[0].clone()),
+            66u8 => bleedner.text.put1(mut f.out, f.lists[1].clone()),
+            35u8 => {
+                let n = 0u64
+                while i < f.texts.len() && f.texts[i] >= 48u8 && f.texts[i] <= 57u8 {
+                    n = n * 10 + (f.texts[i] & 15).to_u64()
+                    i += 1
+                }
+                bleedner.text.put2(mut f.out, "#", f.base + n)
+            }
+            _ => {}
+        }
+        i
+    }
+
+    @inline(never)
+    fn Fill.number(mut f: Fill, x: f64) {
+        let dot = Dot { x: x, k: f.fine, point: f.base > 0 }
+        bleedner.text.put1(mut f.out, dot)
+    }
+
+    /// Makes the part, vertex, normal or triangle `k` the current one.
+    @inline(never)
+    fn Fill.next(mut f: Fill, what: u8, k: u64) {
+        f.start = k == 0
+        f.fine = if what == 110u8 { 1e4 } else if f.kind == 2 { 1e6 } else { 1e9 }
+        if what == 112u8 {
+            f.part = k
+        } else if what == 118u8 {
+            f.at = f.place(f.sh.pos[k])
+        } else if what == 110u8 {
+            f.at = bleedner.export.yup(f.sh.nrm[k])
+        } else {
+            let i0 = f.sh.idx[k * 3].to_u64() + f.from
+            let i1 = f.sh.idx[k * 3 + 1].to_u64() + f.from
+            let i2 = f.sh.idx[k * 3 + 2].to_u64() + f.from
+            f.at = bleedner.math.v3(i0.to_f64(), i1.to_f64(), i2.to_f64())
+        }
+    }
+
+    /// Goes through what follows from `i` on to its `~)` once for each part, vertex, normal or triangle,
+    /// and returns the place after it.
+    @inline(never)
+    fn Fill.rounds(mut f: Fill, what: u8, i0: u64, end: u64) -> u64 needs { std.tasks.Tasks } {
+        let n = if what == 112u8 {
+            f.parts.len()
+        } else if what == 118u8 {
+            f.sh.pos.len()
+        } else if what == 110u8 {
+            f.sh.nrm.len()
+        } else {
+            f.sh.idx.len() / 3
+        }
+        let k = 0u64
+        if what != 112u8 && n > 0 {
+            if ready(f.texts, i0, end) is .Some(r) {
+                f.rows(what, n, r)
+                k = n
+                f.next(what, n - 1)
+            }
+        }
+        while k < n {
+            f.next(what, k)
+            let _ = f.fill(i0, end)
+            k += 1
+        }
+        // To the end of the loop.
+        let i = i0
+        let deep = 1u64
+        while deep > 0 && i < end {
+            if f.texts[i] == 126u8 {
+                i += 1
+                let c = f.texts[i]
+                if c == 41u8 {
+                    deep -= 1
+                } else if c == 112u8 || c == 118u8 || c == 110u8 || c == 116u8 {
+                    deep += 1
+                }
+            }
+            i += 1
+        }
+        i
+    }
+
+    /// Where vertex `v` of the part goes.
+    @inline
+    fn Fill.place(f: Fill, v: bleedner.math.V3) -> bleedner.math.V3 {
+        placed(f.kind, f.size, f.mid, v)
+    }
+
+    /// Reads the mesh of part `k`.
+    @inline(never)
+    fn Fill.load(mut f: Fill, k: u64) needs { std.tasks.Tasks } {
+        let m: view bleedner.mesh.Mesh = f.parts[k].1
+        f.from = f.from + f.sh.pos.len()
+        f.mid = bleedner.export.part_pivot(m, 0)
+        let extra: Vec<u32> = Vec.new()
+        f.sh = if f.kind == 1 {
+            bleedner.export.weld(bleedner.export.shade_all(m), mut extra)
+        } else {
+            let pair = m.tri_mesh()
+            let pos = pair.0
+            let ts = pair.1
+            let idx: Vec<u32> = Vec.with_capacity(ts.len() * 3)
+            for t in ts {
+                idx.push(t[0])
+                idx.push(t[1])
+                idx.push(t[2])
+            }
+            let _ = extra
+            bleedner.export.Shaded { pos: pos, nrm: Vec.new(), idx: idx, uv: Vec.new(), fan: Vec.new() }
+        }
+        let n = f.sh.idx.len() / 3
+        if f.kind == 0 {
+            f.all = [f.from + f.sh.pos.len(), f.all[1] + n]
+        } else {
+            f.from = 0
+            f.all = [f.sh.pos.len(), n]
+        }
+    }
+
+    /// The name of a part as an identifier, not that of another part.
+    @inline(never)
+    fn Fill.ident(f: Fill, name: str) -> str {
+        let s: str = ""
+        let b: [u8] = name
+        for c in b {
+            if s.is_empty() && !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)) {
+                bleedner.text.put1(mut s, "p")
+            }
+            let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+            if alpha {
+                std.text.push_scalar(mut s, c.to_u32())
+            } else {
+                bleedner.text.put1(mut s, "_")
+            }
+        }
+        if !bleedner.text.is(s, name) {
+            bleedner.text.put2(mut s, "_", f.part)
+            loop {
+                let any = false
+                let pi = 0u64
+                while pi < f.parts.len() {
+                    let p = f.parts[pi]
+                    if bleedner.text.is(p.0, s) {
+                        any = true
+                    }
+                    pi += 1
+                }
+                if !any {
+                    break
+                }
+                bleedner.text.put1(mut s, "_")
+            }
+        }
+        s
+    }
+
+/// A colour of linear light as sRGB, to four places.
+@inline(never)
+fn srgb3(c: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(srgb4(c.x), srgb4(c.y), srgb4(c.z))
+}
+
+@inline(never)
+fn srgb4(x: f64) -> f64 {
+    (bleedner.math.clamp(bleedner.render.srgb(x), 0.0, 1.0) * 1e4).round() / 1e4
+}
+
+// ------------------------------------------------------------------ flat faces
+
+/// The side after `s` in its triangle.
+@inline
+fn after(s: u64) -> u64 {
+    if s % 3 == 2 { s - 2 } else { s + 1 }
+}
+
+/// Whether no number of `a` is above that of `b`.
+@inline
+fn under(a: bleedner.math.V3, b: bleedner.math.V3) -> bool {
+    a.x <= b.x && a.y <= b.y && a.z <= b.z
+}
+
+/// Makes the numbers of `a` as low as those of `b`.
+@inline(never)
+fn lower(mut a: bleedner.math.V3, b: bleedner.math.V3) {
+    a = a.min(b)
+}
+
+    /// Number `s` of list `k`, or `u64::MAX` for that of nothing.
+    @inline
+    fn Fill.of(f: Fill, k: u64, s: u64) -> u64 {
+        if s == std.u64.MAX {
+            return s
+        }
+        let x = f.known[s * LISTS + k]
+        if x == NONE { std.u64.MAX } else { x.to_u64() }
+    }
+
+    @inline
+    fn Fill.set(mut f: Fill, k: u64, s: u64, to: u64) {
+        f.known[s * LISTS + k] = if to == std.u64.MAX { NONE } else { to.to_u32() }
+    }
+
+    /// Finds which triangles lie in one plane, and for each side the one that runs back along it.
+    @inline(never)
+    fn Fill.flats(mut f: Fill) {
+        let m = f.sh.idx.len()
+        let keys: Vec<u64> = bleedner.math.room(m)
+        let s = 0u64
+        while s < m {
+            let a = f.sh.idx[s]
+            let b = f.sh.idx[after(s)]
+            keys.push(bleedner.math.ekey(a, b))
+            s += 1
+        }
+        f.wide = if keys.len() > f.sh.pos.len() { keys.len() } else { f.sh.pos.len() }
+        f.known = bleedner.math.filled32(f.wide * LISTS, NONE)
+        let ord = bleedner.math.sort_order(keys)
+        let i = 1u64
+        while i < ord.len() {
+            let a = ord[i - 1]
+            let b = ord[i]
+            let k = keys[a]
+            let nxt = i + 1
+            let more_next = nxt < ord.len() && keys[ord[nxt]] == k
+            let prev = i.wrapping_sub(2)
+            let more_prev = prev < ord.len() && keys[ord[prev]] == k
+            if keys[b] == k && f.sh.idx[a] != f.sh.idx[b] && !more_next && !more_prev {
+                f.set(TWIN, a, b)
+                f.set(TWIN, b, a)
+            }
+            i += 1
+        }
+        keys.clear()
+        // The largest triangle that is left says where the next plane is.
+        let nt = m / 3
+        let t = 0u64
+        while t < nt {
+            let s0 = t * 3
+            let ac = f.across(s0)
+            keys.push(bleedner.math.fkey(ac.len2()) ^ std.u64.MAX)
+            t += 1
+        }
+        let ext = bleedner.mesh.extent(f.sh.pos)
+        let lo = ext.0
+        let hi = ext.1
+        let tol = hi.sub(lo).len() * 2e-8
+        f.sh.nrm.clear()
+        let order = bleedner.math.sort_order(keys)
+        for t in order {
+            let s0 = t * 3
+            if f.of(FLAT, s0) != std.u64.MAX {
+                continue
+            }
+            f.along = f.across(s0).norm_in()
+            f.at = f.corner(s0)
+            f.list.push(s0)
+            let g = f.sh.nrm.len()
+            while (f.list.try_pop()) is .Some(s1) {
+                if f.level(s1, tol) {
+                    let cur = s1
+                    let j = 0u64
+                    while j < 3 {
+                        f.set(FLAT, cur, g)
+                        let b = f.of(TWIN, cur)
+                        if b != std.u64.MAX && f.of(FLAT, b) == std.u64.MAX {
+                            f.list.push(b)
+                        }
+                        cur = after(cur)
+                        j += 1
+                    }
+                    if f.sh.nrm.len() == g {
+                        f.sh.nrm.push(f.along)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the triangle of side `s` has no group and lies in the plane through `at` across `along`,
+    /// with the side in it, by `tol`.
+    @inline(always)
+    fn Fill.level(f: Fill, s: u64, tol: f64) -> bool {
+        if f.of(FLAT, s) != std.u64.MAX {
+            return false
+        }
+        let s1 = after(s)
+        let s2 = after(s1)
+        let p2 = f.corner(s2)
+        let dist = p2.sub(f.at).dot(f.along)
+        if !(dist.abs() <= tol) {
+            return false
+        }
+        let p0 = f.corner(s)
+        let p1 = f.corner(s1)
+        let w0 = p1.sub(p0)
+        let w1 = p2.sub(p1)
+        let a = w0.cross(w1)
+        if a.dot(f.along) > 0.0 {
+            return true
+        }
+        !(a.len() > tol * w0.len() && a.dot(f.along) <= 0.0)
+    }
+
+    /// The vertex that side `s` starts from.
+    @inline
+    fn Fill.start(f: Fill, s: u64) -> u64 {
+        f.sh.idx[s].to_u64()
+    }
+
+    @inline
+    fn Fill.corner(f: Fill, s: u64) -> bleedner.math.V3 {
+        f.sh.pos[f.start(s)]
+    }
+
+    /// The way along side `s`.
+    @inline
+    fn Fill.way(f: Fill, s: u64) -> bleedner.math.V3 {
+        f.corner(after(s)).sub(f.corner(s))
+    }
+
+    /// The normal of the triangle of side `s`, as long as twice its area.
+    @inline
+    fn Fill.across(f: Fill, s: u64) -> bleedner.math.V3 {
+        f.way(s).cross(f.way(after(s)))
+    }
+
+    /// Whether side `s` is on the outline of its group.
+    @inline
+    fn Fill.rim(f: Fill, s: u64) -> bool {
+        let twin = f.of(TWIN, s)
+        f.of(FLAT, twin) != f.of(FLAT, s)
+    }
+
+// ------------------------------------------------------------------ STEP
+
+    /// Adds the entities of pattern `k`, made with `a`, and gives the number of the last.
+    @inline(never)
+    fn Fill.put(mut f: Fill, k: u64, a: u64) -> u64 needs { std.tasks.Tasks } {
+        f.ids[0] = a
+        let kind = k - VERTEX
+        let has = f.ready[kind].has
+        let count = f.ready[kind].count
+        // Its pattern and word, the number before its own, then what it has of `ids`, `at` and `list`.
+        let word: u64 = if has >> WORD & 1 == 0 || f.word.is_empty() { 0 } else if f.word.len() > 1 { 3 } else if f.word == "F" { 1 } else { 2 }
+        f.queue.push((kind | word << 8).to_u32())
+        f.queue.push(f.base.to_u32())
+        let i = 0u64
+        while i < 3 {
+            if has >> (16 + i.to_u32()) & 1 == 1 {
+                f.queue.push(f.ids[i].to_u32())
+            }
+            i += 1
+        }
+        if has >> AXIS & 1 == 1 {
+            for x in [f.at.x, f.at.y, f.at.z] {
+                let b = x.to_bits()
+                f.queue.push((b & 0xffff_ffff).to_u32())
+                f.queue.push((b >> 32).to_u32())
+            }
+        }
+        if has >> LIST & 1 == 1 {
+            let n = f.list.len().to_u32()
+            f.queue.push(n)
+            let i = 0u64
+            while i < f.list.len() {
+                let x = f.list[i].to_u32()
+                f.queue.push(x)
+                i += 1
+            }
+            f.list.clear()
+        }
+        f.base = f.base + count
+        let n = f.queue.len()
+        if n - f.marks[f.marks.len() - 1] > 8192 {
+            if n > 1u64 << 22 {
+                f.flow()
+                f.marks.push(0)
+            } else {
+                f.marks.push(n)
+            }
+        }
+        f.base
+    }
+
+    /// Adds the point and vertex `v`, unless they are there. Gives the number of the vertex, that of the
+    /// point is one less.
+    @inline(never)
+    fn Fill.vertex(mut f: Fill, v: u64) -> u64 needs { std.tasks.Tasks } {
+        if f.of(MADE, v) == 0 {
+            f.at = f.sh.pos[v]
+            let k = f.put(VERTEX, 0)
+            f.set(MADE, v, k)
+        }
+        f.of(MADE, v)
+    }
+
+    /// Empties both lists.
+    @inline(never)
+    fn Fill.fresh(mut f: Fill) {
+        f.lists[0] = ""
+        f.lists[1] = ""
+    }
+
+    /// Makes list `k` of `lots`, which is empty then, the one for the next entity.
+    @inline(never)
+    fn Fill.open(mut f: Fill, k: u64) {
+        std.mem.swap(mut f.list, mut f.lots[k])
+    }
+
+    /// The side of the outline after `s`: on round its end, through the triangles of the group there.
+    @inline(never)
+    fn Fill.on(f: Fill, s0: u64) -> u64 {
+        let s = after(s0)
+        while !f.rim(s) {
+            s = after(f.of(TWIN, s))
+        }
+        s
+    }
+
+    /// Whether an outline that goes on from side `s` to `t` needs a vertex there: not where only two
+    /// outlines meet and go straight on.
+    @inline(always)
+    fn Fill.bends(f: Fill, s: u64, t: u64) -> bool {
+        if f.of(LEAVE, f.start(t)) != 2 {
+            return true
+        }
+        let a = f.way(s)
+        let b = f.way(t)
+        a.dot(b) <= 0.0 || a.cross(b).len() > 1e-6 * a.len() * b.len()
+    }
+
+    /// Adds the edge that goes from side `s` to the vertex that side `t` starts from.
+    @inline(never)
+    fn Fill.edge(mut f: Fill, s: u64, t: u64) -> u64 needs { std.tasks.Tasks } {
+        let a = f.vertex(f.start(s))
+        let bt = f.vertex(f.start(t))
+        f.ids[2] = bt
+        f.ids[1] = a
+        f.at = f.corner(t).sub(f.corner(s)).norm_in()
+        f.put(EDGE, a - 1)
+    }
+
+    /// Adds the outline of a group that goes round from side `from`, where it bends, to `lots`.
+    @inline(never)
+    fn Fill.outline(mut f: Fill, from: u64) needs { std.tasks.Tasks } {
+        let g = f.of(FLAT, from)
+        let s = from
+        let sum = bleedner.math.V3.zero()
+        loop {
+            let e = f.of(EDGES, s)
+            let first = s
+            loop {
+                f.set(EDGES, s, std.u64.MAX)
+                sum = sum.add(f.corner(s).cross(f.way(s)))
+                let t = f.on(s)
+                let last = s
+                s = t
+                if f.bends(last, t) {
+                    f.word = "F"
+                    if e == 0 {
+                        e = f.edge(first, t)
+                        // For the side that comes back along it.
+                        let twin = f.of(TWIN, last)
+                        f.set(EDGES, twin, e)
+                        f.word = "T"
+                    }
+                    break
+                }
+            }
+            let k = f.put(SIDE, e)
+            f.list.push(k)
+            if s == from {
+                break
+            }
+        }
+        f.set(FIRST, g, from)
+        f.word = if sum.dot(f.sh.nrm[g]) > 0.0 { "OUTER_" } else { "" }
+        let k = f.put(LOOP, 0)
+        f.lots[g].push(k)
+    }
+
+    /// Adds a face for each group, and lists those of each piece in `lots`, by the root of the piece
+    /// after all groups.
+    @inline(never)
+    fn Fill.faces(mut f: Fill) needs { std.tasks.Tasks } {
+        let n = f.sh.pos.len()
+        let m = f.sh.idx.len()
+        let k = 0u64
+        while k < f.wide {
+            f.set(MADE, k, 0)
+            f.set(LEAVE, k, 0)
+            f.set(EDGES, k, 0)
+            k += 1
+        }
+        let s = 0u64
+        while s < m {
+            if f.rim(s) {
+                let v = f.start(s)
+                let lv = f.of(LEAVE, v)
+                f.set(LEAVE, v, lv + 1)
+            }
+            s += 1
+        }
+        let g = f.sh.nrm.len()
+        f.lots.clear()
+        while f.lots.len() < g + n {
+            let empty: Vec<u64> = Vec.new()
+            f.lots.push(move empty)
+        }
+        let s = 0u64
+        while s < m {
+            if f.rim(s) {
+                let t = f.on(s)
+                let ed = f.of(EDGES, t)
+                if ed != std.u64.MAX && f.bends(s, t) {
+                    f.outline(t)
+                }
+            }
+            s += 1
+        }
+        let i = 0u64
+        while i < g {
+            let s = f.of(FIRST, i)
+            f.at = f.sh.nrm[i]
+            let v = f.start(s)
+            let k0 = f.vertex(v) - 1
+            f.open(i)
+            let k1 = f.put(PLANE, k0)
+            let k2 = f.put(FACE, k1)
+            let r = f.of(PIECE, v)
+            f.lots[g + r].push(k2)
+            i += 1
+        }
+    }
+
+    /// Widens the box of the piece with root `r` to `p`: its lowest corner, and the highest with other
+    /// signs.
+    @inline(never)
+    fn Fill.widen(mut f: Fill, r: u64, p: bleedner.math.V3) {
+        lower(mut f.sh.nrm[r], p)
+        let neg = p.neg()
+        lower(mut f.sh.nrm[r + 1], neg)
+    }
+
+    /// Whether the box of the piece at `r` is in that at `o`.
+    @inline(never)
+    fn Fill.holds(f: Fill, o: u64, r: u64) -> bool {
+        under(f.sh.nrm[o], f.sh.nrm[r]) && under(f.sh.nrm[o + 1], f.sh.nrm[r + 1])
+    }
+
+    /// Adds a solid for each piece of the mesh, one inside out as a hollow of the smallest around it, and
+    /// its look. Lists the two in `lists`.
+    @inline(never)
+    fn Fill.solids(mut f: Fill) needs { std.tasks.Tasks } {
+        while f.ready.len() + VERTEX <= STYLED {
+            let k = f.ready.len() + VERTEX
+            let r = ready(f.texts, bleedner.packed.STARTS[k].to_u64(), bleedner.packed.STARTS[k + 1].to_u64())
+            f.ready.push(r ?? Row { text: Vec.new(), steps: Vec.new(), count: 0, has: 0 })
+        }
+        f.marks.push(0)
+        // The look was the last entity.
+        let style = f.base
+        let piece = bleedner.mesh.shells_of(f.sh.idx.view_of(), f.sh.pos.len())
+        let v = 0u64
+        while v < piece.len() {
+            let r = bleedner.mesh.find(mut piece, v)
+            f.set(PIECE, v, r)
+            v += 1
+        }
+        f.faces()
+        let g = f.sh.nrm.len()
+        // The box of each piece, for which the normals are not needed any more, and six times its volume.
+        f.sh.nrm = bleedner.math.filled(f.sh.pos.len() * 2, bleedner.math.V3.splat(1e300))
+        let size: Vec<f64> = bleedner.math.filled(f.sh.pos.len(), 0.0)
+        let s = 0u64
+        while s < f.sh.idx.len() {
+            let v = f.start(s)
+            let r = f.of(PIECE, v)
+            let p = f.corner(s)
+            f.widen(r * 2, p)
+            if s % 3 == 0 {
+                size[r] += p.dot(f.across(s))
+            }
+            s += 1
+        }
+        let roots: Vec<u64> = Vec.new()
+        let r = 0u64
+        while r < size.len() {
+            f.open(g + r)
+            if !f.list.is_empty() {
+                let k = f.put(SHELL, 0)
+                f.set(MADE, r, k)
+                roots.push(r)
+            }
+            r += 1
+        }
+        for r in roots {
+            if size[r] > 0.0 {
+                continue
+            }
+            let to = std.u64.MAX
+            for o in roots {
+                let v = size[o]
+                let smaller = to == std.u64.MAX || v < size[to]
+                if v > 0.0 && smaller && f.holds(o * 2, r * 2) {
+                    to = o
+                }
+            }
+            if to != std.u64.MAX {
+                let made = f.of(MADE, r)
+                let k = f.put(HOLLOW, made)
+                f.lots[g + to].push(k)
+                size[r] = 0.0
+            }
+        }
+        f.fresh()
+        for r in roots {
+            if size[r] != 0.0 {
+                f.open(g + r)
+                let made = f.of(MADE, r)
+                let k0 = f.put(if f.list.is_empty() { SOLID } else { VOIDS }, made)
+                bleedner.text.put3(mut f.lists[0], ",", "#", k0)
+                f.ids[1] = style
+                let k1 = f.put(STYLED, 0)
+                bleedner.text.put3(mut f.lists[1], bleedner.text.sep(), "#", k1)
+            }
+        }
+        f.flow()
+    }
+
+    /// STEP (ISO 10303-21, AP214) in millimetres, Z up: a solid of plane faces for each piece of a part,
+    /// with the name and the colour of the part. Several parts are an assembly.
+    @inline(never)
+    fn Fill.step(mut f: Fill) needs { std.tasks.Tasks } {
+        f.add(STEP)
+        f.base = 20
+        let one = f.parts.len() < 2
+        if !one {
+            f.add(STEP + 3)
+        }
+        let i = 0u64
+        while i < f.parts.len() {
+            f.part = i
+            f.load(i)
+            f.add(STEP + 1)
+            f.base = f.base + 7
+            for p in mut f.sh.pos {
+                p = p.mul(f.size)
+            }
+            f.flats()
+            f.solids()
+            f.add(STEP + 2)
+            if !one {
+                f.add(STEP + 4)
+            }
+            f.base = f.base + 13
+            i += 1
+        }
+        f.add(END)
+    }
+
+// ------------------------------------------------------------------ drawing
+
+/// Compact build-time reference to one triangle for sequential in-place BVH partitioning.
+@derive(Copy)
+struct SvgRef {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    max_z: f64,
+    tri: u32,
+}
+
+/// One non-edge-on triangle of a drawing view, with its 2D+Z bounds and precomputed normal.
+struct SvgTri {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    max_z: f64,
+    a: bleedner.math.V3,
+    b: bleedner.math.V3,
+    c: bleedner.math.V3,
+    n: bleedner.math.V3,
+}
+
+/// Node of a 2D+Z BVH over `SvgTri`s.
+struct SvgNode {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    max_z: f64,
+    first: u32,
+    second: u32,
+    count: u32,
+}
+
+/// 2D+Z BVH for hidden-line visibility queries in one orthographic view.
+struct SvgTree {
+    nodes: Vec<SvgNode>,
+    tris: Vec<SvgTri>,
+}
+
+/// `v` as it is seen from the front (0), from the right (1) and from above (2).
+@inline(never)
+fn turned(v: bleedner.math.V3, side: u64) -> bleedner.math.V3 {
+    if side == 0 {
+        bleedner.math.v3(v.x, v.z, -v.y)
+    } else if side == 1 {
+        bleedner.math.v3(v.y, v.z, v.x)
+    } else {
+        v
+    }
+}
+
+/// A length on paper.
+@inline(never)
+fn paper(x: f64) -> Dot {
+    Dot { x: x, k: 100.0, point: false }
+}
+
+/// Builds a 2D+Z BVH for all non-edge-on triangles in `pos`/`idx`.
+@inline(never)
+fn SvgTree.build(pos: [bleedner.math.V3], idx: [u32]) -> SvgTree {
+    let nt = idx.len() / 3
+    let refs: Vec<SvgRef> = bleedner.math.room(nt)
+    let r_min_x = 1e300
+    let r_max_x = -1e300
+    let r_min_y = 1e300
+    let r_max_y = -1e300
+    let r_max_z = -1e300
+    let rc_min_x = 1e300
+    let rc_max_x = -1e300
+    let rc_min_y = 1e300
+    let rc_max_y = -1e300
+    let t0 = 0u64
+    while t0 < nt {
+        let s0 = t0 * 3
+        let a = pos[idx[s0].to_u64()]
+        let b = pos[idx[s0 + 1].to_u64()]
+        let c = pos[idx[s0 + 2].to_u64()]
+        let n = bleedner.math.tri_normal(a, b, c)
+        if n.z.abs() > 1e-9 {
+            let min_z = bleedner.math.fmin(a.z, bleedner.math.fmin(b.z, c.z))
+            if min_z <= 1e3 {
+                let max_z = bleedner.math.fmax(a.z, bleedner.math.fmax(b.z, c.z))
+                let min_x = bleedner.math.fmin(a.x, bleedner.math.fmin(b.x, c.x))
+                let max_x = bleedner.math.fmax(a.x, bleedner.math.fmax(b.x, c.x))
+                let min_y = bleedner.math.fmin(a.y, bleedner.math.fmin(b.y, c.y))
+                let max_y = bleedner.math.fmax(a.y, bleedner.math.fmax(b.y, c.y))
+                r_min_x = bleedner.math.fmin(r_min_x, min_x)
+                r_max_x = bleedner.math.fmax(r_max_x, max_x)
+                r_min_y = bleedner.math.fmin(r_min_y, min_y)
+                r_max_y = bleedner.math.fmax(r_max_y, max_y)
+                r_max_z = bleedner.math.fmax(r_max_z, max_z)
+                let cx = (min_x + max_x) * 0.5
+                let cy = (min_y + max_y) * 0.5
+                rc_min_x = bleedner.math.fmin(rc_min_x, cx)
+                rc_max_x = bleedner.math.fmax(rc_max_x, cx)
+                rc_min_y = bleedner.math.fmin(rc_min_y, cy)
+                rc_max_y = bleedner.math.fmax(rc_max_y, cy)
+                refs.push(SvgRef { min_x, max_x, min_y, max_y, max_z, tri: t0.to_u32() })
+            }
+        }
+        t0 += 1
+    }
+    if refs.is_empty() {
+        return SvgTree { nodes: Vec.new(), tris: Vec.new() }
+    }
+    let nodes: Vec<SvgNode> = bleedner.math.room(refs.len() / 2 + 4)
+    nodes.push(SvgNode { min_x: r_min_x, max_x: r_max_x, min_y: r_min_y, max_y: r_max_y, max_z: r_max_z, first: 0, second: 0, count: 0 })
+    // Stack items: (node_idx, start, end, depth, cmin_x, cmax_x, cmin_y, cmax_y)
+    let work: Vec<(u64, u64, u64, u64, f64, f64, f64, f64)> = [(0u64, 0u64, refs.len(), 0u64, rc_min_x, rc_max_x, rc_min_y, rc_max_y)]
+    while (work.try_pop()) is .Some(item) {
+        let (ni, start, end, depth, cmin_x, cmax_x, cmin_y, cmax_y) = item
+        let cnt = end - start
+        if cnt <= 8 || depth >= 56 {
+            nodes[ni].first = start.to_u32()
+            nodes[ni].count = cnt.to_u32()
+            // Sort small leaves by max_z descending so queries exit early when max_z < p.z.
+            if cnt <= 32 {
+                let i = start + 1
+                while i < end {
+                    let key = refs[i]
+                    let j = i
+                    while j > start && refs[j - 1].max_z < key.max_z {
+                        refs[j] = refs[j - 1]
+                        j -= 1
+                    }
+                    refs[j] = key
+                    i += 1
+                }
+            }
+            continue
+        }
+        // 8-bin 2D SAH on the longer centroid axis (single sequential scan).
+        let span_x = cmax_x - cmin_x
+        let span_y = cmax_y - cmin_y
+        let ax = if span_x >= span_y { 0u64 } else { 1u64 }
+        let span = if ax == 0 { span_x } else { span_y }
+        let cmin = if ax == 0 { cmin_x } else { cmin_y }
+        let mid = start
+        if span > 1e-12 {
+            let inv = 8.0 / span
+            let b_cnt = [0u64; 8]
+            let b_min_x = [1e300f64; 8]
+            let b_max_x = [-1e300f64; 8]
+            let b_min_y = [1e300f64; 8]
+            let b_max_y = [-1e300f64; 8]
+            let j = start
+            while j < end {
+                let rf = refs[j]
+                let c = if ax == 0 { (rf.min_x + rf.max_x) * 0.5 } else { (rf.min_y + rf.max_y) * 0.5 }
+                let d = (c - cmin) * inv
+                let bi = if d <= 0.0 { 0u64 } else if d >= 7.0 { 7u64 } else { d.to_u64() }
+                b_cnt[bi] += 1
+                b_min_x[bi] = bleedner.math.fmin(b_min_x[bi], rf.min_x)
+                b_max_x[bi] = bleedner.math.fmax(b_max_x[bi], rf.max_x)
+                b_min_y[bi] = bleedner.math.fmin(b_min_y[bi], rf.min_y)
+                b_max_y[bi] = bleedner.math.fmax(b_max_y[bi], rf.max_y)
+                j += 1
+            }
+            let l_cnt = [0u64; 7]
+            let l_area = [0.0f64; 7]
+            let acc_n = 0u64
+            let ax0 = 1e300
+            let ax1 = -1e300
+            let ay0 = 1e300
+            let ay1 = -1e300
+            let s = 0u64
+            while s < 7 {
+                if b_cnt[s] > 0 {
+                    acc_n += b_cnt[s]
+                    ax0 = bleedner.math.fmin(ax0, b_min_x[s])
+                    ax1 = bleedner.math.fmax(ax1, b_max_x[s])
+                    ay0 = bleedner.math.fmin(ay0, b_min_y[s])
+                    ay1 = bleedner.math.fmax(ay1, b_max_y[s])
+                }
+                l_cnt[s] = acc_n
+                if acc_n > 0 {
+                    let dx = ax1 - ax0
+                    let dy = ay1 - ay0
+                    l_area[s] = dx * dy + 1e-6 * (dx + dy)
+                }
+                s += 1
+            }
+            let best_cost = 1e300
+            let best_bin = 8u64
+            acc_n = 0
+            ax0 = 1e300
+            ax1 = -1e300
+            ay0 = 1e300
+            ay1 = -1e300
+            let s = 7u64
+            while s > 0 {
+                if b_cnt[s] > 0 {
+                    acc_n += b_cnt[s]
+                    ax0 = bleedner.math.fmin(ax0, b_min_x[s])
+                    ax1 = bleedner.math.fmax(ax1, b_max_x[s])
+                    ay0 = bleedner.math.fmin(ay0, b_min_y[s])
+                    ay1 = bleedner.math.fmax(ay1, b_max_y[s])
+                }
+                let lc = l_cnt[s - 1]
+                if lc > 0 && acc_n > 0 {
+                    let dx = ax1 - ax0
+                    let dy = ay1 - ay0
+                    let r_area = dx * dy + 1e-6 * (dx + dy)
+                    let cost = lc.to_f64() * l_area[s - 1] + acc_n.to_f64() * r_area
+                    if cost < best_cost {
+                        best_cost = cost
+                        best_bin = s - 1
+                    }
+                }
+                s -= 1
+            }
+            if best_bin < 7 {
+                let lo = start
+                let hi = end
+                while lo < hi {
+                    let rf = refs[lo]
+                    let c = if ax == 0 { (rf.min_x + rf.max_x) * 0.5 } else { (rf.min_y + rf.max_y) * 0.5 }
+                    let d = (c - cmin) * inv
+                    let bi = if d <= 0.0 { 0u64 } else if d >= 7.0 { 7u64 } else { d.to_u64() }
+                    if bi <= best_bin {
+                        lo += 1
+                    } else {
+                        hi -= 1
+                        refs[lo] = refs[hi]
+                        refs[hi] = rf
+                    }
+                }
+                mid = lo
+            }
+        }
+        if mid == start || mid == end {
+            mid = start + cnt / 2
+        }
+        // Compute bounds and centroid bounds of left and right halves sequentially.
+        let lx0 = 1e300
+        let lx1 = -1e300
+        let ly0 = 1e300
+        let ly1 = -1e300
+        let lz1 = -1e300
+        let lcx0 = 1e300
+        let lcx1 = -1e300
+        let lcy0 = 1e300
+        let lcy1 = -1e300
+        let k = start
+        while k < mid {
+            let rf = refs[k]
+            lx0 = bleedner.math.fmin(lx0, rf.min_x)
+            lx1 = bleedner.math.fmax(lx1, rf.max_x)
+            ly0 = bleedner.math.fmin(ly0, rf.min_y)
+            ly1 = bleedner.math.fmax(ly1, rf.max_y)
+            lz1 = bleedner.math.fmax(lz1, rf.max_z)
+            let cx = (rf.min_x + rf.max_x) * 0.5
+            let cy = (rf.min_y + rf.max_y) * 0.5
+            lcx0 = bleedner.math.fmin(lcx0, cx)
+            lcx1 = bleedner.math.fmax(lcx1, cx)
+            lcy0 = bleedner.math.fmin(lcy0, cy)
+            lcy1 = bleedner.math.fmax(lcy1, cy)
+            k += 1
+        }
+        let rx0 = 1e300
+        let rx1 = -1e300
+        let ry0 = 1e300
+        let ry1 = -1e300
+        let rz1 = -1e300
+        let rcx0 = 1e300
+        let rcx1 = -1e300
+        let rcy0 = 1e300
+        let rcy1 = -1e300
+        while k < end {
+            let rf = refs[k]
+            rx0 = bleedner.math.fmin(rx0, rf.min_x)
+            rx1 = bleedner.math.fmax(rx1, rf.max_x)
+            ry0 = bleedner.math.fmin(ry0, rf.min_y)
+            ry1 = bleedner.math.fmax(ry1, rf.max_y)
+            rz1 = bleedner.math.fmax(rz1, rf.max_z)
+            let cx = (rf.min_x + rf.max_x) * 0.5
+            let cy = (rf.min_y + rf.max_y) * 0.5
+            rcx0 = bleedner.math.fmin(rcx0, cx)
+            rcx1 = bleedner.math.fmax(rcx1, cx)
+            rcy0 = bleedner.math.fmin(rcy0, cy)
+            rcy1 = bleedner.math.fmax(rcy1, cy)
+            k += 1
+        }
+        let li = nodes.len()
+        let ri = li + 1
+        nodes.push(SvgNode { min_x: lx0, max_x: lx1, min_y: ly0, max_y: ly1, max_z: lz1, first: 0, second: 0, count: 0 })
+        nodes.push(SvgNode { min_x: rx0, max_x: rx1, min_y: ry0, max_y: ry1, max_z: rz1, first: 0, second: 0, count: 0 })
+        nodes[ni].first = li.to_u32()
+        nodes[ni].second = ri.to_u32()
+        nodes[ni].count = 0
+        work.push((ri, mid, end, depth + 1, rcx0, rcx1, rcy0, rcy1))
+        work.push((li, start, mid, depth + 1, lcx0, lcx1, lcy0, lcy1))
+    }
+    let tris: Vec<SvgTri> = bleedner.math.room(refs.len())
+    for rf in refs {
+        let s0 = rf.tri.to_u64() * 3
+        let a = pos[idx[s0].to_u64()]
+        let b = pos[idx[s0 + 1].to_u64()]
+        let c = pos[idx[s0 + 2].to_u64()]
+        let n = bleedner.math.tri_normal(a, b, c)
+        tris.push(SvgTri { min_x: rf.min_x, max_x: rf.max_x, min_y: rf.min_y, max_y: rf.max_y, max_z: rf.max_z, a, b, c, n })
+    }
+    SvgTree { nodes, tris }
+}
+
+/// Whether no triangle in `tree` overlaps the XY+Z box of an edge segment.
+@inline(never)
+fn SvgTree.edge_clear(tree: SvgTree, ex0: f64, ex1: f64, ey0: f64, ey1: f64, ez0: f64) -> bool {
+    if tree.nodes.is_empty() {
+        return true
+    }
+    let root: view SvgNode = tree.nodes[0]
+    if ex1 < root.min_x || ex0 > root.max_x || ey1 < root.min_y || ey0 > root.max_y || root.max_z < ez0 {
+        return true
+    }
+    let stack = [0u32; 128]
+    let sp = 1u64
+    while sp > 0 {
+        sp -= 1
+        let nd: view SvgNode = tree.nodes[stack[sp].to_u64()]
+        if nd.count > 0 {
+            let k = nd.first.to_u64()
+            let end = k + nd.count.to_u64()
+            while k < end {
+                let tri: view SvgTri = tree.tris[k]
+                k += 1
+                if !(tri.max_z >= ez0) {
+                    break
+                }
+                if tri.min_x <= ex1 && tri.max_x >= ex0 && tri.min_y <= ey1 && tri.max_y >= ey0 {
+                    return false
+                }
+            }
+        } else {
+            let li = nd.first.to_u64()
+            let ri = nd.second.to_u64()
+            let lc: view SvgNode = tree.nodes[li]
+            let rc: view SvgNode = tree.nodes[ri]
+            if lc.max_z >= ez0 && lc.min_x <= ex1 && lc.max_x >= ex0 && lc.min_y <= ey1 && lc.max_y >= ey0 {
+                stack[sp] = nd.first
+                sp += 1
+            }
+            if rc.max_z >= ez0 && rc.min_x <= ex1 && rc.max_x >= ex0 && rc.min_y <= ey1 && rc.max_y >= ey0 {
+                stack[sp] = nd.second
+                sp += 1
+            }
+        }
+    }
+    true
+}
+
+/// Whether nothing in `tree` is in front of `p`.
+@inline(never)
+fn SvgTree.seen(tree: SvgTree, p: bleedner.math.V3, mut work: u64) -> bool {
+    if work > (1u64 << 27) || tree.nodes.is_empty() {
+        return true
+    }
+    let root: view SvgNode = tree.nodes[0]
+    if p.x < root.min_x || p.x > root.max_x || p.y < root.min_y || p.y > root.max_y || !(root.max_z >= p.z) {
+        return true
+    }
+    let stack = [0u32; 128]
+    let sp = 1u64
+    while sp > 0 {
+        sp -= 1
+        let nd: view SvgNode = tree.nodes[stack[sp].to_u64()]
+        if nd.count > 0 {
+            let k = nd.first.to_u64()
+            let end = k + nd.count.to_u64()
+            while k < end {
+                let tri: view SvgTri = tree.tris[k]
+                k += 1
+                if !(tri.max_z >= p.z) {
+                    break
+                }
+                if p.x < tri.min_x || p.x > tri.max_x || p.y < tri.min_y || p.y > tri.max_y {
+                    continue
+                }
+                work = work.saturating_add(1)
+                let a = tri.a
+                let b = tri.b
+                let c = tri.c
+                let n = tri.n
+                let nz = n.z
+                if ((a.x - c.x) * (p.y - c.y) - (a.y - c.y) * (p.x - c.x)) * nz >= 0.0
+                    && ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) * nz >= 0.0
+                    && ((c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x)) * nz >= 0.0
+                    && a.sub(p).dot(n) / nz > 0.0
+                {
+                    return false
+                }
+            }
+        } else {
+            let li = nd.first.to_u64()
+            let ri = nd.second.to_u64()
+            let lc: view SvgNode = tree.nodes[li]
+            let rc: view SvgNode = tree.nodes[ri]
+            let hit_l = lc.max_z >= p.z && p.x >= lc.min_x && p.x <= lc.max_x && p.y >= lc.min_y && p.y <= lc.max_y
+            let hit_r = rc.max_z >= p.z && p.x >= rc.min_x && p.x <= rc.max_x && p.y >= rc.min_y && p.y <= rc.max_y
+            if hit_l && hit_r {
+                if lc.max_z >= rc.max_z {
+                    stack[sp] = nd.second
+                    sp += 1
+                    stack[sp] = nd.first
+                    sp += 1
+                } else {
+                    stack[sp] = nd.first
+                    sp += 1
+                    stack[sp] = nd.second
+                    sp += 1
+                }
+            } else if hit_l {
+                stack[sp] = nd.first
+                sp += 1
+            } else if hit_r {
+                stack[sp] = nd.second
+                sp += 1
+            }
+        }
+    }
+    true
+}
+
+/// Appends one SVG path segment `M p.x -p.y L q.x -q.y`.
+@inline(always)
+fn svg_seg(mut out: Vec<u8>, p: bleedner.math.V3, q: bleedner.math.V3) {
+    out.push(77u8)
+    figure(mut out, p.x, 100.0, false)
+    out.push(32u8)
+    figure(mut out, -p.y, 100.0, false)
+    out.push(76u8)
+    figure(mut out, q.x, 100.0, false)
+    out.push(32u8)
+    figure(mut out, -q.y, 100.0, false)
+}
+
+/// Adds one edge to `hidden` / `seen_out`. It is looked at every half millimetre, and closer where it goes behind something.
+@inline(never)
+fn svg_line(tree: SvgTree, a: bleedner.math.V3, way: bleedner.math.V3, off: bleedner.math.V3, mut hidden: Vec<u8>, mut seen_out: Vec<u8>, mut work: u64) {
+    let n = (bleedner.math.v3(way.x, way.y, 0.0).len() * 2.0).ceil()
+    if !(n > 0.0) {
+        return
+    }
+    if n >= 2.0 {
+        let p0 = a.add(off)
+        let p1 = a.add(way).add(off)
+        let pad = 1e-9
+        if tree.edge_clear(
+            bleedner.math.fmin(p0.x, p1.x) - pad,
+            bleedner.math.fmax(p0.x, p1.x) + pad,
+            bleedner.math.fmin(p0.y, p1.y) - pad,
+            bleedner.math.fmax(p0.y, p1.y) + pad,
+            bleedner.math.fmin(p0.z, p1.z) - pad,
+        ) {
+            svg_seg(mut seen_out, a.add(way.mul(0.0)), a.add(way.mul(1.0)))
+            return
+        }
+    }
+    let from = 0.0
+    let t = 0.0
+    let now = false
+    while t <= n {
+        let see = if t < n {
+            tree.seen(a.add(way.mul((t + 0.5) / n)).add(off), mut work)
+        } else {
+            !now
+        }
+        if see != now {
+            let to = t / n
+            let step = 0.25 / n
+            while t > 0.0 && t < n && step > 1e-4 {
+                let seen_now = tree.seen(a.add(way.mul(to)).add(off), mut work)
+                if seen_now == now {
+                    to = to + step
+                } else {
+                    to = to - step
+                }
+                step = step / 2.0
+            }
+            if to > from {
+                let p = a.add(way.mul(from))
+                let q = a.add(way.mul(to))
+                if now {
+                    svg_seg(mut seen_out, p, q)
+                } else {
+                    svg_seg(mut hidden, p, q)
+                }
+            }
+            from = to
+            now = see
+        }
+        t += 1.0
+    }
+}
+
+    /// Adds a measure of the length `x`, `k` to a millimetre, along a line from `at`, whose `z` is its angle.
+    @inline(never)
+    fn Fill.measure(mut f: Fill, x: f64, k: f64, unit: str, at: bleedner.math.V3) needs { std.tasks.Tasks } {
+        f.at = at
+        f.fresh()
+        bleedner.text.put1(mut f.lists[0], paper(x * k))
+        bleedner.text.put1(mut f.lists[1], paper(x * k / 2.0))
+        f.label = ""
+        let dot = Dot { x: x, k: 1000.0, point: false }
+        bleedner.text.put3(mut f.label, dot, " ", unit.clone())
+        f.add(DRAWING + 2)
+    }
+
+/// Builds the BVH and candidate drawn edges for one orthographic view `i` (0 front, 1 right, 2 top).
+@inline(never)
+fn build_svg_view(
+    sh_pos: [bleedner.math.V3],
+    sh_idx: [u32],
+    sh_nrm: [bleedner.math.V3],
+    known: [u32],
+    lo: bleedner.math.V3,
+    k: f64,
+    i: u64,
+) -> (SvgTree, Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>) {
+    let pos: Vec<bleedner.math.V3> = bleedner.math.room(sh_pos.len())
+    for p in sh_pos {
+        pos.push(turned(p.sub(lo).mul(k), i))
+    }
+    let tree = SvgTree.build(pos.view_of(), sh_idx)
+    let edges: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)> = Vec.new()
+    let s1 = 0u64
+    let m = sh_idx.len()
+    while s1 < m {
+        let tw = known[s1 * LISTS + TWIN]
+        let t = if tw == NONE { std.u64.MAX } else { tw.to_u64() }
+        if t >= s1 {
+            let f_s = known[s1 * LISTS + FLAT]
+            let f_t = if t == std.u64.MAX { NONE } else { known[t * LISTS + FLAT] }
+            if f_t != f_s {
+                let n = turned(sh_nrm[f_s.to_u64()], i)
+                let o = if t < std.u64.MAX {
+                    turned(sh_nrm[f_t.to_u64()], i)
+                } else {
+                    bleedner.math.V3.zero()
+                }
+                // The edges of the shape, and where a round side turns away.
+                if n.dot_far(o) < 0.8 || (n.z > 1e-6) != (o.z > 1e-6) {
+                    let bs = sh_idx[s1].to_u64()
+                    let bt = sh_idx[after(s1)].to_u64()
+                    let ea = pos[bs]
+                    let eway = turned(sh_pos[bt].sub_far(sh_pos[bs]).mul(k), i)
+                    let eoff = n.add(o).add(bleedner.math.v3(0.0, 0.0, 1.0)).mul(0.01)
+                    edges.push((ea, eway, eoff))
+                }
+            }
+        }
+        s1 += 1
+    }
+    (tree, edges)
+}
+
+    /// A drawing on paper as SVG, 120 mm for the longest side: the parts from the front, which is -y, from
+    /// the right beside it and from above over it, with hidden lines and the size over all.
+    @inline(never)
+    fn Fill.draw(mut f: Fill, unit: str) needs { std.tasks.Tasks } {
+        // All parts as one mesh.
+        let all = bleedner.export.Shaded.none()
+        let pi = 0u64
+        while pi < f.parts.len() {
+            f.load(pi)
+            all.join(f.sh)
+            pi += 1
+        }
+        f.sh = all
+        f.flats()
+        let ext = bleedner.mesh.extent(f.sh.pos)
+        let lo = ext.0
+        let hi = ext.1
+        let size = hi.sub(lo)
+        let k = 120.0 / bleedner.math.fmax(size.x, bleedner.math.fmax(size.y, size.z))
+        let s = size.mul(k)
+        let x = s.x + 35.0
+        let y = s.y + s.z + 35.0
+        f.fine = 100.0
+        f.at = bleedner.math.v3(x + s.y + 15.0, y + 15.0, 0.0)
+        f.add(DRAWING)
+        let parallel_views = f.sh.idx.len() >= 12000 && std.tasks.Tasks.width() >= 2
+        let built: Vec<(SvgTree, Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>)> = if parallel_views {
+            let sh_pos: [bleedner.math.V3] = f.sh.pos.view_of()
+            let sh_idx: [u32] = f.sh.idx.view_of()
+            let sh_nrm: [bleedner.math.V3] = f.sh.nrm.view_of()
+            let known: [u32] = f.known.view_of()
+            std.tasks.par_map_dynamic([0u64, 1u64, 2u64], 1) { vi: u64 =>
+                build_svg_view(sh_pos, sh_idx, sh_nrm, known, lo, k, vi)
+            }
+        } else {
+            Vec.new()
+        }
+        let i = 0u64
+        while i < 3 {
+            let (tree, edges) = if parallel_views {
+                std.mem.replace(mut built[i], (SvgTree { nodes: Vec.new(), tris: Vec.new() }, Vec.new()))
+            } else {
+                build_svg_view(f.sh.pos.view_of(), f.sh.idx.view_of(), f.sh.nrm.view_of(), f.known.view_of(), lo, k, i)
+            }
+            let tx = if i == 1 { x } else { 25.0 }
+            let ty = if i == 2 { s.y + 10.0 } else { y - 10.0 }
+            bleedner.text.put5(mut f.out, "<g transform=\"translate(", paper(tx), " ", paper(ty), ")\"><path class=\"h\" d=\"")
+            f.apart()
+            if edges.len() < 128 || std.tasks.Tasks.width() < 2 {
+                let hidden: Vec<u8> = Vec.new()
+                let seen_out: Vec<u8> = Vec.new()
+                let work = f.work
+                for e in edges {
+                    svg_line(tree, e.0, e.1, e.2, mut hidden, mut seen_out, mut work)
+                }
+                f.work = work
+                if !hidden.is_empty() {
+                    f.done.push(move hidden)
+                }
+                bleedner.text.put1(mut f.out, "\"/>\n<path d=\"")
+                f.apart()
+                if !seen_out.is_empty() {
+                    f.done.push(move seen_out)
+                }
+            } else {
+                let each = 64u64
+                let ne = edges.len()
+                let count = (ne + each - 1) / each
+                let got = std.tasks.par_map_dynamic(bleedner.math.iota(count), 1) { p: u64 =>
+                    let hidden: Vec<u8> = Vec.new()
+                    let seen_out: Vec<u8> = Vec.new()
+                    let work = 0u64
+                    let j = p * each
+                    let end = std.num.min(j + each, ne)
+                    while j < end {
+                        let e = edges[j]
+                        svg_line(tree, e.0, e.1, e.2, mut hidden, mut seen_out, mut work)
+                        j += 1
+                    }
+                    (hidden, seen_out, work)
+                }
+                let seen_chunks: Vec<Vec<u8>> = bleedner.math.room(got.len())
+                for chunk in move got {
+                    let (h, sv, w) = chunk
+                    f.work = f.work.saturating_add(w)
+                    if !h.is_empty() {
+                        f.done.push(move h)
+                    }
+                    if !sv.is_empty() {
+                        seen_chunks.push(move sv)
+                    }
+                }
+                bleedner.text.put1(mut f.out, "\"/>\n<path d=\"")
+                f.apart()
+                for sv in move seen_chunks {
+                    f.done.push(move sv)
+                }
+            }
+            bleedner.text.put1(mut f.out, "\"/></g>\n")
+            i += 1
+        }
+        f.measure(size.x, k, unit, bleedner.math.v3(25.0, y, 0.0))
+        f.measure(size.y, k, unit, bleedner.math.v3(x, y, 0.0))
+        f.measure(size.z, k, unit, bleedner.math.v3(15.0, y - 10.0, -90.0))
+        bleedner.text.put1(mut f.out, "</svg>\n")
+    }
+
+/// A file of kind `to`, as `cli::WRITES` has them, from 3 on.
+@inline(never)
+pub fn write(to: u64, parts: Vec<(str, bleedner.mesh.Mesh)>, unit: str) -> Result<Vec<Vec<u8>>, str> needs { std.tasks.Tasks } {
+    if to == 3 && parts.is_empty() {
+        return .Err(bleedner.text.fail_text("3MF: no parts to write"))
+    }
+    let why: str = ""
+    let kind: str = if to == 3 {
+        "3MF"
+    } else if to == 4 || to == 5 {
+        "STEP"
+    } else if to == 8 {
+        "AMF"
+    } else {
+        ""
+    }
+    if !kind.is_empty() {
+        for pair in parts {
+            let name = pair.0
+            let m = pair.1
+            if why.is_empty() {
+                bleedner.export.solid(kind, name, m, mut why)
+            }
+        }
+    }
+    if !why.is_empty() {
+        return .Err(why)
+    }
+    let all_empty = if to == 14 {
+        let e = true
+        for pair in parts {
+            if !pair.1.faces.is_empty() {
+                e = false
+            }
+        }
+        e
+    } else {
+        false
+    }
+    let f = Fill.new(parts, to)
+    // PLY and OFF have the numbers as they are, 3MF, STEP and AMF millimetres, the others metres.
+    let mm = bleedner.export.unit_mm(unit)
+    if !kind.is_empty() {
+        f.kind = 2
+        f.size = mm
+    } else if to > 7 && to < 14 {
+        f.kind = 1
+        f.size = mm / 1000.0
+    }
+    if to == 14 && all_empty {
+        return .Err(bleedner.text.fail_text("nothing to draw"))
+    }
+    if to == 4 || to == 5 {
+        f.step()
+    } else if to == 14 {
+        f.draw(unit)
+    } else {
+        let pat = if to == 3 { MF3 } else { PLY + std.num.min(to, 12) - 6 }
+        f.add(pat)
+    }
+    f.apart()
+    let out = std.mem.take(mut f.done)
+    let len = 0u64
+    for p in out {
+        len += p.len()
+    }
+    let work = f.work
+    let check_len = if to == 13 { len + 11 } else { len }
+    if std.num.max(check_len, work.saturating_mul(8)) > (1u64 << 30) {
+        return .Err(bleedner.text.fail_text("too large for this format"))
+    }
+    // 3MF and USDZ are zip archives.
+    .Ok(if to == 3 { [bleedner.export.zip(bleedner.export.joined(out), true)] } else if to == 13 { bleedner.export.zip_stored(b"model.usda", move out) } else { out })
+}

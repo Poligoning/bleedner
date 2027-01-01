@@ -1,0 +1,562 @@
+// The evaluated scene as the twelve lists that the kernels for graphics cards read.
+// The structs on the card's side are in gpu/kernels: metal/shaders/Shared.metal, gpu/fur.h, air.h and fall.h.
+//
+// Every list is of raw words, low byte first; floats are there by their bits. Nothing here knows of a card.
+
+namespace bleedner.render
+
+/// A scene for the kernels.
+pub struct Packed {
+    /// In the order of `bleedner_render`: the configuration (68 words), the corners of the triangles (12 a triangle), their
+    /// normals (12), the rounded edges (4), materials (56), lights (28), emitters (4), textures (4) and their
+    /// pixels (4), the pieces of fur (12), the weather (12 or none), and what falls (16 a flake).
+    pub blobs: Vec<Vec<u32>>,
+    /// Exposure, tone map, bloom and lens.
+    pub settings: [f32; 4],
+    pub denoise: bool,
+    /// Whether it is for the kernels of `--better`: the pixels of the sky's picture have other fourth numbers then, and tables
+    /// behind them (see gpu/kernels/README.md).
+    pub better: bool,
+    /// Whether `--better` was asked for, but this scene has what those kernels do not know.
+    pub plain: bool,
+    /// With `better`, how much of the sky's light is in each of its tiles, if the first samples can teach the others.
+    pub sky: Vec<f64>,
+}
+
+/// The counters that the first samples fill, 64 bits each, and as many floats behind them that say what was learnt.
+pub const TAUGHT: u64 = CELLS * CELL
+
+/// What the first samples have taught, from the card's counters: the floats for the others, or none if the sky's light comes
+/// in about as it is spread over the sky.
+@inline(never)
+pub fn gpu_learnt(sky: Vec<f64>, counts: Vec<u8>) -> Vec<u32> {
+    let lead = Vec.zeroed_atomic_u64(TAUGHT)
+    for i in 0..std.num.min(TAUGHT, counts.len() / 8) {
+        let n = std.bytes.load_u64_le(counts, i * 8)
+        if n > 0 {
+            poke(lead[i], n)
+        }
+    }
+    let out: Vec<u32> = Vec.new<u32>()
+    if sky.len() == TILES && hidden(sky, lead) > HIDDEN {
+        out = bleedner.math.room<u32>(TAUGHT)
+        for v in learnt(lead) {
+            out.push(v.to_bits())
+        }
+    }
+    out
+}
+
+pub const PACK_CONFIG: u64 = 0
+pub const PACK_CORNERS: u64 = 1
+pub const PACK_NORMALS: u64 = 2
+pub const PACK_EDGES: u64 = 3
+pub const PACK_MATERIALS: u64 = 4
+pub const PACK_LIGHTS: u64 = 5
+pub const PACK_EMITTERS: u64 = 6
+pub const PACK_IMAGES: u64 = 7
+pub const PACK_PIXELS: u64 = 8
+pub const PACK_HAIR: u64 = 9
+pub const PACK_AIR: u64 = 10
+pub const PACK_FALL: u64 = 11
+
+/// How many records a thread packs at a time.
+const PACK_EACH: u64 = 1 << 14
+
+/// Why the card cannot render this scene, if so: words that go after "rendering on the CPU, because ". Of a frame with
+/// motion blur the first moment decides for all, as they are added up in one place.
+@inline(never)
+pub fn gpu_why(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>) -> Option<str> {
+    // The kernels know neither pictures with holes nor those of a loaded model.
+    let holed = false
+    for im in sc.images {
+        holed = holed || im.cut > 0u8
+    }
+    for p in sc.parts {
+        holed = holed || p.1.mat.view().gl > 0u32
+    }
+    if holed {
+        return .Some("it has pictures with holes or of a loaded model")
+    }
+    for m in parts {
+        let (lo, hi) = bleedner.mesh.extent(m.verts)
+        if gpu_flat(lo, hi) {
+            return .Some("a part is too small this far from the origin for the GPU")
+        }
+    }
+    .None
+}
+
+/// Whether single precision would make a line of a part in this box. One that only comes out flat was thin
+/// already, as a plate turned by a hair, and looks the same.
+fn gpu_flat(lo: bleedner.math.V3, hi: bleedner.math.V3) -> bool {
+    let size = hi.sub(lo)
+    let least = size.max_comp() * 1e-9
+    let a = [lo.x, lo.y, lo.z]
+    let b = [hi.x, hi.y, hi.z]
+    let s = [size.x, size.y, size.z]
+    let lost = 0u64
+    for k in 0..3 {
+        if s[k] > least && a[k].to_f32() == b[k].to_f32() {
+            lost += 1
+        }
+    }
+    lost > 1
+}
+
+@inline(always)
+fn word(x: f64) -> u32 {
+    x.to_f32().to_bits()
+}
+
+/// A vector and a fourth word at `i`.
+@inline(always)
+fn put_v(mut to: [u32], i: u64, v: bleedner.math.V3, w: u32) {
+    to[i] = word(v.x)
+    to[i + 1] = word(v.y)
+    to[i + 2] = word(v.z)
+    to[i + 3] = w
+}
+
+fn push_v(mut to: Vec<u32>, v: bleedner.math.V3, w: u32) {
+    to.push(word(v.x))
+    to.push(word(v.y))
+    to.push(word(v.z))
+    to.push(w)
+}
+
+fn push_4(mut to: Vec<u32>, x: f64, y: f64, z: f64, w: f64) {
+    to.push(word(x))
+    to.push(word(y))
+    to.push(word(z))
+    to.push(word(w))
+}
+
+/// `RawMat`: 13 vectors, then the pictures of colour, roughness and bump and the brush.
+@inline(never)
+fn pack_material(m: bleedner.mesh.Material, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), mut to: Vec<u32>) {
+    push_v(mut to, m.color, word(m.alpha))
+    push_v(mut to, m.color2, word(m.shader_scale))
+    push_v(mut to, m.emissive.mul(m.emission_strength), word(m.lit))
+    push_4(mut to, m.metallic, m.roughness, m.transmission, m.ior)
+    push_4(mut to, m.clearcoat, m.sheen, m.aniso, m.depth)
+    push_4(mut to, m.sk.to_f64(), m.bump, m.snow, m.tscale)
+    push_v(mut to, m.fx, word(m.sss))
+    push_v(mut to, m.edge, word(m.rough_var))
+    push_v(mut to, tex.0, word(tex.1))
+    push_v(mut to, m.sss_radius, m.rest)
+    push_v(mut to, m.sss_color, m.ti[3].to_u32() | (m.ti[4].to_u32() << 16))
+    push_v(mut to, tex.2, word(m.fin.to_f64()))
+    push_v(mut to, tex.3, word(m.fin_k))
+    to.push(m.ti[0].to_u32())
+    to.push(m.ti[1].to_u32())
+    to.push(m.ti[2].to_u32())
+    to.push(m.brush.to_u32())
+}
+
+/// `Light`: seven vectors.
+@inline(never)
+fn pack_light(l: RLight, mut to: Vec<u32>) {
+    push_v(mut to, l.pos, word(l.kind.to_f64()))
+    push_v(mut to, l.dir, word(l.size))
+    push_v(mut to, l.t, word(l.radius))
+    push_v(mut to, l.b, word(l.cos_max))
+    push_v(mut to, l.color, word(l.power))
+    push_v(mut to, l.le, word(if l.camera { 1.0 } else { 0.0 }))
+    push_4(mut to, l.cos_out, l.cos_in, l.size2, l.soft.to_f64())
+}
+
+/// A direction in 24 bits, as the corner of an octahedron folded flat.
+@inline(always)
+fn pack_way(v: bleedner.math.V3) -> u32 {
+    let x = v.x.to_f32()
+    let y = v.y.to_f32()
+    let z = v.z.to_f32()
+    let k = 1.0f32 / (x.abs() + y.abs() + z.abs())
+    let low = -z * k
+    let out = if low > 0.0f32 { low } else { 0.0f32 }
+    let a = (x * k + std.f32.copysign(out, x)) * 2047.0f32 + 2047.5f32
+    let b = (y * k + std.f32.copysign(out, y)) * 2047.0f32 + 2047.5f32
+    a.to_u32_sat() | (b.to_u32_sat() << 12)
+}
+
+@inline(always)
+fn pack_dark(x: f64) -> u32 {
+    (x.to_f32() * 1023.0f32 + 0.5f32).to_u32_sat()
+}
+
+/// Whether a picture has all its pixels among the first `some`. The kernels know what to do with an empty one.
+fn pack_whole(img: bleedner.mesh.Img, some: u64) -> bool {
+    img.w == 0 || img.h == 0 || (img.w <= 0xffff_ffff && img.h <= 0xffff_ffff && img.w * img.h <= some)
+}
+
+/// Whether the kernels find the material of a triangle and all the records that it has them look up: the normals across its
+/// edges, and as far past them as its material says, its UVs and its corners before a bend.
+@inline(always)
+fn pack_within(c: Ctx, a: TriAttr, count: u64) -> bool {
+    if a.mat.to_u64() >= count {
+        return false
+    }
+    let m = c.mats[a.mat.to_u64()]
+    let uv = if m.tscale < 0.0 { (-m.tscale).to_u64() } else { 0u64 }
+    if a.edge == std.u32.MAX {
+        return uv == 0 && m.rest == 0u32
+    }
+    let at = a.edge.to_u64() * 3
+    if at + std.num.max(uv, m.rest.to_u64()) + 3 > c.edges.len() {
+        return false
+    }
+    // A list of edges, and the edges in it.
+    let told = c.edges[at]
+    if told.x < LISTED {
+        return true
+    }
+    let many = (told.x - LISTED).to_u64()
+    let from = told.y.to_u64()
+    if many == 0 || many > RIMS || from + many > c.rims.lists.len() {
+        return false
+    }
+    for i in from..from + many {
+        if c.rims.lists[i].to_u64() * 4 + RIM > c.rims.of.len() {
+            return false
+        }
+    }
+    true
+}
+
+/// Packs what `render` has made ready. The scene is untrusted: what a card has no room or no numbers for is refused,
+/// with words for the message. With `bare` the card has the
+/// corners, normals and edges, and they stay empty. `spp` is that of a moment, and what falls comes from `gpu_fall` (in `c.fall`).
+@inline(never)
+fn gpu_pack(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, spp: u64, exposure: f64, bloom: f64, bare: bool) -> Result<Packed, str> needs { std.tasks.Tasks } {
+    if c.bounces > 0xffff_ffff {
+        return .Err("The GPU bounce count exceeds 32 bits")
+    }
+    // As on the CPU, a transparent background gets no glow and no lens.
+    let glow = bloom.to_f32()
+    glow = if c.clear { 0.0f32 } else if glow < 1.0f32 { glow } else { 1.0f32 }
+    let lens = if c.clear { 0.0 } else { rs.lens }
+    // The reach of the glow grows with the height, so a very thin picture would hold up a card.
+    if glow > 0.0f32 && h > 16384 {
+        return .Err("The GPU bloom supports heights up to 16384. Set render(bloom=0) or use --cpu.")
+    }
+    let n = c.bvh.tris.len()
+    if n > 0xffff_ffff / 3 || (c.edges.len() + c.rims.of.len() / 4) * 4 + c.rims.lists.len() > 0xffff_ffff {
+        return .Err("The GPU triangle or edge index exceeds 32 bits")
+    }
+    for i in 0..c.mats.len() {
+        let m = c.mats[i]
+        // The number of UVs of a part tells where they are, in single precision.
+        if m.tscale < -16777216.0 {
+            return .Err("The GPU supports up to 5.5 million triangles in a part with pictures on by UVs; use --cpu")
+        }
+        for id in m.ti {
+            if id.to_u64() > c.imgs.len() {
+                return .Err("missing texture referenced by a material")
+            }
+        }
+    }
+
+    let corners = bleedner.math.filled32(if bare { 0 } else { n * 12 }, 0u32)
+    let normals = bleedner.math.filled32(if bare { 0 } else { n * 12 }, 0u32)
+    // As many as have a place for their pattern.
+    let count = std.num.min(c.mats.len(), c.tex.len())
+    let odd = std.sync.Atomic.new<u64>(0u64)
+    std.tasks.par_for_chunks_mut(mut corners, PACK_EACH * 12) { (part: u64, mut to: [u32]) -> () =>
+        let bad = false
+        for k in 0..to.len() / 12 {
+            let t = c.bvh.tris[part * PACK_EACH + k]
+            put_v(mut to, k * 12, t.p0, 0u32)
+            put_v(mut to, k * 12 + 4, t.p0.add(t.e1), 0u32)
+            put_v(mut to, k * 12 + 8, t.p0.add(t.e2), 0u32)
+            for j in k * 12..k * 12 + 12 {
+                // All bits of the exponent: no number, or one too large.
+                bad = bad || (to[j] & 0x7f80_0000) == 0x7f80_0000
+            }
+        }
+        if bad {
+            odd.store(1u64, .Relaxed)
+        }
+    }
+    if odd.load(.Relaxed) > 0 {
+        return .Err("The GPU requires finite single-precision coordinates")
+    }
+    std.tasks.par_for_chunks_mut(mut normals, PACK_EACH * 12) { (part: u64, mut to: [u32]) -> () =>
+        let bad = false
+        for k in 0..to.len() / 12 {
+            let a = c.bvh.attrs[part * PACK_EACH + k]
+            bad = bad || !pack_within(c, a, count)
+            put_v(mut to, k * 12, a.n0, a.mat)
+            put_v(mut to, k * 12 + 4, a.n1, a.edge)
+            put_v(mut to, k * 12 + 8, a.n2, 0u32)
+        }
+        if bad {
+            odd.store(1u64, .Relaxed)
+        }
+    }
+    let floor = if c.ground is .Some(g) { g.1 < count } else { true }
+    if odd.load(.Relaxed) > 0 || !floor {
+        return .Err("a triangle has a material or a record that is not there")
+    }
+    // The records of the triangles, then the hard edges of all lists, then the lists: see rims.h.
+    let rims = c.edges.len()
+    let lists = rims + c.rims.of.len() / 4
+    let edges = bleedner.math.filled32(if bare { 0 } else { (lists + (c.rims.lists.len() + 3) / 4) * 4 }, 0u32)
+    std.tasks.par_for_chunks_mut(mut edges, PACK_EACH * 4) { (part: u64, mut to: [u32]) -> () =>
+        for k in 0..to.len() / 4 {
+            let i = part * PACK_EACH + k
+            if i < rims {
+                put_v(mut to, k * 4, c.edges[i], 0u32)
+            } else if i < lists {
+                for j in 0..4 {
+                    to[k * 4 + j] = c.rims.of[(i - rims) * 4 + j].to_bits()
+                }
+            } else {
+                for j in 0..4 {
+                    let l = (i - lists) * 4 + j
+                    if l < c.rims.lists.len() {
+                        to[k * 4 + j] = c.rims.lists[l] + rims.to_u32()
+                    }
+                }
+            }
+        }
+    }
+    // A triangle with a list has where it starts, how long it is and its widest radius beside its three records. UVs and corners are
+    // among the records too, so only the triangles tell which are lists.
+    if !bare && !c.rims.lists.is_empty() {
+        for a in c.bvh.attrs {
+            if a.edge != std.u32.MAX {
+                let at = a.edge.to_u64() * 3
+                let told = c.edges[at]
+                if told.x >= LISTED {
+                    put_v(mut edges, at * 4, bleedner.math.V3.zero(), (lists * 4 + told.y.to_u64()).to_u32())
+                    edges[at * 4 + 7] = (told.x - LISTED).to_u32()
+                    edges[at * 4 + 11] = word(told.z)
+                }
+            }
+        }
+    }
+
+    let materials: Vec<u32> = bleedner.math.room<u32>(count * 56)
+    for i in 0..count {
+        pack_material(c.mats[i], c.tex[i], mut materials)
+    }
+    let lights: Vec<u32> = bleedner.math.room<u32>(c.lights.len() * 28)
+    for i in 0..c.lights.len() {
+        pack_light(c.lights[i], mut lights)
+    }
+    let emitters: Vec<u32> = bleedner.math.room<u32>(c.emit_tri.len() * 4)
+    for i in 0..c.emit_tri.len() {
+        let tri = c.emit_tri[i]
+        let m = c.mats[c.bvh.attrs[tri.to_u64()].mat.to_u64()]
+        emitters.push(tri)
+        emitters.push(word(c.emit_cdf[i]))
+        emitters.push(word(m.emissive.mul(m.emission_strength).lum()))
+        emitters.push(0u32)
+    }
+
+    let a = c.air
+    let weather = a.lit || a.much > 0.0 || a.low > 0.0 || a.wet > 0.0
+    // The kernels for `--better` know neither strands nor weather. The usual ones find the right light too, with more noise.
+    let asked = c.better && !rs.fast
+    let better = asked && c.hair.tris.is_empty() && !weather
+    let taught = better && !c.env.strips.is_empty()
+
+    // The sky's picture is the last. Its fourth numbers are how likely a pixel is, added up: over all, or with `better` anew in
+    // each row, and behind the pixels are the same of the rows then, one in four numbers, and of its upright strips.
+    let images: Vec<u32> = bleedner.math.room<u32>(c.imgs.len() * 4)
+    let sky: [u32; 4] = [0u32; 4]
+    let sized = 0u64
+    for i in 0..c.imgs.len() {
+        let img = c.imgs[i]
+        let env = i + 1 == c.imgs.len() && c.env.img.is_some()
+        // Pictures on by UVs have smaller copies behind them, and so has the sky then, which needs none.
+        let some = if env { c.env.cdf.len() } else { img.len() }
+        if some > 0xffff_ffff || sized + some > 0xffff_ffff {
+            return .Err("The GPU texture index exceeds 32 bits")
+        }
+        if !pack_whole(img, some) {
+            return .Err("a picture has not all its pixels")
+        }
+        let info: [u32; 4] = [img.w.to_u32(), img.h.to_u32(), sized.to_u32(), some.to_u32()]
+        for v in info {
+            images.push(v)
+        }
+        if env {
+            sky = info
+        }
+        sized += some
+    }
+    let behind = if !better || c.env.img.is_none() { 0u64 } else if taught { c.env.h * 5 } else { c.env.h }
+    if sized + behind > 0xffff_ffff {
+        return .Err("The GPU texture index exceeds 32 bits")
+    }
+    let pixels = bleedner.math.filled32((sized + behind) * 4, 0u32)
+    for i in 0..c.imgs.len() {
+        let img = c.imgs[i]
+        let env = i + 1 == c.imgs.len() && c.env.img.is_some()
+        let from = images[i * 4 + 2].to_u64()
+        let some = images[i * 4 + 3].to_u64()
+        std.tasks.par_for_chunks_mut(mut pixels[from * 4..(from + some) * 4], PACK_EACH * 4) { (part: u64, mut to: [u32]) -> () =>
+            for k in 0..to.len() / 4 {
+                let j = part * PACK_EACH + k
+                put_v(mut to, k * 4, img.at(j), if !env { 0u32 } else if better { word(c.env.in_row(j)) } else { word(c.env.cdf[j]) })
+            }
+        }
+    }
+    let sky_shares: Vec<f64> = Vec.new<f64>()
+    if behind > 0 {
+        let all = c.env.cdf[c.env.cdf.len() - 1]
+        for y in 0..c.env.h {
+            pixels[(sized + y) * 4] = word(if y + 1 == c.env.h { 1.0 } else { c.env.rows[y] / all })
+        }
+        for i in 0..c.env.strips.len() {
+            pixels[(sized + c.env.h) * 4 + i] = word(c.env.strips[i] / all)
+        }
+        if taught {
+            sky_shares = c.env.shares()
+        }
+    }
+
+    // The pieces of the strands of fur. Each is its start and radius, its way and how much that grows, then in bits the
+    // way of the strand at both ends, how dark it is there, and its material.
+    let hair = bleedner.math.filled32(c.hair.tris.len() * 12, 0u32)
+    if !hair.is_empty() && count > 1 << 18 {
+        return .Err("The GPU supports up to 262144 materials in a scene with fur; use --cpu")
+    }
+    std.tasks.par_for_chunks_mut(mut hair, PACK_EACH * 12) { (part: u64, mut to: [u32]) -> () =>
+        let bad = false
+        for k in 0..to.len() / 12 {
+            let t = c.hair.tris[part * PACK_EACH + k]
+            let a = c.hair.attrs[part * PACK_EACH + k]
+            bad = bad || a.mat.to_u64() >= count
+            put_v(mut to, k * 12, t.p0, word(t.e2.x))
+            put_v(mut to, k * 12 + 4, t.e1, word(t.e2.y))
+            to[k * 12 + 8] = pack_way(a.n0) | (a.mat << 24)
+            to[k * 12 + 9] = pack_way(a.n1) | ((a.mat >> 8) << 24)
+            to[k * 12 + 10] = pack_dark(a.n2.x) | (pack_dark(a.n2.y) << 10) | (pack_dark(a.n2.z) << 20) | ((a.mat >> 16) << 30)
+            to[k * 12 + 11] = a.edge
+        }
+        if bad {
+            odd.store(1u64, .Relaxed)
+        }
+    }
+    if odd.load(.Relaxed) > 0 {
+        return .Err("a strand of fur has a material that is not there")
+    }
+
+    let air: Vec<u32> = Vec.new<u32>()
+    if weather {
+        push_v(mut air, a.wind, word(a.t))
+        push_4(mut air, a.low, a.wet, a.unit, if c.env.img.is_none() { 2.5 } else { 1.0 })
+        air.push(word(if a.rain { 0.85 } else { 0.45 }))
+        air.push(if a.lit { 1u32 } else { 0u32 })
+        // What falls has the last material.
+        air.push(if count > 0 { (count - 1).to_u32() } else { std.u32.MAX })
+        // Depths of samples take 1 GB at most.
+        air.push(std.num.max(std.num.min(std.num.min(spp, 64u64), (1 << 28) / (w * h)), 1u64).to_u32())
+    }
+    let many = 0u64
+    for r in c.fall {
+        many += r.len()
+    }
+    let fall: Vec<u32> = bleedner.math.room<u32>(many)
+    for r in c.fall {
+        for v in r {
+            fall.push(v.to_bits())
+        }
+    }
+
+    let world = c.world
+    let clear = true
+    for i in 0..c.opaque.len() {
+        clear = clear && c.opaque[i]
+    }
+    let cfg: Vec<u32> = bleedner.math.room<u32>(68)
+    push_v(mut cfg, cam.pos, word(cam.tan_half))
+    push_v(mut cfg, cam.fwd, word(if cam.ortho { cam.ortho_h } else { 0.0 }))
+    push_v(mut cfg, cam.right, word(cam.aperture))
+    push_v(mut cfg, cam.up, word(cam.focus))
+    let ground = c.ground ?? (0.0, 0xffff_ffffu64)
+    push_4(mut cfg, ground.0, c.clamp, c.pix, c.emit_total)
+    for v in [w, h, spp, c.bounces, ground.1, c.lights.len(), c.emit_tri.len(), n, rs.seed & 0xffff_ffff, rs.seed >> 32] {
+        cfg.push(v.to_u32())
+    }
+    cfg.push(if clear { 1u32 } else { 0u32 })
+    cfg.push(if c.clear { 1u32 } else { 0u32 })
+    push_v(mut cfg, world.top, word(world.strength))
+    push_v(mut cfg, world.horizon, word(world.physical))
+    push_v(mut cfg, world.bottom, word(world.fog))
+    push_v(mut cfg, world.sun_dir, word(world.sun_strength))
+    push_v(mut cfg, world.glow, word(world.glow_height))
+    push_v(mut cfg, world.fog_color, word(world.fog_height))
+    push_4(mut cfg, c.env.rot, world.sweep.x, world.sweep.y, world.sweep.z)
+    push_v(mut cfg, world.room, word(if better { 1.0 } else { 0.0 }))
+    for v in sky {
+        cfg.push(v)
+    }
+
+    .Ok(Packed {
+        blobs: [move cfg, move corners, move normals, move edges, move materials, move lights, move emitters, move images, move pixels, move hair, move air, move fall],
+        settings: [exposure.to_f32(), rs.tonemap.to_f64().to_f32(), glow, lens.to_f32()],
+        denoise: rs.denoise && spp < 4096,
+        better,
+        plain: asked && !better,
+        sky: move sky_shares,
+    })
+}
+
+/// How much of the brightness of its row pixel i and those before it there have, 0 to 1.
+fn Env.in_row(env: Env, i: u64) -> f64 {
+    let y = i / env.w
+    let from = if y > 0 { env.rows[y - 1] } else { 0.0 }
+    if i % env.w + 1 == env.w { 1.0 } else { (env.cdf[i] - from) / (env.rows[y] - from) }
+}
+
+/// The flakes or drops of a picture for the card, for `Ctx.fall`, 16 numbers each: `Flake` in fall.h. As `fall_rows`, but
+/// without their light, which the card finds.
+@inline(never)
+fn gpu_fall(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64) -> Vec<Vec<f32>> needs { std.tasks.Tasks } {
+    let a = c.air
+    // A quarter of a frame's time, for rain half, or the part of it that this moment is.
+    let open = (if rs.shutter > 0.0 { rs.shutter } else if a.rain { 0.5 } else { 0.25 }) / a.fps
+    let n = std.num.min((a.much * if a.rain { 200.0 } else { 600.0 }).to_u64(), 100000u64)
+    let out: Vec<Vec<f32>> = bleedner.math.room<Vec<f32>>(n)
+    for _ in 0..n {
+        out.push(Vec.new<f32>())
+    }
+    std.tasks.par_for_chunks_mut(mut out, 4) { (part: u64, mut to: [Vec<f32>]) -> () =>
+        let st: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+        let half: [f64; 2] = [w.to_f64() * 0.5, h.to_f64() * 0.5]
+        for k in 0..to.len() {
+            let row: Vec<f32> = Vec.new<f32>()
+            let from = (part * 4 + k) * 1024
+            for i in from + 1..from + 1025 {
+                // No samples: where it is, in place of its light.
+                if flake(c, cam, i, mut st, 0u64, 0u64, open, half) is .Some(f) {
+                    for v in f {
+                        row.push(v.to_f32())
+                    }
+                    row.push(gleam(a, i).to_f32())
+                    row.push(i.to_f64().to_f32())
+                    row.push(0.0f32)
+                    row.push(0.0f32)
+                }
+            }
+            to[k] = move row
+        }
+    }
+    out
+}
+
+/// How flake `i` turns its flat side to the light, as `flake` works it out.
+@overflow(wrap)
+fn gleam(a: bleedner.lang.Air, i: u64) -> f64 {
+    let s = bleedner.math.hash32(i.to_u32())
+    for _ in 0..4 {
+        let _ = dice(mut s)
+    }
+    let _ = toss(mut s)
+    let own = thin(toss(mut s) + splat4(0.5))
+    1.0 + 0.5 * round((4.0 + 7.0 * own.z) * a.t * 1.3 + own.y * 40.0).1
+}

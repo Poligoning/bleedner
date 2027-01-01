@@ -1,0 +1,6 @@
+# Strands with a transparent backdrop, moving and out of focus: alpha and the moments of the shutter.
+ball = sphere(0.3, segs=32, at=(-0.4+1.5*t,0,0.4)) | mat("coat", color="#8a5a30") | fur(length=0.09, clump=0.4)
+orb = sphere(0.25, segs=48, at=(0.5,-0.4,0.35)) | mat("glass")
+light("area", at=(1,-2,2.5), look=(0,0,0.3), size=1, power=120)
+camera((0,-3,1), (0,0,0.4), fov=34, aperture=0.03, focus=3)
+render(size=(480,270), spp=64, transparent=true, fps=10, shutter=0.5)

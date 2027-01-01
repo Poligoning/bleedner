@@ -1,0 +1,13 @@
+# Flat shapes, curves and most operations once.
+gearish = extrude2d([((1+0.1*(i%2))*cos(2*pi*i/40), (1+0.1*(i%2))*sin(2*pi*i/40)) for i in range(40)], 0.2, holes=[[(0.3,0),(0,0.3),(-0.3,0),(0,-0.3)]])
+badge = extrude2d(rect2d(0.6,0.4) | fillet2d(0.06) | cut2d(circle2d(0.05)), 0, 0.05) | move(2,0,0)
+soft = box(0.8) | subsurf(2) | move(4,0,0)
+hollow = box(0.8) | shell(0.05) | move(6,0,0)
+round = box(0.8) | fillet(all, 0.08, segs=4) | move(8,0,0)
+twin = box(0.3, at=(0.6,0,0)) | mirror("x") | move(10,0,0)
+wheel = cyl(0.05, 0.3) | radial(9, r=0.5) | add(torus(0.5, 0.06)) | move(12,0,0)
+both = sphere(0.5) * box(0.8) | move(14,0,0)
+few = icosphere(0.5, 3) | decimate(0.3) | move(16,0,0)
+even = sphere(0.5) | remesh(0.08) | move(18,0,0)
+word = text3d("Bleedner", 0.4, 0.1) | move(20,0,0)
+vase = loft([(0,[(0.3*cos(i*0.5236),0.3*sin(i*0.5236)) for i in range(12)]),(0.5,[(0.5*cos(i*0.5236),0.5*sin(i*0.5236)) for i in range(12)]),(1,[(0.2,-0.2),(0.2,0.2),(-0.2,0.2),(-0.2,-0.2)])]) | move(22,0,0)

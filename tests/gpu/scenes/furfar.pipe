@@ -1,0 +1,9 @@
+# Fur 800 m from the origin, on a large and on a tiny part, and strands that cross a pane of glass.
+ground = box(6,6,0.1, at=(800,600,49.95)) | mat("concrete")
+big = sphere(0.4, segs=48, at=(799.4,600,50.42)) | mat("coat", color="#8a5a30") | fur(length=0.1, clump=0.5, curl=0.3)
+small = sphere(0.05, segs=24, at=(800.25,599.2,50.06)) | mat("coat", color="#d8cdbb") | fur(length=0.012)
+pane = box(0.9,0.02,0.7, at=(800.5,599.8,50.4)) | rot(0,0,0) | mat("glass")
+rug = box(0.8,0.8,0.02, at=(800.6,600.3,50.01)) | mat("wool", color="#2a4f7a") | fur(length=0.05, lift=1, density=0.5)
+light("area", at=(798.5,597.5,53), look=(800,600,50.4), size=1, power=250)
+camera((800.4,596.9,51.3), (800,600,50.3), fov=32)
+render(size=(480,270), spp=64)

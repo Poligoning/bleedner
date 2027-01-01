@@ -1,0 +1,125 @@
+// --merge: the parts of a scene as one mesh with one material, so that a game draws them in one go.
+//
+// Their colours are squares of 4 x 4 pixels in small pictures, and all corners of a part point at the
+// middle of its own. A part that this can't show as it is stays on its own, and is named.
+// tools/glb_atlas.py does the same for parts with pictures.
+
+namespace bleedner.merge
+
+pub struct Merged {
+    /// Whether each part is in it.
+    pub on: Vec<bool>,
+    /// Of each square its colour, then clearcoat, roughness and metallic, then the light it gives.
+    looks: Vec<bleedner.math.V3>,
+    /// How many squares there are in a row, and rows.
+    side: u64,
+    /// What all of them are, and the box around them with the material.
+    pub soup: bleedner.export.Shaded,
+    pub mesh: bleedner.mesh.Mesh,
+}
+
+/// Picture `k` as a PNG: 0 the colours, 1 clearcoat, roughness and metallic, 2 the light.
+@inline(never)
+pub fn Merged.png(a: Merged, k: u64) -> Vec<u8> {
+    let w = a.side * 4
+    let px: Vec<u8> = bleedner.math.room(w * w * 3)
+    let share = if k > 1 { 1.0 / a.mesh.mat.view().emission_strength } else { 1.0 }
+    let y: u64 = 0
+    while y < w {
+        let x: u64 = 0
+        while x < w {
+            let i = ((y / 4) * a.side + x / 4) * 3 + k
+            let c = (if i < a.looks.len() { a.looks[i] } else { bleedner.math.V3.zero() }).mul(share)
+            px.push(bleedner.export.level(c.x, k != 1))
+            px.push(bleedner.export.level(c.y, k != 1))
+            px.push(bleedner.export.level(c.z, k != 1))
+            x += 1
+        }
+        y += 1
+    }
+    bleedner.export.png(w, w, 3, px)
+}
+
+priv fn furry(parts: Vec<(str, bleedner.mesh.Mesh)>, i: u64) -> bool {
+    i < parts.len() && parts[i].1.mat.view().rest > 0
+}
+
+/// Makes one part of those that fit. `told` gets how many there are, and which are not among them.
+@inline(never)
+pub fn merge(parts: Vec<(str, bleedner.mesh.Mesh)>, takes: Vec<bleedner.export.Take>, mut told: str) -> Merged {
+    let a = Merged { on: Vec.new(), looks: Vec.new(), side: 1, soup: bleedner.export.Shaded.none(), mesh: bleedner.mesh.Mesh.new() }
+    let light = 0.0
+    let coat = 0.0
+    let thin = false
+    let i: u64 = 0
+    while i < parts.len() {
+        let m = parts[i].1
+        let mt = m.mat.view()
+        let plain: [u8; 6] = [0, 0, 0, 0, 0, 0]
+        let why = if furry(parts, i) || furry(parts, i + 1) {
+            "fur"
+        } else if !(takes[i].poses.is_empty() && takes[i].path.is_empty()) {
+            "moving"
+        } else if mt.alpha < 1.0 || mt.transmission > 0.0 {
+            "see-through"
+        } else if mt.sheen > 0.0 {
+            "sheen"
+        } else if mt.ti != plain {
+            "textured"
+        } else {
+            ""
+        }
+        a.on.push(why.is_empty())
+        if !why.is_empty() {
+            bleedner.text.put5(mut told, bleedner.text.sep(), parts[i].0.clone(), " (", why.clone(), ")")
+            i += 1
+            continue
+        }
+        let look: [bleedner.math.V3; 3] = [bleedner.export.mean_color(mt), bleedner.math.v3(mt.clearcoat, mt.roughness, mt.metallic), mt.emissive.mul(mt.emission_strength)]
+        thin = thin || (mt.thin && bleedner.mesh.is_open(m))
+        light = bleedner.math.fmax(light, look[2].max_comp())
+        coat = bleedner.math.fmax(coat, mt.clearcoat)
+        let k: u64 = 0
+        while k < a.looks.len() && !(a.looks[k] == look[0] && a.looks[k + 1] == look[1] && a.looks[k + 2] == look[2]) {
+            k += 3
+        }
+        if k == a.looks.len() {
+            a.looks.push(look[0])
+            a.looks.push(look[1])
+            a.looks.push(look[2])
+        }
+        let sh = bleedner.export.shade(m)
+        a.soup.join(sh)
+        while a.soup.uv.len() < a.soup.idx.len() {
+            a.soup.uv.push(bleedner.math.V3.splat((k / 3).to_f64()))
+        }
+        i += 1
+    }
+    while a.side * a.side * 3 < a.looks.len() {
+        a.side = a.side * 2
+    }
+    let n = a.side.to_f64()
+    let ti: u64 = 0
+    while ti < a.soup.uv.len() {
+        let t = a.soup.uv[ti].x
+        let y = (t / n).floor()
+        a.soup.uv[ti] = bleedner.math.v3((t - y * n + 0.5) / n, 1.0 - (y + 0.5) / n, 1.0)
+        ti += 1
+    }
+    let (lo, hi) = bleedner.mesh.extent(a.soup.pos)
+    a.mesh.verts.push(lo)
+    a.mesh.verts.push(hi)
+    let mb = a.mesh.mat.view_of_mut()
+    mb[0].thin = mb[0].thin || thin
+    mb[0].name = bleedner.text.st("merged")
+    mb[0].color = bleedner.math.V3.splat(1.0)
+    mb[0].roughness = 1.0
+    mb[0].metallic = 1.0
+    mb[0].clearcoat = coat
+    mb[0].emissive = bleedner.math.V3.splat(if light > 0.0 { 1.0 } else { light })
+    mb[0].emission_strength = light
+    mb[0].ti = [1, 1, 1, 0, 0, 0]
+    // It has UVs.
+    mb[0].set(.None, bleedner.math.one(lo))
+    a
+}

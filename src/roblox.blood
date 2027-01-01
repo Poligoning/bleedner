@@ -1,0 +1,2526 @@
+// `bleedner eval --roblox`: a GLB or OBJ that Roblox Studio takes as it is, and beside it a script for Studio's
+// command bar that sets what the importer loses.
+//
+// Sizes are in studs of 0.28 m. A part over the triangle limit is cut into pieces by planes, after its normals
+// are worked out, so that no seam shows; each cut is closed with a cap.
+
+namespace bleedner.roblox
+
+/// Triangles in one mesh, by Roblox's general specifications.
+pub const MOST: u64 = 20000;
+/// From how many MeshParts on, or copies among them, there is a warning: our choice. Roblox gives no limit, but takes 1,000
+/// draw calls as its example of a budget.
+priv const MANY: u64 = 1000
+priv const COPIES: u64 = 200
+/// Bytes in one upload, by Roblox's guide to the Assets API.
+priv const LARGEST: u64 = 20000000
+/// The longest side of a part, and the shortest that is worth having, in studs.
+priv const LONGEST: f64 = 2048.0;
+priv const SHORTEST: f64 = 0.05;
+/// Parts smaller than this all over get no collision boxes.
+priv const BUMPS: f64 = 0.5;
+priv const STUD_MM: f64 = 280.0;
+
+/// The options.
+@derive(Copy)
+pub struct Want {
+    pub on: bool,
+    /// The numbers of the script are studs.
+    pub studs: bool,
+    /// Simplify a part over the limit instead of splitting it.
+    pub simple: bool,
+    /// Most collision boxes for one part.
+    pub most: u64,
+    /// Stairs get a ramp.
+    pub ramps: bool,
+    /// Pixels a side of the pictures; 0: by the size of the part.
+    pub pixels: u64,
+    /// Lamps light what is round them.
+    pub lights: bool,
+    /// The script gives copies the mesh of the first of them.
+    pub share: bool,
+}
+
+pub fn Want.none() -> Want {
+    Want { on: false, studs: false, simple: false, most: 16, ramps: false, pixels: 0, lights: true, share: false }
+}
+
+/// Whether `args[i]` is one of the options here; `i` moves on to the value of one that has it.
+pub fn Want.take(mut w: Want, args: Vec<str>, mut i: u64) -> Result<bool, str> {
+    let k = bleedner.text.which(args[i], "--roblox --studs --roblox-decimate --collide-ramps --collide --texture --no-lights --share-meshes")
+    if k > 7 {
+        return .Ok(false)
+    }
+    w.on = true
+    if k == 1 {
+        w.studs = true
+    } else if k == 2 {
+        w.simple = true
+    } else if k == 3 {
+        w.ramps = true
+    } else if k == 6 {
+        w.lights = false
+    } else if k == 7 {
+        w.share = true
+    } else if k >= 4 {
+        i += 1
+        let n: Option<u64> = if i < args.len() { bleedner.text.parse_usize(args[i]) } else { .None }
+        match n {
+            .Some(n) if k == 5 && n >= 16 && n <= 4096 => { w.pixels = n },
+            _ if k == 5 => return .Err(bleedner.text.st("--texture needs a number from 16 to 4096: the pixels a side of each picture")),
+            .Some(n) if n <= 256 => { w.most = n },
+            _ => return .Err(bleedner.text.st("--collide needs a number from 0 to 256: the most collision boxes for one part")),
+        }
+    }
+    .Ok(true)
+}
+
+/// The parts to write: all that show, or all there are.
+pub fn shown(sc: bleedner.lang.Scene, all: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < sc.parts.len() {
+        if all || sc.shown(sc.parts[i].0) {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Where the script for Studio goes: `path` with .luau for its ending.
+pub fn beside(path: str) -> str {
+    let end = path.len()
+    let i = end
+    while i > 0 && path.byte(i - 1) != 47u8 {
+        i -= 1
+        if path.byte(i) == 46u8 {
+            end = i
+            break
+        }
+    }
+    bleedner.text.cat2(path[0..end].clone(), ".luau")
+}
+
+// ------------------------------------------------------------------ triangles
+
+/// Triangles, three corners each: Y up, in studs, as seen from the part's pivot. All numbers are ones that a
+/// 32-bit float holds, so that points that are equal here are equal in the file.
+struct Soup {
+    pos: Vec<bleedner.math.V3>,
+    nrm: Vec<bleedner.math.V3>,
+    /// (u, v, 1), v up; empty for none.
+    uv: Vec<bleedner.math.V3>,
+}
+
+fn Soup.new() -> Soup {
+    Soup { pos: Vec.new(), nrm: Vec.new(), uv: Vec.new() }
+}
+
+fn Soup.len(s: Soup) -> u64 {
+    s.pos.len() / 3
+}
+
+fn single(x: f64) -> f64 {
+    x.to_f32().to_f64() + 0.0
+}
+
+fn single3(p: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(single(p.x), single(p.y), single(p.z))
+}
+
+/// Adds triangle `t` of `o`.
+fn Soup.take_tri(mut s: Soup, o: Soup, t: u64) {
+    let c = t * 3
+    while c < t * 3 + 3 {
+        s.pos.push(o.pos[c])
+        s.nrm.push(o.nrm[c])
+        if !o.uv.is_empty() {
+            s.uv.push(o.uv[c])
+        }
+        c += 1
+    }
+}
+
+/// Numbers for the points of `pos`: the same for equal ones, from 0 on.
+fn numbered(pos: Vec<bleedner.math.V3>) -> bleedner.export.Shaded {
+    let sh = bleedner.export.Shaded.none()
+    sh.pos = pos.clone()
+    sh.nrm = bleedner.math.filled(pos.len(), bleedner.math.V3.zero())
+    sh.idx = bleedner.math.iota32(pos.len().to_u32())
+    let src: Vec<u32> = Vec.new()
+    bleedner.export.weld(sh, mut src)
+}
+
+/// How many of the sorted `keys` are `k`.
+fn count_of(keys: Vec<u64>, k: u64) -> u64 {
+    let lo = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if keys[mid] < k { lo = mid + 1 } else { hi = mid }
+    }
+    let n = 0u64
+    while lo + n < keys.len() && keys[lo + n] == k {
+        n += 1
+    }
+    n
+}
+
+/// What of some triangles lies in a plane: the corners there, and the edges between two of them, by their places in `pos`.
+struct Rim {
+    pos: Vec<bleedner.math.V3>,
+    edges: Vec<(u32, u32)>,
+}
+
+/// Adds what the triangles `pos` have in the plane at `w` across `ax`.
+fn Rim.take(mut r: Rim, pos: Vec<bleedner.math.V3>, ax: u64, w: f64) {
+    let t = 0u64
+    while t + 2 < pos.len() {
+        let on = [pos[t].axis(ax) == w, pos[t + 1].axis(ax) == w, pos[t + 2].axis(ax) == w]
+        let at = [0u32; 3]
+        for k in 0..3 {
+            if on[k] {
+                at[k] = r.pos.len().to_u32()
+                r.pos.push(pos[t + k])
+            }
+        }
+        for k in 0..3 {
+            let n = (k + 1) % 3
+            if on[k] && on[n] {
+                r.edges.push((at[k], at[n]))
+            }
+        }
+        t += 3
+    }
+}
+
+/// The different points there, and the directed edges, `from << 32 | to`, that no other triangle runs the other way.
+fn Rim.open(r: Rim) -> (Vec<bleedner.math.V3>, Vec<u64>) {
+    let all = numbered(r.pos)
+    let keys: Vec<u64> = bleedner.math.room(r.edges.len())
+    for e in r.edges {
+        let a = all.idx[e.0.to_u64()].to_u64()
+        let b = all.idx[e.1.to_u64()].to_u64()
+        if a != b {
+            keys.push((a << 32) | b)
+        }
+    }
+    bleedner.math.sort_keys(mut keys)
+    let out: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        let j = i
+        while j < keys.len() && keys[j] == k {
+            j += 1
+        }
+        let back = count_of(keys, (k << 32) | (k >> 32))
+        let n = j - i
+        while n > back {
+            out.push(k)
+            n -= 1
+        }
+        i = j
+    }
+    (std.mem.take(mut all.pos), out)
+}
+
+/// Where the line from `a` to `b`, on either side of the plane, meets it: the share of the way from the lesser
+/// of the two, whichever way the triangle runs, so that both triangles at the edge get the same point.
+fn meet(a: bleedner.math.V3, b: bleedner.math.V3, ax: u64, w: f64) -> (bleedner.math.V3, f64) {
+    let less = if a.x != b.x { a.x < b.x } else if a.y != b.y { a.y < b.y } else { a.z < b.z }
+    let p = if less { a } else { b }
+    let q = if less { b } else { a }
+    let t = (w - p.axis(ax)) / (q.axis(ax) - p.axis(ax))
+    let at = bleedner.ops.put(single3(p.add(q.sub(p).mul(t))), ax, w)
+    (at, if less { t } else { 1.0 - t })
+}
+
+/// The part of `s` below `w` along axis `ax`, and that above. Second, whether both have their cuts closed.
+fn cut(s: Soup, ax: u64, w: f64, eps: f64) -> (Soup, Soup, bool) {
+    let low = Soup.new()
+    let high = Soup.new()
+    let with_uv = !s.uv.is_empty()
+    let t = 0u64
+    while t < s.len() {
+        let p = [s.pos[t * 3], s.pos[t * 3 + 1], s.pos[t * 3 + 2]]
+        let d: [f64; 3] = [0.0, 0.0, 0.0]
+        let k = 0u64
+        while k < 3 {
+            let x = p[k].axis(ax) - w
+            if x.abs() <= eps {
+                p[k] = bleedner.ops.put(p[k], ax, w)
+            } else {
+                d[k] = x
+            }
+            k += 1
+        }
+        if p[0] == p[1] || p[1] == p[2] || p[2] == p[0] {
+            t += 1
+            continue
+        }
+        let below = d[0] < 0.0 || d[1] < 0.0 || d[2] < 0.0
+        let above = d[0] > 0.0 || d[1] > 0.0 || d[2] > 0.0
+        if !below && !above {
+            // It lies in the plane: the solid is behind it.
+            below = p[1].sub(p[0]).cross(p[2].sub(p[0])).axis(ax) > 0.0
+            above = !below
+        }
+        let side = 0u64
+        while side < 2 {
+            if side == 0 && below || side == 1 && above {
+                let sign = if side == 0 { -1.0 } else { 1.0 }
+                let whole = !(below && above)
+                let c = Soup.new()
+                k = 0
+                while k < 3 {
+                    let n = (k + 1) % 3
+                    let o = t * 3
+                    if whole || d[k] * sign >= 0.0 {
+                        c.pos.push(p[k])
+                        c.nrm.push(s.nrm[o + k])
+                        if with_uv { c.uv.push(s.uv[o + k]) }
+                    }
+                    if !whole && d[k] * d[n] < 0.0 {
+                        let (at, share) = meet(p[k], p[n], ax, w)
+                        c.pos.push(at)
+                        c.nrm.push(s.nrm[o + k].lerp(s.nrm[o + n], share).norm())
+                        if with_uv { c.uv.push(s.uv[o + k].lerp(s.uv[o + n], share)) }
+                    }
+                    k += 1
+                }
+                k = 2
+                while k < c.pos.len() {
+                    for i in [0u64, k - 1, k] {
+                        if side == 0 {
+                            low.pos.push(c.pos[i])
+                            low.nrm.push(c.nrm[i])
+                            if with_uv { low.uv.push(c.uv[i]) }
+                        } else {
+                            high.pos.push(c.pos[i])
+                            high.nrm.push(c.nrm[i])
+                            if with_uv { high.uv.push(c.uv[i]) }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            side += 1
+        }
+        t += 1
+    }
+    let a = low.cap(ax, w, 1.0)
+    let b = high.cap(ax, w, -1.0)
+    (low, high, a && b)
+}
+
+/// Closes the openings of `s` in the plane, with a cap that looks along `ax` (`way` 1) or against it (-1).
+/// Leaves them open, and says so, if they are no simple outlines.
+fn Soup.cap(mut s: Soup, ax: u64, w: f64, way: f64) -> bool {
+    let rim = Rim { pos: Vec.new(), edges: Vec.new() }
+    rim.take(s.pos, ax, w)
+    let (points, ends) = rim.open()
+    // The cap runs against the edges there.
+    let to: Vec<u64> = bleedner.math.room(ends.len())
+    for e in ends {
+        to.push((e << 32) | (e >> 32))
+    }
+    if to.is_empty() {
+        return true
+    }
+    bleedner.math.sort_keys(mut to)
+    let used: Vec<bool> = bleedner.math.filled(to.len(), false)
+    let loops: Vec<Vec<u32>> = Vec.new()
+    let i = 0u64
+    while i < to.len() {
+        if used[i] {
+            i += 1
+            continue
+        }
+        let l: Vec<u32> = Vec.new()
+        let first = to[i] >> 32
+        let e = i
+        while true {
+            used[e] = true
+            l.push((to[e] >> 32).to_u32())
+            let next = to[e] & 4294967295
+            if next == first {
+                break
+            }
+            // The first unused edge from there.
+            let lo = 0u64
+            let hi = to.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if (to[mid] >> 32) < next { lo = mid + 1 } else { hi = mid }
+            }
+            while lo < to.len() && (to[lo] >> 32) == next && used[lo] {
+                lo += 1
+            }
+            if lo == to.len() || (to[lo] >> 32) != next {
+                return false
+            }
+            e = lo
+        }
+        if l.len() > 2 {
+            loops.push(l)
+        }
+        i += 1
+    }
+    let n = bleedner.ops.put(bleedner.math.V3.zero(), ax, way)
+    let rings: Vec<Vec<bleedner.math.V3>> = Vec.new()
+    // Which loop each point is on, and where.
+    let place: Map<(u32, u32), (u64, u64)> = Map.new()
+    let li = 0u64
+    while li < loops.len() {
+        let r: Vec<bleedner.math.V3> = Vec.new()
+        let j = 0u64
+        while j < loops[li].len() {
+            let p = points[loops[li][j].to_u64()]
+            place.insert(flat_key(p, ax), (li, j))
+            r.push(p)
+            j += 1
+        }
+        rings.push(r)
+        li += 1
+    }
+    let outlines = rings.clone()
+    let .Some(faces) = bleedner.csg.triangulate_loops(move rings, n, 0.0) else { return false }
+    // Points on a straight side are not among those of the faces: they go back in, or the cap would not
+    // meet the sides.
+    let kept: Set<(u32, u32)> = Set.new()
+    for f in faces {
+        for p in f {
+            let _ = kept.insert(flat_key(p, ax))
+        }
+    }
+    let more = Soup.new()
+    for f in faces {
+        let ring: Vec<bleedner.math.V3> = Vec.new()
+        let j = 0u64
+        while j < f.len() {
+            let a = f[j]
+            let b = f[(j + 1) % f.len()]
+            ring.push(a)
+            let ka = place.lookup(flat_key(a, ax))
+            let kb = place.lookup(flat_key(b, ax))
+            if ka is .Some(x) && kb is .Some(y) && x.0 == y.0 {
+                let l: view Vec<bleedner.math.V3> = outlines[x.0]
+                let m = (x.1 + 1) % l.len()
+                let between: Vec<bleedner.math.V3> = Vec.new()
+                while m != y.1 && !kept.contains(flat_key(l[m], ax)) {
+                    between.push(l[m])
+                    m = (m + 1) % l.len()
+                }
+                if m == y.1 {
+                    ring.append_copy(between)
+                }
+            }
+            j += 1
+        }
+        if ring.len() == f.len() {
+            j = 2
+            while j < ring.len() {
+                more.pos.push(ring[0])
+                more.pos.push(ring[j - 1])
+                more.pos.push(ring[j])
+                j += 1
+            }
+        } else {
+            let mid = bleedner.math.V3.zero()
+            for p in f {
+                mid = mid.add(p)
+            }
+            mid = bleedner.ops.put(single3(mid.mul(1.0 / f.len().to_f64())), ax, w)
+            j = 0
+            while j < ring.len() {
+                more.pos.push(mid)
+                more.pos.push(ring[j])
+                more.pos.push(ring[(j + 1) % ring.len()])
+                j += 1
+            }
+        }
+    }
+    // It has to close what was open.
+    rim.take(more.pos, ax, w)
+    if !rim.open().1.is_empty() {
+        return false
+    }
+    let uv = if s.uv.is_empty() { bleedner.math.V3.zero() } else { s.uv[0] }
+    let some = !s.uv.is_empty()
+    for p in more.pos {
+        s.pos.push(p)
+        s.nrm.push(n)
+        if some {
+            s.uv.push(uv)
+        }
+    }
+    true
+}
+
+/// A point of a plane across `ax`, as a key.
+fn flat_key(p: bleedner.math.V3, ax: u64) -> (u32, u32) {
+    let u = p.axis((ax + 1) % 3) + 0.0
+    let v = p.axis((ax + 2) % 3) + 0.0
+    (u.to_f32().to_bits(), v.to_f32().to_bits())
+}
+
+/// The box of `s`.
+fn Soup.box(s: Soup) -> (bleedner.math.V3, bleedner.math.V3) {
+    bleedner.mesh.extent(s.pos)
+}
+
+/// The shells of `s` in groups of at most MOST triangles, near ones together; one that is over it is alone. All
+/// stay in one if a shell is inside out, as round a hollow.
+fn Soup.shells(s: Soup) -> Vec<Soup> {
+    let ids = numbered(s.pos)
+    let up = bleedner.math.iota32(ids.pos.len().to_u32())
+    let t = 0u64
+    while t < s.len() {
+        let a = ids.idx[t * 3].to_u64()
+        bleedner.mesh.unite(mut up, a, ids.idx[t * 3 + 1].to_u64())
+        bleedner.mesh.unite(mut up, a, ids.idx[t * 3 + 2].to_u64())
+        t += 1
+    }
+    // Of each shell its number, triangles, volume, and where it starts.
+    let number: Vec<u32> = bleedner.math.filled32(ids.pos.len(), std.u32.MAX)
+    let of: Vec<u32> = bleedner.math.room(s.len())
+    let count: Vec<u64> = Vec.new()
+    let vol: Vec<f64> = Vec.new()
+    let at: Vec<bleedner.math.V3> = Vec.new()
+    t = 0
+    while t < s.len() {
+        let r = bleedner.mesh.find(mut up, ids.idx[t * 3].to_u64())
+        if number[r] == std.u32.MAX {
+            number[r] = count.len().to_u32()
+            count.push(0)
+            vol.push(0.0)
+            at.push(bleedner.math.V3.splat(1e300))
+        }
+        let k = number[r].to_u64()
+        of.push(number[r])
+        count[k] = count[k] + 1
+        vol[k] = vol[k] + s.pos[t * 3].dot(s.pos[t * 3 + 1].cross(s.pos[t * 3 + 2]))
+        at[k] = at[k].min(s.pos[t * 3])
+        t += 1
+    }
+    let out: Vec<Soup> = Vec.new()
+    let whole = count.len() < 2
+    for v in vol {
+        whole = whole || v < 0.0
+    }
+    if whole {
+        return out
+    }
+    let ax = longest(s.box())[0]
+    let keys: Vec<u64> = Vec.new()
+    for p in at {
+        keys.push(bleedner.math.fkey(p.axis(ax)))
+    }
+    let group: Vec<u64> = bleedner.math.filled(count.len(), 0u64)
+    let n = 0u64
+    let have = 0u64
+    for k in bleedner.math.sort_order(keys) {
+        if have > 0 && have + count[k] > MOST {
+            n += 1
+            have = 0
+        }
+        have += count[k]
+        group[k] = n
+    }
+    let g = 0u64
+    while g <= n {
+        out.push(Soup.new())
+        g += 1
+    }
+    t = 0
+    while t < s.len() {
+        out[group[of[t].to_u64()]].take_tri(s, t)
+        t += 1
+    }
+    out
+}
+
+/// The axes, the one along which the box is longest first.
+fn longest(b: (bleedner.math.V3, bleedner.math.V3)) -> [u64; 3] {
+    let d = b.1.sub(b.0)
+    let out = [0u64, 1, 2]
+    if d.axis(out[1]) > d.axis(out[0]) { out = [1, 0, 2] }
+    if d.axis(out[2]) > d.axis(out[0]) { out = [out[2], out[0], out[1]] }
+    if d.axis(out[2]) > d.axis(out[1]) { out = [out[0], out[2], out[1]] }
+    out
+}
+
+/// `s` in pieces of at most MOST triangles. `open` tells if a cut could not be closed.
+fn pieces(move s: Soup, mut open: bool) -> Vec<Soup> {
+    let out: Vec<Soup> = Vec.new()
+    let todo: Vec<Soup> = Vec.new()
+    todo.push(s)
+    while todo.try_pop() is .Some(s) {
+        if s.len() <= MOST {
+            out.push(s)
+            continue
+        }
+        let own = s.shells()
+        if own.len() > 1 {
+            // The last comes off first.
+            while own.try_pop() is .Some(o) {
+                todo.push(o)
+            }
+            continue
+        }
+        let b = s.box()
+        let done = false
+        let axes = longest(b)
+        let a = 0u64
+        while a < 3 && !done {
+            let ax = axes[a]
+            a += 1
+            let size = b.1.axis(ax) - b.0.axis(ax)
+            if !(size > 0.0) {
+                continue
+            }
+            // As many triangles on each side as makes the pieces alike, at a point if one is near.
+            let mids: Vec<u64> = bleedner.math.room(s.len())
+            let t = 0u64
+            while t < s.len() {
+                mids.push(bleedner.math.fkey(s.pos[t * 3].axis(ax) + s.pos[t * 3 + 1].axis(ax) + s.pos[t * 3 + 2].axis(ax)))
+                t += 1
+            }
+            let ord = bleedner.math.sort_order(mids)
+            let parts = s.len() / (MOST - 1000) + 1
+            let m = ord[s.len() * (parts / 2) / parts] * 3
+            let near = (s.pos[m].axis(ax) + s.pos[m + 1].axis(ax) + s.pos[m + 2].axis(ax)) / 3.0
+            let w = single(near)
+            let far = size * 0.02
+            for p in s.pos {
+                let d = (p.axis(ax) - near).abs()
+                if d < far {
+                    far = d
+                    w = p.axis(ax)
+                }
+            }
+            let (low, high, closed) = cut(s, ax, w, size * 1e-7)
+            if low.len() == 0 || high.len() == 0 || low.len() >= s.len() || high.len() >= s.len() {
+                continue
+            }
+            open = open || !closed
+            todo.push(high)
+            todo.push(low)
+            done = true
+        }
+        if !done {
+            // Too dense to cut: it is told as over the limit.
+            out.push(s)
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ names
+
+/// `s` with only letters, digits and _, and without the endings that importers add or take off.
+pub fn clean(s: str) -> str {
+    let b: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let fine = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+        if fine {
+            b.push(c)
+        } else if !b.is_empty() && b[b.len() - 1] != 95u8 {
+            b.push(95u8)
+        }
+        i += 1
+    }
+    while !b.is_empty() && b[b.len() - 1] == 95u8 {
+        b.truncate(b.len() - 1)
+    }
+    let out = b.to_str() catch { std.Malformed { .. } => "" }
+    let low = bleedner.text.lower(out)
+    if bleedner.text.ends(low, "_node") || bleedner.text.ends(low, "_mesh") {
+        return bleedner.text.cat2(out, "_part")
+    }
+    if out.is_empty() { "part" } else { out }
+}
+
+/// `clean` for each name of a group's path.
+fn clean_path(g: str) -> str {
+    let out = ""
+    for s in g.split("/") {
+        if !out.is_empty() {
+            out.push("/")
+        }
+        out.push(clean(s))
+    }
+    out
+}
+
+/// The name for `want` that none of `taken` has, whatever the case of its letters.
+fn free(want: str, taken: Set<str>) -> str {
+    let out = want.clone()
+    let n = 2u64
+    while taken.contains(bleedner.text.lower(out)) {
+        out = bleedner.text.cat3(want.clone(), "_", n)
+        n += 1
+    }
+    out
+}
+
+/// The group of each part that has one: the last it was put in.
+fn groups_of(sc: bleedner.lang.Scene) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for t in sc.tags {
+        out.insert(t.0.clone(), t.1.clone())
+    }
+    out
+}
+
+/// `origin`, kept in `known`.
+fn origin_in(sc: bleedner.lang.Scene, g: str, mut known: Map<str, bleedner.math.V3>) -> bleedner.math.V3 {
+    if known.lookup(g) is .Some(p) {
+        return p
+    }
+    let p = origin(sc, g)
+    known.insert(g.clone(), p)
+    p
+}
+
+/// Where group `g` has its origin: by the last pivot= given to it, or else to the nearest above it.
+fn origin(sc: bleedner.lang.Scene, g: str) -> bleedner.math.V3 {
+    let best = 0u64
+    let at = bleedner.math.V3.zero()
+    for t in sc.tags {
+        let h = t.1
+        if t.0.is_empty() && h.len() >= best && (g == h || g.starts_with(bleedner.text.cat2(h.clone(), "/"))) {
+            best = h.len()
+            at = t.2
+        }
+    }
+    at
+}
+
+// ------------------------------------------------------------------ looks
+
+/// What a part looks like in Roblox where it has no pictures.
+struct Look {
+    color: bleedner.math.V3,
+    material: str,
+    clear: f64,
+    shine: f64,
+}
+
+fn Look.of(mt: bleedner.mesh.Material) -> Look {
+    let l = Look { color: bleedner.export.mean_color(mt), material: "SmoothPlastic", clear: bleedner.math.clamp(1.0 - mt.alpha, 0.0, 1.0), shine: 0.0 }
+    let glow = mt.emissive.max_comp() * mt.emission_strength
+    if glow >= 0.5 {
+        // Neon is as bright as its colour.
+        l.color = mt.emissive.mul(1.0 / mt.emissive.max_comp())
+        l.material = "Neon"
+    } else if mt.transmission > 0.0 {
+        // All clear would not be seen at all.
+        l.material = "Glass"
+        l.clear = 1.0 - (1.0 - l.clear) * (1.0 - 0.7 * bleedner.math.clamp(mt.transmission, 0.0, 1.0))
+    } else if mt.metallic >= 0.5 {
+        l.material = "Metal"
+        l.shine = if mt.roughness < 0.3 { 0.3 - mt.roughness } else { 0.0 }
+    } else if mt.sheen > 0.0 {
+        l.material = "Fabric"
+    } else if mt.clearcoat > 0.0 {
+        l.shine = 0.1 * bleedner.math.clamp(mt.clearcoat, 0.0, 1.0)
+    }
+    l.color = l.color.max(bleedner.math.V3.zero()).min(bleedner.math.V3.splat(1.0))
+    l
+}
+
+/// The pictures of a part: colour, normal, roughness in green with metalness in blue, and what gives off light in places.
+@derive(Copy)
+struct Sheets {
+    /// Which of the photos so far each is, or NONE.
+    made: [u64; 4],
+    /// The textures in the file that several parts share, in this order, or NONE.
+    known: [u64; 4],
+}
+
+fn Sheets.none() -> Sheets {
+    Sheets { made: [bleedner.bake.NONE; 4], known: [bleedner.bake.NONE; 4] }
+}
+
+fn Sheets.any(s: Sheets) -> bool {
+    s.has(0) || s.has(1) || s.has(2) || s.has(3)
+}
+
+/// Whether it has colour (0), normals (1), roughness and metal (2) or glow (3).
+fn Sheets.has(s: Sheets, k: u64) -> bool {
+    s.known[k] != bleedner.bake.NONE || s.made[k] != bleedner.bake.NONE
+}
+
+/// A photo as a PNG for the file: which one, as which map of `Material.ti`, for map 1 whether it is from a glTF file and the
+/// metalness and roughness it goes with.
+struct Photo {
+    ti: u64,
+    k: u64,
+    gl: bool,
+    by: (f64, f64),
+    png: Vec<u8>,
+    /// Its texture in the file, NONE before the first part that has it.
+    tex: u64,
+}
+
+/// The photos that the part has on by its UVs. Those that are not among `photos` yet are added: many parts may have one.
+fn Sheets.of_photos(sc: bleedner.lang.Scene, mt: bleedner.mesh.Material, mut photos: Vec<Photo>) -> Sheets needs { std.tasks.Tasks } {
+    let s = Sheets.none()
+    for k in [0u64, 1, 4] {
+        let ti = mt.ti[k].to_u64()
+        if ti == 0 || ti > sc.images.len() {
+            continue
+        }
+        let im: view bleedner.mesh.Img = sc.images[ti - 1]
+        if im.w == 0 || im.h == 0 {
+            continue
+        }
+        let gl = k == 1 && mt.gl != 0
+        let by: (f64, f64) = if k == 1 { (mt.metallic, mt.roughness) } else { (0.0, 0.0) }
+        let at = 0u64
+        while at < photos.len() && !(photos[at].ti == ti && photos[at].k == k && photos[at].gl == gl && photos[at].by.0 == by.0 && photos[at].by.1 == by.1) {
+            at += 1
+        }
+        if at == photos.len() {
+            // The alpha of a picture is one of its own.
+            let other = ti - 1 + sc.images.len() / 2
+            let holes = k == 0 && im.cut > 0 && other < sc.images.len()
+            let ink = if k == 0 { bleedner.export.INK_COLOR } else if gl { bleedner.export.INK_BOTH } else if k == 1 { bleedner.export.INK_ROUGH } else { bleedner.export.INK_PLAIN }
+            let png = if holes { bleedner.export.print(im, ink, by, .Some(sc.images[other])) } else { bleedner.export.print(im, ink, by, .None) }
+            photos.push(Photo { ti, k, gl, by, png, tex: bleedner.bake.NONE })
+        }
+        s.made[if k == 0 { 0u64 } else if k == 1 { 2u64 } else { 1u64 }] = at
+    }
+    s
+}
+
+// ------------------------------------------------------------------ the file
+
+/// The file as it grows, and the data of the script for Studio.
+struct Out {
+    obj: bool,
+    text: str,
+    /// Points, normals and UVs of the OBJ so far.
+    base: [u64; 3],
+    bin: Vec<u8>,
+    views: str,
+    accessors: str,
+    meshes: str,
+    materials: str,
+    nodes: str,
+    images: str,
+    textures: str,
+    n_view: u64,
+    n_mesh: u64,
+    n_acc: u64,
+    n_mat: u64,
+    n_tex: u64,
+    /// (group, node).
+    grouped: Vec<(str, u64)>,
+    data: str,
+}
+
+/// Three numbers for the script.
+struct Nums {
+    p: bleedner.math.V3,
+}
+
+impl bleedner.text.Piece for Nums {
+    fn put_to(x: Self, mut out: str) {
+        out.push(short(x.p.x, 4))
+        out.push(" ")
+        out.push(short(x.p.y, 4))
+        out.push(" ")
+        out.push(short(x.p.z, 4))
+    }
+}
+
+/// `x` with at most `digits` after the point, and no more of them than it needs.
+fn short(x: f64, digits: u64) -> str {
+    let s = ""
+    bleedner.text.put1(mut s, bleedner.text.fixed(x, digits))
+    let n = s.len()
+    if s.contains(".") {
+        while s.byte(n - 1) == 48u8 {
+            n -= 1
+        }
+        if s.byte(n - 1) == 46u8 {
+            n -= 1
+        }
+    }
+    let out = s[0..n].clone()
+    if out == "-0" { "0" } else { out }
+}
+
+/// A part as the script for Studio gets it.
+struct Entry {
+    name: str,
+    /// Its shape and its look, by their numbers from 1 on.
+    shape: u64,
+    look: u64,
+    mid: bleedner.math.V3,
+    /// Where its pivot is: "b", in the middle of its base, or "a x y z".
+    pivot: str,
+}
+
+/// The lines for the script that several parts share: each once, with its number from 1 on.
+struct Lines {
+    kind: str,
+    text: str,
+    seen: Map<str, u64>,
+}
+
+fn Lines.new(kind: str) -> Lines {
+    Lines { kind: kind.clone(), text: "", seen: Map.new() }
+}
+
+fn Lines.number(mut l: Lines, line: str) -> u64 {
+    if l.seen.lookup(line) is .Some(n) {
+        return n
+    }
+    let n = l.seen.len() + 1
+    bleedner.text.put4(mut l.text, l.kind.clone(), " ", line.clone(), ";\n")
+    l.seen.insert(line.clone(), n)
+    n
+}
+
+/// The digits of a place in a part, 64 of them: none that a script, a chat or a search for "--" or "]]" would take for more.
+priv const DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_."
+/// The longest part whose places have two digits: they are at most 0.005 studs off. Others have three.
+priv const SHORT: f64 = 40.0
+
+/// How far `at` is along `all`, as digits: `n` of them.
+fn digits(at: f64, all: f64, n: u64, mut out: str) {
+    let last = if n == 3 { 262143.0 } else { 4095.0 }
+    let x = if all > 0.0 { (bleedner.math.clamp(at / all, 0.0, 1.0) * last).round().to_u64() } else { 0u64 }
+    if n == 3 {
+        out.push(DIGITS[x / 4096..x / 4096 + 1])
+    }
+    out.push(DIGITS[x / 64 % 64..x / 64 % 64 + 1])
+    out.push(DIGITS[x % 64..x % 64 + 1])
+}
+
+/// The six places of an upright box from `from` to `to` in one as large as `d`.
+fn corners(from: bleedner.math.V3, to: bleedner.math.V3, d: bleedner.math.V3, mut out: str) {
+    let n: u64 = if d.max_comp() > SHORT { 3 } else { 2 }
+    for p in [from, to] {
+        for i in 0..3 {
+            digits(p.axis(i), d.axis(i), n, mut out)
+        }
+    }
+}
+
+/// The boxes of a part for the script, seen from `lo` and `hi`, the corners of the part. "*" is one that fills it; "=" and
+/// "+" begin upright ones, six places each, of two digits or three; "U" is one that sticks out, "T" a turned one, and "R" a
+/// turned space with several in it: its axes, middle and size, and their places.
+fn packed(blocks: Vec<bleedner.collide.Block>, k: f64, lo: bleedner.math.V3, hi: bleedner.math.V3) -> str {
+    let d = hi.sub(lo)
+    let mid = lo.lerp(hi, 0.5)
+    let out = ""
+    let flat = ""
+    let turns: Vec<str> = Vec.new()
+    let turned: Vec<Vec<u64>> = Vec.new()
+    let j = 0u64
+    while j < blocks.len() {
+        let b = blocks[j]
+        let ax = [bleedner.export.yup(b.axes[0]), bleedner.export.yup(b.axes[1]), bleedner.export.yup(b.axes[2])]
+        let h = b.half.mul(2.0 * k)
+        // Along the axes, whichever way round they are: the size on each.
+        let size = bleedner.math.V3.zero()
+        let level = true
+        let i = 0u64
+        while i < 3 {
+            let a = ax[i]
+            let v = bleedner.math.v3(a.x.abs(), a.y.abs(), a.z.abs())
+            level = level && v.max_comp() > 0.9999999
+            size = size.add(v.mul(h.axis(i)))
+            i += 1
+        }
+        if !level {
+            let way = ""
+            for a in [ax[0], ax[1]] {
+                bleedner.text.put6(mut way, " ", short(a.x, 5), " ", short(a.y, 5), " ", short(a.z, 5))
+            }
+            let n = 0u64
+            while n < turns.len() && turns[n] != way {
+                n += 1
+            }
+            if n == turns.len() {
+                turns.push(way)
+                turned.push([])
+            }
+            turned[n].push(j)
+            j += 1
+            continue
+        }
+        let c = bleedner.export.yup(b.center.mul(k))
+        let from = c.sub(size.mul(0.5)).sub(lo)
+        let to = from.add(size)
+        let out_by = from.neg().max(to.sub(d)).max_comp()
+        let short_by = from.max(d.sub(to)).max_comp()
+        if out_by > 0.002 {
+            bleedner.text.put4(mut out, " U ", Coarse { p: c.sub(mid) }, " ", Coarse { p: size })
+        } else if short_by < 0.0005 {
+            out.push(" *")
+        } else {
+            corners(from, to, d, mut flat)
+        }
+        j += 1
+    }
+    if !flat.is_empty() {
+        bleedner.text.put2(mut out, if d.max_comp() > SHORT { " +" } else { " =" }, flat)
+    }
+    let n = 0u64
+    while n < turns.len() {
+        if turned[n].len() == 1 {
+            let b = blocks[turned[n][0]]
+            bleedner.text.put5(mut out, " T ", Coarse { p: bleedner.export.yup(b.center.mul(k)).sub(mid) }, " ", Coarse { p: b.half.mul(2.0 * k) }, turns[n].clone())
+        } else {
+            let ax = blocks[turned[n][0]].axes
+            let a = bleedner.math.V3.splat(1e300)
+            let z = bleedner.math.V3.splat(-1e300)
+            let mids: Vec<bleedner.math.V3> = Vec.new()
+            for j in turned[n] {
+                let c = blocks[j].center.mul(k)
+                let p = bleedner.math.v3(c.dot(ax[0]), c.dot(ax[1]), c.dot(ax[2]))
+                let h = blocks[j].half.mul(k)
+                a = a.min(p.sub(h))
+                z = z.max(p.add(h))
+                mids.push(p)
+            }
+            let m = a.lerp(z, 0.5)
+            let at = ax[0].mul(m.x).add(ax[1].mul(m.y)).add(ax[2].mul(m.z))
+            let wide = z.sub(a)
+            bleedner.text.put6(mut out, " R ", Coarse { p: bleedner.export.yup(at).sub(mid) }, " ", Coarse { p: wide }, turns[n].clone(), if wide.max_comp() > SHORT { " +" } else { " =" })
+            let i = 0u64
+            while i < mids.len() {
+                let h = blocks[turned[n][i]].half.mul(k)
+                corners(mids[i].sub(h).sub(a), mids[i].add(h).sub(a), wide, mut out)
+                i += 1
+            }
+        }
+        n += 1
+    }
+    out
+}
+
+/// A name as what comes before its number, and the number; none if it has no plain one.
+fn counted(name: str) -> (str, Option<u64>) {
+    let n = name.len()
+    while n > 0 && name.byte(n - 1) >= 48u8 && name.byte(n - 1) <= 57u8 {
+        n -= 1
+    }
+    let long = name.len() - n
+    if n == 0 || long == 0 || long > 9 || long > 1 && name.byte(n) == 48u8 {
+        return (name.clone(), .None)
+    }
+    let x = 0u64
+    let i = n
+    while i < name.len() {
+        x = x * 10 + (name.byte(i) - 48u8).to_u64()
+        i += 1
+    }
+    (name[0..n].clone(), .Some(x))
+}
+
+/// The parts in runs: those that follow each other by number and in look are one line, with a shape and a place for each. A
+/// shape of 0 is that of the part before, and + the next that none had yet. A pivot of "." is that of the run before.
+fn runs(es: Vec<Entry>, mut out: str) {
+    let i = 0u64
+    let next: Option<(str, u64)> = .None
+    let top = 0u64
+    while i < es.len() {
+        let e: view Entry = es[i]
+        let (stem, n) = counted(e.name)
+        let more = i > 0 && es[i - 1].look == e.look && es[i - 1].pivot == e.pivot
+        if more && next is .Some(w) && n is .Some(x) {
+            more = w.1 == x && w.0 == stem
+        } else {
+            more = false
+        }
+        if !more {
+            if i > 0 {
+                out.push(";\n")
+            }
+            bleedner.text.put3(mut out, "P ", stem.clone(), " ")
+            if n is .Some(x) {
+                bleedner.text.put1(mut out, x)
+            } else {
+                out.push("-")
+            }
+            bleedner.text.put4(mut out, " ", e.look, " ", if i > 0 && es[i - 1].pivot == e.pivot { bleedner.text.st(".") } else { e.pivot.clone() })
+        }
+        if more && es[i - 1].shape == e.shape {
+            out.push(" 0 ")
+        } else if e.shape == top + 1 {
+            out.push(" + ")
+        } else {
+            bleedner.text.put3(mut out, " ", e.shape, " ")
+        }
+        top = std.num.max(top, e.shape)
+        out.push(short(e.mid.x, 3))
+        // The scale is found from the heights, so that they need a digit more.
+        bleedner.text.put4(mut out, " ", short(e.mid.y, 4), " ", short(e.mid.z, 3))
+        next = if n is .Some(x) { .Some((stem.clone(), x + 1)) } else { .None }
+        i += 1
+    }
+    if !es.is_empty() {
+        out.push(";\n")
+    }
+}
+
+/// A number for a mesh, in two halves: copies that were only moved have the same. `more` is what else has to be alike.
+@overflow(wrap)
+fn mesh_key(v: bleedner.export.Shaded, lo: bleedner.math.V3, more: [u64; 10]) -> (u64, u64) {
+    let a = 0xCBF29CE484222325u64
+    let b = 0x84222325CBF29CE4u64
+    let rounds: [f64; 3] = [1000.0, 100.0, 10000.0]
+    for x in more {
+        a = (a ^ x) * 0x9E3779B97F4A7C15
+        b = (b ^ x) * 0xD6E8FEB86659FD93
+    }
+    let q = 0u64
+    while q < 3 {
+        let ps: view Vec<bleedner.math.V3> = if q == 0 { v.pos } else if q == 1 { v.nrm } else { v.uv }
+        for j in 0..ps.len() {
+            let p = ps[j]
+            let r = if q == 0 { p.sub(lo) } else { p }
+            for x in [r.x, r.y, r.z] {
+                let n = ((x * rounds[q]).round() + 0.0).to_bits()
+                a = (a ^ n) * 0x9E3779B97F4A7C15
+                a = a ^ (a >> 29)
+                b = (b ^ n) * 0xD6E8FEB86659FD93
+                b = b ^ (b >> 32)
+            }
+        }
+        q += 1
+    }
+    for i in v.idx {
+        a = (a ^ i.to_u64()) * 0x9E3779B97F4A7C15
+        a = a ^ (a >> 29)
+        b = (b ^ i.to_u64()) * 0xD6E8FEB86659FD93
+        b = b ^ (b >> 32)
+    }
+    (a, b)
+}
+
+/// Three numbers for a collision box, to a thousandth of a stud.
+struct Coarse {
+    p: bleedner.math.V3,
+}
+
+impl bleedner.text.Piece for Coarse {
+    fn put_to(x: Self, mut out: str) {
+        out.push(short(x.p.x, 3))
+        out.push(" ")
+        out.push(short(x.p.y, 3))
+        out.push(" ")
+        out.push(short(x.p.z, 3))
+    }
+}
+
+/// A line of an OBJ.
+struct Row {
+    p: bleedner.math.V3,
+}
+
+impl bleedner.text.Piece for Row {
+    fn put_to(x: Self, mut out: str) {
+        bleedner.text.put6(mut out, bleedner.text.fixed(x.p.x, 6), " ", bleedner.text.fixed(x.p.y, 6), " ", bleedner.text.fixed(x.p.z, 6), "\n")
+    }
+}
+
+/// Where a node is.
+struct Shift {
+    p: bleedner.math.V3,
+}
+
+impl bleedner.text.Piece for Shift {
+    fn put_to(x: Self, mut out: str) {
+        bleedner.text.put7(mut out, ",\"translation\":[", x.p.x + 0.0, ",", x.p.y + 0.0, ",", x.p.z + 0.0, "]")
+    }
+}
+
+fn floats(mut b: Vec<u8>, p: bleedner.math.V3) {
+    b.push_u32_le(p.x.to_f32().to_bits())
+    b.push_u32_le(p.y.to_f32().to_bits())
+    b.push_u32_le(p.z.to_f32().to_bits())
+}
+
+/// Ends the buffer view that starts at `at`.
+fn Out.view(mut w: Out, at: u64, target: u64) -> u64 {
+    bleedner.text.put5(mut w.views, bleedner.text.sep(), "{\"buffer\":0,\"byteOffset\":", at, ",\"byteLength\":", w.bin.len() - at)
+    if target > 0 {
+        bleedner.text.put2(mut w.views, ",\"target\":", target)
+    }
+    w.views.push("}")
+    while w.bin.len() % 4 != 0 {
+        w.bin.push(0)
+    }
+    w.n_view = w.n_view + 1
+    w.n_view - 1
+}
+
+/// Adds a picture, and gives the number of its texture.
+fn Out.picture(mut w: Out, png: Vec<u8>) -> u64 {
+    let at = w.bin.len()
+    w.bin.push_bytes(png)
+    let v = w.view(at, 0)
+    bleedner.text.put4(mut w.images, bleedner.text.sep(), "{\"mimeType\":\"image/png\",\"bufferView\":", v, "}")
+    bleedner.text.put4(mut w.textures, bleedner.text.sep(), "{\"source\":", w.n_tex, "}")
+    w.n_tex = w.n_tex + 1
+    w.n_tex - 1
+}
+
+/// The texture `known`, or a new one with this picture if it is NONE.
+fn Out.texture(mut w: Out, s: Sheets, k: u64, mut photos: Vec<Photo>) -> u64 {
+    if s.known[k] != bleedner.bake.NONE {
+        return s.known[k]
+    }
+    let at = s.made[k]
+    if photos[at].tex == bleedner.bake.NONE {
+        photos[at].tex = w.picture(photos[at].png)
+    }
+    photos[at].tex
+}
+
+/// Adds a material, and gives its number.
+fn Out.material(mut w: Out, name: str, mt: bleedner.mesh.Material, l: Look, s: Sheets, mut photos: Vec<Photo>, open: bool) -> u64 {
+    let color = if !s.has(0) { bleedner.export.mean_color(mt).max(bleedner.math.V3.zero()).min(bleedner.math.V3.splat(1.0)) } else { bleedner.math.V3.splat(1.0) }
+    let m = bleedner.text.cat3("{\"name\":", bleedner.text.quoted(name, true), ",\"pbrMetallicRoughness\":{")
+    if s.has(0) {
+        let t = w.texture(s, 0, mut photos)
+        bleedner.text.put3(mut m, "\"baseColorTexture\":{\"index\":", t, "},")
+    }
+    if s.has(2) {
+        let t = w.texture(s, 2, mut photos)
+        bleedner.text.put3(mut m, "\"metallicRoughnessTexture\":{\"index\":", t, "},")
+    }
+    let one = s.has(2)
+    bleedner.text.put10(mut m, "\"baseColorFactor\":[", color.x, ",", color.y, ",", color.z, ",", 1.0 - l.clear, "],\"metallicFactor\":", if one { 1.0 } else { bleedner.math.clamp(mt.metallic, 0.0, 1.0) })
+    bleedner.text.put3(mut m, ",\"roughnessFactor\":", if one { 1.0 } else { bleedner.math.clamp(mt.roughness, 0.0, 1.0) }, "}")
+    if s.has(1) {
+        let t = w.texture(s, 1, mut photos)
+        bleedner.text.put3(mut m, ",\"normalTexture\":{\"index\":", t, "}")
+    }
+    if s.has(3) {
+        let t = w.texture(s, 3, mut photos)
+        bleedner.text.put3(mut m, ",\"emissiveTexture\":{\"index\":", t, "}")
+    }
+    let e = mt.emissive.mul(mt.emission_strength).max(bleedner.math.V3.zero()).min(bleedner.math.V3.splat(1.0))
+    if e.max_comp() > 0.0 {
+        bleedner.text.put7(mut m, ",\"emissiveFactor\":[", e.x, ",", e.y, ",", e.z, "]")
+    }
+    if open {
+        m.push(",\"doubleSided\":true")
+    }
+    if mt.cut > 0.0 && mt.cut <= 1.0 && s.has(0) {
+        bleedner.text.put2(mut m, ",\"alphaMode\":\"MASK\",\"alphaCutoff\":", mt.cut)
+    } else if l.clear > 0.0 {
+        m.push(",\"alphaMode\":\"BLEND\"")
+    }
+    m.push("}")
+    bleedner.text.put2(mut w.materials, bleedner.text.sep(), m)
+    w.n_mat = w.n_mat + 1
+    w.n_mat - 1
+}
+
+/// Adds one mesh and its node, `at` from the origin of its group.
+fn Out.piece(mut w: Out, name: str, v: bleedner.export.Shaded, mat: u64, at: bleedner.math.V3, pivot: bleedner.math.V3, group: str) {
+    if w.obj {
+        bleedner.text.put3(mut w.text, "o ", name.clone(), "\n")
+        for p in v.pos {
+            bleedner.text.put2(mut w.text, "v ", Row { p: p.add(pivot) })
+        }
+        for p in v.uv {
+            bleedner.text.put5(mut w.text, "vt ", bleedner.text.fixed(p.x, 6), " ", bleedner.text.fixed(p.y, 6), "\n")
+        }
+        for p in v.nrm {
+            bleedner.text.put2(mut w.text, "vn ", Row { p: p })
+        }
+        let i = 0u64
+        while i < v.idx.len() {
+            let k = v.idx[i].to_u64() + 1
+            bleedner.text.put3(mut w.text, if i % 3 == 0 { "f " } else { " " }, w.base[0] + k, "/")
+            if !v.uv.is_empty() {
+                bleedner.text.put1(mut w.text, w.base[1] + k)
+            }
+            bleedner.text.put3(mut w.text, "/", w.base[2] + k, if i % 3 == 2 { "\n" } else { "" })
+            i += 1
+        }
+        w.base = [w.base[0] + v.pos.len(), w.base[1] + v.uv.len(), w.base[2] + v.nrm.len()]
+        return
+    }
+    let (lo, hi) = bleedner.mesh.extent(v.pos)
+    let from = w.bin.len()
+    for p in v.pos {
+        floats(mut w.bin, p)
+    }
+    let first = w.view(from, 34962)
+    bleedner.text.put10(mut w.accessors, bleedner.text.sep(), "{\"bufferView\":", first, ",\"componentType\":5126,\"count\":", v.pos.len(), ",\"type\":\"VEC3\",\"min\":[", lo.x, ",", lo.y, ",")
+    bleedner.text.put8(mut w.accessors, lo.z, "],\"max\":[", hi.x, ",", hi.y, ",", hi.z, "]}")
+    from = w.bin.len()
+    for p in v.nrm {
+        floats(mut w.bin, p)
+    }
+    let b = w.view(from, 34962)
+    bleedner.text.put6(mut w.accessors, bleedner.text.sep(), "{\"bufferView\":", b, ",\"componentType\":5126,\"count\":", v.nrm.len(), ",\"type\":\"VEC3\"}")
+    if !v.uv.is_empty() {
+        from = w.bin.len()
+        for p in v.uv {
+            w.bin.push_u32_le(p.x.to_f32().to_bits())
+            w.bin.push_u32_le((1.0 - p.y).to_f32().to_bits())
+        }
+        b = w.view(from, 34962)
+        bleedner.text.put6(mut w.accessors, bleedner.text.sep(), "{\"bufferView\":", b, ",\"componentType\":5126,\"count\":", v.uv.len(), ",\"type\":\"VEC2\"}")
+    }
+    let short = v.pos.len() <= 65535
+    from = w.bin.len()
+    for i in v.idx {
+        if short { w.bin.push_u16_le(i.to_u16()) } else { w.bin.push_u32_le(i) }
+    }
+    b = w.view(from, 34963)
+    bleedner.text.put8(mut w.accessors, bleedner.text.sep(), "{\"bufferView\":", b, ",\"componentType\":", if short { "5123" } else { "5125" }, ",\"count\":", v.idx.len(), ",\"type\":\"SCALAR\"}")
+    let a = w.n_acc
+    w.n_acc = a + if v.uv.is_empty() { 3 } else { 4 }
+    bleedner.text.put6(mut w.meshes, bleedner.text.sep(), "{\"name\":", bleedner.text.quoted(name, true), ",\"primitives\":[{\"attributes\":{\"POSITION\":", a, ",\"NORMAL\":")
+    bleedner.text.put1(mut w.meshes, a + 1)
+    if !v.uv.is_empty() {
+        bleedner.text.put2(mut w.meshes, ",\"TEXCOORD_0\":", a + 2)
+    }
+    bleedner.text.put5(mut w.meshes, "},\"indices\":", if v.uv.is_empty() { a + 2 } else { a + 3 }, ",\"material\":", mat, "}]}")
+    bleedner.text.put5(mut w.nodes, bleedner.text.sep(), "{\"name\":", bleedner.text.quoted(name, true), ",\"mesh\":", w.n_mesh)
+    bleedner.text.put2(mut w.nodes, Shift { p: at }, "}")
+    w.grouped.push((group.clone(), w.n_mesh))
+    w.n_mesh = w.n_mesh + 1
+}
+
+/// The group nodes over the others, and all of it as a GLB.
+fn Out.glb(move w: Out, sc: bleedner.lang.Scene, k: f64) -> Vec<u8> {
+    let paths: Vec<str> = Vec.new()
+    // The place of each in `paths`, and what is in it.
+    let place: Map<str, u64> = Map.new()
+    let inside: Vec<str> = Vec.new()
+    let tops = ""
+    let i = 0u64
+    while i < w.grouped.len() {
+        let g = w.grouped[i].0.clone()
+        if g.is_empty() {
+            bleedner.text.put2(mut tops, bleedner.text.sep(), w.grouped[i].1)
+        }
+        let j = 1u64
+        while j <= g.len() {
+            if j == g.len() || g.byte(j) == 47u8 {
+                let p = g[0..j].clone()
+                if !place.contains(p) {
+                    place.insert(p.clone(), paths.len())
+                    paths.push(p)
+                    inside.push("")
+                }
+            }
+            j += 1
+        }
+        if place.lookup(g) is .Some(at) {
+            bleedner.text.put2(mut inside[at], bleedner.text.sep(), w.grouped[i].1)
+        }
+        i += 1
+    }
+    i = 0
+    while i < paths.len() {
+        if place.lookup(above(paths[i])) is .Some(at) {
+            bleedner.text.put2(mut inside[at], bleedner.text.sep(), w.n_mesh + i)
+        }
+        i += 1
+    }
+    let known: Map<str, bleedner.math.V3> = Map.new()
+    i = 0
+    while i < paths.len() {
+        let g = paths[i].clone()
+        let up = above(g)
+        let kids = inside[i].clone()
+        let at = bleedner.export.yup(origin_in(sc, g, mut known).sub(if up.is_empty() { bleedner.math.V3.zero() } else { origin_in(sc, up, mut known) }).mul(k))
+        bleedner.text.put6(mut w.nodes, bleedner.text.sep(), "{\"name\":", bleedner.text.quoted(clean(bleedner.text.after(g, 47u8)), true), Shift { p: at }, ",\"children\":[", kids)
+        w.nodes.push("]}")
+        if up.is_empty() {
+            bleedner.text.put2(mut tops, bleedner.text.sep(), w.n_mesh + i)
+        }
+        i += 1
+    }
+    let json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"bleedner\"},\"scene\":0,\"scenes\":[{"
+    if !tops.is_empty() {
+        bleedner.text.put3(mut json, "\"nodes\":[", tops, "]")
+    }
+    json.push("}]")
+    if w.n_mesh > 0 {
+        bleedner.text.put6(mut json, ",\"nodes\":[", w.nodes, "],\"meshes\":[", w.meshes, "],\"materials\":[", w.materials)
+        bleedner.text.put6(mut json, "],\"accessors\":[", w.accessors, "],\"bufferViews\":[", w.views, "],\"buffers\":[{\"byteLength\":", w.bin.len())
+        json.push("}]")
+    }
+    if w.n_tex > 0 {
+        bleedner.text.put5(mut json, ",\"images\":[", w.images, "],\"textures\":[", w.textures, "]")
+    }
+    json.push("}")
+    let jb = std.bytes.of_str(json)
+    bleedner.kernel.glb(mut jb, mut w.bin) ?? Vec.new()
+}
+
+/// The path above group `g`.
+fn above(g: str) -> str {
+    let i = g.len()
+    while i > 0 && g.byte(i - 1) != 47u8 {
+        i -= 1
+    }
+    if i == 0 { "" } else { g[0..i - 1].clone() }
+}
+
+/// "12.5 x 3 x 0.25", for people.
+fn sizes(d: bleedner.math.V3) -> str {
+    bleedner.text.cat5(bleedner.text.fixed(d.x, 2), " x ", bleedner.text.fixed(d.y, 2), " x ", bleedner.text.fixed(d.z, 2))
+}
+
+/// What Roblox would not take, or would show wrong, of a part: `d` is its size in studs.
+fn check(name: str, m: bleedner.mesh.Mesh, d: bleedner.math.V3, mut warn: Vec<str>) {
+    let mt = m.mat.view()
+    let least = bleedner.math.fmin(d.x, bleedner.math.fmin(d.y, d.z))
+    let r = bleedner.mesh.report(m)
+    if least < 0.001 || !r.watertight && bleedner.mesh.is_open(m) {
+        warn.push(bleedner.text.cat3("roblox: ", name.clone(), " has no thickness, so it shows from one side only: make it a solid with solidify()"))
+    } else if !r.watertight {
+        let at = r.open_at
+        warn.push(bleedner.text.cat11("roblox: ", name.clone(), " is not closed (", r.boundary_edges + r.nonmanifold_edges, " open or shared edges, one at (", bleedner.text.fixed(at.x, 3), ",", bleedner.text.fixed(at.y, 3), ",", bleedner.text.fixed(at.z, 3), ")): close it with repair()"))
+    }
+    if least >= 0.001 && least < SHORTEST {
+        warn.push(bleedner.text.cat5("roblox: ", name.clone(), " is only ", bleedner.text.fixed(least, 3), " studs thick and may flicker or vanish: make it 0.05 or more, or join it to another part"))
+    }
+    if d.max_comp() > LONGEST {
+        warn.push(bleedner.text.cat5("roblox: ", name.clone(), " is ", bleedner.text.fixed(d.max_comp(), 0), " studs long, over Roblox's 2048: cut it into parts, or check units() and --studs"))
+    }
+    if mt.gl == std.u32.MAX {
+        warn.push(bleedner.text.cat3("roblox: ", name.clone(), " has more than one material, and its pictures are left out: make a part for each material"))
+    }
+}
+
+// ------------------------------------------------------------------ lights
+
+/// Lights in one model at most: each costs time in every picture.
+priv const LAMPS: u64 = 16;
+/// Studs that a light reaches, at least and at most. Roblox's docs give no limits; far lights cost more.
+priv const NEAR: f64 = 8.0;
+priv const FAR: f64 = 60.0;
+
+/// A light for the script, in the units and axes of the scene until it is written.
+@derive(Copy)
+struct Lamp {
+    /// Its part, by its place in `chosen`.
+    part: u64,
+    /// The box round what glows.
+    lo: bleedner.math.V3,
+    hi: bleedner.math.V3,
+    /// What it gives in all: its glow times its area in square studs. A light() of W watts gives W / pi.
+    much: f64,
+    bright: f64,
+    color: bleedner.math.V3,
+    /// 0 = PointLight, 1 = SpotLight along `dir`, 2 = SurfaceLight on the side `dir` of the part.
+    kind: u64,
+    at: bleedner.math.V3,
+    dir: bleedner.math.V3,
+    angle: f64,
+    /// All of the part is in the box.
+    whole: bool,
+    /// A light() has said what it is.
+    said: bool,
+}
+
+/// How far it reaches, in studs: light falls with the square of the way.
+fn Lamp.range(l: Lamp) -> f64 {
+    bleedner.math.clamp(3.0 * l.much.sqrt(), NEAR, FAR).round()
+}
+
+/// `c` at its brightest.
+fn vivid(c: bleedner.math.V3) -> bleedner.math.V3 {
+    let c = c.max(bleedner.math.V3.zero())
+    if c.max_comp() > 0.0 { c.mul(1.0 / c.max_comp()) } else { bleedner.math.V3.splat(1.0) }
+}
+
+/// Whether `p` is in the box, or no farther from it than `pad`.
+fn inside(p: bleedner.math.V3, lo: bleedner.math.V3, hi: bleedner.math.V3, pad: f64) -> bool {
+    let e = bleedner.math.V3.splat(pad)
+    let a = p.sub(lo.sub(e))
+    let b = hi.add(e).sub(p)
+    a.x >= 0.0 && a.y >= 0.0 && a.z >= 0.0 && b.x >= 0.0 && b.y >= 0.0 && b.z >= 0.0
+}
+
+/// The places of part `j` that glow, one for each lamp in it: pieces near each other, as the letters of a sign, are
+/// one. `k`: studs in one unit.
+fn glows(m: bleedner.mesh.Mesh, j: u64, k: f64, mut out: Vec<Lamp>) {
+    let mt = m.mat.view()
+    let glow = mt.emissive.max_comp() * mt.emission_strength
+    // A pattern that glows in places, as lit windows, is no lamp.
+    if !(glow >= 0.5) || mt.lit > 0.0 {
+        return
+    }
+    let (vs, ts) = m.tri_mesh()
+    let up = bleedner.math.iota32(vs.len().to_u32())
+    for t in ts {
+        bleedner.mesh.unite(mut up, t[0].to_u64(), t[1].to_u64())
+        bleedner.mesh.unite(mut up, t[0].to_u64(), t[2].to_u64())
+    }
+    let number: Vec<u32> = bleedner.math.filled32(vs.len(), std.u32.MAX)
+    let boxes: Vec<(bleedner.math.V3, bleedner.math.V3, f64)> = Vec.new()
+    for t in ts {
+        let r = bleedner.mesh.find(mut up, t[0].to_u64())
+        if number[r] == std.u32.MAX {
+            number[r] = boxes.len().to_u32()
+            boxes.push((bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300), 0.0))
+        }
+        let a = vs[t[0].to_u64()]
+        let b = vs[t[1].to_u64()]
+        let c = vs[t[2].to_u64()]
+        let n = number[r].to_u64()
+        let x = boxes[n]
+        boxes[n] = (x.0.min(a).min(b).min(c), x.1.max(a).max(b).max(c), x.2 + b.sub(a).cross(c.sub(a)).len() * 0.5)
+    }
+    let n = boxes.len()
+    let one = bleedner.math.iota32(n.to_u32())
+    let a = 0u64
+    while a < n {
+        let b = if n > 3000 { 0 } else { a + 1 }
+        let end = if n > 3000 { 1 } else { n }
+        while b < end {
+            // Two studs, or as far as the larger of the two is long.
+            let size = bleedner.math.fmax(boxes[a].1.sub(boxes[a].0).max_comp(), boxes[b].1.sub(boxes[b].0).max_comp())
+            let pad = bleedner.math.V3.splat(bleedner.math.fmax(2.0 / k, size))
+            let p = boxes[b].0.sub(boxes[a].1).max(boxes[a].0.sub(boxes[b].1))
+            if n > 3000 || p.sub(pad).max_comp() <= 0.0 {
+                bleedner.mesh.unite(mut one, a, b)
+            }
+            b += 1
+        }
+        a += 1
+    }
+    let first = out.len()
+    let of: Vec<u64> = bleedner.math.filled(n, std.u64.MAX)
+    a = 0
+    while a < n {
+        let r = bleedner.mesh.find(mut one, a)
+        if of[r] == std.u64.MAX {
+            of[r] = out.len()
+            out.push(Lamp { part: j, lo: boxes[a].0, hi: boxes[a].1, much: 0.0, bright: bleedner.math.clamp(glow.sqrt(), 1.0, 5.0), color: vivid(mt.emissive), kind: 0, at: boxes[a].0, dir: bleedner.math.V3.zero(), angle: 0.0, whole: false, said: false })
+        }
+        let l = out[of[r]]
+        l.lo = l.lo.min(boxes[a].0)
+        l.hi = l.hi.max(boxes[a].1)
+        l.much = l.much + boxes[a].2 * k * k * glow
+        l.at = l.lo.lerp(l.hi, 0.5)
+        out[of[r]] = l
+        a += 1
+    }
+    if out.len() == first + 1 {
+        out[first].whole = true
+    }
+}
+
+/// How far it is from `p` along `d` to the first of the `chosen` parts, or 1e300.
+fn free_way(sc: bleedner.lang.Scene, chosen: Vec<u64>, p: bleedner.math.V3, d: bleedner.math.V3) -> f64 {
+    let best = 1e300
+    for i in chosen {
+        let m = sc.parts[i].1
+        let (lo, hi) = m.bbox()
+        // The ray runs along an axis: parts beside it are out.
+        let q = p.min(p.add(d.mul(1e9)))
+        let r = p.max(p.add(d.mul(1e9)))
+        if lo.sub(r).max(q.sub(hi)).max_comp() > 0.0 {
+            continue
+        }
+        let (vs, ts) = m.tri_mesh()
+        for t in ts {
+            let a = vs[t[0].to_u64()]
+            let e = vs[t[1].to_u64()].sub(a)
+            let f = vs[t[2].to_u64()].sub(a)
+            let h = d.cross(f)
+            let det = e.dot(h)
+            if det.abs() < 1e-300 {
+                continue
+            }
+            let s = p.sub(a)
+            let u = s.dot(h) / det
+            let g = s.cross(e)
+            let v = d.dot(g) / det
+            let w = f.dot(g) / det
+            if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && w >= 0.0 && w < best {
+                best = w
+            }
+        }
+    }
+    best
+}
+
+/// The lights of the model, the brightest LAMPS of them; second, how many more there would be, and third, how many
+/// light()s are at no part.
+fn lamps(sc: bleedner.lang.Scene, chosen: Vec<u64>, k: f64) -> (Vec<Lamp>, u64, u64) {
+    let all: Vec<Lamp> = Vec.new()
+    let j = 0u64
+    while j < chosen.len() {
+        glows(sc.parts[chosen[j]].1, j, k, mut all)
+        j += 1
+    }
+    let glowing = all.len()
+    let away = 0u64
+    let metres = k * STUD_MM * 0.001
+    for l in sc.lights {
+        let ty = l.ty()
+        if ty == bleedner.lang.L_SUN || !(l.power > 0.0) {
+            continue
+        }
+        // The nearest lamp that it is in or at.
+        let best = std.u64.MAX
+        let far = 1e300
+        let i = 0u64
+        while i < glowing {
+            let x = all[i]
+            let pad = bleedner.math.fmax(0.5 / k, x.hi.sub(x.lo).max_comp() * 0.25)
+            let d = l.pos.to(x.lo.lerp(x.hi, 0.5))
+            if inside(l.pos, x.lo, x.hi, pad) && d < far {
+                far = d
+                best = i
+            }
+            i += 1
+        }
+        let watts = l.power * metres * metres
+        let new = Lamp { part: 0, lo: l.pos, hi: l.pos, much: l.power * k * k / bleedner.math.PI, bright: bleedner.math.clamp((watts / 25.0).sqrt(), 1.0, 5.0), color: vivid(l.color), kind: if ty == bleedner.lang.L_POINT { 0 } else { 1 }, at: l.pos, dir: l.dir, angle: if ty == bleedner.lang.L_SPOT { bleedner.math.clamp(l.angle, 1.0, 180.0) } else { 150.0 }, whole: false, said: true }
+        if best < glowing {
+            new.part = all[best].part
+            if all[best].said {
+                all.push(new)
+            } else {
+                new.lo = all[best].lo
+                new.hi = all[best].hi
+                all[best] = new
+            }
+            continue
+        }
+        // Or the smallest part it is in, if that is no larger than a lamp: a shade, or a lantern.
+        let least = 10.0 / k
+        j = 0
+        while j < chosen.len() && ty != bleedner.lang.L_AREA {
+            let m = sc.parts[chosen[j]].1
+            if !m.verts.is_empty() {
+                let (lo, hi) = m.bbox()
+                let size = hi.sub(lo).max_comp()
+                if size <= least && inside(l.pos, lo, hi, 0.1 / k) {
+                    least = size
+                    best = j
+                }
+            }
+            j += 1
+        }
+        if best == std.u64.MAX {
+            away += 1
+        } else {
+            new.part = best
+            all.push(new)
+        }
+    }
+    let keys: Vec<u64> = Vec.new()
+    for l in all {
+        // The small light of a dial or a spark shows, but lights nothing.
+        if l.said || l.much >= 0.25 {
+            keys.push(bleedner.math.fkey(-l.much))
+        } else {
+            keys.push(std.u64.MAX)
+        }
+    }
+    let out: Vec<Lamp> = Vec.new()
+    let more = 0u64
+    for i in bleedner.math.sort_order(keys) {
+        if keys[i] == std.u64.MAX {
+            continue
+        }
+        if out.len() == LAMPS {
+            more += 1
+            continue
+        }
+        let l = all[i]
+        let d = l.hi.sub(l.lo)
+        let ax = if d.x <= d.y && d.x <= d.z { 0u64 } else if d.y <= d.z { 1 } else { 2 }
+        let mid = bleedner.math.fmin(bleedner.math.fmax(d.x, d.y), bleedner.math.fmin(bleedner.math.fmax(d.y, d.z), bleedner.math.fmax(d.x, d.z)))
+        if !l.said && d.axis(ax) < mid * 0.25 {
+            // A panel, as a screen or a sign: it lights the side where there is room, if one is closed.
+            let c = l.lo.lerp(l.hi, 0.5)
+            let n = bleedner.ops.put(bleedner.math.V3.zero(), ax, 1.0)
+            let half = d.axis(ax) * 0.5 + d.max_comp() * 1e-6
+            let a = free_way(sc, chosen, c.add(n.mul(half)), n)
+            let b = free_way(sc, chosen, c.sub(n.mul(half)), n.neg())
+            if a > b * 4.0 + 1e-9 || b > a * 4.0 + 1e-9 {
+                l.dir = if a > b { n } else { n.neg() }
+                l.kind = if l.whole { 2 } else { 1 }
+                l.angle = if l.whole { 120.0 } else { 150.0 }
+                l.at = c.add(l.dir.mul(half))
+            }
+        }
+        out.push(l)
+    }
+    (out, more, away)
+}
+
+/// One of the two jobs that `write` does at the same time.
+struct Half {
+    parts: Vec<bleedner.bake.Worn>,
+    sheets: Vec<bleedner.bake.Sheet>,
+    boxed: Boxed,
+}
+
+/// The collision boxes of the parts, and how much they leave where there are as many as may be. Copies that were only moved
+/// share those of the first of them: `kind` has for each part which they are, and how far it is moved. Empty for no boxes.
+struct Boxed {
+    kind: Vec<(u64, bleedner.math.V3)>,
+    all: Vec<(Vec<bleedner.collide.Block>, f64)>,
+}
+
+fn boxes(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, k: f64) -> Boxed needs { std.tasks.Tasks } {
+    let kinds = bleedner.collide.Kinds.new()
+    let kind: Vec<(u64, bleedner.math.V3)> = Vec.new()
+    let firsts: Vec<u64> = Vec.new()
+    if want.most > 0 {
+        for i in chosen {
+            let q = kinds.of(sc.parts[i].1)
+            if q.0 == firsts.len() {
+                firsts.push(i)
+            }
+            kind.push(q)
+        }
+    }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let ready = std.tasks.run_workers(std.num.max(1, std.num.min(std.tasks.Tasks.width(), firsts.len()))) { r: u64 =>
+        let some: Vec<(u64, Vec<bleedner.collide.Block>, f64)> = Vec.new()
+        loop {
+            let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= firsts.len() {
+                break
+            }
+            let m = sc.parts[firsts[j]].1
+            let (lo, hi) = m.bbox()
+            let blocks: Vec<bleedner.collide.Block> = if m.faces.is_empty() || hi.sub(lo).mul(k).max_comp() < BUMPS { Vec.new() } else { bleedner.collide.cover(m, want.most, 1.0 / k, want.ramps) }
+            let left = if !blocks.is_empty() && blocks.len() >= want.most { bleedner.collide.uncovered(m, blocks, 1.0 / k) } else { 0.0 }
+            some.push((j, blocks, left))
+        }
+        some
+    }
+    let all: Vec<(Vec<bleedner.collide.Block>, f64)> = Vec.new()
+    while all.len() < firsts.len() {
+        all.push((Vec.new(), 0.0))
+    }
+    for part in move ready {
+        for item in move part {
+            let (j, blocks, left) = item
+            all[j] = (blocks, left)
+        }
+    }
+    Boxed { kind, all }
+}
+
+/// The origin of the group `g` that part i is in, and the pivot of the part. `known`: see `origin_in`.
+fn pivots(sc: bleedner.lang.Scene, i: u64, g: str, mut known: Map<str, bleedner.math.V3>) -> (bleedner.math.V3, bleedner.math.V3) {
+    let m = sc.parts[i].1
+    // Without a pivot of its own or a group, one at the origin would be far from the part.
+    let mode = if sc.pivot_default == 0 { 4u8 } else { sc.pivot_default }
+    let base = if g.is_empty() { bleedner.math.V3.zero() } else { origin_in(sc, g, mut known) }
+    (base, if g.is_empty() || m.pivot.is_some() { bleedner.export.part_pivot(m, mode) } else { base })
+}
+
+/// A mesh of the file: its box, how many triangles it has, and its vertices.
+struct Piece {
+    box: (bleedner.math.V3, bleedner.math.V3),
+    count: u64,
+    v: bleedner.export.Shaded,
+}
+
+/// A part as it goes into the file: its pictures, whether its UVs leave them, its triangles, whether a cut stayed open, and
+/// the meshes it is split into.
+struct Cut {
+    sheets: Sheets,
+    outside: bool,
+    from: u64,
+    raw: bool,
+    ps: Vec<Piece>,
+}
+
+/// All parts so: `made` before its pictures, `worn` with them, `known` the textures of each sheet, and `groups` that they are in.
+/// `photos` gets those that they have on.
+fn cut_up(sc: bleedner.lang.Scene, chosen: Vec<u64>, made: Vec<(bleedner.mesh.Mesh, u64)>, worn: Vec<bleedner.bake.Worn>, known: Vec<[u64; 4]>, groups: Map<str, str>, k: f64, obj: bool, mut photos: Vec<Photo>) -> Vec<Cut> needs { std.tasks.Tasks } {
+    // The photos first, each by all threads: those of many parts may be the same.
+    let sheets: Vec<Sheets> = Vec.new()
+    let i = 0u64
+    while i < chosen.len() {
+        let mt = made[i].0.mat.view()
+        let photo = !obj && !sc.parts[chosen[i]].1.faces.is_empty() && mt.ti != [0u8; 6] && bleedner.mesh.Material.has_uv(mt)
+        sheets.push(if photo { Sheets.of_photos(sc, mt, mut photos) } else { Sheets.none() })
+        i += 1
+    }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let ready = std.tasks.run_workers(std.num.max(1, std.num.min(std.tasks.Tasks.width(), chosen.len()))) { r: u64 =>
+        let some: Vec<(u64, Cut)> = Vec.new()
+        let origins: Map<str, bleedner.math.V3> = Map.new()
+        loop {
+            let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= chosen.len() {
+                break
+            }
+            if !sc.parts[chosen[j]].1.faces.is_empty() {
+                let i = chosen[j]
+                let (_, pivot) = pivots(sc, i, groups.lookup(sc.parts[i].0) ?? "", mut origins)
+                some.push((j, cut_one(sheets[j], pivot, made[j].0, worn, known, j, k, obj)))
+            }
+        }
+        some
+    }
+    let out: Vec<Cut> = Vec.new()
+    while out.len() < chosen.len() {
+        out.push(Cut { sheets: Sheets.none(), outside: false, from: 0, raw: false, ps: Vec.new() })
+    }
+    for part in move ready {
+        for item in move part {
+            let (j, c) = item
+            out[j] = c
+        }
+    }
+    out
+}
+
+fn cut_one(photo: Sheets, pivot: bleedner.math.V3, plain: bleedner.mesh.Mesh, worn: Vec<bleedner.bake.Worn>, known: Vec<[u64; 4]>, j: u64, k: f64, obj: bool) -> Cut {
+    let sheets = photo
+    let mt = plain.mat.view()
+    let dressed = false
+    if !obj {
+        if !(mt.ti != [0u8; 6] && bleedner.mesh.Material.has_uv(mt)) && worn[j].sheet != bleedner.bake.NONE {
+            sheets.known = known[worn[j].sheet]
+            dressed = true
+        }
+    }
+    let sh = if dressed { bleedner.export.shade(worn[j].mesh) } else { bleedner.export.shade(plain) }
+    let s = Soup.new()
+    let c = 0u64
+    let outside = false
+    let any = sheets.any()
+    while c < sh.idx.len() {
+        s.pos.push(single3(bleedner.export.yup(sh.at(c).sub(pivot).mul(k))))
+        s.nrm.push(bleedner.export.yup(sh.nrm[c]))
+        if any && c < sh.uv.len() {
+            let t = sh.uv[c]
+            s.uv.push(t)
+            outside = outside || t.x < -1e-4 || t.x > 1.0001 || t.y < -1e-4 || t.y > 1.0001
+        }
+        c += 1
+    }
+    let from = s.len()
+    let raw = false
+    let ps: Vec<Piece> = Vec.new()
+    for q in pieces(move s, mut raw) {
+        let one = bleedner.export.Shaded.none()
+        one.pos = q.pos.clone()
+        one.nrm = q.nrm.clone()
+        one.uv = q.uv.clone()
+        one.idx = bleedner.math.iota32(q.pos.len().to_u32())
+        let src: Vec<u32> = Vec.new()
+        ps.push(Piece { box: q.box(), count: q.len(), v: bleedner.export.weld(one, mut src) })
+    }
+    Cut { sheets, outside, from, raw, ps }
+}
+
+/// The `chosen` parts of `sc` as a file (`obj`: OBJ, else GLB), and the script that goes beside it. What it did
+/// goes to the scene's log, and what is wrong to its warnings. `kept`: the folder for baked pictures, or "".
+pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: str, obj: bool, kept: str) -> (Vec<u8>, str) needs { std.tasks.Tasks, std.sys.Fs } {
+    let k = if want.studs { 1.0 } else { bleedner.export.unit_mm(sc.units) / STUD_MM }
+    let w = Out { obj, text: "# bleedner, in studs, Y up\n", base: [0, 0, 0], bin: Vec.new(), views: "", accessors: "", meshes: "", materials: "", nodes: "", images: "", textures: "", n_view: 0, n_mesh: 0, n_acc: 0, n_mat: 0, n_tex: 0, grouped: Vec.new(), data: "" }
+    let warn: Vec<str> = Vec.new()
+    let log: Vec<str> = Vec.new()
+    // The names of all parts first, so that no piece takes one of theirs.
+    let taken: Set<str> = Set.new()
+    let names: Vec<str> = Vec.new()
+    for i in chosen {
+        let old = sc.parts[i].0.clone()
+        let c = clean(old)
+        let name = free(c, taken)
+        if name != c {
+            warn.push(bleedner.text.cat5("roblox: the name of ", old, " clashes with another part's, so it is ", name.clone(), " in the file: rename it"))
+        } else if name != old {
+            log.push(bleedner.text.cat4("roblox: ", old, " is named ", name.clone()))
+        }
+        let _ = taken.insert(bleedner.text.lower(name))
+        names.push(name)
+    }
+    // The look of all parts at once, before the scale: patterns are in the units of the script.
+    let made: Vec<(bleedner.mesh.Mesh, u64)> = Vec.new()
+    let told: Vec<(str, str)> = Vec.new()
+    for i in chosen {
+        let m = sc.parts[i].1.clone()
+        let note = ("", "")
+        let before = if want.simple { m.tri_mesh().1.len() } else { 0 }
+        if before > MOST {
+            let from: Vec<u32> = Vec.new()
+            match bleedner.decimate.decimate(mut m, std.f64.NAN, MOST.to_f64(), mut from) {
+                .Ok(r) => {
+                    note.0 = bleedner.text.cat4(" simplified from ", before, " to ", m.tri_mesh().1.len())
+                    if r.1 {
+                        note.1 = " lost its shape when simplified: leave out --roblox-decimate to split it instead"
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        let (lo, hi) = m.bbox()
+        made.push((m, if want.pixels > 0 { want.pixels } else { bleedner.bake.size_for(hi.sub(lo).max_comp() * k) }))
+        told.push(note)
+    }
+    let known: Vec<[u64; 4]> = Vec.new()
+    let worn: Vec<bleedner.bake.Worn> = Vec.new()
+    let boxed = Boxed { kind: Vec.new(), all: Vec.new() }
+    // The boxes and the pictures at the same time.
+    let halves = std.tasks.run_workers(2u64) { r: u64 =>
+        if r == 0 {
+            let (parts, sheets) = if obj { (Vec.new<bleedner.bake.Worn>(), Vec.new<bleedner.bake.Sheet>()) } else { bleedner.bake.bake_all(sc, made, want.pixels > 0, kept) }
+            Half { parts, sheets, boxed: Boxed { kind: Vec.new(), all: Vec.new() } }
+        } else {
+            Half { parts: Vec.new(), sheets: Vec.new(), boxed: boxes(sc, chosen, want, k) }
+        }
+    }
+    let sheets: Vec<bleedner.bake.Sheet> = Vec.new()
+    let half = 0u64
+    for h in mut halves {
+        if half == 0 {
+            worn = std.mem.take(mut h.parts)
+            sheets = std.mem.take(mut h.sheets)
+        } else {
+            boxed.kind = std.mem.take(mut h.boxed.kind)
+            boxed.all = std.mem.take(mut h.boxed.all)
+        }
+        half += 1
+    }
+    if !obj {
+        for s in sheets {
+            let at: [u64; 4] = [bleedner.bake.NONE; 4]
+            let q = 0u64
+            while q < 4 {
+                let png: view Vec<u8> = if q == 0 { s.color } else if q == 1 { s.normal } else if q == 2 { s.both } else { s.glow }
+                if !png.is_empty() {
+                    at[q] = w.picture(png)
+                }
+                q += 1
+            }
+            known.push(at)
+        }
+    }
+    // The first mesh of each part, from 1 on, and whether it is the only one.
+    let first_of: Vec<(u64, bool)> = bleedner.math.filled(chosen.len(), (0u64, false))
+    let all = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
+    let groups = groups_of(sc)
+    let pictures: Vec<Photo> = Vec.new()
+    let cuts = cut_up(sc, chosen, made, worn, known, groups, k, obj, mut pictures)
+    let np = 0u64
+    let nb = 0u64
+    let shapes = Lines.new("S")
+    let looks = Lines.new("C")
+    let entries: Vec<Entry> = Vec.new()
+    // How often each group has been named: two parts are enough to find it by, if one is missing.
+    let named: Map<str, u64> = Map.new()
+    let group_lines = ""
+    // The meshes of each kind, and how many are copies of an earlier one.
+    let same: Map<(u64, u64), u64> = Map.new()
+    let kinds: Vec<Vec<u64>> = Vec.new()
+    let copies = 0u64
+    let bones = false
+    let origins: Map<str, bleedner.math.V3> = Map.new()
+    let j = 0u64
+    while j < chosen.len() {
+        let i = chosen[j]
+        let name = names[j].clone()
+        j += 1
+        let m = sc.parts[i].1.clone()
+        if m.faces.is_empty() {
+            warn.push(bleedner.text.cat3("roblox: ", name, " is empty and left out"))
+            continue
+        }
+        bones = bones || bleedner.mesh.Material.bind(m.mat.view()).is_some()
+        let g = groups.lookup(sc.parts[i].0) ?? ""
+        let (lo, hi) = m.bbox()
+        let d = hi.sub(lo).mul(k)
+        check(name, m, d, mut warn)
+        let (base, pivot) = pivots(sc, i, g, mut origins)
+        let blocks: Vec<bleedner.collide.Block> = Vec.new()
+        let left = 0.0
+        if want.most > 0 {
+            let (n, by) = boxed.kind[j - 1]
+            let one: view (Vec<bleedner.collide.Block>, f64) = boxed.all[n]
+            left = one.1
+            for b in one.0 {
+                blocks.push(b.moved(by))
+            }
+        }
+        if !blocks.is_empty() && blocks.len() >= want.most {
+            if left > 0.03 {
+                warn.push(bleedner.text.cat7("roblox: ", name.clone(), ": ", blocks.len(), " boxes leave ", (left * 100.0).round(), "% of it without collision: raise --collide, or split it into parts"))
+            }
+        }
+        let look = Look.of(m.mat.view())
+        if !told[j - 1].0.is_empty() {
+            log.push(bleedner.text.cat3("roblox: ", name.clone(), told[j - 1].0.clone()))
+        }
+        if !told[j - 1].1.is_empty() {
+            warn.push(bleedner.text.cat3("roblox: ", name.clone(), told[j - 1].1.clone()))
+        }
+        m = made[j - 1].0.clone()
+        let mt = m.mat.view()
+        let photos = mt.ti != [0u8; 6]
+        if !obj {
+            if !(photos && bleedner.mesh.Material.has_uv(mt)) {
+                if worn[j - 1].sheet != bleedner.bake.NONE {
+                    m = worn[j - 1].mesh.clone()
+                } else if photos {
+                    warn.push(bleedner.text.cat3("roblox: ", name.clone(), " has a photo without UVs, which is left out: add unwrap() after its cuts and bevels"))
+                }
+            }
+        } else if photos || m.mat.view().sk > 0 {
+            warn.push(bleedner.text.cat3("roblox: ", name.clone(), " loses its pattern in an OBJ and gets one colour: write a .glb"))
+        }
+        let sheets: view Sheets = cuts[j - 1].sheets
+        let ps: view Vec<Piece> = cuts[j - 1].ps
+        if cuts[j - 1].outside {
+            warn.push(bleedner.text.cat3("roblox: ", name.clone(), " has UVs outside 0 to 1, which Roblox does not take: unwrap() it, or put the repeats in the picture"))
+        }
+        let from = cuts[j - 1].from
+        let raw = cuts[j - 1].raw
+        let mat = if obj { 0 } else { w.material(name, m.mat.view(), look, sheets, mut pictures, m.mat.view().thin && bleedner.mesh.is_open(m)) }
+        let pv = bleedner.export.yup(pivot.mul(k))
+        let shift = bleedner.export.yup(pivot.sub(base).mul(k))
+        let first = np
+        first_of[j - 1] = (np + 1, ps.len() == 1)
+        let total = 0u64
+        let q = 0u64
+        while q < ps.len() {
+            let pn = name.clone()
+            if ps.len() > 1 {
+                let c = bleedner.text.cat3(name.clone(), "_", q + 1)
+                pn = free(c, taken)
+                let _ = taken.insert(bleedner.text.lower(pn))
+            }
+            let (a, b) = ps[q].box
+            let mid = pv.add(a.lerp(b, 0.5))
+            all = (all.0.min(pv.add(a)), all.1.max(pv.add(b)))
+            total += ps[q].count
+            if ps[q].count > MOST {
+                warn.push(bleedner.text.cat5("roblox: ", pn.clone(), " still has ", ps[q].count, " triangles, over Roblox's 20000: add --roblox-decimate or build it with fewer segments"))
+            }
+            w.piece(pn, ps[q].v, mat, shift, pv, g)
+            let kn = sheets.known
+            let ti = m.mat.view().ti
+            let key = mesh_key(ps[q].v, a, [kn[0], kn[1], kn[2], kn[3], ti[0].to_u64(), ti[1].to_u64(), ti[2].to_u64(), ti[3].to_u64(), ti[4].to_u64(), ti[5].to_u64()])
+            if same.lookup(key) is .Some(n) {
+                copies += 1
+                kinds[n].push(np + 1)
+            } else {
+                same.insert(key, kinds.len())
+                kinds.push([np + 1])
+            }
+            let shape = bleedner.text.cat2("", Nums { p: b.sub(a) })
+            if q == 0 {
+                shape.push(packed(blocks, k, pv.add(a), pv.add(b)))
+            }
+            let look_line = bleedner.text.cat8(hex(look.color), " ", look.material.clone(), " ", short(look.clear, 3), " ", short(look.shine, 3), if sheets.any() { " 1" } else { " 0" })
+            let foot = pv.sub(bleedner.math.v3(mid.x, mid.y - (b.y - a.y) * 0.5, mid.z))
+            let based = foot.x.abs() < 0.0005 && foot.y.abs() < 0.0005 && foot.z.abs() < 0.0005
+            let where = if based { bleedner.text.st("b") } else { bleedner.text.cat2("a ", Coarse { p: pv }) }
+            entries.push(Entry { name: pn, shape: shapes.number(shape), look: looks.number(look_line), mid, pivot: where })
+            np += 1
+            q += 1
+        }
+        if !g.is_empty() {
+            // Each group on its path, by a part in it.
+            let p = g.clone()
+            while !p.is_empty() {
+                let n = named.lookup(p) ?? 0
+                if n < 2 {
+                    named.insert(p.clone(), n + 1)
+                    bleedner.text.put7(mut group_lines, "G ", clean(bleedner.text.after(p, 47u8)), " ", Nums { p: bleedner.export.yup(origin_in(sc, p, mut origins).mul(k)) }, " ", first + 1, ";\n")
+                }
+                p = above(p)
+            }
+        }
+        nb += blocks.len()
+        let size = bleedner.export.yup(d)
+        let line = bleedner.text.cat7("roblox: ", name.clone(), " ", sizes(bleedner.math.v3(size.x, size.y, size.z.abs())), " studs, ", total, " triangles")
+        if ps.len() > 1 {
+            bleedner.text.put7(mut line, ", split from ", from, " into ", ps.len(), " parts ", name.clone(), "_1 and on")
+        }
+        if raw {
+            line.push(", with open cuts")
+            warn.push(bleedner.text.cat3("roblox: a cut through ", name.clone(), " could not be closed: it looks right, but its pieces are open inside; repair() it or lower its triangles"))
+        }
+        if !blocks.is_empty() {
+            bleedner.text.put3(mut line, ", ", blocks.len(), if blocks.len() == 1 { " collision box" } else { " collision boxes" })
+        }
+        log.push(line)
+    }
+    w.data.push(shapes.text)
+    w.data.push(looks.text)
+    runs(entries, mut w.data)
+    w.data.push(group_lines)
+    if want.share {
+        // The parts of each kind of mesh, those that follow each other as 3:7.
+        for some in kinds {
+            if some.len() < 2 {
+                continue
+            }
+            w.data.push("M")
+            let i = 0u64
+            while i < some.len() {
+                let j = i
+                while j + 1 < some.len() && some[j + 1] == some[j] + 1 {
+                    j += 1
+                }
+                bleedner.text.put2(mut w.data, " ", some[i])
+                if j > i {
+                    bleedner.text.put2(mut w.data, ":", some[j])
+                }
+                i = j + 1
+            }
+            w.data.push(";\n")
+        }
+    }
+    if np >= MANY || copies >= COPIES {
+        let line = bleedner.text.cat3("roblox: ", np, " MeshParts")
+        if copies * 10 >= np {
+            bleedner.text.put3(mut line, ", ", copies, " of them copies of others. The importer gives each copy a mesh of its own, which loads and is drawn as if it were new: export each kind once and place the copies in Studio")
+            if !want.share {
+                line.push(", or try --share-meshes")
+            }
+        } else {
+            line.push(" are many for one import: export the map in several files, and what repeats only once, to be copied in Studio")
+        }
+        warn.push(line)
+    }
+    if want.lights {
+        let (some, more, away) = lamps(sc, chosen, k)
+        let line = ""
+        for l in some {
+            let (at, only) = first_of[l.part]
+            if at == 0 {
+                continue
+            }
+            let kind = if l.kind == 2 && !only { 1 } else { l.kind }
+            bleedner.text.put10(mut w.data, "L ", at, " ", kind, " ", Coarse { p: bleedner.export.yup(l.at.mul(k)) }, " ", Coarse { p: bleedner.export.yup(l.dir) }, " ", hex(l.color))
+            bleedner.text.put7(mut w.data, " ", short(l.bright, 2), " ", l.range(), " ", short(l.angle, 1), ";\n")
+            bleedner.text.put6(mut line, if line.is_empty() { "" } else { ", " }, names[l.part].clone(), if kind == 0 { " PointLight" } else if kind == 1 { " SpotLight" } else { " SurfaceLight" }, " to ", l.range(), " studs")
+        }
+        if !line.is_empty() {
+            log.push(bleedner.text.cat2("roblox: lights: ", line))
+        }
+        if more > 0 {
+            log.push(bleedner.text.cat5("roblox: ", more, " more parts or places that glow get no light: a model has at most ", LAMPS, ", the brightest"))
+        }
+        if away > 0 {
+            log.push(bleedner.text.cat3("roblox: ", away, " light()s are at no lamp and stay out: put a part that glows there, or light the place in Studio"))
+        }
+    }
+    if bones || sc.render.frames > 1.0 || !sc.clips.is_empty() {
+        warn.push(bleedner.text.st("roblox: skeletons and motion are left out: the parts are as in the first frame"))
+    }
+    let lua = beside(path)
+    let title = clean(bleedner.text.after(path[0..lua.len() - 5], 47u8))
+    if np > 0 {
+        // The model's own pivot: the script's origin if that is in or near it, else the middle of its base.
+        let o = bleedner.math.V3.zero()
+        let pad = all.1.sub(all.0).max_comp() * 0.05
+        if all.0.max_comp() > pad || all.1.neg().max_comp() > pad {
+            o = all.0.lerp(all.1, 0.5)
+            o = bleedner.math.v3(o.x, all.0.y, o.z)
+        }
+        bleedner.text.put3(mut w.data, "O ", Nums { p: o }, ";\n")
+        log.push(bleedner.text.cat7("roblox: ", np, " MeshParts, ", nb, " collision boxes; after the import, paste ", bleedner.text.after(lua, 47u8), " into Studio's command bar"))
+    }
+    let script = bleedner.text.cat6("--[[ ", title.clone(), HEAD.clone(), w.data.clone(), "]]\n", if want.share { LUAU.replace("@SHARE@", SHARE) } else { LUAU.replace("@SHARE@", "") }).replace("@NAME@", title)
+    if script.len() > 190000 {
+        warn.push(bleedner.text.cat3("roblox: the .luau has ", script.len(), " characters and may be too long for Studio: lower --collide, or export the scene in several files"))
+    } else if script.len() > 50000 {
+        log.push(bleedner.text.cat5("roblox: the .luau has ", script.len(), " characters: if the command bar does not take it, paste it into a ModuleScript named ", title.clone(), " in ServerStorage and run the line at its top"))
+    }
+    for x in warn {
+        sc.warn.push(x.clone())
+    }
+    for x in log {
+        sc.log.push(x.clone())
+    }
+    let data = if obj { std.bytes.of_str(w.text) } else { w.glb(sc, k) }
+    if data.len() > LARGEST {
+        sc.warn.push(bleedner.text.cat3("roblox: the file has ", data.len() / 1000000, " MB, and Roblox's Open Cloud takes at most 20 in one upload; Studio may be slow with it too: add --texture 256 if it is mostly pictures, export what repeats once, or make several files"))
+    }
+    (data, script)
+}
+
+/// A colour in linear light as six sRGB hex digits.
+fn hex(c: bleedner.math.V3) -> str {
+    let s = ""
+    bleedner.export.put_channel(mut s, c.x)
+    bleedner.export.put_channel(mut s, c.y)
+    bleedner.export.put_channel(mut s, c.z)
+    s
+}
+
+/// The script, before and after the data. It has no line comments and no lines that depend on their end, as a
+/// command bar may join them.
+priv const HEAD: str = r#" from bleedner, for Roblox Studio. Import the model, then paste all of this into the command bar.
+It sets colours, materials, scale, pivots, anchors and collision boxes. Run it again after a new import: it does no harm.
+If the command bar does not take all of it: paste it into a ModuleScript named @NAME@ in ServerStorage, and run this line in the command bar:
+local s = game:GetService("ServerStorage")["@NAME@"]; local ok, f = pcall(loadstring, s.Source); if ok and f then f() else require(s:Clone()) end
+If two copies are in the place, select the one to fix. If the collision boxes face the wrong way, set TURN to 90, 180 or 270. ]]
+local TURN = nil
+local DATA = [[
+"#;
+priv const LUAU: str = r#"local History = game:GetService("ChangeHistoryService")
+local parts, blocks, groups, lights, byName = {}, {}, {}, {}, {}
+local origin = Vector3.new(0, 0, 0)
+local function norm(s)
+	s = string.gsub(string.lower(s), "[^%w]+", "_")
+	s = string.gsub(string.gsub(s, "^_", ""), "_$", "")
+	s = string.gsub(string.gsub(s, "_node$", ""), "_mesh$", "")
+	return (string.gsub(s, "_node$", ""))
+end
+local shapes, looks, same, digit = {}, {}, {}, {}
+local top, pivot = 0, nil
+local abc = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_."
+for i = 1, #abc do digit[string.sub(abc, i, i)] = i - 1 end
+local function unpacked(w, size)
+	local n, out = string.sub(w, 1, 1) == "=" and 2 or 3, {}
+	for at = 2, #w, 6 * n do
+		local p = {}
+		for q = 0, 5 do
+			local x = 0
+			for c = at + q * n, at + q * n + n - 1 do x = x * 64 + digit[string.sub(w, c, c)] end
+			p[q + 1] = x / (64 ^ n - 1)
+		end
+		local function part(a, b, c) return Vector3.new(a * size.X, b * size.Y, c * size.Z) end
+		table.insert(out, { center = part((p[1] + p[4] - 1) / 2, (p[2] + p[5] - 1) / 2, (p[3] + p[6] - 1) / 2), size = part(p[4] - p[1], p[5] - p[2], p[6] - p[3]) })
+	end
+	return out
+end
+for line in string.gmatch(DATA, "[^;]+") do
+	local f = {}
+	for word in string.gmatch(line, "%S+") do table.insert(f, word) end
+	local function v(i) return Vector3.new(tonumber(f[i]), tonumber(f[i + 1]), tonumber(f[i + 2])) end
+	if f[1] == "S" then
+		local s = { size = v(2), boxes = {} }
+		local i = 5
+		while f[i] do
+			local w = string.sub(f[i], 1, 1)
+			if w == "*" then
+				table.insert(s.boxes, { center = Vector3.new(0, 0, 0), size = s.size })
+			elseif w == "U" or w == "T" then
+				table.insert(s.boxes, { center = v(i + 1), size = v(i + 4), x = w == "T" and v(i + 7), y = w == "T" and v(i + 10) })
+				i = i + (w == "T" and 12 or 6)
+			elseif w == "R" then
+				local x, y, mid = v(i + 7), v(i + 10), v(i + 1)
+				local z = x:Cross(y)
+				for _, b in ipairs(unpacked(f[i + 13], v(i + 4))) do
+					table.insert(s.boxes, { center = mid + x * b.center.X + y * b.center.Y + z * b.center.Z, size = b.size, x = x, y = y })
+				end
+				i = i + 13
+			else
+				for _, b in ipairs(unpacked(f[i], s.size)) do table.insert(s.boxes, b) end
+			end
+			i = i + 1
+		end
+		table.insert(shapes, s)
+	elseif f[1] == "C" then
+		table.insert(looks, { color = Color3.fromHex(f[2]), material = f[3], clear = tonumber(f[4]), shine = tonumber(f[5]), textured = f[6] == "1" })
+	elseif f[1] == "P" then
+		local n, look, s, i = tonumber(f[3]), looks[tonumber(f[4])], nil, 6
+		if f[5] == "a" then pivot = v(6); i = 9 elseif f[5] == "b" then pivot = nil end
+		while f[i] do
+			if f[i] == "+" then top = top + 1; s = shapes[top] elseif f[i] ~= "0" then s = shapes[tonumber(f[i])] end
+			local center = v(i + 1)
+			local name = n and f[2] .. string.format("%d", n) or f[2]
+			table.insert(parts, { name = name, size = s.size, center = center, pivot = pivot or center - Vector3.new(0, s.size.Y / 2, 0), color = look.color, material = look.material, clear = look.clear, shine = look.shine, textured = look.textured })
+			byName[norm(name)] = #parts
+			for _, b in ipairs(s.boxes) do table.insert(blocks, { part = #parts, center = center + b.center, size = b.size, x = b.x, y = b.y }) end
+			n = n and n + 1
+			i = i + 4
+		end
+	elseif f[1] == "M" then
+		local list = {}
+		for i = 2, #f do
+			local a, b = string.match(f[i], "(%d+):?(%d*)")
+			for k = tonumber(a), tonumber(b) or tonumber(a) do table.insert(list, k) end
+		end
+		table.insert(same, list)
+	elseif f[1] == "G" then
+		table.insert(groups, { name = f[2], pivot = v(3), part = tonumber(f[6]) })
+	elseif f[1] == "L" then
+		table.insert(lights, { part = tonumber(f[2]), kind = f[3], at = v(4), dir = v(7), color = Color3.fromHex(f[10]), bright = tonumber(f[11]), range = tonumber(f[12]), angle = tonumber(f[13]) })
+	elseif f[1] == "O" then
+		origin = v(2)
+	end
+end
+
+local function findModel()
+	local chosen, seen, list = {}, {}, {}
+	for _, s in ipairs(game:GetService("Selection"):Get()) do chosen[s] = true end
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("MeshPart") then
+			local hit, up, depth = nil, d, 0
+			while up and up ~= workspace do
+				hit = hit or byName[norm(up.Name)]
+				up = up.Parent
+			end
+			up = d.Parent
+			while up and up ~= workspace do
+				if up:IsA("Model") then
+					local m = seen[up]
+					if not m then
+						m = { model = up, found = {}, hits = 0, all = 0, depth = 0, old = up:FindFirstChild("BleednerCollision") and 1 or 0, chosen = chosen[up] and 1 or 0 }
+						local above = up.Parent
+						while above and above ~= workspace do m.depth = m.depth + 1; above = above.Parent end
+						seen[up] = m
+						table.insert(list, m)
+					end
+					m.all = m.all + 1
+					if hit and not m.found[hit] then m.found[hit] = d; m.hits = m.hits + 1 end
+				end
+				up = up.Parent
+			end
+		end
+	end
+	local best = nil
+	for _, m in ipairs(list) do
+		if m.hits > 0 then
+			local b = best
+			local better = not b
+			if b then
+				for _, c in ipairs({ { m.chosen, b.chosen }, { m.hits, b.hits }, { b.all, m.all }, { b.depth, m.depth }, { b.old, m.old } }) do
+					if c[1] ~= c[2] then better = c[1] > c[2]; break end
+				end
+			end
+			if better then best = m end
+		end
+	end
+	if not best or best.hits * 2 < #parts then
+		error("@NAME@: no model in the Workspace has most of its " .. #parts .. " parts (" .. parts[1].name .. " ...). Import the file first, without Merge Meshes, or select the model.", 0)
+	end
+	return best.model, best.found
+end
+
+local function height(found)
+	local low, high, wantLow, wantHigh = math.huge, -math.huge, math.huge, -math.huge
+	for i, mesh in pairs(found) do
+		local cf, s, p = mesh.CFrame, mesh.Size, parts[i]
+		local h = (math.abs(cf.RightVector.Y) * s.X + math.abs(cf.UpVector.Y) * s.Y + math.abs(cf.LookVector.Y) * s.Z) / 2
+		low, high = math.min(low, cf.Position.Y - h), math.max(high, cf.Position.Y + h)
+		wantLow, wantHigh = math.min(wantLow, p.center.Y - p.size.Y / 2), math.max(wantHigh, p.center.Y + p.size.Y / 2)
+	end
+	return high - low, wantHigh - wantLow
+end
+
+local function fix()
+	local model, found = findModel()
+	local notes, missing, plain = {}, {}, {}
+	local ratios, biggest = {}, nil
+	for i, p in ipairs(parts) do
+		local mesh = found[i]
+		if mesh then
+			table.insert(ratios, p.size.Magnitude / mesh.Size.Magnitude)
+			if not biggest or p.size.Magnitude > parts[biggest].size.Magnitude then biggest = i end
+		else
+			table.insert(missing, p.name)
+		end
+	end
+	table.sort(ratios)
+	local each = ratios[math.floor((#ratios + 1) / 2)]
+	local is, want = height(found)
+	local scale = is > 0 and want > 0 and want / is or each
+	if math.abs(scale / each - 1) > 0.02 then
+		scale = each
+		table.insert(notes, "its height does not fit its parts: is it upright, and are all parts in place?")
+	end
+	if math.abs(scale - 1) > 0.001 then model:ScaleTo(model:GetScale() * scale) end
+
+	local function turned(k) return CFrame.Angles(0, k * math.pi / 2, 0) end
+	local turn, least = 0, math.huge
+	for k = 0, 3 do
+		local p, cost = parts[biggest], 0
+		local whole = found[biggest].CFrame * turned(k) * CFrame.new(-p.center)
+		for i, mesh in pairs(found) do
+			local s = parts[i].size
+			if k % 2 == 1 then s = Vector3.new(s.Z, s.Y, s.X) end
+			cost = cost + (mesh.Size - s).Magnitude + (whole * parts[i].center - mesh.Position).Magnitude
+		end
+		if cost < least * 0.99 - 0.001 then turn, least = k, cost end
+	end
+	if TURN then turn = math.floor(TURN / 90 + 0.5) % 4 end
+	local spin = turned(turn)
+	local function place(i) return found[i].CFrame * spin * CFrame.new(-parts[i].center) end
+
+	for i, mesh in pairs(found) do
+		local p = parts[i]
+		local look = mesh:FindFirstChildWhichIsA("SurfaceAppearance")
+		if not look and mesh.TextureID == "" then
+			mesh.Color = p.color
+			mesh.Material = Enum.Material[p.material]
+			mesh.Transparency = p.clear
+			mesh.Reflectance = p.shine
+			if p.textured then table.insert(plain, p.name) end
+		end
+		mesh.Anchored = true
+		mesh.CanCollide = false
+		mesh.PivotOffset = spin * CFrame.new(p.pivot - p.center)
+	end
+	if not model.PrimaryPart then model.WorldPivot = place(biggest) * CFrame.new(origin) end
+	for _, g in ipairs(groups) do
+		local up = found[g.part] and found[g.part].Parent
+		while up and up ~= model do
+			if up:IsA("Model") and norm(up.Name) == norm(g.name) then
+				if not up.PrimaryPart then up.WorldPivot = place(g.part) * CFrame.new(g.pivot) end
+				break
+			end
+			up = up.Parent
+		end
+	end
+
+	local old = model:FindFirstChild("BleednerCollision")
+	while old do
+		old.Parent = nil
+		old = model:FindFirstChild("BleednerCollision")
+	end
+	local count = 0
+	if #blocks > 0 then
+		local folder = Instance.new("Folder")
+		folder.Name = "BleednerCollision"
+		for _, b in ipairs(blocks) do
+			if found[b.part] then
+				local box = Instance.new("Part")
+				box.Name = parts[b.part].name .. "_Box"
+				box.Size = b.size
+				box.Anchored = true
+				box.Transparency = 1
+				box.CastShadow = false
+				local at = CFrame.new(b.center)
+				if b.x then at = CFrame.fromMatrix(b.center, b.x, b.y, b.x:Cross(b.y)) end
+				box.CFrame = place(b.part) * at
+				box.Parent = folder
+				count = count + 1
+			end
+		end
+		folder.Parent = model
+	end
+	for _, mesh in pairs(found) do
+		local last = mesh:FindFirstChild("BleednerLight")
+		while last do
+			last.Parent = nil
+			last = mesh:FindFirstChild("BleednerLight")
+		end
+	end
+	local lit = 0
+	for _, l in ipairs(lights) do
+		local mesh = found[l.part]
+		if mesh then
+			local light = Instance.new(l.kind == "0" and "PointLight" or l.kind == "1" and "SpotLight" or "SurfaceLight")
+			light.Color = l.color
+			light.Brightness = l.bright
+			light.Range = l.range
+			light.Shadows = false
+			if l.kind == "2" then
+				local d, face = spin * l.dir, "Front"
+				if math.abs(d.Y) > 0.5 then face = d.Y > 0 and "Top" or "Bottom"
+				elseif math.abs(d.X) > 0.5 then face = d.X > 0 and "Right" or "Left"
+				elseif d.Z > 0 then face = "Back" end
+				light.Face = Enum.NormalId[face]
+				light.Angle = l.angle
+				light.Name = "BleednerLight"
+				light.Parent = mesh
+			else
+				local at = CFrame.new(l.at - parts[l.part].center)
+				if l.kind == "1" then
+					local back = -l.dir
+					local side = (math.abs(back.Y) > 0.9 and Vector3.new(1, 0, 0) or Vector3.new(0, 1, 0)):Cross(back).Unit
+					at = CFrame.fromMatrix(l.at - parts[l.part].center, side, back:Cross(side), back)
+					light.Face = Enum.NormalId.Front
+					light.Angle = l.angle
+				end
+				local holder = Instance.new("Attachment")
+				holder.Name = "BleednerLight"
+				holder.CFrame = spin * at
+				light.Parent = holder
+				holder.Parent = mesh
+			end
+			lit = lit + 1
+		end
+	end
+@SHARE@	local function some(names)
+		if #names <= 12 then return table.concat(names, ", ") end
+		return table.concat(names, ", ", 1, 10) .. " and " .. #names - 10 .. " more"
+	end
+	if #missing > 0 then table.insert(notes, "not found: " .. some(missing)) end
+	if #plain > 0 then table.insert(notes, "came without their pictures and got one colour: " .. some(plain)) end
+	print(string.format("@NAME@: fixed %s: %d of %d parts, scaled by %.3f, %d collision boxes, %d lights", model:GetFullName(), #parts - #missing, #parts, scale, count, lit))
+	for _, n in ipairs(notes) do warn("@NAME@: " .. n) end
+end
+
+if game:GetService("RunService"):IsRunning() then error("@NAME@: stop the playtest first, then run this again.", 0) end
+--[[ The multi-line command bar records its own undo step while it runs this: then there is none to begin here. ]]
+local step = History:TryBeginRecording("bleedner @NAME@", "Fix @NAME@ from bleedner")
+local ok, message = pcall(fix)
+if step then
+	History:FinishRecording(step, ok and Enum.FinishRecordingOperation.Commit or Enum.FinishRecordingOperation.Cancel)
+elseif not History:IsRecordingInProgress() then
+	History:SetWaypoint("Fix @NAME@ from bleedner")
+end
+if not ok then error(message, 0) end
+return true
+"#;
+
+/// What --share-meshes adds: each copy gets the mesh of the first, and keeps its own size and place.
+priv const SHARE: str = r#"	local shared, failed = 0, 0
+	for _, list in ipairs(same) do
+		local one = nil
+		for _, i in ipairs(list) do
+			local mesh = found[i]
+			if mesh and not one then
+				one = mesh
+			elseif mesh and (mesh.Size - one.Size).Magnitude <= 0.01 * one.Size.Magnitude then
+				local size, at, pivot = mesh.Size, mesh.CFrame, mesh.PivotOffset
+				if pcall(function() mesh:ApplyMesh(one) end) then
+					mesh.Size, mesh.CFrame, mesh.PivotOffset = size, at, pivot
+					local new, old = one:FindFirstChildWhichIsA("SurfaceAppearance"), mesh:FindFirstChildWhichIsA("SurfaceAppearance")
+					if new and old then
+						old.Parent = nil
+						new:Clone().Parent = mesh
+					end
+					shared = shared + 1
+				else
+					failed = failed + 1
+				end
+			end
+		end
+	end
+	print(string.format("@NAME@: %d copies have the mesh of another part now", shared))
+	if failed > 0 then table.insert(notes, failed .. " copies could not get the mesh of another part and keep their own") end
+"#
+
+/// `bleedner spec roblox`.
+pub const SPEC: str = r#"@roblox
+bleedner eval --roblox --out prop.glb prop.pipe : a GLB for Roblox Studio, in studs (0.28 m), and prop.luau beside it.
+Import the GLB in Studio, then paste prop.luau into the command bar: it sets colours, materials, scale, pivots and anchors and adds collision boxes, in one undo step. Run it again after each import.
+ --studs             the script's numbers are studs already
+ --roblox-decimate   simplify a part over 20,000 triangles; without it the part is split into NAME_1, NAME_2 ... with all its detail
+ --collide N         most collision boxes for one part (default 16; 0 = none, and nothing collides)
+ --collide-ramps     stairs get a ramp instead of steps
+ --texture N         pixels a side of each picture, 16 to 4096 (default by size: 256 up to 5 studs, 512 up to 10, else 1024)
+ --no-lights         no lights in the parts that glow
+ --share-meshes      prop.luau gives copies the mesh of the first of them, so that Roblox can draw them together (not yet tried in Studio)
+ --no-cache          bake every picture anew. Else those of parts that did not change come from a folder that `bleedner cache` tells of (--clear empties it)
+ Any of these but --no-cache turns --roblox on. All parts that show are written; --scene adds helpers. --out FILE.obj works too, without pictures.
+Parts: one material each, closed, at least 0.05 and at most 2048 studs. group() makes Models, with its pivot=; pivot() sets a part's own, or else it is the middle of its base.
+Looks: patterns become pictures. transmission= is Glass, a glow Neon, metallic= 0.5 or more Metal, alpha= Transparency. Parts that glow by 0.5 or more light what is round them, at most 16 of them, the brightest; a light() point or spot in one goes there. Other lights, skeletons, motion and the camera stay out.
+A long .luau: put it in a ModuleScript in ServerStorage named as the file, and run the line at its top in the command bar."#;

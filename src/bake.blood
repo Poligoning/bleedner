@@ -1,0 +1,1593 @@
+// Procedural materials as pictures: what the renderer works out for each point of a part, laid on its UVs.
+//
+// Each texel is the mean of up to 3 x 3 points on the surface, fewer where they are alike, each looked up by the renderer's own code (baker.blood). Normals
+// are told on the tangents that MikkTSpace gives the mesh as it is in the file, which is what readers of a GLB without
+// tangents work out for themselves. Beyond the pieces of the surface, each texel is as the nearest one on it.
+
+namespace bleedner.bake
+
+/// A part with its look in pictures. The mesh has UVs inside 0..1, and what is one value all over is in its
+/// material: colour (linear light), roughness and metallic. A list is empty where that is so.
+pub struct Baked {
+    pub mesh: bleedner.mesh.Mesh,
+    /// Pixels a side.
+    pub size: u64,
+    /// sRGB, three bytes a pixel, top row first; no light in it.
+    pub color: Vec<u8>,
+    /// Tangent space, OpenGL (green is up), three bytes a pixel.
+    pub normal: Vec<u8>,
+    /// One byte a pixel.
+    pub roughness: Vec<u8>,
+    pub metalness: Vec<u8>,
+    /// What gives off light in places, as lit windows: sRGB, three bytes a pixel. It counts times `emissive` and
+    /// `emission_strength` of the material.
+    pub glow: Vec<u8>,
+    /// Whether the UVs are the part's own, which may reach the sides.
+    pub own: bool,
+    /// Which it has: 1 colour, 2 normals, 4 roughness and metal, 8 glow; and those as PNGs, if they are packed.
+    has: u64,
+    files: Vec<Vec<u8>>,
+}
+
+/// Points a texel is seen at, each way.
+const FINE: u64 = 3
+const NO: u32 = std.u32.MAX
+
+/// Pixels a side for a part `studs` across: 256 up to 5, 512 up to 10, else 1024.
+pub fn size_for(studs: f64) -> u64 {
+    if studs <= 5.0 { 256 } else if studs <= 10.0 { 512 } else { 1024 }
+}
+
+/// Whether the look of `mt` is a pattern that only the renderer knows. The faint unevenness of the ready-made
+/// materials is none by itself, but goes into the pictures of a part that has them.
+fn patterned(sc: bleedner.lang.Scene, mt: bleedner.mesh.Material) -> bool {
+    if mt.ti != [0u8; 6] {
+        // Photos by UVs are in the file as they are. Boxed ones are not.
+        for t in mt.ti {
+            if t.to_u64() > sc.images.len() {
+                return false
+            }
+        }
+        return mt.gl == 0 && !bleedner.mesh.Material.has_uv(mt)
+    }
+    mt.sk != 0u8 && mt.sk != bleedner.mesh.SH_OTHER || mt.fin == bleedner.mesh.FN_CLOTH || mt.fx.y > 0.0 || mt.rough_var > 0.0
+}
+
+/// The part `m` of `sc` (whose units, photos and threads count), as the script made it, not scaled or split. `size` 0: by
+/// its size in studs of 0.28 m. None if its look is one plain colour, or photos on UVs, which stay as they are.
+pub fn bake(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh, size: u64) -> Option<Baked> needs { std.tasks.Tasks } {
+    if m.faces.is_empty() || !patterned(sc, m.mat.view()) {
+        return .None
+    }
+    let one: Vec<Need> = Vec.new()
+    one.push(Need { mesh: m.clone(), size: if size == 0 { size_of(sc, m) } else { size }, anew: false })
+    let got = pictures(sc, one, true, false)
+    got.pop() ?? .None
+}
+
+/// Pixels a side by the size of `m` in studs.
+fn size_of(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh) -> u64 {
+    let (lo, hi) = m.bbox()
+    size_for(hi.sub(lo).max_comp() * bleedner.export.unit_mm(sc.units) * 0.001 / 0.28)
+}
+
+// ------------------------------------------------------------------ all parts of a scene
+
+/// Pictures that parts share, each a PNG `size` a side, or empty.
+pub struct Sheet {
+    pub size: u64,
+    pub color: Vec<u8>,
+    pub normal: Vec<u8>,
+    /// Roughness in green and metalness in blue, as glTF has them.
+    pub both: Vec<u8>,
+    pub glow: Vec<u8>,
+}
+
+/// A part of `bake_all`: with the number of its sheet, by which its UVs go, and what is one value in its material; or as it
+/// was, with `NONE`.
+pub struct Worn {
+    pub mesh: bleedner.mesh.Mesh,
+    pub sheet: u64,
+}
+
+pub const NONE: u64 = std.u64.MAX
+/// Pixels a side of the sheets that small parts share.
+const WIDE: u64 = 1024
+/// Texels worked on at a time, which bounds the memory: some 25 bytes for each.
+const MANY: u64 = 1u64 << 23
+
+struct Need {
+    mesh: bleedner.mesh.Mesh,
+    size: u64,
+    /// Whether its own UVs will not do.
+    anew: bool,
+}
+
+/// All `parts` with the most pixels a side that each may have, 0: by its size. Each gets as many as its pattern needs, or
+/// if `exact` just those; copies that look the same are made once, and small ones share sheets. `kept`: the folder for what is
+/// kept from one export to the next, or "".
+pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<(bleedner.mesh.Mesh, u64)>, exact: bool, kept: str) -> (Vec<Worn>, Vec<Sheet>) needs { std.tasks.Tasks, std.sys.Fs } {
+    // Which part each is like: the number of a picture, or NONE.
+    let keys = std.tasks.run_workers(threads(sc, parts.len())) { r: u64 =>
+        let some: Vec<u64> = Vec.new()
+        let i = r
+        while i < parts.len() {
+            let m = parts[i].0
+            some.push(if m.faces.is_empty() || !patterned(sc, m.mat.view()) { NONE } else { bleedner.render.like(sc, m) })
+            i += threads(sc, parts.len())
+        }
+        some
+    }
+    let which: Vec<u64> = Vec.new()
+    let firsts: Vec<u64> = Vec.new()
+    let seen: Map<u64, u64> = Map.new()
+    let i = 0u64
+    while i < parts.len() {
+        let k = keys[i % keys.len()][i / keys.len()]
+        let old: Option<u64> = if k == 0 || k == NONE { .None } else { seen.lookup(k) }
+        if k == NONE {
+            which.push(NONE)
+        } else if old is .Some(j) && parts[firsts[j]].1 == parts[i].1 && same_net(parts[firsts[j]].0, parts[i].0) {
+            which.push(j)
+        } else {
+            let j = firsts.len()
+            which.push(j)
+            firsts.push(i)
+            if k != 0 {
+                seen.insert(k, j)
+            }
+        }
+        i += 1
+    }
+    let some: Vec<Need> = Vec.new()
+    for i in firsts {
+        let p = parts[i]
+        some.push(Need { mesh: p.0.clone(), size: if p.1 == 0 { size_of(sc, p.0) } else { p.1 }, anew: false })
+    }
+    let done = bleedner.keep.pictures(sc, some, exact, kept)
+    let (spots, plans) = lay(done)
+    let sheets = printed(sc, mut done, spots, plans)
+    let out: Vec<Worn> = Vec.new()
+    let i = 0u64
+    while i < parts.len() {
+        let j = which[i]
+        let one = Worn { mesh: parts[i].0.clone(), sheet: NONE }
+        if j != NONE {
+            if done[j] is .Some(b) {
+                one = Worn { mesh: put_on(one.mesh, b, spots[j], plans), sheet: spots[j].sheet }
+            }
+        }
+        out.push(one)
+        i += 1
+    }
+    (out, sheets)
+}
+
+fn threads(sc: bleedner.lang.Scene, jobs: u64) -> u64 needs { std.tasks.Tasks } {
+    let n = if sc.render.threads > 0 { std.num.min(sc.render.threads, 256u64) } else { std.tasks.Tasks.width() }
+    std.num.max(1u64, std.num.min(n, jobs))
+}
+
+/// Whether the triangles of `a` and `b` have the same corners.
+fn same_net(a: bleedner.mesh.Mesh, b: bleedner.mesh.Mesh) -> bool {
+    a.tri_mesh().1 == b.tri_mesh().1
+}
+
+/// Where a part is on its sheet: its top left corner.
+@derive(Copy)
+struct Spot {
+    sheet: u64,
+    x: u64,
+    y: u64,
+}
+
+/// A sheet to be: its size, and which of the pictures it has: 1 colour, 2 normals, 4 roughness and metal, 8 glow.
+@derive(Copy)
+struct Plan {
+    size: u64,
+    has: u64,
+}
+
+fn kinds(b: Baked) -> u64 {
+    (if b.color.is_empty() { 0u64 } else { 1u64 }) + (if b.normal.is_empty() { 0u64 } else { 2u64 }) + (if b.roughness.is_empty() && b.metalness.is_empty() { 0u64 } else { 4u64 }) + if b.glow.is_empty() { 0u64 } else { 8u64 }
+}
+
+/// Lays the parts that need the same kinds of pictures on sheets, the largest first. Sizes are powers of two, so that
+/// they fill a sheet without gaps along a curve of squares in squares.
+fn lay(done: Vec<Option<Baked>>) -> (Vec<Spot>, Vec<Plan>) {
+    let spots = bleedner.math.filled(done.len(), Spot { sheet: NONE, x: 0u64, y: 0u64 })
+    let plans: Vec<Plan> = Vec.new()
+    let keys: Vec<u64> = Vec.new()
+    for d in done {
+        keys.push(if d is .Some(b) { b.has << 32 | (65536 - b.size) } else { NONE })
+    }
+    // Of the open sheet: how many texels are taken.
+    let full = 0u64
+    let has = NONE
+    for j in bleedner.math.sort_order(keys) {
+        if done[j] is .Some(b) {
+            let n = b.size
+            let k = b.has
+            let alone = b.alone()
+            if alone || has != k || full + n * n > WIDE * WIDE {
+                plans.push(Plan { size: n, has: k })
+                full = 0
+            }
+            has = if alone { NONE } else { k }
+            let s = plans.len() - 1
+            // Every other bit of the place along the curve is of x.
+            let at = full / (n * n)
+            let x = 0u64
+            let y = 0u64
+            let bit = 0u64
+            while bit < 16 {
+                x |= (at >> (bit * 2) & 1) << bit
+                y |= (at >> (bit * 2 + 1) & 1) << bit
+                bit += 1
+            }
+            spots[j] = Spot { sheet: s, x: x * n, y: y * n }
+            full += n * n
+            while plans[s].size * plans[s].size < full {
+                plans[s].size *= 2
+            }
+        }
+    }
+    (spots, plans)
+}
+
+/// The PNGs of the sheets.
+fn printed(sc: bleedner.lang.Scene, mut done: Vec<Option<Baked>>, spots: Vec<Spot>, plans: Vec<Plan>) -> Vec<Sheet> needs { std.tasks.Tasks } {
+    let on: Vec<Vec<u64>> = Vec.new()
+    for p in plans {
+        on.push(Vec.new())
+    }
+    let j = 0u64
+    while j < spots.len() {
+        if spots[j].sheet != NONE {
+            on[spots[j].sheet].push(j)
+        }
+        j += 1
+    }
+    let jobs = plans.len() * 4
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let files = std.tasks.run_workers(threads(sc, jobs)) { r: u64 =>
+        let some: Vec<(u64, Vec<u8>)> = Vec.new()
+        loop {
+            let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if k >= jobs {
+                break
+            }
+            let p = plans[k / 4]
+            // One that is alone has its files.
+            if p.has >> (k % 4) & 1 == 1 && !packed(done[on[k / 4][0]]) {
+                some.push((k, bleedner.export.png_small(p.size, p.size, 3, joined(done, on[k / 4], spots, p.size, k % 4))))
+            }
+        }
+        some
+    }
+    let out: Vec<Sheet> = Vec.new()
+    for p in plans {
+        out.push(Sheet { size: p.size, color: Vec.new(), normal: Vec.new(), both: Vec.new(), glow: Vec.new() })
+    }
+    let s = 0u64
+    while s < plans.len() {
+        let j = on[s][0]
+        if packed(done[j]) {
+            if std.mem.replace(mut done[j], .None) is .Some(b) {
+                let one = b
+                out[s].color = std.mem.take(mut one.files[0])
+                out[s].normal = std.mem.take(mut one.files[1])
+                out[s].both = std.mem.take(mut one.files[2])
+                out[s].glow = std.mem.take(mut one.files[3])
+                done[j] = .Some(one)
+            }
+        }
+        s += 1
+    }
+    for part in move files {
+        for item in move part {
+            let (k, f) = item
+            if k % 4 == 0 {
+                out[k / 4].color = f
+            } else if k % 4 == 1 {
+                out[k / 4].normal = f
+            } else if k % 4 == 2 {
+                out[k / 4].both = f
+            } else {
+                out[k / 4].glow = f
+            }
+        }
+    }
+    out
+}
+
+fn packed(b: Option<Baked>) -> bool {
+    if b is .Some(x) { !x.files.is_empty() } else { false }
+}
+
+/// Picture k of a sheet `size` a side, with the parts `on` it.
+fn joined(done: Vec<Option<Baked>>, on: Vec<u64>, spots: Vec<Spot>, size: u64, k: u64) -> Vec<u8> {
+    let px = bleedner.math.filled(size * size * 3, 128u8)
+    for j in on {
+        if done[j] is .Some(b) {
+            let n = b.size
+            let mt = b.mesh.mat.view()
+            let rough = bleedner.export.level(mt.roughness, false)
+            let metal = bleedner.export.level(mt.metallic, false)
+            let y = 0u64
+            while y < n {
+                let to = ((spots[j].y + y) * size + spots[j].x) * 3
+                let x = 0u64
+                while x < n {
+                    let i = y * n + x
+                    let q: [u8; 3] = if k == 0 {
+                        [b.color[i * 3], b.color[i * 3 + 1], b.color[i * 3 + 2]]
+                    } else if k == 1 {
+                        [b.normal[i * 3], b.normal[i * 3 + 1], b.normal[i * 3 + 2]]
+                    } else if k == 2 {
+                        [255u8, if b.roughness.is_empty() { rough } else { b.roughness[i] }, if b.metalness.is_empty() { metal } else { b.metalness[i] }]
+                    } else {
+                        [b.glow[i * 3], b.glow[i * 3 + 1], b.glow[i * 3 + 2]]
+                    }
+                    px[to + x * 3] = q[0]
+                    px[to + x * 3 + 1] = q[1]
+                    px[to + x * 3 + 2] = q[2]
+                    x += 1
+                }
+                y += 1
+            }
+        }
+    }
+    px
+}
+
+/// `m`, which is the part of `b` or a copy of it, with the look of `b` and its UVs at the spot `s`.
+fn put_on(m: bleedner.mesh.Mesh, b: Baked, s: Spot, plans: Vec<Plan>) -> bleedner.mesh.Mesh {
+    let out = m.clone()
+    let size = plans[s.sheet].size.to_f64()
+    let n = b.size.to_f64()
+    let uv = b.mesh.mat.view().uv()
+    let (vs, ts) = m.tri_mesh()
+    let i = 0u64
+    while i < uv.len() {
+        uv[i] = if i % 6 < 3 {
+            vs[ts[i / 6][i % 3].to_u64()]
+        } else {
+            bleedner.math.v3((s.x.to_f64() + uv[i].x * n) / size, 1.0 - (s.y.to_f64() + (1.0 - uv[i].y) * n) / size, uv[i].z)
+        }
+        i += 1
+    }
+    let look = b.mesh.mat.clone()
+    std.mem.swap(mut out.mat, mut look)
+    let mb = out.mat.view_of_mut()
+    mb[0].name = look.view().name.clone()
+    mb[0].set(.None, uv)
+    out
+}
+
+// ------------------------------------------------------------------ one part
+
+/// Whether all corners of `m` have UVs, inside 0..1.
+fn inside(m: bleedner.mesh.Mesh) -> bool {
+    let uv = m.uvs()
+    for t in uv {
+        if t.z <= 0.0 || bleedner.math.fmin(t.x, t.y) < -1e-6 || bleedner.math.fmax(t.x, t.y) > 1.000001 {
+            return false
+        }
+    }
+    !uv.is_empty()
+}
+
+/// Gives `m` UVs, its pieces 8 texels apart, so that three halvings of the picture do not mix them, or less if
+/// that leaves too little room. Half as much is free at the sides. Gives how much of the picture is taken, 0 if it cannot be.
+/// `fl`: its pieces.
+fn unfold(mut m: bleedner.mesh.Mesh, fl: bleedner.unwrap.Flats, n: u64) -> f64 {
+    let best: Vec<bleedner.math.V3> = Vec.new()
+    let taken: f64 = 0.0
+    let apart: f64 = 8.0
+    while apart >= 1.0 {
+        let gap = apart / n.to_f64()
+        let uv = fl.place(gap)
+        let full: f64 = 0.0
+        let i = 0u64
+        while i < uv.len() {
+            if i % 6 > 2 {
+                uv[i] = bleedner.math.v3(uv[i].x * (1.0 - gap) + gap * 0.5, uv[i].y * (1.0 - gap) + gap * 0.5, 1.0)
+            }
+            if i % 6 == 5 {
+                full += uv[i - 1].sub(uv[i - 2]).cross(uv[i].sub(uv[i - 2])).z.abs() * 0.5
+            }
+            i += 1
+        }
+        if !uv.is_empty() {
+            best = uv
+            taken = full
+            if full > 0.35 {
+                break
+            }
+            // What is lost goes by the gap: straight to one that leaves enough.
+            let k = (1.0 - (full / 0.85).sqrt()) / apart
+            while apart > 2.0 && apart * 0.5 * k > 0.36 {
+                apart *= 0.5
+            }
+        }
+        apart *= 0.5
+    }
+    if best.is_empty() {
+        return 0.0
+    }
+    let mb = m.mat.view_of_mut()
+    mb[0].set(.None, best)
+    bleedner.math.fmax(taken, 1e-9)
+}
+
+/// A triangle in the picture, counted in points of which a texel has `FINE` each way: how much corners 1 and 2 weigh at
+/// (x, y) is `a + b x + c y`; how wide a point is on the part; the tangent of each corner, and which way the other one goes.
+struct Flat {
+    a: [f64; 2],
+    b: [f64; 2],
+    c: [f64; 2],
+    fp: f64,
+    mid: (f64, f64),
+    top: f64,
+    low: f64,
+    side: f64,
+    along: [bleedner.math.V3; 3],
+}
+
+/// The triangles of `m` in a picture of n texels a side, in the order of `Skin`.
+fn flats(m: bleedner.mesh.Mesh, skin: bleedner.render.Skin, n: u64) -> Vec<Flat> {
+    let sh = bleedner.export.shade(m)
+    // The vertices as they are in the file: what has one place, normal and (u, v) shares a tangent, but for those that lie
+    // the other way round.
+    let none: Vec<u32> = Vec.new()
+    let one = bleedner.export.weld(sh, mut none)
+    let sums = bleedner.math.filled(one.pos.len() * 2, bleedner.math.V3.zero())
+    let sides: Vec<f64> = Vec.new()
+    let i = 0u64
+    while i + 2 < sh.idx.len() {
+        let p = [sh.at(i), sh.at(i + 1), sh.at(i + 2)]
+        let d = sh.uv[i + 1].sub(sh.uv[i])
+        let e = sh.uv[i + 2].sub(sh.uv[i])
+        let det = d.x * e.y - e.x * d.y
+        let side = if det < 0.0 { -1.0 } else { 1.0 }
+        sides.push(side)
+        let way = p[1].sub(p[0]).mul(e.y).sub(p[2].sub(p[0]).mul(d.y)).mul(side)
+        let k = 0u64
+        while k < 3 && det != 0.0 {
+            // As much as the angle at the corner.
+            let v = one.idx[i + k].to_u64()
+            let nv = one.nrm[v]
+            let f = p[(k + 1) % 3].sub(p[k])
+            let g = p[(k + 2) % 3].sub(p[k])
+            let at = v * 2 + if side < 0.0 { 1 } else { 0 }
+            sums[at] = sums[at].add(level(way, nv).mul(bleedner.elementary.atan2(f.cross(g).len(), f.dot(g))))
+            k += 1
+        }
+        i += 3
+    }
+    let out: Vec<Flat> = Vec.with_capacity(sides.len())
+    let fine = (n * FINE).to_f64()
+    let t = 0u64
+    while t < sides.len() {
+        let x: [f64; 3] = [0.0, 0.0, 0.0]
+        let y: [f64; 3] = [0.0, 0.0, 0.0]
+        let along: [bleedner.math.V3; 3] = [bleedner.math.V3.zero(), bleedner.math.V3.zero(), bleedner.math.V3.zero()]
+        let k = 0u64
+        while k < 3 {
+            // Points are in the middle of their squares; rows go down.
+            let q = sh.uv[t * 3 + k]
+            x[k] = q.x * fine - 0.5
+            y[k] = (1.0 - q.y) * fine - 0.5
+            let v = one.idx[t * 3 + k].to_u64()
+            along[k] = level(sums[v * 2 + if sides[t] < 0.0 { 1 } else { 0 }], one.nrm[v])
+            k += 1
+        }
+        let det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])
+        let r = if det.abs() < 1e-12 { 0.0 } else { 1.0 / det }
+        let b = [(y[2] - y[0]) * r, (y[0] - y[1]) * r]
+        let c = [(x[0] - x[2]) * r, (x[1] - x[0]) * r]
+        out.push(Flat {
+            a: [-(b[0] * x[0] + c[0] * y[0]), -(b[1] * x[0] + c[1] * y[0])],
+            b,
+            c,
+            fp: if r == 0.0 { 0.0 } else { (skin.area(t) * r.abs()).sqrt() },
+            mid: ((x[0] + x[1] + x[2]) / 3.0, (y[0] + y[1] + y[2]) / 3.0),
+            top: bleedner.math.fmin(y[0], bleedner.math.fmin(y[1], y[2])),
+            low: bleedner.math.fmax(y[0], bleedner.math.fmax(y[1], y[2])),
+            side: sides[t],
+            along,
+        })
+        t += 1
+    }
+    out
+}
+
+/// v as far as it lies across n, one long.
+fn level(v: bleedner.math.V3, n: bleedner.math.V3) -> bleedner.math.V3 {
+    v.sub(n.mul(v.dot(n))).norm_in()
+}
+
+/// Rows of texels, in bytes as in `Baked`, but `glow` in linear light; `on`: 1 where the part is.
+struct Rows {
+    on: Vec<u8>,
+    color: Vec<u8>,
+    normal: Vec<u8>,
+    rough: Vec<u8>,
+    metal: Vec<u8>,
+    glow: Vec<f32>,
+    /// The sums of colour, and of roughness, metal and how many.
+    base: bleedner.math.V3,
+    much: bleedner.math.V3,
+    /// Points where triangles lie on each other.
+    twice: u64,
+}
+
+/// A part ready to be painted.
+struct Job {
+    mesh: bleedner.mesh.Mesh,
+    skin: bleedner.render.Skin,
+    flats: Vec<Flat>,
+    /// The triangles that come by each row.
+    lists: Vec<Vec<u32>>,
+    n: u64,
+    glows: bool,
+    /// Its pattern has edges, which one point a texel may miss.
+    sharp: bool,
+    /// How wide the pattern is told that a point is, in points: what is finer it leaves out. Two texels are the shortest wave
+    /// that a picture can show. Bricks go at once with that number, and the fibres of wood early.
+    wide: f64,
+    own: bool,
+    /// Its normals lean too little to show.
+    still: bool,
+}
+
+/// How many rows a thread takes at a time, and how many columns it does of them at once.
+const BAND: u64 = 8
+const TILE: u64 = 64
+
+/// `m`, which has its UVs, ready for a picture n a side.
+fn Job.new(sc: bleedner.lang.Scene, move m: bleedner.mesh.Mesh, n: u64, own: bool) -> Job needs { std.tasks.Tasks } {
+    let skin = bleedner.render.Skin.new(sc, m)
+    let mt = m.mat.view()
+    let k = mt.sk
+    let photo = mt.ti != [0u8; 6]
+    let glows = mt.emissive.max_comp() * mt.emission_strength > 0.0 && (mt.lit > 0.0 || k == bleedner.mesh.SH_WINDOWS || photo)
+    let sharp = photo || !(k == 0u8 || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_GRADIENT || k == bleedner.mesh.SH_WAVE || k == bleedner.mesh.SH_ALPINE || k == bleedner.mesh.SH_RIPPLE)
+    let fl = flats(m, skin, n)
+    let lists: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        lists.push(Vec.new())
+        i += 1
+    }
+    let t = 0u64
+    while t < fl.len() {
+        let last = (n - 1).to_f64()
+        let y = bleedner.math.clamp(((fl[t].top + 0.5) / FINE.to_f64()).floor(), 0.0, last).to_u64()
+        let end = bleedner.math.clamp(((fl[t].low + 0.5) / FINE.to_f64()).floor(), 0.0, last).to_u64()
+        while y <= end {
+            lists[y].push(t.to_u32())
+            y += 1
+        }
+        t += 1
+    }
+    Job { mesh: m, skin, flats: fl, lists, n, glows, sharp, wide: if k == bleedner.mesh.SH_WOOD { 1.0 } else if k == bleedner.mesh.SH_BRICK { 3.0 } else { 6.0 }, own, still: false }
+}
+
+/// The part `d` with UVs that suit its picture, and as few pixels as its pattern needs, or if `exact` as many as it says.
+fn Job.fit(sc: bleedner.lang.Scene, d: Need, exact: bool, spare: std.sync.Mutex<Vec<Who>>) -> Option<Job> needs { std.tasks.Tasks } {
+    let n = std.num.max(16u64, std.num.min(d.size, 4096u64))
+    // Its own UVs do if they are inside the picture and nothing lies on something else.
+    let own = !d.anew && inside(d.mesh)
+    let m = d.mesh.clone()
+    let full: f64 = 1.0
+    let none = bleedner.mesh.Mesh.new()
+    let fl = bleedner.unwrap.flats(if own { none } else { d.mesh }, 45.0)
+    if !own {
+        full = unfold(mut m, fl, n)
+        if full <= 0.0 {
+            return .None
+        }
+    }
+    let j = Job.new(sc, m, n, own)
+    if exact {
+        return .Some(j)
+    }
+    let w = Who.take(spare)
+    let (k, still) = j.enough(sc.images, mut w)
+    Who.give(move w, spare)
+    j.still = still
+    while k < n {
+        // Laid out anew, for the gaps between the pieces are in texels. They may not take the room of the part.
+        let small = d.mesh.clone()
+        if own || unfold(mut small, fl, k) > full * 0.6 {
+            let less = Job.new(sc, small, k, own)
+            less.still = still
+            return .Some(less)
+        }
+        k *= 2
+    }
+    .Some(j)
+}
+
+/// The triangle at each point of the rows from y on, `rows` of them, and one of each texel that is too small to be at any.
+struct Who {
+    points: Vec<u32>,
+    lone: Vec<u32>,
+    twice: u64,
+    /// What `texels` works with: the middle of each, whether one point tells of it, and what it gives.
+    mids: Vec<Texel>,
+    looks: Vec<simd<f32, 8>>,
+    calm: Vec<bool>,
+    out: Vec<Texel>,
+    asks: Vec<Ask>,
+    got: Vec<Texel>,
+    /// The other point of each texel, and all nine of each in a row; of none where there is no point yet. What is in these
+    /// and in `mids` and `looks` from the tile before is not taken out, but where `texels` asks for it.
+    ends: Vec<Texel>,
+    nine: Vec<Texel>,
+    cells: bleedner.render.Cells4,
+    bytes: Bytes,
+    /// For the points that are looked at one by one.
+    near: bleedner.render.Kept,
+}
+
+/// A point to look at: its triangle and its place in the picture, `NO` for the middle of the triangle.
+@derive(Copy)
+struct Ask {
+    t: u32,
+    x: u32,
+    y: u32,
+}
+
+/// One that nobody uses now, or a new one: memory taken and given back for each part would cost more than the work.
+fn Who.take(spare: std.sync.Mutex<Vec<Who>>) -> Who {
+    let got: Option<Who> = spare.with { mut v => v.try_pop() }
+    if got is .Some(w) { w } else { Who.none() }
+}
+
+fn Who.give(move w: Who, spare: std.sync.Mutex<Vec<Who>>) {
+    spare.with { mut v => v.push(move w) }
+}
+
+fn Who.none() -> Who {
+    Who { points: Vec.new(), lone: Vec.new(), twice: 0, mids: Vec.new(), looks: Vec.new(), calm: Vec.new(), out: Vec.new(), asks: Vec.new(), got: Vec.new(), ends: Vec.new(), nine: Vec.new(), cells: bleedner.render.Cells4.none(), bytes: Bytes.new(), near: bleedner.render.Kept.new() }
+}
+
+/// Makes `v` n times x.
+fn refill<T: Copy>(mut v: Vec<T>, n: u64, x: T) {
+    if v.len() > n {
+        v.truncate(n)
+    }
+    let i = 0u64
+    while i < v.len() {
+        v[i] = x.clone()
+        i += 1
+    }
+    while v.len() < n {
+        v.push(x.clone())
+    }
+}
+
+/// Makes `v` at least n long. What is in it does not count.
+fn roomy<T: Copy>(mut v: Vec<T>, n: u64, x: T) {
+    while v.len() < n {
+        v.push(x.clone())
+    }
+}
+
+@inline(never)
+fn Job.who(j: Job, y0: u64, rows: u64, mut out: Who) {
+    let n = j.n
+    let wide = n * FINE
+    refill(mut out.points, wide * FINE * rows, NO)
+    refill(mut out.lone, n * rows, NO)
+    out.twice = 0
+    let y = y0
+    while y < y0 + rows {
+        for t in j.lists[y] {
+            let f = j.flats[t.to_u64()]
+            let s = 0u64
+            while s < FINE {
+                let py = (y * FINE + s).to_f64()
+                // From where to where each corner weighs something.
+                let lo: f64 = 0.0
+                let hi = wide.to_f64() - 1.0
+                let k = 0u64
+                while k < 3 {
+                    let a = if k < 2 { f.a[k] + f.c[k] * py } else { 1.0 - f.a[0] - f.a[1] - (f.c[0] + f.c[1]) * py }
+                    let b = if k < 2 { f.b[k] } else { -f.b[0] - f.b[1] }
+                    a += 1e-9
+                    if b > 0.0 {
+                        lo = bleedner.math.fmax(lo, -a / b)
+                    } else if b < 0.0 {
+                        hi = bleedner.math.fmin(hi, -a / b)
+                    } else if a < 0.0 {
+                        hi = -1.0
+                    }
+                    k += 1
+                }
+                if f.fp > 0.0 && lo <= hi {
+                    let x = lo.ceil().to_u64()
+                    let end = hi.floor().to_u64()
+                    let from = ((y - y0) * FINE + s) * wide
+                    while x <= end {
+                        if out.points[from + x] == NO {
+                            out.points[from + x] = t
+                        } else {
+                            // Neighbours meet at an edge only.
+                            let u = f.a[0] + f.b[0] * x.to_f64() + f.c[0] * py
+                            let v = f.a[1] + f.b[1] * x.to_f64() + f.c[1] * py
+                            if bleedner.math.fmin(bleedner.math.fmin(u, v), 1.0 - u - v) > 1e-4 {
+                                out.twice += 1
+                            }
+                        }
+                        x += 1
+                    }
+                }
+                s += 1
+            }
+            let mx = (f.mid.0 + 0.5) / FINE.to_f64()
+            let my = (f.mid.1 + 0.5) / FINE.to_f64()
+            if my.floor() == y.to_f64() && mx >= 0.0 && mx < n.to_f64() {
+                out.lone[(y - y0) * n + mx.to_u64()] = t
+            }
+        }
+        y += 1
+    }
+}
+
+/// The look of a texel or a point of it: colour, light and normal in tangent space, and roughness, metal and of how many
+/// points this is the sum.
+@derive(Copy)
+struct Texel {
+    base: bleedner.math.V3,
+    glow: bleedner.math.V3,
+    nrm: bleedner.math.V3,
+    much: bleedner.math.V3,
+}
+
+fn Texel.none() -> Texel {
+    let zero = bleedner.math.V3.zero()
+    Texel { base: zero, glow: zero, nrm: zero, much: zero }
+}
+
+fn Texel.add(mut a: Texel, b: Texel) {
+    a.base = a.base.add(b.base)
+    a.glow = a.glow.add(b.glow)
+    a.nrm = a.nrm.add(b.nrm)
+    a.much = a.much.add(b.much)
+}
+
+/// Point (px, py) of the picture, on triangle t; below 0: the middle of the triangle.
+fn Job.point(j: Job, mut near: bleedner.render.Kept, imgs: Vec<bleedner.mesh.Img>, t: u32, px: f64, py: f64) -> Texel {
+    let f = j.flats[t.to_u64()]
+    let mid = px < 0.0
+    let u = if mid { 1.0 / 3.0 } else { bleedner.math.clamp(f.a[0] + f.b[0] * px + f.c[0] * py, 0.0, 1.0) }
+    let v = if mid { 1.0 / 3.0 } else { bleedner.math.clamp(f.a[1] + f.b[1] * px + f.c[1] * py, 0.0, 1.0 - u) }
+    let l = j.skin.at(mut near, imgs, t.to_u64(), u, v, f.fp * j.wide)
+    let e = level(f.along[0].mul(1.0 - u - v).add(f.along[1].mul(u)).add(f.along[2].mul(v)), l.n)
+    Texel {
+        base: l.base.max(bleedner.math.V3.zero()).min(bleedner.math.V3.splat(1.0)),
+        glow: l.emit,
+        nrm: bleedner.math.v3(l.bumped.dot(e), l.bumped.dot(l.n.cross(e)) * f.side, bleedner.math.fmax(l.bumped.dot(l.n), 0.02)),
+        much: bleedner.math.v3(l.rough, l.metal, 1.0),
+    }
+}
+
+@inline(always)
+fn lane4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+/// `point` for up to four points `asks` of one triangle, of which none is its middle.
+@inline(never)
+fn Job.four(j: Job, asks: [Ask], mut out: Vec<Texel>, mut cells: bleedner.render.Cells4) {
+    let t = asks[0].t.to_u64()
+    let f = j.flats[t]
+    let xs: [f64; 4] = [0.0; 4]
+    let ys: [f64; 4] = [0.0; 4]
+    let i = 0u64
+    while i < 4 {
+        // Where there are fewer, the last counts for the rest.
+        let q = asks[std.num.min(i, asks.len() - 1)]
+        xs[i] = q.x.to_f64()
+        ys[i] = q.y.to_f64()
+        i += 1
+    }
+    let px = std.simd.f64x4.from_array(xs)
+    let py = std.simd.f64x4.from_array(ys)
+    let zero = lane4(0.0)
+    let one = lane4(1.0)
+    let u = bleedner.render.clamp4(lane4(f.a[0]) + lane4(f.b[0]) * px + lane4(f.c[0]) * py, zero, one)
+    let v = bleedner.render.clamp4(lane4(f.a[1]) + lane4(f.b[1]) * px + lane4(f.c[1]) * py, zero, one - u)
+    let l = j.skin.four(t, u, v, f.fp * j.wide, mut cells)
+    let way = bleedner.render.Four.of(f.along[0]).mul(one - u - v).add(bleedner.render.Four.of(f.along[1]).mul(u)).add(bleedner.render.Four.of(f.along[2]).mul(v))
+    let e = way.sub(l.n.mul(way.dot(l.n))).norm()
+    let r = bleedner.render.least4(bleedner.render.most4(l.base.x, zero), one).to_array()
+    let g = bleedner.render.least4(bleedner.render.most4(l.base.y, zero), one).to_array()
+    let b = bleedner.render.least4(bleedner.render.most4(l.base.z, zero), one).to_array()
+    let er = l.emit.x.to_array()
+    let eg = l.emit.y.to_array()
+    let eb = l.emit.z.to_array()
+    let nx = l.bumped.dot(e).to_array()
+    let ny = (l.bumped.dot(l.n.cross(e)) * lane4(f.side)).to_array()
+    let nz = bleedner.render.most4(l.bumped.dot(l.n), lane4(0.02)).to_array()
+    let rough = l.rough.to_array()
+    let metal = l.metal.to_array()
+    i = 0
+    while i < asks.len() {
+        out.push(Texel { base: bleedner.math.v3(r[i], g[i], b[i]), glow: bleedner.math.v3(er[i], eg[i], eb[i]), nrm: bleedner.math.v3(nx[i], ny[i], nz[i]), much: bleedner.math.v3(rough[i], metal[i], 1.0) })
+        i += 1
+    }
+}
+
+/// Puts in `got` the look of each of `asks`.
+@inline(never)
+fn Job.points(j: Job, imgs: Vec<bleedner.mesh.Img>, asks: Vec<Ask>, mut got: Vec<Texel>, mut cells: bleedner.render.Cells4, mut near: bleedner.render.Kept) {
+    got.clear()
+    let i = 0u64
+    while i < asks.len() {
+        let q = asks[i]
+        if q.x == NO || !j.skin.wide(q.t.to_u64()) {
+            got.push(if q.x == NO { j.point(mut near, imgs, q.t, -1.0, 0.0) } else { j.point(mut near, imgs, q.t, q.x.to_f64(), q.y.to_f64()) })
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < asks.len() && end < i + 4 && asks[end].t == q.t && asks[end].x != NO {
+            end += 1
+        }
+        j.four(asks[i..end], mut got, mut cells)
+        i = end
+    }
+}
+
+/// How it looks, in about the steps of a byte: colour, normal, roughness, metal and light. Without normals if they do not show.
+@inline(always)
+fn Texel.look(p: Texel, still: bool) -> simd<f32, 8> {
+    let k = 255.0 / p.much.z
+    let g = 255.0 / p.much.z.sqrt()
+    let e = if still { 0.0 } else { 127.5 / bleedner.math.fmax(p.nrm.len(), 1e-9) }
+    let r = (std.simd.f64x4.sqrt(std.simd.f64x4.from_array([p.base.x, p.base.y, p.base.z, p.glow.max_comp()])) * std.simd.f64x4.splat(g)).to_array()
+    std.simd.f32x8.from_array([
+        r[0].to_f32(), r[1].to_f32(), r[2].to_f32(),
+        (p.nrm.x * e).to_f32(), (p.nrm.y * e).to_f32(), (p.much.x * k).to_f32(), (p.much.y * k).to_f32(), r[3].to_f32(),
+    ])
+}
+
+/// Whether the look goes on evenly from a over c to b: then c is the mean of what is around it.
+@inline(always)
+fn smooth(a: simd<f32, 8>, c: simd<f32, 8>, b: simd<f32, 8>) -> bool {
+    under(a + b - c - c, BEND) && under(a - b, LEAP)
+}
+
+/// Whether all eight are less than m from 0.
+@inline(always)
+fn under(x: simd<f32, 8>, m: f32) -> bool {
+    (std.simd.boolx8.bitmask(x >= std.simd.f32x8.splat(m)) | std.simd.boolx8.bitmask(x <= std.simd.f32x8.splat(-m))) == 0
+}
+
+/// How much the look may bend from texel to texel, and how much it may change over two, in steps of a byte.
+const BEND: f32 = 5.0f32
+const LEAP: f32 = 20.0f32
+/// How far the corners of a texel may be from its middle, if the points between them are not looked at.
+const ALIKE: f32 = 20.0f32
+
+/// What of the picture `texels` works on: `rows` rows from y0 on and `cols` columns from x0 on. Of those only the rows from `from` up to `to` and the columns from `left` up to `right` are wanted, counted
+/// from y0 and x0: the others are there to compare with.
+@derive(Copy)
+struct Tile {
+    y0: u64,
+    rows: u64,
+    x0: u64,
+    cols: u64,
+    from: u64,
+    to: u64,
+    left: u64,
+    right: u64,
+}
+
+/// Puts the texels of `a` in `w.out`, which has `across` columns from the column `edge` on and starts at the first wanted row.
+/// Where one is as those around it, one point tells; where its corners are as its middle, those five do; else all nine.
+@inline(never)
+fn Job.texels(j: Job, imgs: Vec<bleedner.mesh.Img>, mut w: Who, a: Tile, edge: u64, across: u64) {
+    let n = j.n
+    let (y0, rows, x0, cols, from, to) = (a.y0, a.rows, a.x0, a.cols, a.from, a.to)
+    let wide = n * FINE
+    w.near.leave()
+    // The middle of each, and with edges in the pattern another point.
+    roomy(mut w.mids, cols * rows, Texel.none())
+    refill(mut w.calm, cols * rows, false)
+    roomy(mut w.ends, if j.sharp { cols * rows } else { 0 }, Texel.none())
+    roomy(mut w.looks, cols * rows, std.simd.f32x8.splat(0.0f32))
+    roomy(mut w.nine, cols * FINE * FINE, Texel.none())
+    let y = 0u64
+    while y < rows {
+        w.asks.clear()
+        let py = (y0 + y) * FINE
+        let x = 0u64
+        while x < cols {
+            let at = y * FINE * wide + (x0 + x) * FINE
+            if whole(w.points, at) && whole(w.points, at + wide) && whole(w.points, at + wide * 2) {
+                w.calm[y * cols + x] = true
+                w.asks.push(Ask { t: w.points[at + wide + 1], x: ((x0 + x) * FINE + 1).to_u32(), y: (py + 1).to_u32() })
+            } else {
+                // No middle: what is there from before does not count.
+                w.mids[y * cols + x].much.z = 0.0
+            }
+            x += 1
+        }
+        j.points(imgs, w.asks, mut w.got, mut w.cells, mut w.near)
+        let k = 0u64
+        while k < w.got.len() {
+            let i = y * cols + w.asks[k].x.to_u64() / FINE - x0
+            w.mids[i] = w.got[k]
+            w.looks[i] = w.got[k].look(j.still)
+            k += 1
+        }
+        if j.sharp && y >= from && y < to {
+            // The first or the last point, in turns.
+            k = 0
+            while k < w.asks.len() {
+                let x = w.asks[k].x.to_u64() / FINE
+                let o = if (x - edge + y) % 2 == 0 { 0u64 } else { 2u64 }
+                w.asks[k] = Ask { t: w.points[(y * FINE + o) * wide + x * FINE + o], x: (x * FINE + o).to_u32(), y: (py + o).to_u32() }
+                k += 1
+            }
+            j.points(imgs, w.asks, mut w.got, mut w.cells, mut w.near)
+            k = 0
+            while k < w.got.len() {
+                let i = y * cols + w.asks[k].x.to_u64() / FINE - x0
+                w.ends[i] = w.got[k]
+                w.calm[i] = under(w.got[k].look(j.still) - w.looks[i], BEND)
+                k += 1
+            }
+        }
+        y += 1
+    }
+    y = from
+    while y < to {
+        w.asks.clear()
+        let py = (y0 + y) * FINE
+        let x = 0u64
+        while x < cols {
+            let i = y * cols + x
+            // At the sides of what is looked at here nothing is known of those beyond.
+            let ok = w.calm[i]
+            if ok && x > 0 && x + 1 < cols {
+                ok = w.mids[i - 1].much.z > 0.0 && w.mids[i + 1].much.z > 0.0 && smooth(w.looks[i - 1], w.looks[i], w.looks[i + 1])
+            }
+            if ok && y > 0 && y + 1 < rows {
+                ok = w.mids[i - cols].much.z > 0.0 && w.mids[i + cols].much.z > 0.0 && smooth(w.looks[i - cols], w.looks[i], w.looks[i + cols])
+            }
+            w.calm[i] = ok || x < a.left || x >= a.right
+            x += 1
+        }
+        x = 0
+        while x < cols {
+            let i = y * cols + x
+            if !w.calm[i] {
+                let at = x * FINE * FINE
+                let s = 0u64
+                while s < FINE * FINE {
+                    w.nine[at + s].much.z = 0.0
+                    s += 1
+                }
+                let some = false
+                if w.mids[i].much.z > 0.0 {
+                    // All are there. First the corners, but for the one that is known.
+                    w.nine[at + FINE * FINE / 2] = w.mids[i]
+                    let known = if !j.sharp { NO.to_u64() } else if (x0 + x - edge + y) % 2 == 0 { 0u64 } else { FINE * FINE - 1 }
+                    if j.sharp {
+                        w.nine[at + known] = w.ends[i]
+                    }
+                    let px = (x0 + x) * FINE
+                    let row = y * FINE * wide + px
+                    if known != 0 {
+                        w.asks.push(Ask { t: w.points[row], x: px.to_u32(), y: py.to_u32() })
+                    }
+                    w.asks.push(Ask { t: w.points[row + FINE - 1], x: (px + FINE - 1).to_u32(), y: py.to_u32() })
+                    row += (FINE - 1) * wide
+                    w.asks.push(Ask { t: w.points[row], x: px.to_u32(), y: (py + FINE - 1).to_u32() })
+                    if known != FINE * FINE - 1 {
+                        w.asks.push(Ask { t: w.points[row + FINE - 1], x: (px + FINE - 1).to_u32(), y: (py + FINE - 1).to_u32() })
+                    }
+                    x += 1
+                    continue
+                }
+                s = 0
+                while s < FINE * FINE {
+                    let t = w.points[(y * FINE + s / FINE) * wide + (x0 + x) * FINE + s % FINE]
+                    if t != NO {
+                        some = true
+                        w.asks.push(Ask { t, x: ((x0 + x) * FINE + s % FINE).to_u32(), y: (py + s / FINE).to_u32() })
+                    }
+                    s += 1
+                }
+                let t = w.lone[y * n + x0 + x]
+                if !some && t != NO {
+                    w.out[(y - from) * across + x0 + x - edge] = j.point(mut w.near, imgs, t, -1.0, 0.0)
+                }
+            }
+            x += 1
+        }
+        j.answer(imgs, mut w, x0, py)
+        // Where those and the middle are alike, they tell enough. Else the others too.
+        w.asks.clear()
+        x = a.left
+        while x < a.right {
+            let i = y * cols + x
+            if !w.calm[i] && w.mids[i].much.z > 0.0 {
+                let at = x * FINE * FINE
+                let like = true
+                let s = 0u64
+                while like && s < FINE * FINE {
+                    like = under(w.nine[at + s].look(j.still) - w.looks[i], ALIKE)
+                    s += if s == 2 { 4 } else { 2 }
+                }
+                if !like {
+                    s = 1
+                    while s < FINE * FINE {
+                        w.asks.push(Ask { t: w.points[(y * FINE + s / FINE) * wide + (x0 + x) * FINE + s % FINE], x: ((x0 + x) * FINE + s % FINE).to_u32(), y: (py + s / FINE).to_u32() })
+                        s += 2
+                    }
+                }
+            }
+            x += 1
+        }
+        j.answer(imgs, mut w, x0, py)
+        x = a.left
+        while x < a.right {
+            let i = y * cols + x
+            let o = (y - from) * across + x0 + x - edge
+            if w.calm[i] {
+                w.out[o] = w.mids[i]
+            } else {
+                // Added up in the order of the points.
+                let at = x * FINE * FINE
+                let s = 0u64
+                while s < FINE * FINE {
+                    if w.nine[at + s].much.z > 0.0 {
+                        w.out[o].add(w.nine[at + s])
+                    }
+                    s += 1
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Whether the three points from `at` on are all there.
+@inline(always)
+fn whole(points: Vec<u32>, at: u64) -> bool {
+    points[at] != NO && points[at + 1] != NO && points[at + 2] != NO
+}
+
+/// Looks at `w.asks`, all in the row of texels whose points start at row `py`, and puts them in their places in `w.nine`.
+fn Job.answer(j: Job, imgs: Vec<bleedner.mesh.Img>, mut w: Who, x0: u64, py: u64) {
+    j.points(imgs, w.asks, mut w.got, mut w.cells, mut w.near)
+    let k = 0u64
+    while k < w.got.len() {
+        let x = w.asks[k].x.to_u64()
+        w.nine[(x / FINE - x0) * FINE * FINE + (w.asks[k].y.to_u64() - py) * FINE + x % FINE] = w.got[k]
+        k += 1
+    }
+}
+
+/// `bleedner.export.level` of linear light without its power: from which light on each byte is.
+struct Bytes {
+    from: Vec<f64>,
+    /// The byte of the least light in each of STEPS equal parts of 0..1.
+    near: Vec<u8>,
+}
+
+const STEPS: u64 = 4096
+
+fn Bytes.new() -> Bytes {
+    let from: Vec<f64> = [-1.0]
+    let b = 1u64
+    while b < 256 {
+        let v = (b.to_f64() - 0.5) / 255.0
+        from.push(if v <= 0.04045 { v / 12.92 } else { bleedner.elementary.powf((v + 0.055) / 1.055, 2.4) })
+        b += 1
+    }
+    from.push(1e300)
+    let near: Vec<u8> = Vec.new()
+    let at = 0u64
+    let i = 0u64
+    while i <= STEPS {
+        while from[at + 1] <= i.to_f64() / STEPS.to_f64() {
+            at += 1
+        }
+        near.push(at.to_u8())
+        i += 1
+    }
+    Bytes { from, near }
+}
+
+@inline(always)
+fn Bytes.of(t: Bytes, x: f64) -> u8 {
+    if x >= 0.0 && x <= 1.0 {
+        let b = t.near[(x * STEPS.to_f64()).to_u64()].to_u64()
+        while x >= t.from[b + 1] {
+            b += 1
+        }
+        // Next to a border the power decides, as it is rounded.
+        if x - t.from[b] > 1e-9 && t.from[b + 1] - x > 1e-9 {
+            return b.to_u8()
+        }
+    }
+    bleedner.export.level(x, true)
+}
+
+/// The band k of rows.
+@inline(never)
+fn Job.band(j: Job, imgs: Vec<bleedner.mesh.Img>, k: u64, mut w: Who) -> Rows {
+    let n = j.n
+    // One more on both sides, to compare with.
+    let from = k * BAND
+    let rows = std.num.min(BAND, n - from)
+    let above = if k > 0 { 1u64 } else { 0u64 }
+    let all = rows + above + if from + rows < n { 1u64 } else { 0u64 }
+    j.who(from - above, all, mut w)
+    let m = n * rows
+    refill(mut w.out, m, Texel.none())
+    // In tiles, whose texels stay in the processor's cache.
+    let x0 = 0u64
+    while x0 < n {
+        let left = if x0 > 0 { 1u64 } else { 0u64 }
+        let cols = std.num.min(TILE, n - x0)
+        let right = if x0 + cols < n { 1u64 } else { 0u64 }
+        j.texels(imgs, mut w, Tile { y0: from - above, rows: all, x0: x0 - left, cols: left + cols + right, from: above, to: above + rows, left, right: left + cols }, 0, n)
+        x0 += cols
+    }
+    let out = Rows { on: bleedner.math.filled(m, 0u8), color: bleedner.math.filled(m * 3, 0u8), normal: bleedner.math.filled(m * 3, 128u8), rough: bleedner.math.filled(m, 0u8), metal: bleedner.math.filled(m, 0u8), glow: bleedner.math.filled(if j.glows { m * 3 } else { 0 }, 0.0f32), base: bleedner.math.V3.zero(), much: bleedner.math.V3.zero(), twice: w.twice }
+    let x = 0u64
+    while x < m {
+        let p = w.out[x]
+        if p.much.z > 0.0 {
+            let k = 1.0 / p.much.z
+            let c = p.base.mul(k)
+            let q = p.nrm.norm_in()
+            out.on[x] = 1
+            let i = 0u64
+            while i < 3 {
+                out.color[x * 3 + i] = w.bytes.of(c.axis(i))
+                out.normal[x * 3 + i] = (q.axis(i) * 127.5 + 128.0).to_u8()
+                if j.glows {
+                    out.glow[x * 3 + i] = (p.glow.axis(i) * k).to_f32()
+                }
+                i += 1
+            }
+            out.rough[x] = bleedner.export.level(p.much.x * k, false)
+            out.metal[x] = bleedner.export.level(p.much.y * k, false)
+            out.base = out.base.add(c)
+            out.much = out.much.add(bleedner.math.v3(p.much.x * k, p.much.y * k, 1.0))
+        }
+        x += 1
+    }
+    out
+}
+
+/// Side of the squares that `enough` looks at, of which only the middle third counts, and how many there are each way.
+const LOOK: u64 = 24
+const LOOKS: u64 = 7
+
+/// How many pixels a side do for the pattern, down to an eighth, but no fewer than 64, and whether its normals are too even to
+/// show: in squares spread over the picture, what is between larger texels must tell about what those in it do.
+fn Job.enough(j: Job, imgs: Vec<bleedner.mesh.Img>, mut w: Who) -> (u64, bool) {
+    let n = j.n
+    // For texels 2, 4 and 8 times as large, of normals and of the rest.
+    let miss = bleedner.math.filled(6, Miss { sum: 0.0, count: 0.0, far: 0.0 })
+    let tilt = Miss { sum: 0.0, count: 0.0, far: 0.0 }
+    let rough: f64 = 0.0
+    let step = std.num.max(n / LOOKS, LOOK)
+    let y = 0u64
+    while y + LOOK <= n {
+        j.who(y, LOOK, mut w)
+        // Not in columns below each other.
+        let x = y / step * (step * 3 / 7) % step
+        while x + LOOK <= n {
+            refill(mut w.out, LOOK * LOOK, Texel.none())
+            j.texels(imgs, mut w, Tile { y0: y, rows: LOOK, x0: x, cols: LOOK, from: 0, to: LOOK, left: 0, right: LOOK }, x, LOOK)
+            for q in w.out {
+                if q.much.z > 0.0 {
+                    let c = q.nrm.norm_in()
+                    tilt.add(bleedner.math.fmax(c.x.abs(), c.y.abs()) * 127.5)
+                    rough += q.much.x / q.much.z
+                }
+            }
+            for k in 0..3 {
+                lost(w.out, 2u64 << k, mut miss, k)
+            }
+            x += step
+        }
+        y += step
+    }
+    let still = tilt.count > 0.0 && tilt.little(leaning(rough / tilt.count), 0.002)
+    let out = n
+    let k = 0u64
+    while k < 3 && out >= 128 && miss[k * 2].count > 0.0 && miss[k * 2].little(1.8, 0.02) && (still || miss[k * 2 + 1].little(2.0, 0.02)) {
+        out /= 2
+        k += 1
+    }
+    (out, still)
+}
+
+/// Differences, in steps of a byte: the sum of their squares, how many, and how many of them can be seen.
+@derive(Copy)
+struct Miss {
+    sum: f64,
+    count: f64,
+    far: f64,
+}
+
+fn Miss.add(mut m: Miss, x: f64) {
+    m.sum += x * x
+    m.count += 1.0
+    if x > 5.0 {
+        m.far += 1.0
+    }
+}
+
+/// Whether they are no more than `most` on the whole, and `share` of them can be seen.
+fn Miss.little(m: Miss, most: f64, share: f64) -> bool {
+    m.sum <= m.count * most * most && m.far <= m.count * share
+}
+
+/// How far normals may lean on the whole, in steps of a byte, and need no picture: some half a degree, less if polished.
+fn leaning(rough: f64) -> f64 {
+    if rough < 0.3 { 0.6 } else { 1.5 }
+}
+
+/// Adds what is missed in the middle of the square of texels `px` if f x f of them are one, with what lies between two of those.
+fn lost(px: Vec<Texel>, f: u64, mut miss: Vec<Miss>, k: u64) {
+    let c = LOOK / f
+    let none = std.simd.f32x8.splat(0.0f32)
+    let means = bleedner.math.filled(c * c, none)
+    let counts = bleedner.math.filled(c * c, 0.0f32)
+    let i = 0u64
+    while i < LOOK * LOOK {
+        if px[i].much.z > 0.0 {
+            let at = i / LOOK / f * c + i % LOOK / f
+            means[at] = means[at] + px[i].look(false)
+            counts[at] += 1.0f32
+        }
+        i += 1
+    }
+    let i = 0u64
+    while i < c * c {
+        if counts[i] > 0.0f32 {
+            means[i] = means[i] * std.simd.f32x8.splat(1.0f32 / counts[i])
+        }
+        i += 1
+    }
+    let y = LOOK / 3
+    while y < LOOK / 3 * 2 {
+        let x = LOOK / 3
+        while x < LOOK / 3 * 2 {
+            if px[y * LOOK + x].much.z > 0.0 {
+                // Between the middles of four of the larger ones; one that is not there is as the one it is in.
+                let fx = (x.to_f64() + 0.5) / f.to_f64() - 0.5
+                let fy = (y.to_f64() + 0.5) / f.to_f64() - 0.5
+                let x0 = fx.floor().to_u64()
+                let y0 = fy.floor().to_u64()
+                let own = means[y / f * c + x / f]
+                let sum = none
+                for q in 0..4 {
+                    let at = (y0 + q / 2) * c + x0 + q % 2
+                    let a = if q % 2 == 0 { 1.0 - (fx - fx.floor()) } else { fx - fx.floor() }
+                    let b = if q / 2 == 0 { 1.0 - (fy - fy.floor()) } else { fy - fy.floor() }
+                    sum = sum + (if counts[at] > 0.0f32 { means[at] } else { own }) * std.simd.f32x8.splat((a * b).to_f32())
+                }
+                let d = (px[y * LOOK + x].look(false) - sum).to_array()
+                let worst: [f64; 2] = [0.0, 0.0]
+                for q in 0..8 {
+                    let g = if q == 3 || q == 4 { 1u64 } else { 0u64 }
+                    worst[g] = bleedner.math.fmax(worst[g], d[q].to_f64().abs())
+                }
+                miss[k * 2].add(worst[0])
+                miss[k * 2 + 1].add(worst[1])
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// The pictures of all `needs`: every thread takes the next part not yet started, and those that are done help with the
+/// rows of the others. With `pack` those that get a sheet of their own are packed at once. None: there is no way to lay it out.
+fn pictures(sc: bleedner.lang.Scene, needs_: Vec<Need>, exact: bool, pack: bool) -> Vec<Option<Baked>> needs { std.tasks.Tasks } {
+    let count = needs_.len()
+    // The one with the most faces first, for that takes longest and few can share it.
+    let keys: Vec<u64> = Vec.new()
+    let wide = 16u64
+    for d in needs_ {
+        keys.push(NONE - d.mesh.faces.len())
+        wide = std.num.max(wide, std.num.min(d.size, 4096u64))
+    }
+    let order = bleedner.math.sort_order(keys)
+    let spare: std.sync.Mutex<Vec<Who>> = std.sync.Mutex.new(Vec.new<Who>())
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let ready = std.tasks.run_workers(std.num.min(threads(sc, count), std.num.max(MANY / (wide * wide), 1u64))) { r: u64 =>
+        let some: Vec<(u64, Option<Baked>)> = Vec.new()
+        loop {
+            let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if i >= count {
+                break
+            }
+            some.push((order[i], pictured(sc, needs_[order[i]], exact, pack, spare)))
+        }
+        some
+    }
+    let out: Vec<Option<Baked>> = Vec.new()
+    while out.len() < count {
+        out.push(.None)
+    }
+    for part in move ready {
+        for item in move part {
+            let (i, b) = item
+            out[i] = b
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move spare)
+    out
+}
+
+/// The pictures of one part.
+fn pictured(sc: bleedner.lang.Scene, d: Need, exact: bool, pack: bool, spare: std.sync.Mutex<Vec<Who>>) -> Option<Baked> needs { std.tasks.Tasks } {
+    let .Some(j) = Job.fit(sc, d, exact, spare) else { return .None }
+    let got = painted(sc, j, spare)
+    if got.is_none() && j.own {
+        // Its own UVs lie on each other, so it gets new ones.
+        let .Some(k) = Job.fit(sc, Need { mesh: d.mesh.clone(), size: d.size, anew: true }, exact, spare) else { return .None }
+        got = painted(sc, k, spare)
+    }
+    let .Some(b) = got else { return .None }
+    if pack && b.alone() {
+        b.pack(sc)
+    }
+    .Some(b)
+}
+
+/// The part `j` painted: every thread takes its next rows.
+fn painted(sc: bleedner.lang.Scene, j: Job, spare: std.sync.Mutex<Vec<Who>>) -> Option<Baked> needs { std.tasks.Tasks } {
+    let bands = (j.n + BAND - 1) / BAND
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let parts = std.tasks.run_workers(threads(sc, bands)) { r: u64 =>
+        let some: Vec<(u64, Rows)> = Vec.new()
+        let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if k < bands {
+            let w = Who.take(spare)
+            while k < bands {
+                some.push((k, j.band(sc.images, k, mut w)))
+                k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            }
+            Who.give(move w, spare)
+        }
+        some
+    }
+    let rows: Vec<Option<Rows>> = Vec.new()
+    while rows.len() < bands {
+        rows.push(.None)
+    }
+    for part in move parts {
+        for item in move part {
+            let (k, x) = item
+            rows[k] = .Some(x)
+        }
+    }
+    j.finish(rows[0..bands])
+}
+
+/// Whether it gets a sheet of its own.
+fn Baked.alone(b: Baked) -> bool {
+    b.own || b.size >= WIDE || b.size & (b.size - 1) != 0
+}
+
+/// Makes files of its pictures, which it then no longer has.
+fn Baked.pack(mut b: Baked, sc: bleedner.lang.Scene) needs { std.tasks.Tasks } {
+    let n = b.size
+    let has = b.has
+    let both: Vec<u8> = Vec.new()
+    if has >> 2 & 1 == 1 {
+        let mt = b.mesh.mat.view()
+        let rough = bleedner.export.level(mt.roughness, false)
+        let metal = bleedner.export.level(mt.metallic, false)
+        both = Vec.with_capacity(n * n * 3)
+        let i = 0u64
+        while i < n * n {
+            both.push(255u8)
+            both.push(if b.roughness.is_empty() { rough } else { b.roughness[i] })
+            both.push(if b.metalness.is_empty() { metal } else { b.metalness[i] })
+            i += 1
+        }
+    }
+    let files = std.tasks.run_workers(4u64) { r: u64 =>
+        if has >> r & 1 == 0 {
+            Vec.new<u8>()
+        } else {
+            bleedner.export.png_small(n, n, 3, if r == 0 { b.color } else if r == 1 { b.normal } else if r == 2 { both } else { b.glow })
+        }
+    }
+    b.files = files
+    b.color = Vec.new()
+    b.normal = Vec.new()
+    b.roughness = Vec.new()
+    b.metalness = Vec.new()
+    b.glow = Vec.new()
+}
+
+/// The picture that these rows make. None if parts of it lie on each other there.
+fn Job.finish(j: Job, rows: [Option<Rows>]) -> Option<Baked> {
+    let n = j.n
+    let on: Vec<u8> = Vec.with_capacity(n * n)
+    let out = Baked { mesh: j.mesh.clone(), size: n, color: Vec.with_capacity(n * n * 3), normal: Vec.with_capacity(n * n * 3), roughness: Vec.with_capacity(n * n), metalness: Vec.with_capacity(n * n), glow: Vec.new(), own: j.own, has: 0, files: Vec.new() }
+    let light: Vec<f32> = Vec.new()
+    let base = bleedner.math.V3.zero()
+    let much = bleedner.math.V3.zero()
+    let twice = 0u64
+    for x in rows {
+        if x is .Some(r) {
+            on.append_copy(r.on)
+            out.color.append_copy(r.color)
+            out.normal.append_copy(r.normal)
+            out.roughness.append_copy(r.rough)
+            out.metalness.append_copy(r.metal)
+            light.append_copy(r.glow)
+            base = base.add(r.base)
+            much = much.add(r.much)
+            twice += r.twice
+        }
+    }
+    if much.z == 0.0 || j.own && twice * 1000 > much.z.to_u64() {
+        return .None
+    }
+    let peak: f64 = 0.0
+    for v in light {
+        peak = bleedner.math.fmax(peak, v.to_f64())
+    }
+    if peak > 0.0 {
+        for v in light {
+            out.glow.push(bleedner.export.level(v.to_f64() / peak, true))
+        }
+    }
+    // The material is what is left: one value for each picture that is not needed.
+    let k = 1.0 / much.z
+    let mb = out.mesh.mat.view_of_mut()
+    if even(out.color, on, 3) {
+        out.color = Vec.new()
+    }
+    if flat(out.normal, on, much.x * k) {
+        out.normal = Vec.new()
+    }
+    if even(out.roughness, on, 1) {
+        out.roughness = Vec.new()
+    }
+    if even(out.metalness, on, 1) {
+        out.metalness = Vec.new()
+    }
+    mb[0].color = base.mul(k)
+    mb[0].roughness = much.x * k
+    mb[0].metallic = much.y * k
+    plain(mut mb[0])
+    if j.glows {
+        mb[0].emissive = bleedner.math.V3.splat(if peak > 0.0 { 1.0 } else { 0.0 })
+        mb[0].emission_strength = if peak > 0.0 { peak } else { 1.0 }
+    }
+    let from = nearest(on, n)
+    spread(mut out.color, from, 3)
+    spread(mut out.normal, from, 3)
+    spread(mut out.roughness, from, 1)
+    spread(mut out.metalness, from, 1)
+    spread(mut out.glow, from, 3)
+    out.has = kinds(out)
+    .Some(out)
+}
+
+/// Takes off what is in the pictures now.
+fn plain(mut m: bleedner.mesh.Material) {
+    m.shader = ""
+    m.sk = 0
+    m.bump = 0.0
+    m.snow = 0.0
+    m.lit = 0.0
+    m.fin = bleedner.mesh.FN_NONE
+    m.fx.y = 0.0
+    m.rough_var = 0.0
+    m.ti = [0u8; 6]
+}
+
+/// Whether a picture of k bytes a texel has one value where it is `on`, but for a step or two.
+fn even(px: Vec<u8>, on: Vec<u8>, k: u64) -> bool {
+    let lo: [u8; 3] = [255, 255, 255]
+    let hi: [u8; 3] = [0, 0, 0]
+    let i = 0u64
+    while i < px.len() {
+        if on[i / k] == 1 {
+            let c = i % k
+            lo[c] = std.num.min(lo[c], px[i])
+            hi[c] = std.num.max(hi[c], px[i])
+            if hi[c] - lo[c] > 2 {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Whether the normals are so near that of a flat surface that it does not show; what is polished shows more.
+fn flat(px: Vec<u8>, on: Vec<u8>, rough: f64) -> bool {
+    let m = Miss { sum: 0.0, count: 0.0, far: 0.0 }
+    let i = 0u64
+    while i < on.len() {
+        if on[i] == 1 {
+            m.add(bleedner.math.fmax((px[i * 3].to_f64() - 128.0).abs(), (px[i * 3 + 1].to_f64() - 128.0).abs()))
+        }
+        i += 1
+    }
+    m.little(leaning(rough), 0.002)
+}
+
+/// For each texel the nearest one that is `on`, in steps to the sides, up and down.
+fn nearest(on: Vec<u8>, n: u64) -> Vec<u32> {
+    let from = bleedner.math.filled32(n * n, NO)
+    let todo: Vec<u32> = Vec.with_capacity(n * n)
+    let i = 0u64
+    while i < n * n {
+        if on[i] == 1 {
+            from[i] = i.to_u32()
+        }
+        i += 1
+    }
+    // Only those at a border have any to tell of.
+    i = 0
+    while i < n * n {
+        if on[i] == 1 {
+            let x = i % n
+            if x > 0 && on[i - 1] == 0 || x + 1 < n && on[i + 1] == 0 || i >= n && on[i - n] == 0 || i + n < n * n && on[i + n] == 0 {
+                todo.push(i.to_u32())
+            }
+        }
+        i += 1
+    }
+    let k = 0u64
+    while k < todo.len() {
+        let at = todo[k].to_u64()
+        let x = at % n
+        let y = at / n
+        let s = 0u64
+        while s < 4 {
+            let ok = if s == 0 { x > 0 } else if s == 1 { x + 1 < n } else if s == 2 { y > 0 } else { y + 1 < n }
+            if ok {
+                let q = if s == 0 { at - 1 } else if s == 1 { at + 1 } else if s == 2 { at - n } else { at + n }
+                if from[q] == NO {
+                    from[q] = from[at]
+                    todo.push(q.to_u32())
+                }
+            }
+            s += 1
+        }
+        k += 1
+    }
+    from
+}
+
+/// Gives each texel, of k bytes, what the one at `from` has.
+fn spread(mut px: Vec<u8>, from: Vec<u32>, k: u64) {
+    let i = 0u64
+    while i * k < px.len() {
+        let j = from[i].to_u64()
+        if j != i {
+            let c = 0u64
+            while c < k {
+                px[i * k + c] = px[j * k + c]
+                c += 1
+            }
+        }
+        i += 1
+    }
+}

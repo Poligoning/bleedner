@@ -1,0 +1,7 @@
+# A million triangles beside a part of twelve, and one part inside another.
+ball = sphere(0.6, segs=1000, rings=500, at=(-0.5,0,0.6)) | mat("chrome", roughness=0.15)
+shell = sphere(0.4, segs=128, at=(0.8,-0.2,0.4)) | mat("glass")
+core = box(0.3, at=(0.8,-0.2,0.4)) | rot(0,0,0) | mat("gold")
+light("area", at=(-1.5,-2.5,3), look=(0,0,0.4), size=1, power=250)
+camera((0.2,-3.6,1.5), (0.1,0,0.5), fov=34)
+render(size=(480,270), spp=64)

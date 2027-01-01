@@ -1,0 +1,3390 @@
+// Exporters: STL, OBJ, glTF binary (with PBR materials, lights and camera)
+// and PNG.
+
+namespace bleedner.export
+
+/// Render-ready triangle soup with crease-aware vertex normals.
+pub struct Shaded {
+    pub pos: Vec<bleedner.math.V3>,
+    /// From `shade`, of each corner of the triangles; from `weld`, of each of `pos`, as `uv` is.
+    pub nrm: Vec<bleedner.math.V3>,
+    /// The corners of the triangles in `pos`.
+    pub idx: Vec<u32>,
+    /// (u, v, 1), zero where there is none; empty for a part without UVs.
+    pub uv: Vec<bleedner.math.V3>,
+    /// From `shade`, the first corner with the same vertex and the same normal; empty for a part
+    /// without smooth edges.
+    pub fan: Vec<u32>,
+}
+
+@inline(never)
+pub fn Shaded.none() -> Shaded {
+    Shaded { pos: Vec.new(), nrm: Vec.new(), idx: Vec.new(), uv: Vec.new(), fan: Vec.new() }
+}
+
+/// Adds the triangles of `sh`, without their UVs.
+@inline(never)
+pub fn Shaded.join(mut a: Shaded, sh: Shaded) {
+    let from = a.pos.len().to_u32()
+    for i in sh.idx {
+        a.idx.push(i + from)
+    }
+    a.pos.append_copy(sh.pos)
+    a.nrm.append_copy(sh.nrm)
+}
+
+/// Where corner `c` of the triangles is.
+@inline(always)
+pub fn Shaded.at(sh: Shaded, c: u64) -> bleedner.math.V3 {
+    sh.pos[sh.idx[c].to_u64()]
+}
+
+/// The cosine between faces that are taken to lie in one plane.
+priv const LEVEL: f64 = 0.99999
+
+/// Which triangles are part of a bend: a flat stretch of them (`root`) meets others at up to the
+/// crease angle on two sides or more, as the faces round a cylinder do. The two halves of a shallow
+/// roof, which have just the ridge between them, are none, so it stays an edge.
+priv fn bends(mut root: Vec<u32>, n: Vec<bleedner.math.V3>, bent: Vec<[u32; 4]>) -> Vec<bool> {
+    // The normal across the first bent edge of each stretch; one that faces another way is a second.
+    let first: Vec<bleedner.math.V3> = bleedner.math.filled(n.len(), bleedner.math.V3.zero())
+    let out: Vec<bool> = bleedner.math.filled(n.len(), false)
+    let bi: u64 = 0
+    while bi < bent.len() {
+        let e = bent[bi]
+        let x = e[0].to_u64() / 3
+        let y = e[1].to_u64() / 3
+        let pairs: [[u64; 2]; 2] = [[x, y], [y, x]]
+        let pi: u64 = 0
+        while pi < 2 {
+            let xx = pairs[pi][0]
+            let yy = pairs[pi][1]
+            let r = bleedner.mesh.find(mut root, xx)
+            let m = n[yy]
+            let f = first[r]
+            if f.len2() <= 0.0 {
+                first[r] = m
+            } else if f.dot(m) <= LEVEL {
+                out[r] = true
+            }
+            pi += 1
+        }
+        bi += 1
+    }
+    out
+}
+
+pub fn shade(m: bleedner.mesh.Mesh) -> Shaded {
+    let (vs, ts) = to_shade(m)
+    shade_on(m, vs, ts, Vec.new())
+}
+
+/// `shade` by all threads if there is much.
+@inline(never)
+pub fn shade_all(m: bleedner.mesh.Mesh) -> Shaded needs { std.tasks.Tasks } {
+    let (vs, ts) = to_shade(m)
+    let facts: Vec<f64> = Vec.new()
+    if ts.len() >= 8192 && m.crease() > 0.0 && std.tasks.Tasks.width() > 1 {
+        facts = bleedner.math.filled(ts.len() * 7, 0.0)
+        let each = 2048u64
+        std.tasks.par_for_chunks_mut(mut facts.items.slice_mut(0, ts.len() * 7), each * 7) { k, mut to =>
+            let i: u64 = 0
+            while i * 7 < to.len() {
+                let t = ts[k * each + i]
+                let a = vs[t[0].to_u64()]
+                let b = vs[t[1].to_u64()]
+                let c = vs[t[2].to_u64()]
+                let n = b.sub(a).cross(c.sub(a))
+                let nn = n.norm()
+                let o = i * 7
+                to[o] = nn.x
+                to[o + 1] = nn.y
+                to[o + 2] = nn.z
+                to[o + 3] = n.len()
+                to[o + 4] = corner_angle(a, b, c)
+                to[o + 5] = corner_angle(b, c, a)
+                to[o + 6] = corner_angle(c, a, b)
+                i += 1
+            }
+        }
+    }
+    shade_on(m, vs, ts, facts)
+}
+
+/// The angle at `p` between the ways to `a` and `b`.
+@inline(always)
+priv fn corner_angle(p: bleedner.math.V3, a: bleedner.math.V3, b: bleedner.math.V3) -> f64 {
+    let e1 = a.sub(p)
+    let e2 = b.sub(p)
+    bleedner.elementary.atan2(e1.cross(e2).len(), e1.dot(e2))
+}
+
+/// The triangles to shade. UVs and weights are for the triangles as they are.
+priv fn to_shade(m: bleedner.mesh.Mesh) -> (Vec<bleedner.math.V3>, Vec<[u32; 3]>) {
+    let mt = m.mat.view()
+    if !bleedner.mesh.Material.has_uv(mt) && !bleedner.mesh.Material.bound(mt) { m.even_mesh() } else { m.tri_mesh() }
+}
+
+/// `facts` has of each triangle its normal, twice its area and its angles, or is empty.
+@inline(never)
+priv fn shade_on(m: bleedner.mesh.Mesh, move vs: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, facts: Vec<f64>) -> Shaded {
+    let nt = ts.len()
+    let fnorm: Vec<bleedner.math.V3> = bleedner.math.room(nt)
+    let farea: Vec<f64> = bleedner.math.room(nt)
+    let out = Shaded { pos: vs, nrm: bleedner.math.room(nt * 3), idx: bleedner.math.room(nt * 3), uv: m.uvs(), fan: Vec.new() }
+    let ti: u64 = 0
+    while ti < nt {
+        let t = ts[ti]
+        let nn = if facts.is_empty() {
+            let a = out.pos[t[0].to_u64()]
+            let n = out.pos[t[1].to_u64()].sub(a).cross(out.pos[t[2].to_u64()].sub(a))
+            farea.push(n.len())
+            n.norm()
+        } else {
+            farea.push(facts[ti * 7 + 3])
+            bleedner.math.v3(facts[ti * 7], facts[ti * 7 + 1], facts[ti * 7 + 2])
+        }
+        fnorm.push(nn)
+        let ci: u64 = 0
+        while ci < 3 {
+            out.nrm.push(nn)
+            out.idx.push(t[ci])
+            ci += 1
+        }
+        ti += 1
+    }
+    let crease = m.crease()
+    if crease <= 0.0 {
+        return out
+    }
+    // Vertex -> its corners.
+    let nc = nt * 3
+    let nv = out.pos.len()
+    let start = bleedner.math.filled32(nv + 1, 0)
+    for v in out.idx {
+        let vv = v.to_u64() + 1
+        start[vv] = start[vv] + 1
+    }
+    let i: u64 = 0
+    while i < nv {
+        start[i + 1] = start[i + 1] + start[i]
+        i += 1
+    }
+    let fill = start.clone()
+    let inc = bleedner.math.filled32(nc, 0)
+    let c: u64 = 0
+    while c < nc {
+        let v = out.idx[c].to_u64()
+        let f = fill[v]
+        inc[f] = c.to_u32()
+        fill[v] = f + 1
+        c += 1
+    }
+    // Corners at a vertex have one normal where a walk across edges whose faces meet within the
+    // smoothing angle joins them, so a crease splits the fan consistently all along it; each face
+    // counts by its area times its angle at the vertex, however it is divided.
+    let cos_t = bleedner.elementary.cos(bleedner.math.deg(crease))
+    let auto = m.smooth == 0.0
+    let fan = bleedner.math.iota32(nc.to_u32())
+    let flat = bleedner.math.iota32(nt.to_u32())
+    let bent: Vec<[u32; 4]> = Vec.new()
+    // Each edge once, from the first of its triangles: the corners of a vertex are in order.
+    fill = start.clone()
+    let x: u64 = 0
+    while x < nt {
+        let o = x * 3
+        let pq: [[u64; 2]; 3] = [[o, o + 1], [o + 1, o + 2], [o + 2, o]]
+        let ei: u64 = 0
+        while ei < 3 {
+            let p = pq[ei][0]
+            let q = pq[ei][1]
+            let a = out.idx[p].to_u64()
+            let b = out.idx[q]
+            let k = fill[a] + 1
+            fill[a] = k
+            let end = start[a + 1]
+            let kk = k
+            while kk < end {
+                let r = inc[kk].to_u64()
+                kk += 1
+                let y = r / 3
+                let t = ts[y]
+                let s: u64 = if t[0] == b { 0 } else if t[1] == b { 1 } else if t[2] == b { 2 } else { 3 }
+                if s == 3 {
+                    continue
+                }
+                if y == x {
+                    continue
+                }
+                let e = [p, r, q, y * 3 + s]
+                let cc = fnorm[x].dot(fnorm[y])
+                if cc > LEVEL {
+                    bleedner.mesh.unite(mut flat, x, y)
+                }
+                if farea[x] <= 1e-300 || farea[y] <= 1e-300 || cc >= cos_t && (!auto || cc > LEVEL) {
+                    bleedner.mesh.unite(mut fan, e[0], e[1])
+                    bleedner.mesh.unite(mut fan, e[2], e[3])
+                }
+                if auto && cc >= cos_t && cc <= LEVEL {
+                    bent.push([p.to_u32(), r.to_u32(), q.to_u32(), e[3].to_u32()])
+                }
+            }
+            ei += 1
+        }
+        x += 1
+    }
+    if !bent.is_empty() {
+        let bend = bends(mut flat, fnorm, bent)
+        let ei: u64 = 0
+        while ei < bent.len() {
+            let e = bent[ei]
+            let x0 = bleedner.mesh.find(mut flat, e[0].to_u64() / 3)
+            let y0 = bleedner.mesh.find(mut flat, e[1].to_u64() / 3)
+            if bend[x0] || bend[y0] {
+                bleedner.mesh.unite(mut fan, e[0].to_u64(), e[1].to_u64())
+                bleedner.mesh.unite(mut fan, e[2].to_u64(), e[3].to_u64())
+            }
+            ei += 1
+        }
+    }
+    // A flat stretch counts whole, so that it stays flat up to the bevels round it.
+    let t: u64 = 0
+    while t < nt {
+        let r = bleedner.mesh.find(mut flat, t)
+        if r != t {
+            farea[r] = farea[r] + farea[t]
+        }
+        t += 1
+    }
+    // A corner on its own keeps the normal of its triangle.
+    let c: u64 = 0
+    while c < nc {
+        let r = bleedner.mesh.find(mut fan, c)
+        if r < c {
+            fan[c] = r.to_u32()
+            out.nrm[c] = bleedner.math.V3.zero()
+            out.nrm[r] = bleedner.math.V3.zero()
+        }
+        c += 1
+    }
+    let c: u64 = 0
+    while c < nc {
+        let r = fan[c].to_u64()
+        let t = c / 3
+        if r < c || out.nrm[c] == bleedner.math.V3.zero() {
+            let i = c % 3
+            let o = t * 3
+            let angle = if facts.is_empty() {
+                corner_angle(out.at(c), out.at(o + (i + 1) % 3), out.at(o + (i + 2) % 3))
+            } else {
+                facts[t * 7 + 4 + i]
+            }
+            let w = farea[bleedner.mesh.find(mut flat, t)] * angle
+            out.nrm[r] = out.nrm[r].add(fnorm[t].mul(w))
+        }
+        c += 1
+    }
+    let c: u64 = 0
+    while c < nc {
+        let r = fan[c].to_u64()
+        out.nrm[c] = if r < c { out.nrm[r] } else { out.nrm[c].norm() }
+        c += 1
+    }
+    out.fan = fan
+    out
+}
+
+/// +0 and -0 are the same coordinate; keep +0 so later bit compares match.
+@inline(always)
+priv fn canon(v: bleedner.math.V3) -> bleedner.math.V3 {
+    v.add(bleedner.math.V3.zero())
+}
+
+/// Coplanar boolean fragments can disagree in the last bits of a face normal.
+/// Snap to 1e-6, then unit length, so those corners share a stored normal.
+@inline(never)
+priv fn snap_nrm(n: bleedner.math.V3) -> bleedner.math.V3 {
+    let n = canon(n)
+    let s = 1.0e6
+    canon(bleedner.math.v3((n.x * s).round() / s, (n.y * s).round() / s, (n.z * s).round() / s)).norm_in()
+}
+
+/// The f32 bits of a point, a normal and a (u, v, 1), as stored.
+@inline(always)
+priv fn stored(p: bleedner.math.V3, q: bleedner.math.V3, t: bleedner.math.V3) -> [u32; 9] {
+    [
+        p.x.to_f32().to_bits(), p.y.to_f32().to_bits(), p.z.to_f32().to_bits(),
+        q.x.to_f32().to_bits(), q.y.to_f32().to_bits(), q.z.to_f32().to_bits(),
+        t.x.to_f32().to_bits(), t.y.to_f32().to_bits(), t.z.to_f32().to_bits(),
+    ]
+}
+
+/// The bits mixed to one number.
+@inline(always)
+@overflow(wrap)
+priv fn mix(k: [u32; 9]) -> u64 {
+    let h: u64 = 0
+    let i: u64 = 0
+    while i < 9 {
+        h = (h ^ k[i].to_u64()) * 0x100_0000_01b3
+        i += 1
+    }
+    h
+}
+
+/// Path of photo map `ti` (1-based into `Scene::tex`); empty when there is none.
+@inline(never)
+priv fn tex_path(scene: Option<bleedner.lang.Scene>, ti: u8) -> str {
+    if ti == 0 {
+        return ""
+    }
+    match scene {
+        .Some(sc) => {
+            let i = ti.to_u64() - 1
+            if i < sc.tex.len() { sc.tex[i].clone() } else { "" }
+        }
+        .None => "",
+    }
+}
+
+/// shade's soup with one vertex for each set of corners whose stored position and normal are
+/// bit-identical after canonical +0 and snapped normals, numbered in order of first use: idx
+/// expands back to the same corners in order. `src` has the mesh vertex of each corner of a part that
+/// moves with bones, and then of each new vertex: corners of different ones stay apart, since the
+/// bones may move them apart. It is empty for other parts.
+@inline(never)
+pub fn weld(sh: Shaded, mut src: Vec<u32>) -> Shaded {
+    let n = sh.idx.len()
+    let cap: u64 = 64
+    while cap < n {
+        cap = cap * 2
+    }
+    // The last of the new vertices in each bucket, and for each of them the one before it there.
+    let last: Vec<u32> = bleedner.math.filled32(cap, std.u32.MAX)
+    let before: Vec<u32> = Vec.new()
+    // What is stored of each new vertex.
+    let bits: Vec<[u32; 9]> = Vec.new()
+    let out = Shaded.none()
+    out.idx = bleedner.math.room(n)
+    let i: u64 = 0
+    while i < n {
+        // The same as an earlier corner in all but its UVs.
+        if sh.uv.is_empty() && i < sh.fan.len() {
+            let r = sh.fan[i].to_u64()
+            if r < i {
+                let c = out.idx[r]
+                out.idx.push(c)
+                i += 1
+                continue
+            }
+        }
+        let p = canon(sh.at(i))
+        let q = snap_nrm(sh.nrm[i])
+        let has_t = i < sh.uv.len()
+        let t = if has_t { sh.uv[i] } else { bleedner.math.V3.zero() }
+        let key = stored(p, q, t)
+        // Each product carries what differs up, not down.
+        let k = (mix(key) >> 40) & (cap - 1)
+        let c = last[k]
+        while c != std.u32.MAX {
+            let d = c.to_u64()
+            if bits[d] == key && (src.is_empty() || src[d] == src[i]) {
+                break
+            }
+            c = before[d]
+        }
+        if c == std.u32.MAX {
+            let d = before.len()
+            c = d.to_u32()
+            before.push(last[k])
+            last[k] = c
+            bits.push(key)
+            out.pos.push(p)
+            out.nrm.push(q)
+            if has_t {
+                out.uv.push(t)
+            }
+            // At most i of them so far: the corners to come still have theirs.
+            if i < src.len() {
+                src[d] = src[i]
+            }
+        }
+        out.idx.push(c)
+        i += 1
+    }
+    out
+}
+
+// ------------------------------------------------------------------ STL / OBJ
+
+@inline(never)
+priv fn push_u32(mut b: Vec<u8>, v: u32) {
+    b.push_u32_le(v)
+}
+priv fn push_u16(mut b: Vec<u8>, v: u16) {
+    b.push_u16_le(v)
+}
+@inline(never)
+priv fn push_f32(mut b: Vec<u8>, v: f64) {
+    push_u32(mut b, v.to_f32().to_bits())
+}
+
+/// Points as seen from `from`, Y up.
+@inline(never)
+priv fn push_points(mut b: Vec<u8>, ps: Vec<bleedner.math.V3>, from: bleedner.math.V3) {
+    b.reserve(ps.len() * 12)
+    for p in ps {
+        push_floats(mut b, yup(p.sub(from)))
+    }
+}
+
+/// The three numbers of `p`, as they are.
+@inline(always)
+priv fn push_floats(mut b: Vec<u8>, p: bleedner.math.V3) {
+    b.push_u32_le(p.x.to_f32().to_bits())
+    b.push_u32_le(p.y.to_f32().to_bits())
+    b.push_u32_le(p.z.to_f32().to_bits())
+}
+
+/// Notes a glTF extension that the file uses, by its place in `EXTENSIONS`, once.
+@inline(never)
+priv fn uses(mut all: Vec<u64>, k: u64) {
+    if !all.contains(k) {
+        all.push(k)
+    }
+}
+
+priv const EXTENSIONS: [str; 6] = ["KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_clearcoat", "KHR_materials_sheen", "KHR_lights_punctual"]
+
+@inline(never)
+pub fn stl(parts: Vec<bleedner.mesh.Mesh>) -> Vec<u8> {
+    let b = stl_head()
+    let n: u64 = 0
+    for m in parts {
+        n = n + stl_part(mut b, m)
+    }
+    b.put_u32_le(80, n.to_u32())
+    b
+}
+
+/// `stl` of parts with their names, which it does not write, by all threads.
+@inline(never)
+pub fn stl_of(parts: Vec<(str, bleedner.mesh.Mesh)>) -> Vec<u8> needs { std.tasks.Tasks } {
+    let b = stl_head()
+    let n: u64 = 0
+    for p in parts {
+        let (vs, ts) = p.1.stl_mesh()
+        let count = ts.len() / 4096
+        if count > 1 {
+            let from = b.len()
+            b.resize_u8(from + ts.len() * 50, 0)
+            std.tasks.par_for_chunks_mut(mut b.items.slice_mut(from, b.len()), 4096 * 50) { k, mut to =>
+                let i: u64 = 0
+                let c = k * 4096
+                while i + 50 <= to.len() {
+                    let row = stl_row(vs, ts[c])
+                    let j: u64 = 0
+                    while j < 12 {
+                        std.bytes.store_u32_le_slice(mut to, i + j * 4, row[j])
+                        j += 1
+                    }
+                    i += 50
+                    c += 1
+                }
+            }
+        } else {
+            stl_rows(mut b, vs, ts)
+        }
+        n = n + ts.len()
+    }
+    b.put_u32_le(80, n.to_u32())
+    b
+}
+
+/// The 80 bytes before the triangles of a binary STL, and room for how many there are.
+priv fn stl_head() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    let header = b"bleedner binary stl"
+    let i: u64 = 0
+    while i < 84 {
+        b.push(if i < header.len() { header[i] } else { 0 })
+        i += 1
+    }
+    b
+}
+
+/// Adds the triangles of `m`, and gives how many they are.
+@inline(never)
+priv fn stl_part(mut b: Vec<u8>, m: bleedner.mesh.Mesh) -> u64 {
+    let (vs, ts) = m.stl_mesh()
+    stl_rows(mut b, vs, ts)
+    ts.len()
+}
+
+@inline(never)
+priv fn stl_rows(mut b: Vec<u8>, vs: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>) {
+    b.reserve(ts.len() * 50)
+    for t in ts {
+        for x in stl_row(vs, t) {
+            b.push_u32_le(x)
+        }
+        b.push_u16_le(0)
+    }
+}
+
+/// The normal and the corners of a triangle, as stored.
+@inline(always)
+priv fn stl_row(vs: Vec<bleedner.math.V3>, t: [u32; 3]) -> [u32; 12] {
+    let p = bleedner.mesh.tri_points(vs, t)
+    let n = p[1].sub(p[0]).cross(p[2].sub(p[0])).norm()
+    [
+        n.x.to_f32().to_bits(), n.y.to_f32().to_bits(), n.z.to_f32().to_bits(),
+        p[0].x.to_f32().to_bits(), p[0].y.to_f32().to_bits(), p[0].z.to_f32().to_bits(),
+        p[1].x.to_f32().to_bits(), p[1].y.to_f32().to_bits(), p[1].z.to_f32().to_bits(),
+        p[2].x.to_f32().to_bits(), p[2].y.to_f32().to_bits(), p[2].z.to_f32().to_bits(),
+    ]
+}
+
+/// Cold fallback for `put_obj_f64` (non-finite, halfway ties, extreme magnitudes).
+@inline(never)
+priv fn put_obj_f64_slow(mut w: std.bytes.SpareWriter, x: f64) {
+    let t: str = ""
+    bleedner.num.put_f64(x, mut t)
+    let tb: [u8] = t
+    w.push_bytes(tb)
+}
+
+/// Appends decimal digits of `x` into `w` using reusable `b`.
+@inline(always)
+@overflow(wrap)
+priv fn push_whole_spare_exp(mut w: std.bytes.SpareWriter, mut b: [u8; 32], x: u64) {
+    if x < 10 {
+        w.push(48 + x.to_u8())
+    } else if x < 100 {
+        let r = x * 2
+        w.push(PAIRS[r])
+        w.push(PAIRS[r + 1])
+    } else {
+        let x = x
+        let i: u64 = 32
+        while x > 9 {
+            let q = x / 100
+            let r = (x - q * 100) * 2
+            x = q
+            i -= 2
+            b[i] = PAIRS[r]
+            b[i + 1] = PAIRS[r + 1]
+        }
+        if x > 0 {
+            i -= 1
+            b[i] = 48 + x.to_u8()
+        }
+        w.push_bytes(b[i..32])
+    }
+}
+
+/// Formats `x` directly into `w` with the exact bytes of `bleedner.num.put_f64`, avoiding heap strings.
+@inline(never)
+@overflow(wrap)
+priv fn put_obj_f64(mut w: std.bytes.SpareWriter, mut b: [u8; 32], x: f64) {
+    let a = x.abs()
+    if a < 9007199254740992.0 {
+        let n = a.to_u64()
+        if n.to_f64() == a {
+            if x.to_bits() >> 63 == 1 {
+                w.push(45u8)
+            }
+            push_whole_spare_exp(mut w, mut b, n)
+            return
+        }
+    }
+    if a >= 0.001 && a < 1e15 {
+        let t: str = ""
+        std.text.push_f64_shortest_compact(mut t, a)
+        let n = t.len()
+        let i = n
+        while i > 0 && t.byte(i - 1) != 46u8 {
+            i -= 1
+        }
+        let places = if i > 0 { n - i } else { 0u64 }
+        let bits = a.to_bits()
+        let e = bits >> 52
+        let m = (bits & 0xf_ffff_ffff_ffff) | (1u64 << 52)
+        if 1075 - e == places + 1 + m.trailing_zeros() {
+            put_obj_f64_slow(mut w, x)
+            return
+        }
+        if x < 0.0 {
+            w.push(45u8)
+        }
+        let tb: [u8] = t
+        w.push_bytes(tb)
+        return
+    }
+    if a >= 1e-12 && a < 0.001 {
+        let t: str = ""
+        std.text.push_f64_shortest_compact(mut t, a)
+        let n = t.len()
+        let nd: u64 = 0
+        let point: i64 = 0
+        let dot = false
+        let i: u64 = 0
+        while i < n && t.byte(i) != 101u8 {
+            let c = t.byte(i)
+            if c == 46u8 {
+                dot = true
+            } else {
+                b[nd] = c
+                nd += 1
+                if !dot {
+                    point += 1
+                }
+            }
+            i += 1
+        }
+        if i < n {
+            let neg = false
+            i += 1
+            if i < n && t.byte(i) == 45u8 {
+                neg = true
+                i += 1
+            } else if i < n && t.byte(i) == 43u8 {
+                i += 1
+            }
+            let ev: i64 = 0
+            while i < n {
+                ev = ev * 10 + (t.byte(i) - 48u8).to_i64()
+                i += 1
+            }
+            point += if neg { -ev } else { ev }
+        }
+        let from: u64 = 0
+        while from + 1 < nd && b[from] == 48u8 {
+            from += 1
+            point -= 1
+        }
+        let n_dig = (nd - from).to_i64()
+        let places = (n_dig - point).to_u64()
+        let bits = a.to_bits()
+        let e = bits >> 52
+        let m = (bits & 0xf_ffff_ffff_ffff) | (1u64 << 52)
+        if point <= 0 && 1075 - e != places + 1 + m.trailing_zeros() {
+            if x < 0.0 {
+                w.push(45u8)
+            }
+            w.push(48u8)
+            w.push(46u8)
+            let z = point
+            while z < 0 {
+                w.push(48u8)
+                z += 1
+            }
+            w.push_bytes(b[from..nd])
+            return
+        }
+    }
+    put_obj_f64_slow(mut w, x)
+}
+
+/// Emits chunk `start..end` of one part's vertices and faces for OBJ.
+@inline(never)
+priv fn obj_chunk(m: bleedner.mesh.Mesh, base: u64, start: u64, end: u64) -> Vec<u8> {
+    let nv = m.verts.len()
+    let v_end = std.num.min(end, nv)
+    let v_cnt = if start < v_end { v_end - start } else { 0u64 }
+    let f_start = std.num.max(start, nv)
+    let f_cnt = if f_start < end { end - f_start } else { 0u64 }
+    let b: Vec<u8> = Vec.with_capacity_u8(v_cnt * 56 + f_cnt * 24 + 64)
+    let scratch = [0u8; 32]
+    let i = start
+    while i < v_end {
+        let _ = b.write_spare_u8(65536) { mut w =>
+            while i < v_end && w.remaining() >= 1100 {
+                let p = m.verts[i]
+                w.push(118u8)
+                w.push(32u8)
+                put_obj_f64(mut w, mut scratch, p.x)
+                w.push(32u8)
+                put_obj_f64(mut w, mut scratch, p.y)
+                w.push(32u8)
+                put_obj_f64(mut w, mut scratch, p.z)
+                w.push(10u8)
+                i += 1
+            }
+        }
+    }
+    while i < end {
+        let first_need = m.faces[i - nv].len() * 24 + 8
+        let win = std.num.max(65536u64, first_need)
+        let _ = b.write_spare_u8(win) { mut w =>
+            while i < end {
+                let face = m.faces[i - nv]
+                let need = face.len() * 24 + 8
+                if w.remaining() < need {
+                    break
+                }
+                w.push(102u8)
+                for c in face {
+                    w.push(32u8)
+                    push_whole_spare_exp(mut w, mut scratch, c.to_u64() + base)
+                }
+                w.push(10u8)
+                i += 1
+            }
+        }
+    }
+    b
+}
+
+@inline(never)
+pub fn obj(parts: Vec<(str, bleedner.mesh.Mesh)>) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let all: Vec<Vec<u8>> = [std.bytes.of_str("# bleedner\n")]
+    let base: u64 = 1
+    let pi: u64 = 0
+    while pi < parts.len() {
+        let m: view bleedner.mesh.Mesh = parts[pi].1
+        all.push(std.bytes.of_str(bleedner.text.cat3("o ", parts[pi].0.clone(), "\n")))
+        let nv = m.verts.len()
+        let n = nv + m.faces.len()
+        // Points first, then faces, so many at a time.
+        let count = (n + 4095) / 4096
+        if count <= 1 || std.tasks.Tasks.width() < 2 {
+            if n > 0 {
+                all.push(obj_chunk(m, base, 0, n))
+            }
+        } else {
+            let pieces = std.tasks.par_map_dynamic(bleedner.math.iota(count), 1) { k: u64 =>
+                let start = k * 4096
+                let end = std.num.min(start + 4096, n)
+                obj_chunk(m, base, start, end)
+            }
+            for piece in move pieces {
+                all.push(piece)
+            }
+        }
+        base = base + nv
+        pi += 1
+    }
+    all
+}
+
+// ------------------------------------------------------------------ by all threads
+
+/// All of `parts`, one after the other.
+@inline(never)
+pub fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> needs { std.tasks.Tasks } {
+    // Where each starts.
+    let at: Vec<u64> = bleedner.math.room(parts.len())
+    let n: u64 = 0
+    for p in parts {
+        at.push(n)
+        n += p.len()
+    }
+    if n < 1u64 << 21 || std.tasks.Tasks.width() < 2 {
+        let out: Vec<u8> = Vec.with_capacity_u8(n)
+        for p in parts {
+            out.push_bytes(p)
+        }
+        return out
+    }
+    let out = Vec.zeroed_u8(n)
+    let each = 1u64 << 20
+    std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0, n), each) { k, mut to =>
+        let from = k * each
+        // The last that starts at `from` or before it.
+        let lo: u64 = 0
+        let hi = at.len()
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if at[mid] <= from {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        let done: u64 = 0
+        while done < to.len() {
+            let i = from + done - at[lo]
+            let m = std.num.min(parts[lo].len() - i, to.len() - done)
+            let _ = std.slice.copy_bytes(mut to[done..done + m], parts[lo][i..i + m])
+            done += m
+            lo += 1
+        }
+    }
+    out
+}
+
+priv const PAIRS: [u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+/// Writes the digits of `x` so that they end before `end`, and gives where they start.
+@inline(always)
+@overflow(wrap)
+pub fn digits(mut b: [u8; 48], x: u64, end: u64) -> u64 {
+    let x = x
+    let i = end
+    while x > 9 {
+        let r = x % 100 * 2
+        x = x / 100
+        i -= 2
+        b[i] = PAIRS[r]
+        b[i + 1] = PAIRS[r + 1]
+    }
+    // An odd one, or the only one.
+    if x > 0 || i == end {
+        i -= 1
+        b[i] = 48 + x.to_u8()
+    }
+    i
+}
+
+/// Adds the digits of `x`.
+@inline(always)
+pub fn push_whole(mut out: Vec<u8>, x: u64) {
+    let b = [0u8; 48]
+    let i = digits(mut b, x, 48)
+    out.push_bytes(b[i..48])
+}
+
+// ------------------------------------------------------------------ 3MF
+
+/// Text in an XML attribute. A character XML has no way to write becomes `_`.
+pub struct Xml {
+    pub s: str,
+}
+
+impl bleedner.text.Piece for Xml {
+    @inline(never)
+    fn put_to(x: Self, mut out: str) {
+        for c: u32 in x.s.chars() {
+            let t: str = match c {
+                38u32 => "&amp;",
+                60u32 => "&lt;",
+                34u32 => "&quot;",
+                _ => if (c <= 31u32) || c == 0xfffeu32 || c == 0xffffu32 { "_" } else { "" },
+            }
+            if t.is_empty() {
+                std.text.push_scalar(mut out, c)
+            } else {
+                out.push(t)
+            }
+        }
+    }
+}
+
+/// Millimetres in one unit of a script; `unit` is a name units() takes.
+pub fn unit_mm(unit: str) -> f64 {
+    let u = bleedner.text.lower(bleedner.text.trim(unit))
+    let b: [u8] = u
+    let at0: u8 = if b.len() > 0 { b[0] } else { 0 }
+    let at1: u8 = if b.len() > 1 { b[1] } else { 0 }
+    let at2: u8 = if b.len() > 2 { b[2] } else { 0 }
+    match (at0, at1, at2) {
+        (117u8, _, _) | (109u8, 105u8, 99u8) => 0.001,
+        (109u8, 109u8, _) | (109u8, 105u8, _) => 1.0,
+        (99u8, _, _) => 10.0,
+        (105u8, _, _) => 25.4,
+        (102u8, _, _) => 304.8,
+        (115u8, _, _) => 280.0,
+        _ => 1000.0,
+    }
+}
+
+/// A linear colour channel as two sRGB hex digits.
+@inline(never)
+pub fn put_channel(mut s: str, x: f64) {
+    put_hex(mut s, (bleedner.math.clamp(bleedner.render.srgb(x), 0.0, 1.0) * 255.0).round().to_u64())
+}
+
+/// The last byte of `v` as two hex digits.
+@inline(never)
+pub fn put_hex(mut s: str, v: u64) {
+    let hex = "0123456789ABCDEF"
+    let hb: [u8] = hex
+    std.text.push_byte(mut s, hb[v / 16 & 15])
+    std.text.push_byte(mut s, hb[v & 15])
+}
+
+/// Adds to `why` what keeps a part out of a file of `kind`, which takes closed solids only.
+@inline(never)
+pub fn solid(kind: str, name: str, m: bleedner.mesh.Mesh, mut why: str) {
+    let r = bleedner.mesh.report(m)
+    let leaks = !r.watertight && r.tris > 0
+    if leaks || !r.volume.is_finite() || r.volume <= 0.0 {
+        bleedner.text.put3(mut why, kind.clone(), ": part '", name.clone())
+        if leaks {
+            bleedner.text.put5(mut why, "' is not watertight (", r.boundary_edges, " open and ", r.nonmanifold_edges, " non-manifold edges)")
+        } else {
+            bleedner.text.put1(mut why, "' is empty, flat or inside out")
+        }
+    }
+}
+
+/// The first place from `i` on with the byte `x`, or the end.
+priv fn upto(b: [u8], x: u8, i: u64) -> u64 {
+    if i < b.len() { std.bytes.find_byte(b, i, b.len(), x) } else { b.len() }
+}
+
+/// A stored (uncompressed), 64-byte-aligned zip archive of a single file `name` whose bytes are in `chunks`,
+/// producing the exact bytes of `zip` without copying the payload.
+@inline(never)
+pub fn zip_stored(name: [u8], move chunks: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let crc: u32 = 0
+    let data_len: u64 = 0
+    for c in chunks {
+        if !c.is_empty() {
+            crc = std.hash.crc32_from(crc, c)
+            data_len += c.len()
+        }
+    }
+    let pad: u64 = ((98 - (name.len() & 63)) & 63) | 64
+    let dir: Vec<u8> = Vec.with_capacity_u8(64 + name.len() + pad)
+    add(mut dir, b"PK\x01\x02\x14\0\x14\0\0\0")
+    dir.push(0u8)
+    add(mut dir, b"\0\0\0\x21\0")
+    let vars = [crc, data_len.to_u32(), data_len.to_u32(), (name.len() + pad * 65536).to_u32()]
+    let vi: u64 = 0
+    while vi < 4 {
+        push_u32(mut dir, vars[vi])
+        vi += 1
+    }
+    let head: Vec<u8> = Vec.with_capacity_u8(32 + name.len() + pad)
+    add(mut head, b"PK\x03\x04")
+    add(mut head, dir[6..dir.len()])
+    let zeros: [u8; 10] = [0u8; 10]
+    add(mut dir, zeros)
+    push_u32(mut dir, 0u32)
+    add(mut dir, name)
+    add(mut head, name)
+    let gap = bleedner.math.filled(pad, 0u8)
+    gap[0] = 0x86
+    gap[1] = 0x19
+    gap[2] = ((pad - 4) & 255).to_u8()
+    add(mut head, gap)
+    add(mut dir, gap)
+    let dir_len = dir.len().to_u32()
+    let dir_at = (head.len() + data_len).to_u32()
+    add(mut dir, b"PK\x05\x06\0\0\0\0")
+    push_u32(mut dir, 65537u32)
+    push_u32(mut dir, dir_len)
+    push_u32(mut dir, dir_at)
+    let zend: [u8; 2] = [0u8; 2]
+    add(mut dir, zend)
+    let out: Vec<Vec<u8>> = bleedner.math.room(chunks.len() + 2)
+    out.push(move head)
+    for c in move chunks {
+        out.push(move c)
+    }
+    out.push(move dir)
+    out
+}
+
+/// A zip archive of files, deflated if `small`, dated 1980-01-01 so equal models give equal bytes. `files`
+/// has the name and the text of each, all with a `\u{1}` between them.
+@inline(never)
+pub fn zip(files: [u8], small: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = Vec.new()
+    let dir: Vec<u8> = Vec.new()
+    let n: u32 = 0
+    let i: u64 = 0
+    while i < files.len() {
+        let a = upto(files, 1u8, i)
+        let b = upto(files, 1u8, a + 1)
+        let name = files[i..a]
+        let data = files[a + 1..b]
+        n = n + 1
+        i = b + 1
+        // Data that is not packed starts at a multiple of 64 bytes, as USDZ wants it.
+        let pad: u64 = if small { 0 } else { ((98 - ((out.len() + name.len()) & 63)) & 63) | 64 }
+        let packed: Vec<u8> = if small { deflate_all(data) } else { Vec.new() }
+        let zlen: u64 = if small { packed.len() } else { data.len() }
+        let at = out.len().to_u32()
+        let from = dir.len()
+        add(mut dir, b"PK\x01\x02\x14\0\x14\0\0\0")
+        dir.push(if small { 8u8 } else { 0u8 })
+        add(mut dir, b"\0\0\0\x21\0")
+        let vars = [std.hash.crc32(data), zlen.to_u32(), data.len().to_u32(), (name.len() + pad * 65536).to_u32()]
+        let vi: u64 = 0
+        while vi < 4 {
+            push_u32(mut dir, vars[vi])
+            vi += 1
+        }
+        // The local header is the central one without its signature and first version.
+        add(mut out, b"PK\x03\x04")
+        add(mut out, dir[(from + 6)..dir.len()])
+        let zeros: [u8; 10] = [0u8; 10]
+        add(mut dir, zeros)
+        push_u32(mut dir, at)
+        add(mut dir, name)
+        add(mut out, name)
+        if pad > 0 {
+            let gap = bleedner.math.filled(pad, 0u8)
+            // Its kind and size.
+            gap[0] = 0x86
+            gap[1] = 0x19
+            gap[2] = ((pad - 4) & 255).to_u8()
+            add(mut out, gap)
+            add(mut dir, gap)
+        }
+        if small {
+            add(mut out, packed)
+        } else {
+            add(mut out, data)
+        }
+    }
+    let at = out.len().to_u32()
+    add(mut out, dir)
+    add(mut out, b"PK\x05\x06\0\0\0\0")
+    push_u32(mut out, n * 65537)
+    push_u32(mut out, dir.len().to_u32())
+    push_u32(mut out, at)
+    let zend: [u8; 2] = [0u8; 2]
+    add(mut out, zend)
+    out
+}
+
+// ------------------------------------------------------------------ glTF
+
+/// The colour of a material where Bleedner's procedural shaders are unknown: the pattern's mean.
+@inline(never)
+pub fn mean_color(mt: bleedner.mesh.Material) -> bleedner.math.V3 {
+    if mt.shader.is_empty() { mt.color } else { mt.color.add(mt.color2).mul(0.5) }
+}
+
+/// A number for JSON: a non-finite one is written as 0.
+@derive(Copy)
+priv struct Jf {
+    v: f64,
+}
+
+impl bleedner.text.Piece for Jf {
+    @inline(never)
+    fn put_to(x: Self, mut out: str) {
+        if x.v.is_finite() {
+            bleedner.text.put_f64(x.v, mut out)
+        } else {
+            out.push("0")
+        }
+    }
+}
+
+/// Normalized glTF material factor. Keep JSON's zero fallback for non-finite input.
+priv fn normalized_factor(x: f64) -> f64 {
+    if !x.is_finite() || x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+/// Numbers as `Jf`, with commas between.
+priv struct Jfs {
+    xs: Vec<f64>,
+}
+
+priv fn jfs(xs: [f64]) -> Jfs {
+    let v: Vec<f64> = Vec.new()
+    let i: u64 = 0
+    while i < xs.len() {
+        v.push(xs[i])
+        i += 1
+    }
+    Jfs { xs: v }
+}
+
+impl bleedner.text.Piece for Jfs {
+    @inline(never)
+    fn put_to(x: Self, mut out: str) {
+        let i: u64 = 0
+        while i < x.xs.len() {
+            bleedner.text.put2(mut out, if i > 0 { "," } else { "" }, Jf { v: x.xs[i] })
+            i += 1
+        }
+    }
+}
+
+/// A point as a glTF translation: `[x,y,z]`, Y up.
+@derive(Copy)
+priv struct Yup {
+    p: bleedner.math.V3,
+}
+
+impl bleedner.text.Piece for Yup {
+    @inline(never)
+    fn put_to(x: Self, mut out: str) {
+        let q = yup(x.p)
+        bleedner.text.put3(mut out, "[", jfs([q.x, q.y, q.z]), "]")
+    }
+}
+
+/// The place and the turn of a node at the first that looks along the second.
+@derive(Copy)
+priv struct Looks {
+    p: bleedner.math.V3,
+    d: bleedner.math.V3,
+}
+
+impl bleedner.text.Piece for Looks {
+    @inline(never)
+    fn put_to(x: Self, mut out: str) {
+        let q = quat_look(yup(x.d))
+        bleedner.text.put5(
+            mut out,
+            ",\"translation\":", Yup { p: x.p }, ",\"rotation\":[", jfs([q[0], q[1], q[2], q[3]]), "]",
+        )
+    }
+}
+
+/// The group part `name` is in, from its last group() ("": none).
+priv fn group_of(tags: Vec<(str, str, bleedner.math.V3)>, name: str) -> str {
+    let g: str = ""
+    let i: u64 = 0
+    while i < tags.len() {
+        let p = tags[i].0
+        if bleedner.text.is(p, name) {
+            g = tags[i].1.clone()
+        }
+        i += 1
+    }
+    g
+}
+
+/// Whether part `i` is the strands of the one before it.
+priv fn furry(parts: Vec<(str, bleedner.mesh.Mesh)>, i: u64) -> bool {
+    i < parts.len() && parts[i].1.mat.view().rest > 0
+}
+
+/// Whether `m` is the mesh that `k` of `known` in `glb` stands for, set down elsewhere; and if so, whether it
+/// is as smooth.
+@inline(never)
+priv fn known_as(parts: Vec<(str, bleedner.mesh.Mesh)>, scene: Option<bleedner.lang.Scene>, k: (u64, bool), m: bleedner.mesh.Mesh) -> (bool, bool) {
+    if k.1 {
+        if scene is .Some(sc) {
+            if sc.glb_instances is .Some(gs) {
+                if gs.placements[k.0] is .Some(copy) {
+                    return (moved(copy.source, m), copy.source.smooth == m.smooth)
+                }
+            }
+        }
+    }
+    (moved(parts[k.0].1, m), parts[k.0].1.smooth == m.smooth)
+}
+
+/// Whether `m` is `o` set down elsewhere, as `mesh::twin` has it.
+@inline(never)
+priv fn moved(o: bleedner.mesh.Mesh, m: bleedner.mesh.Mesh) -> bool {
+    let n = m.verts.len()
+    if o.verts.len() != n || o.faces.len() != m.faces.len() {
+        return false
+    }
+    let p = m.verts[0]
+    let by = p.sub(o.verts[0])
+    let size = m.verts[n - 1].sub(p).len() * 1e-10
+    let j: u64 = 0
+    while j < n {
+        if m.verts[j].sub(o.verts[j]).sub(by).len() > size {
+            return false
+        }
+        j += 1
+    }
+    let i: u64 = 0
+    while i < m.faces.len() {
+        let a: view Vec<u32> = m.faces[i]
+        let b: view Vec<u32> = o.faces[i]
+        if a.len() != b.len() {
+            return false
+        }
+        let k: u64 = 0
+        while k < a.len() {
+            if a[k] != b[k] {
+                return false
+            }
+            k += 1
+        }
+        i += 1
+    }
+    true
+}
+
+/// The path above group `g` ("a" for "a/b", "" for "a").
+@inline(never)
+priv fn parent(g: str) -> str {
+    let b: [u8] = g
+    let i = b.len()
+    while i > 0 && b[i - 1] != 47u8 {
+        i -= 1
+    }
+    let end = if i == 0 { 0 } else { i - 1 }
+    if end <= g.len() && g.is_char_boundary(end) { g[0..end].clone() } else { "" }
+}
+
+/// Where group `g` has its origin: the last pivot= given to it or, failing that, to the nearest
+/// group above it.
+@inline(never)
+priv fn origin(tags: Vec<(str, str, bleedner.math.V3)>, g: str) -> bleedner.math.V3 {
+    let b: [u8] = g
+    let best_n: u64 = 0
+    let best_v = bleedner.math.V3.zero()
+    let i: u64 = 0
+    while i < tags.len() {
+        let p = tags[i].0
+        let h = tags[i].1
+        let v = tags[i].2
+        let n = h.len()
+        if p.is_empty() && n >= best_n {
+            let hb: [u8] = h
+            let prefix_ok = n <= b.len() && std.bytes.eq(b[0..n], hb)
+            let slash_ok = if n < b.len() { b[n] == 47u8 } else { true }
+            if prefix_ok && slash_ok {
+                best_n = n
+                best_v = v
+            }
+        }
+        i += 1
+    }
+    best_v
+}
+
+/// The node origin of `m`: its own pivot, else the scene default, resolved in world space.
+@inline(never)
+pub fn part_pivot(m: bleedner.mesh.Mesh, default_mode: u8) -> bleedner.math.V3 {
+    let mode = default_mode
+    let at = bleedner.math.V3.zero()
+    match m.pivot {
+        .Some(p) => {
+            let old = p.view()
+            mode = old.mode
+            at = old.at
+        }
+        .None => {}
+    }
+    if mode == 1 {
+        return at
+    }
+    if mode == 0 || mode == 2 {
+        return bleedner.math.V3.zero()
+    }
+    let (lo, hi) = m.bbox()
+    let c = lo.lerp(hi, 0.5)
+    if mode == 3 {
+        return c
+    }
+    bleedner.math.v3(c.x, c.y, lo.z)
+}
+
+/// The start of a material, up to the factors: the pictures on the part by its UVs, if they are
+/// `on`. `pics` grows by the ones it doesn't have, each 8 times its number and what for, or by those of
+/// `Merged`, which are 0 to 2 (see `Merged::png`).
+priv fn sheets(mt: bleedner.mesh.Material, on: bool, one: bool, mut pics: Vec<u32>, mut mat: str) {
+    // 8: the colours again, for what shines.
+    let ks: [u8; 4] = b"8401"
+    let ki: u64 = 0
+    while ki < 4 {
+        let kb = ks[ki]
+        let shine = (kb & 8) > 0
+        let k = (kb & 7).to_u64()
+        if k == 0 && !shine {
+            bleedner.text.put1(mut mat, "\"pbrMetallicRoughness\":{")
+        }
+        // From a glTF file, what shines has a picture of its own, and that of roughness is as it is there.
+        let ti = mt.ti[if shine && mt.gl > 0 { 5 } else { k }]
+        let id = (if one { if shine { 2 } else { k } } else { ti.to_u64() * 8 + (if mt.gl > 0 && k == 1 { 5 } else { k }) }).to_u32()
+        if on && ti > 0 && (!shine || mt.emissive.max_comp() > 0.0) {
+            let i = pics.len()
+            let pj: u64 = 0
+            while pj < pics.len() {
+                if pics[pj] == id {
+                    i = pj
+                    break
+                }
+                pj += 1
+            }
+            if i == pics.len() {
+                pics.push(id)
+            }
+            let s = if mt.bump > 0.0 { mt.bump } else { 1.0 }
+            bleedner.text.put6(
+                mut mat,
+                if k == 4 { "\"normal" } else if shine { "\"emissive" } else if k == 0 { "\"baseColor" } else { "\"metallicRoughness" },
+                "Texture\":{\"index\":",
+                i,
+                if k == 4 { ",\"scale\":" } else { ",\"texCoord\":" },
+                Jf { v: if k == 4 { s } else { 0.0 } },
+                "},",
+            )
+        }
+        ki += 1
+    }
+}
+
+/// Adds (u, v)s as glTF has them, v down.
+priv fn push_uvs(mut bin: Vec<u8>, uv: Vec<bleedner.math.V3>) {
+    let i: u64 = 0
+    while i < uv.len() {
+        let t = uv[i]
+        push_f32(mut bin, t.x)
+        push_f32(mut bin, 1.0 - t.y)
+        i += 1
+    }
+}
+
+/// What a sampler says for the way `k` a picture goes on past its sides.
+priv fn wrapping(k: u64) -> u64 {
+    if k & 3 == 0 { 10497 } else { (k & 3) * 577 + 32494 }
+}
+
+/// Adds the pictures `pics` (see `sheets`) as buffer views from `from` on, and gives the JSON for them.
+priv fn pictures(scene: Option<bleedner.lang.Scene>, whole: Option<bleedner.merge.Merged>, pics: Vec<u32>, from: u64, mut bin: Vec<u8>, mut views: str) -> str needs { std.tasks.Tasks } {
+    // The pictures, the textures and the samplers, and how many of the last.
+    let a: str = ""
+    let b: str = ""
+    let s: str = ""
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < pics.len() {
+        let id = pics[i]
+        while bin.len() % 4 != 0 {
+            bin.push(0)
+        }
+        let at = bin.len()
+        let k = (id.to_u64() / 8).wrapping_sub(1)
+        let wrap: u64 = 0
+        if id < 8 && whole is .Some(w) {
+            add(mut bin, w.png(id.to_u64()))
+        }
+        if scene is .Some(sc) {
+            if k < sc.images.len() {
+                let im: view bleedner.mesh.Img = sc.images[k]
+                wrap = im.wrap & 15
+                let other = k + sc.images.len() / 2
+                if im.cut > 0 && other < sc.images.len() {
+                    picture(im, id & 7, .Some(sc.images[other]), mut bin)
+                } else {
+                    picture(im, id & 7, .None, mut bin)
+                }
+            }
+        }
+        bleedner.text.put6(mut views, bleedner.text.sep(), "{\"buffer\":0,\"byteOffset\":", at, ",\"byteLength\":", bin.len() - at, "}")
+        bleedner.text.put4(mut a, bleedner.text.sep(), "{\"mimeType\":\"image/png\",\"bufferView\":", from + i, "}")
+        bleedner.text.put3(mut b, bleedner.text.sep(), "{\"source\":", i)
+        if wrap > 0 {
+            bleedner.text.put2(mut b, ",\"sampler\":", n)
+            n = n + 1
+            bleedner.text.put6(mut s, bleedner.text.sep(), "{\"wrapS\":", wrapping(wrap), ",\"wrapT\":", wrapping(wrap >> 2), "}")
+        }
+        bleedner.text.put1(mut b, "}")
+        i += 1
+    }
+    if !s.is_empty() {
+        s = bleedner.text.cat3(",\"samplers\":[", s, "]")
+    }
+    if a.is_empty() { a } else { bleedner.text.cat6(",\"images\":[", a, "],\"textures\":[", b, "]", s) }
+}
+
+/// `x` as a byte, as sRGB if it is linear light.
+@inline(never)
+pub fn level(x: f64, light: bool) -> u8 {
+    std.num.min(((if light { bleedner.render.srgb(x) } else { x }) * 255.0 + 0.5).to_u64(), 255).to_u8()
+}
+
+/// Adds the PNG of a picture for a glTF material, as map `k` of `Material::ti`: sRGB colour, or
+/// roughness in green (metallicFactor counts for blue at its full), or as it is. Colours have how much of them is there.
+@inline(never)
+priv fn picture(im: bleedner.mesh.Img, k: u32, alpha: Option<view bleedner.mesh.Img>, mut bin: Vec<u8>) needs { std.tasks.Tasks } {
+    add(mut bin, print(im, if k == 0 { INK_COLOR } else if k == 1 { INK_ROUGH } else { INK_PLAIN }, (1.0, 1.0), alpha))
+}
+
+/// What the bytes of a picture are made of: its colours as sRGB, or as they are, or how light they are in green and
+/// how metal in blue, or roughness and metalness, from a glTF file, times those of the part.
+pub const INK_COLOR: u8 = 0
+pub const INK_PLAIN: u8 = 1
+pub const INK_ROUGH: u8 = 2
+pub const INK_BOTH: u8 = 3
+
+/// The bytes of colour `c`, where the part has the metalness and roughness `by`.
+@inline(always)
+priv fn inks(ink: u8, by: (f64, f64), c: bleedner.math.V3) -> [u8; 3] {
+    match ink {
+        INK_ROUGH => [255u8, level(c.lum(), false), level(by.0, false)],
+        INK_BOTH => [255u8, level(c.y * by.1, false), level(c.z * by.0, false)],
+        _ => [level(c.x, ink == INK_COLOR), level(c.y, ink == INK_COLOR), level(c.z, ink == INK_COLOR)],
+    }
+}
+
+/// A picture as a PNG, by all threads if it is large; with `alpha` it has that too.
+@inline(never)
+pub fn print(im: bleedner.mesh.Img, ink: u8, by: (f64, f64), alpha: Option<view bleedner.mesh.Img>) -> Vec<u8> needs { std.tasks.Tasks } {
+    // A picture of 256 steps has as many levels.
+    let steps: Vec<[u8; 3]> = Vec.new()
+    if ink != INK_ROUGH && im.tones == 256 && im.px.len() >= 256 {
+        while steps.len() < 256 {
+            steps.push(inks(ink, by, bleedner.math.V3.splat(im.px[steps.len()][0].to_f64())))
+        }
+    }
+    let n: u64 = if alpha.is_some() { 4 } else { 3 }
+    let row = im.w * n + 1
+    let raw = Vec.zeroed_u8(row * im.h)
+    // Rows for one thread at a time.
+    let each = std.num.max(65536 / row, 1)
+    let all = raw.len()
+    if all < 1u64 << 18 || std.tasks.Tasks.width() < 2 {
+        rows_of(im, ink, by, alpha, steps, 0, mut raw.items.slice_mut(0, all))
+    } else {
+        std.tasks.par_for_chunks_mut(mut raw.items.slice_mut(0, all), each * row) { k, mut to =>
+            rows_of(im, ink, by, alpha, steps, k * each, mut to)
+        }
+    }
+    png_of(im.w, im.h, n, raw, deflate_all(raw))
+}
+
+/// Fills `to` with the rows of a picture from row `y` on, as a PNG has them.
+@inline(never)
+priv fn rows_of(im: bleedner.mesh.Img, ink: u8, by: (f64, f64), alpha: Option<view bleedner.mesh.Img>, steps: [[u8; 3]], y: u64, mut to: [u8]) {
+    let n: u64 = if alpha.is_some() { 4 } else { 3 }
+    let row = im.w * n + 1
+    let px: Vec<u8> = bleedner.math.room(row)
+    let from: u64 = 0
+    let i = y * im.w
+    while from + row <= to.len() {
+        px.clear()
+        let end = i + im.w
+        while i < end {
+            let c = if !steps.is_empty() && i < im.raw.len() {
+                let v = im.raw[i]
+                [steps[(v & 255).to_u64()][0], steps[(v >> 8 & 255).to_u64()][1], steps[(v >> 16 & 255).to_u64()][2]]
+            } else {
+                inks(ink, by, im.at(i))
+            }
+            px.push(c[0])
+            px.push(c[1])
+            px.push(c[2])
+            if alpha is .Some(a) {
+                px.push(level(a.at(i).x, false))
+            }
+            i += 1
+        }
+        left(px, n, mut to[from..from + row])
+        from += row
+    }
+}
+
+/// The JSON of a material, of `Merged` if `one`; `pics` and `ext_used` take the pictures and extensions it needs.
+@inline(never)
+priv fn material(mt: bleedner.mesh.Material, open: bool, one: bool, scene: Option<bleedner.lang.Scene>, mut pics: Vec<u32>, mut ext_used: Vec<u64>) -> str {
+    // Pictures on by UVs go into the file. The boxed ones are named in extras.
+    let sheet = bleedner.mesh.Material.has_uv(mt)
+    let ext: str = ""
+    if mt.emission_strength != 1.0 && mt.emissive.max_comp() > 0.0 {
+        bleedner.text.put3(mut ext, "\"KHR_materials_emissive_strength\":{\"emissiveStrength\":", Jf { v: mt.emission_strength }, "}")
+        uses(mut ext_used, 0)
+    }
+    if mt.transmission > 0.0 {
+        bleedner.text.put1(mut ext, bleedner.text.sep())
+        bleedner.text.put5(mut ext, "\"KHR_materials_transmission\":{\"transmissionFactor\":", Jf { v: mt.transmission }, "},\"KHR_materials_ior\":{\"ior\":", Jf { v: mt.ior }, "}")
+        uses(mut ext_used, 1)
+        uses(mut ext_used, 2)
+    }
+    if mt.clearcoat > 0.0 {
+        bleedner.text.put1(mut ext, bleedner.text.sep())
+        bleedner.text.put1(mut ext, "\"KHR_materials_clearcoat\":{")
+        if one {
+            bleedner.text.put1(mut ext, "\"clearcoatTexture\":{\"index\":0},")
+        }
+        bleedner.text.put3(mut ext, "\"clearcoatFactor\":", Jf { v: if one { 1.0 } else { mt.clearcoat } }, ",\"clearcoatRoughnessFactor\":0.05}")
+        uses(mut ext_used, 3)
+    }
+    if mt.sheen > 0.0 {
+        bleedner.text.put1(mut ext, bleedner.text.sep())
+        bleedner.text.put3(mut ext, "\"KHR_materials_sheen\":{\"sheenColorFactor\":[", jfs([mt.color.x * mt.sheen, mt.color.y * mt.sheen, mt.color.z * mt.sheen]), "],\"sheenRoughnessFactor\":0.5}")
+        uses(mut ext_used, 4)
+    }
+    let base = mean_color(mt)
+    let (alpha0, cut): (f64, f64) = if scene is .Some(sc) { sc.cut(mt) } else { (mt.alpha, 0.0) }
+    let alpha = normalized_factor(alpha0)
+    let mat: str = ""
+    bleedner.text.put3(mut mat, "{\"name\":", bleedner.text.quoted(mt.name, false), ",")
+    let has_images = if scene is .Some(sc) { !sc.images.is_empty() } else { false }
+    sheets(mt, sheet && (one || has_images), one, mut pics, mut mat)
+    let em = mt.emissive.max(bleedner.math.V3.zero()).min(bleedner.math.V3.splat(1.0))
+    bleedner.text.put10(
+        mut mat,
+        "\"baseColorFactor\":[", jfs([normalized_factor(base.x), normalized_factor(base.y), normalized_factor(base.z), alpha]),
+        "],\"metallicFactor\":", Jf { v: normalized_factor(mt.metallic) }, ",\"roughnessFactor\":",
+        Jf { v: if sheet && mt.ti[1] > 0 && mt.gl == 0 { 1.0 } else { normalized_factor(mt.roughness) } },
+        "},\"emissiveFactor\":[", jfs([em.x, em.y, em.z]), "]",
+        if open || cut > 0.0 { ",\"doubleSided\":true" } else { "" },
+    )
+    if cut > 0.0 && cut <= 1.0 {
+        bleedner.text.put2(mut mat, ",\"alphaMode\":\"MASK\",\"alphaCutoff\":", Jf { v: cut })
+    } else if cut > 0.0 || alpha < 1.0 {
+        bleedner.text.put1(mut mat, ",\"alphaMode\":\"BLEND\"")
+    }
+    if !ext.is_empty() {
+        bleedner.text.put3(mut mat, ",\"extensions\":{", ext, "}")
+    }
+    let tp0 = tex_path(scene, if sheet { 0 } else { mt.ti[0] })
+    let tp1 = tex_path(scene, if sheet { 0 } else { mt.ti[1] })
+    let tp2 = tex_path(scene, if sheet { 0 } else { mt.ti[2] })
+    let some = !tp0.is_empty() || !tp1.is_empty() || !tp2.is_empty()
+    if !mt.shader.is_empty() || some {
+        bleedner.text.put1(mut mat, ",\"extras\":{")
+        if !mt.shader.is_empty() {
+            bleedner.text.put8(
+                mut mat,
+                "\"bleedner_shader\":", bleedner.text.quoted(mt.shader, false), ",\"bleedner_color\":[", jfs([mt.color.x, mt.color.y, mt.color.z]),
+                "],\"bleedner_color2\":[", jfs([mt.color2.x, mt.color2.y, mt.color2.z]), "],\"bleedner_scale\":", Jf { v: mt.shader_scale.abs() },
+            )
+        }
+        if some {
+            if !mt.shader.is_empty() {
+                bleedner.text.put1(mut mat, ",")
+            }
+            bleedner.text.put2(mut mat, "\"bleedner_tscale\":", Jf { v: mt.tscale })
+            if !tp0.is_empty() {
+                bleedner.text.put2(mut mat, ",\"bleedner_texture\":", bleedner.text.quoted(tp0, false))
+            }
+            if !tp1.is_empty() {
+                bleedner.text.put2(mut mat, ",\"bleedner_rough_tex\":", bleedner.text.quoted(tp1, false))
+            }
+            if !tp2.is_empty() {
+                bleedner.text.put2(mut mat, ",\"bleedner_bump_tex\":", bleedner.text.quoted(tp2, false))
+            }
+        }
+        bleedner.text.put1(mut mat, "}")
+    }
+    bleedner.text.put1(mut mat, "}")
+    mat
+}
+
+/// A GLB as it is written: its data, and the JSON of each of its lists.
+priv struct Glb {
+    bin: Vec<u8>,
+    meshes: str,
+    accessors: str,
+    views: str,
+    materials: str,
+    /// Material JSON, to share one glTF material between equal ones of one name.
+    mat_keys: Vec<str>,
+    nodes: str,
+    n_acc: u64,
+    n_view: u64,
+    /// The mesh of each group of copies; std.u64.MAX until it is written.
+    emitted: Vec<u64>,
+    /// The extensions in use, by their places in `EXTENSIONS`.
+    ext_used: Vec<u64>,
+    /// Each still part without UVs, the vertices that its points in the file are, and the place there of
+    /// its normals: a copy of it set down elsewhere has only the points of its own. `known` has the number of
+    /// the part or, if the second is set, that of the placement whose source it is.
+    known: Vec<(u64, bool)>,
+    kept: Vec<(Vec<u32>, u64)>,
+    mi: u64,
+    /// Each skeleton once, by a take: parts that move alike share it.
+    skins: Vec<u64>,
+    /// The pictures in the file (see `sheets`).
+    pics: Vec<u32>,
+    /// Whether each part is a mesh of its own, and what the next parts with UVs come to, the last of them first (see `early`).
+    plain: bool,
+    ahead: Vec<(u64, Shaded)>,
+}
+
+/// The triangles of part `at_i`, which has UVs, with its corners joined, if there are more such parts: then as many as are to
+/// be held at once are done by all threads.
+@inline(never)
+priv fn Glb.early(mut w: Glb, parts: Vec<(str, bleedner.mesh.Mesh)>, takes: Vec<Take>, at_i: u64) -> Option<Shaded> needs { std.tasks.Tasks } {
+    if !w.plain {
+        return .None
+    }
+    if w.ahead.is_empty() {
+        let next: Vec<u64> = Vec.new()
+        let faces: u64 = 0
+        let i = at_i
+        while i < parts.len() && faces < 131072 {
+            let m: view bleedner.mesh.Mesh = parts[i].1
+            if !(i < takes.len() && !takes[i].poses.is_empty()) && bleedner.mesh.Material.has_uv(m.mat.view()) {
+                next.push(i)
+                faces += m.faces.len()
+            }
+            i += 1
+        }
+        // Last, as it takes a while to ask for the first time.
+        if next.len() < 2 || faces < 2048 || std.tasks.Tasks.width() < 2 {
+            return .None
+        }
+        let done = std.tasks.par_map_dynamic(next, std.num.max(next.len() / 128, 1)) { j =>
+            let none: Vec<u32> = Vec.new()
+            weld(shade(parts[j].1), mut none)
+        }
+        for sh in move done {
+            w.ahead.push((next[w.ahead.len()], sh))
+        }
+        w.ahead.reverse()
+    }
+    let .Some(x) = w.ahead.try_pop() else { return .None }
+    if x.0 == at_i && !x.1.idx.is_empty() {
+        return .Some(std.mem.replace(mut x.1, Shaded.none()))
+    }
+    // Another part than was thought: those that are still to come are kept.
+    if x.0 > at_i {
+        w.ahead.push(move x)
+    }
+    .None
+}
+
+/// Writes `m`, the mesh of part `at_i` as node or placement `pi` of group `grp`, as seen from `pv`, and ends the node.
+/// `coat` is one of the strands of the part before, `moves` one with a skeleton, and `one` the one of `Merged`, whose
+/// triangles `given` has.
+@inline(never)
+priv fn Glb.part(mut w: Glb, parts: Vec<(str, bleedner.mesh.Mesh)>, scene: Option<bleedner.lang.Scene>, takes: Vec<Take>, m: bleedner.mesh.Mesh, given: Shaded, name: str, at_i: u64, pi: u64, grp: Option<u64>, pv: bleedner.math.V3, coat: bool, moves: bool, one: bool) needs { std.tasks.Tasks } {
+    let still = !moves && !bleedner.mesh.Material.has_uv(m.mat.view())
+    let as_one: Option<u64> = .None
+    if still && !m.verts.is_empty() {
+        let k = w.known.len()
+        let end = k.saturating_sub(256)
+        while k > end {
+            k -= 1
+            let (same_shape, as_smooth) = known_as(parts, scene, w.known[k], m)
+            if same_shape {
+                if as_smooth {
+                    as_one = .Some(k)
+                }
+                break
+            }
+        }
+    }
+    let early: Option<Shaded> = if still || moves || one || grp.is_some() { .None } else { w.early(parts, takes, at_i) }
+    let own_sh = if one || as_one.is_some() || early.is_some() { Shaded.none() } else { shade_all(m) }
+    let soup: view Shaded = if one { given } else { own_sh }
+    if as_one.is_none() && early.is_none() && soup.idx.is_empty() {
+        // glTF forbids empty w.accessors: an empty part is a bare named node.
+        bleedner.text.put1(mut w.nodes, "}")
+        return
+    }
+    if grp is .Some(gi) {
+        w.emitted[gi] = w.mi
+    }
+    if !coat {
+        bleedner.text.put2(mut w.nodes, ",\"mesh\":", w.mi)
+        if moves {
+            let skin = number(mut w.skins, takes, at_i)
+            bleedner.text.put2(mut w.nodes, ",\"skin\":", skin)
+        }
+        bleedner.text.put1(mut w.nodes, "}")
+        bleedner.text.put4(mut w.meshes, if w.mi > 0 { "]}," } else { "" }, "{\"name\":", bleedner.text.quoted(name, false), ",\"primitives\":[")
+        w.mi = w.mi + 1
+    }
+    let src: Vec<u32> = if moves { Take.corners(takes[at_i]) } else { Vec.new() }
+    let sh = match move early {
+        .Some(x) => x,
+        .None => weld(soup, mut src),
+    }
+    let from: Vec<u32> = Vec.new()
+    let n_nrm: u64 = w.n_acc + 1
+    let own = true
+    if as_one is .Some(ai) {
+        n_nrm = w.kept[ai].1
+        own = false
+        let vi: u64 = 0
+        while vi < w.kept[ai].0.len() {
+            sh.pos.push(canon(m.verts[w.kept[ai].0[vi].to_u64()]))
+            vi += 1
+        }
+    } else if still {
+        // New ones are in the order of their first corners.
+        let ci: u64 = 0
+        while ci < sh.idx.len() && ci < soup.idx.len() {
+            if sh.idx[ci].to_u64() == from.len() {
+                from.push(soup.idx[ci])
+            }
+            ci += 1
+        }
+        // Not one with points that only its triangles have.
+        let clean = true
+        for v in from {
+            clean = clean && v.to_u64() < m.verts.len()
+        }
+        if clean {
+            w.known.push(if grp.is_some() { (pi, true) } else { (at_i, false) })
+            w.kept.push((move from, n_nrm))
+        }
+    }
+    // min / max as stored: rounding to f32 keeps the order, so round the f64 extremes.
+    let lo = bleedner.math.V3.splat(1e300)
+    let hi = bleedner.math.V3.splat(-1e300)
+    let si: u64 = 0
+    while si < sh.pos.len() {
+        let q = yup(sh.pos[si].sub(pv))
+        lo = lo.min(q)
+        hi = hi.max(q)
+        si += 1
+    }
+    lo = wide_v(lo)
+    hi = wide_v(hi)
+    // Positions.
+    let off_p = w.bin.len()
+    push_points(mut w.bin, sh.pos, pv)
+    let len_p = w.bin.len() - off_p
+    let off_n = w.bin.len()
+    push_points(mut w.bin, sh.nrm, bleedner.math.V3.zero())
+    let len_n = w.bin.len() - off_n
+    let off_i = w.bin.len()
+    // 16-bit indices when every vertex fits, as other exporters do.
+    let short = sh.pos.len() <= 65535
+    let ii: u64 = 0
+    while ii < sh.idx.len() {
+        let iv = sh.idx[ii]
+        if short {
+            let v = if iv <= 65535 { iv } else { 65535 }
+            push_u16(mut w.bin, v.to_u16())
+        } else {
+            push_u32(mut w.bin, iv)
+        }
+        ii += 1
+    }
+    let len_i = w.bin.len() - off_i
+    while w.bin.len() % 4 != 0 {
+        w.bin.push(0)
+    }
+    let near = ",\"target\":34962"
+    let kind = ",\"type\":\"VEC3\""
+    let range = bleedner.text.cat6(kind.clone(), ",\"min\":[", jfs([lo.x, lo.y, lo.z]), "],\"max\":[", jfs([hi.x, hi.y, hi.z]), "]")
+    table(mut w.views, mut w.accessors, w.n_view, off_p, len_p, sh.pos.len(), "5126", near, range)
+    if own {
+        table(mut w.views, mut w.accessors, w.n_view + 1, off_n, len_n, sh.nrm.len(), "5126", near, kind)
+        table(mut w.views, mut w.accessors, w.n_view + 2, off_i, len_i, sh.idx.len(), if short { "5123" } else { "5125" }, ",\"target\":34963", ",\"type\":\"SCALAR\"")
+    }
+    if moves {
+        shares(takes[at_i], src[0..sh.pos.len()], mut w.bin, mut w.views, mut w.accessors, w.n_view + 3)
+    }
+    let more: u64 = if moves { 5 } else if own { 3 } else { 1 }
+    if !sh.uv.is_empty() {
+        let at = w.bin.len()
+        push_uvs(mut w.bin, sh.uv)
+        table(mut w.views, mut w.accessors, w.n_view + more, at, sh.uv.len() * 8, sh.uv.len(), "5126,\"type\":\"VEC2\"", ",\"target\":34962", "")
+    }
+    let mat = material(m.mat.view(), m.mat.view().thin && (one || bleedner.mesh.is_open(m)), one, scene, mut w.pics, mut w.ext_used)
+    // Parts share one glTF material when its name and all its values are equal.
+    let mat_i: u64 = 0
+    while mat_i < w.mat_keys.len() && !bleedner.text.is(w.mat_keys[mat_i], mat) {
+        mat_i += 1
+    }
+    if mat_i == w.mat_keys.len() {
+        bleedner.text.put2(mut w.materials, bleedner.text.sep(), mat.clone())
+        w.mat_keys.push(mat)
+    }
+    bleedner.text.put1(mut w.meshes, bleedner.text.sep())
+    bleedner.text.put4(mut w.meshes, "{\"attributes\":{\"POSITION\":", w.n_acc, ",\"NORMAL\":", n_nrm)
+    if moves {
+        bleedner.text.put4(mut w.meshes, ",\"JOINTS_0\":", w.n_acc + 3, ",\"WEIGHTS_0\":", w.n_acc + 4)
+    }
+    if !sh.uv.is_empty() {
+        bleedner.text.put2(mut w.meshes, ",\"TEXCOORD_0\":", w.n_acc + more)
+    }
+    bleedner.text.put5(mut w.meshes, "},\"indices\":", n_nrm + 1, ",\"material\":", mat_i, "}")
+    w.n_acc = w.n_acc + more + (if sh.uv.is_empty() { 0 } else { 1 })
+    w.n_view = w.n_acc
+}
+
+/// glTF 2.0 binary, Y-up as the spec requires (our Z-up is rotated).
+/// `takes` holds the skeleton of every part that moves with one, pose by pose, at `fps` a second.
+/// The parts that `whole` has are one, where the first of them stands.
+pub fn glb(parts: Vec<(str, bleedner.mesh.Mesh)>, whole: Option<bleedner.merge.Merged>, scene: Option<bleedner.lang.Scene>, takes: Vec<Take>, mut spans: Vec<bleedner.lang.Clip>, fps: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let w = Glb { bin: Vec.new(), meshes: "", accessors: "", views: "", materials: "", mat_keys: Vec.new(), nodes: "", n_acc: 0, n_view: 0, emitted: Vec.new(), ext_used: Vec.new(), known: Vec.new(), kept: Vec.new(), mi: 0, skins: Vec.new(), pics: Vec.new(), plain: whole.is_none(), ahead: Vec.new() }
+    let node_ids: str = ""
+    let pi: u64 = 0
+    if scene is .Some(sc) {
+        if sc.glb_instances is .Some(gs) {
+            w.emitted = bleedner.math.filled(gs.groups, std.u64.MAX)
+            for p in gs.placements {
+                w.plain = w.plain && p.is_none()
+            }
+        }
+    }
+    // A grouped part's node and mesh have their origin at its group's: (group, node).
+    let tags: Vec<(str, str, bleedner.math.V3)> = if scene is .Some(sc) { sc.tags.clone() } else { Vec.new() }
+    let grouped: Vec<(str, u64)> = Vec.new()
+    // Nodes that move: (node, its origin, that of the node above it, how it moves).
+    let movers: Vec<Mover> = Vec.new()
+    // Metres, which glTF counts in, in one unit of the script.
+    let metres: f64 = if scene is .Some(sc) { unit_mm(sc.units) * 0.001 } else { 1.0 }
+    if whole is .Some(a) {
+        if !a.soup.idx.is_empty() {
+            // First, as the clearcoat names it.
+            w.pics.push(1)
+        }
+    }
+    let done = false
+    let none = Shaded.none()
+    // Where the origin of the node is, in the coordinates of its mesh.
+    let pv = bleedner.math.V3.zero()
+    let default_mode: u8 = if scene is .Some(sc) { sc.pivot_default } else { 0 }
+    let i: u64 = 0
+    while i < parts.len() {
+        let at_i = i
+        i = i + 1
+        let one = false
+        if whole is .Some(a) {
+            one = a.on[at_i]
+        }
+        if one {
+            if done {
+                continue
+            }
+            done = true
+        }
+        let name: str = if one { "merged" } else { parts[at_i].0.clone() }
+        // The strands of a part are more of its mesh.
+        let coat = furry(parts, at_i)
+        let moves = at_i < takes.len() && !takes[at_i].poses.is_empty()
+        let goes = at_i < takes.len() && !takes[at_i].path.is_empty()
+        let m: view bleedner.mesh.Mesh = parts[at_i].1
+        if moves {
+            m = takes[at_i].rest
+        }
+        let node = pi
+        let copied = false
+        if !coat {
+            let g: str = if moves { "" } else { group_of(tags, name) }
+            let base_p = origin(tags, g)
+            let has_copy = false
+            if !moves && !goes && !furry(parts, at_i + 1) {
+                if scene is .Some(sc) {
+                    if sc.glb_instances is .Some(gs) {
+                        has_copy = node < gs.placements.len() && gs.placements[node].is_some()
+                    }
+                }
+            }
+            let pivot = base_p
+            if !has_copy && !moves {
+                if g.is_empty() {
+                    pivot = part_pivot(m, default_mode)
+                    if whole is .Some(a) {
+                        if one {
+                            pivot = part_pivot(a.mesh, default_mode)
+                        }
+                    }
+                } else if !one && m.pivot.is_some() {
+                    pivot = part_pivot(m, 0)
+                }
+            }
+            if goes {
+                movers.push(Mover { node: pi, origin: pivot, above: base_p, take: at_i })
+            }
+            pv = pivot
+            bleedner.text.put3(mut w.nodes, bleedner.text.sep(), "{\"name\":", bleedner.text.quoted(name, false))
+            let shift = pivot.sub(base_p)
+            if shift.x != 0.0 || shift.y != 0.0 || shift.z != 0.0 {
+                bleedner.text.put2(mut w.nodes, ",\"translation\":", Yup { p: shift })
+            }
+            if g.is_empty() {
+                bleedner.text.put2(mut node_ids, bleedner.text.sep(), pi)
+            } else {
+                grouped.push((g, pi))
+            }
+            pi = pi + 1
+            if has_copy {
+                copied = true
+                if scene is .Some(sc) {
+                    if sc.glb_instances is .Some(gs) {
+                        if gs.placements[node] is .Some(copy) {
+                            // glTF matrices are column-major. Convert both the input and the
+                            // output basis from Bleedner's Z-up to (x, z, -y). The offset is from
+                            // the group's origin; the shared mesh is only moved to put its own pivot at
+                            // the node's origin.
+                            let a = copy.transform.m
+                            let base = pv
+                            pv = part_pivot(copy.source, default_mode)
+                            let t = yup(copy.transform.point(pv).sub(base))
+                            let o = 0.0
+                            bleedner.text.put3(mut w.nodes, ",\"matrix\":[", jfs([a[0], a[8], -a[4], o, a[2], a[10], -a[6], o, -a[1], -a[9], a[5], o, t.x, t.y, t.z]), ",1]")
+                            if w.emitted[copy.group] < std.u64.MAX {
+                                bleedner.text.put3(mut w.nodes, ",\"mesh\":", w.emitted[copy.group], "}")
+                            } else {
+                                w.part(parts, scene, takes, copy.source, none, name, at_i, node, .Some(copy.group), pv, coat, moves, one)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if copied {
+            continue
+        }
+        if whole is .Some(a) {
+            if one {
+                w.part(parts, scene, takes, a.mesh, a.soup, name, at_i, node, .None, pv, coat, moves, one)
+                continue
+            }
+        }
+        w.part(parts, scene, takes, m, none, name, at_i, node, .None, pv, coat, moves, one)
+    }
+
+    // Lights and camera.
+    let lights_json: str = ""
+    let cams: str = ""
+    let node_count = pi
+    if scene is .Some(sc) {
+        let li: u64 = 0
+        // The world's sun (world(sun=...)) is exported as a directional light.
+        let sun = bleedner.lang.Light.sun(sc.world.sun_dir.neg(), sc.world.sun_color, sc.world.sun_strength, sc.world.sun_size)
+        let n = sc.lights.len()
+        let all = if sc.world.sun_strength > 0.0 { n + 1 } else { n }
+        while li < all {
+            let l: view bleedner.lang.Light = if li < n { sc.lights[li] } else { sun }
+            // Area lights have no glTF equivalent: a 90 degree spot that
+            // radiates the same power into its hemisphere.
+            let lt = l.ty()
+            let ty: str = match lt {
+                bleedner.lang.L_SUN => "directional",
+                bleedner.lang.L_SPOT | bleedner.lang.L_AREA => "spot",
+                _ => "point",
+            }
+            bleedner.text.put1(mut lights_json, bleedner.text.sep())
+            // Units stay consistent with the sun (strength in W/m2 written
+            // as-is): point and spot intensity is P / 4pi per steradian, so a
+            // viewer with physically based lights keeps Bleedner's light balance, also
+            // where a unit is not a metre and all distances change.
+            let area = lt == bleedner.lang.L_AREA
+            let intensity = if lt == bleedner.lang.L_SUN { l.power } else { l.power * metres * metres / if area { 2.0 * bleedner.math.PI } else { 4.0 * bleedner.math.PI } }
+            let inner = if area { 0.0 } else { bleedner.math.deg(l.angle * 0.5) * (1.0 - l.blend) }
+            let outer = if area { 1.5707 } else { bleedner.math.fmin(bleedner.math.deg(l.angle * 0.5), 1.5707) }
+            bleedner.text.put10(
+                mut lights_json,
+                "{\"name\":\"", l.kind.clone(), "_", li, "\",\"type\":\"", ty, "\",\"color\":[", jfs([l.color.x, l.color.y, l.color.z]),
+                "],\"intensity\":", Jf { v: intensity },
+            )
+            if lt == bleedner.lang.L_SPOT || area {
+                bleedner.text.put5(mut lights_json, ",\"spot\":{\"innerConeAngle\":", Jf { v: inner }, ",\"outerConeAngle\":", Jf { v: outer }, "}")
+            }
+            bleedner.text.put1(mut lights_json, "}")
+            bleedner.text.put8(
+                mut w.nodes, bleedner.text.sep(), "{\"name\":\"light_", li, "\"", Looks { p: l.pos, d: l.dir },
+                ",\"extensions\":{\"KHR_lights_punctual\":{\"light\":", li, "}}}",
+            )
+            bleedner.text.put2(mut node_ids, bleedner.text.sep(), node_count)
+            node_count = node_count + 1
+            li = li + 1
+        }
+        if !lights_json.is_empty() {
+            w.ext_used.push(5)
+        }
+        if sc.camera.set {
+            cams = bleedner.text.cat5(
+                "\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":", Jf { v: bleedner.math.deg(sc.camera.fov) },
+                ",\"znear\":0.01,\"aspectRatio\":", Jf { v: sc.render.width.to_f64() / sc.render.height.to_f64() }, "}}],",
+            )
+            if takes.len() > 0 {
+                let last = takes.len() - 1
+                movers.push(Mover { node: node_count, origin: bleedner.math.V3.zero(), above: bleedner.math.V3.zero(), take: last })
+            }
+            bleedner.text.put4(
+                mut w.nodes, bleedner.text.sep(), "{\"name\":\"camera\",\"camera\":0",
+                Looks { p: sc.camera.pos, d: sc.camera.target.sub(sc.camera.pos).norm() }, "}",
+            )
+            bleedner.text.put2(mut node_ids, bleedner.text.sep(), node_count)
+            node_count = node_count + 1
+        }
+    }
+    // Group w.nodes after the camera: one per path and each of its parents ("a", "a/b"), parents first.
+    let paths: Vec<str> = Vec.new()
+    let gi: u64 = 0
+    while gi < grouped.len() {
+        let g = grouped[gi].0
+        let b: [u8] = g
+        let i: u64 = 1
+        while i < b.len() + 1 {
+            let p: str = if i <= g.len() && g.is_char_boundary(i) { g[0..i].clone() } else { "" }
+            if (i == b.len() || b[i] == 47u8) {
+                let seen = false
+                let qi: u64 = 0
+                while qi < paths.len() {
+                    if bleedner.text.is(paths[qi], p) {
+                        seen = true
+                        break
+                    }
+                    qi += 1
+                }
+                if !seen {
+                    paths.push(p)
+                }
+            }
+            i += 1
+        }
+        gi += 1
+    }
+    let j: u64 = 0
+    while j < paths.len() {
+        let g = paths[j].clone()
+        let up = parent(g)
+        let start_seg = if up.is_empty() { 0 } else { up.len() + 1 }
+        let seg: str = if start_seg <= g.len() && g.is_char_boundary(start_seg) { g[start_seg..].clone() } else { "" }
+        let kids: str = ""
+        let hi: u64 = 0
+        while hi < grouped.len() {
+            if bleedner.text.is(grouped[hi].0, g) {
+                bleedner.text.put2(mut kids, bleedner.text.sep(), grouped[hi].1)
+            }
+            hi += 1
+        }
+        let i: u64 = 0
+        while i < paths.len() {
+            let pp = paths[i]
+            let up_p = parent(pp)
+            if bleedner.text.is(up_p, g) {
+                bleedner.text.put2(mut kids, bleedner.text.sep(), node_count + i)
+            }
+            i += 1
+        }
+        bleedner.text.put7(
+            mut w.nodes, ",{\"name\":", bleedner.text.quoted(seg, false), ",\"translation\":",
+            Yup { p: origin(tags, g).sub(origin(tags, up)) }, ",\"children\":[", kids, "]}",
+        )
+        if up.is_empty() {
+            bleedner.text.put2(mut node_ids, bleedner.text.sep(), node_count + j)
+        }
+        j += 1
+    }
+    let rigs = skeletons(w.skins, movers, mut spans, fps, node_count + paths.len(), mut w.n_acc, mut w.bin, mut w.views, mut w.accessors, mut w.nodes, mut node_ids, takes)
+    if metres != 1.0 && !node_ids.is_empty() {
+        // One node above all others: points, pivots, bones and clips stay as the script has them.
+        bleedner.text.put5(mut w.nodes, ",{\"name\":\"units\",\"scale\":[", jfs([metres, metres, metres]), "],\"children\":[", node_ids.clone(), "]}")
+        node_ids.clear()
+        let nn = node_count + paths.len()
+        let si: u64 = 0
+        while si < w.skins.len() {
+            let pose = takes[w.skins[si]].pose(0)
+            let nb: u64 = match pose {
+                .Some(r) => r.bones.len(),
+                .None => {
+                    assert false
+                    0
+                }
+            }
+            nn = nn + 1 + nb * 2
+            si += 1
+        }
+        bleedner.text.put1(mut node_ids, nn)
+    }
+    let images = pictures(scene, whole, w.pics, w.n_acc, mut w.bin, mut w.views)
+    while w.bin.len() % 4 != 0 {
+        w.bin.push(0)
+    }
+    let ext_list: str = ""
+    let ei: u64 = 0
+    while ei < w.ext_used.len() {
+        bleedner.text.put2(mut ext_list, bleedner.text.sep(), bleedner.text.quoted(EXTENSIONS[w.ext_used[ei]], false))
+        ei += 1
+    }
+    let json: str = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"bleedner\"},"
+    if !ext_list.is_empty() {
+        bleedner.text.put3(mut json, "\"extensionsUsed\":[", ext_list, "],")
+    }
+    bleedner.text.put2(mut json, cams, "\"scene\":0,\"scenes\":[{")
+    if !node_ids.is_empty() {
+        bleedner.text.put3(mut json, "\"nodes\":[", node_ids, "]")
+    }
+    bleedner.text.put1(mut json, "}]")
+    if !w.nodes.is_empty() {
+        bleedner.text.put3(mut json, ",\"nodes\":[", w.nodes, "]")
+    }
+    if !w.bin.is_empty() {
+        bleedner.text.put11(
+            mut json, ",\"meshes\":[", w.meshes, "]}],\"materials\":[", w.materials,
+            "],\"accessors\":[", w.accessors, "],\"bufferViews\":[", w.views,
+            "],\"buffers\":[{\"byteLength\":", w.bin.len(), "}]",
+        )
+    }
+    bleedner.text.put1(mut json, images)
+    bleedner.text.put1(mut json, rigs)
+    if !lights_json.is_empty() {
+        bleedner.text.put3(mut json, ",\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[", lights_json, "]}}")
+    }
+    bleedner.text.put1(mut json, "}")
+    let jb = std.bytes.of_str(json)
+    glb_container(mut jb, mut w.bin)
+}
+
+@inline(always)
+priv fn wide_v(v: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(
+        bleedner.cli.wide_f32(v.x.to_f32().to_bits()),
+        bleedner.cli.wide_f32(v.y.to_f32().to_bits()),
+        bleedner.cli.wide_f32(v.z.to_f32().to_bits()),
+    )
+}
+
+/// A part that moves with bones: its name, its rest shape, its skeleton in every pose of a clip, and
+/// a number that tells the poses from others. Or, without a skeleton, how it moves from frame to frame
+/// (empty: it rests). The camera's name is empty.
+pub struct Take {
+    pub name: str,
+    pub rest: bleedner.mesh.Mesh,
+    pub poses: Vec<bleedner.lang.Value>,
+    pub key: u64,
+    pub path: Vec<bleedner.anim.Moved>,
+    pub spread: [(u64, f64); 3],
+}
+
+/// A node that moves: its number, its origin and that of the node above it, and the number of the take that
+/// says how it moves.
+priv struct Mover {
+    node: u64,
+    origin: bleedner.math.V3,
+    above: bleedner.math.V3,
+    take: u64,
+}
+
+@inline(never)
+priv fn Take.pose(t: Take, f: u64) -> Option<bleedner.rig.Rig> {
+    match t.poses[f] {
+        bleedner.lang.Value.Rig(r) => .Some(r.view().to_owned()),
+        _ => .None,
+    }
+}
+
+/// The vertex of each corner of the rest shape, as shade() has them.
+priv fn Take.corners(t: Take) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let m = t.rest.tri_mesh()
+    let ts = m.1
+    let ti: u64 = 0
+    while ti < ts.len() {
+        let t3 = ts[ti]
+        let k: u64 = 0
+        while k < 3 {
+            out.push(t3[k])
+            k += 1
+        }
+        ti += 1
+    }
+    out
+}
+
+/// The number of the skin for `t`. Parts that move alike share it.
+@inline(never)
+priv fn number(mut skins: Vec<u64>, takes: Vec<Take>, t: u64) -> u64 {
+    let k: u64 = 0
+    while k < skins.len() && takes[skins[k]].key != takes[t].key {
+        k += 1
+    }
+    if k == skins.len() {
+        skins.push(t)
+    }
+    k
+}
+
+/// The bones and shares of the vertices `src`, as views and accessors `k` and `k` + 1.
+priv fn shares(t: Take, src: [u32], mut bin: Vec<u8>, mut views: str, mut accessors: str, k: u64) {
+    let n = src.len()
+    let at = bin.len()
+    let b = match bleedner.mesh.Material.bind(t.rest.mat.view()) {
+        .Some(b) => b,
+        .None => return,
+    }
+    let si: u64 = 0
+    while si < src.len() {
+        // The bones as four bytes. Those without a share are 0.
+        let four: u32 = 0
+        let s = b.rest[src[si].to_u64()].s
+        let j: u64 = 0
+        while j < 4 {
+            let w = s.w[j]
+            let part: u32 = (if w > 0.0 { s.b[j].to_u32() } else { 0u32 }) << 24
+            four = (four >> 8) | part
+            j += 1
+        }
+        push_u32(mut bin, four)
+        si += 1
+    }
+    si = 0
+    while si < src.len() {
+        let s = b.rest[src[si].to_u64()].s
+        let j: u64 = 0
+        while j < 4 {
+            push_f32(mut bin, s.w[j])
+            j += 1
+        }
+        si += 1
+    }
+    table(mut views, mut accessors, k, at, n * 4, n, "5121,\"type\":\"VEC4\"", ",\"target\":34962", "")
+    table(mut views, mut accessors, k + 1, at + n * 4, n * 16, n, "5126,\"type\":\"VEC4\"", ",\"target\":34962", "")
+}
+
+/// Buffer view `k` of the `len` bytes at `at`, and accessor `k` of its `count` items of `kind`; `more` and
+/// `last` stand at the end of the two.
+@inline(never)
+priv fn table(mut views: str, mut accessors: str, k: u64, at: u64, len: u64, count: u64, kind: str, more: str, last: str) {
+    bleedner.text.put7(mut views, bleedner.text.sep(), "{\"buffer\":0,\"byteOffset\":", at, ",\"byteLength\":", len, more.clone(), "}")
+    bleedner.text.put9(mut accessors, bleedner.text.sep(), "{\"bufferView\":", k, ",\"componentType\":", kind.clone(), ",\"count\":", count, last.clone(), "}")
+}
+
+/// The nodes, skins and animation of skeletons, whose nodes start at number `node`: each skeleton is
+/// a node `skeleton` over its bones, then their half bones `NAME_half`. All rest with the axes of the
+/// world, so an inverse bind matrix only moves the joint to the origin.
+@inline(never)
+priv fn skeletons(skins: Vec<u64>, movers: Vec<Mover>, mut spans: Vec<bleedner.lang.Clip>, fps: u64, node: u64, mut n_acc: u64, mut bin: Vec<u8>, mut views: str, mut accessors: str, mut nodes: str, mut node_ids: str, takes: Vec<Take>) -> str {
+    let out: str = ""
+    let top = node
+    // With named clips the nodes are at rest, as game engines want it, else in the first pose.
+    let named = spans.len() > 0 && !spans[0].name.is_empty()
+    let clip = Film { fps: fps.to_f64(), times: Vec.new(), samples: 0, channels: "", samplers: "" }
+    let ki: u64 = 0
+    while ki < skins.len() {
+        let take_i = skins[ki]
+        let rig = rest(takes[take_i], named)
+        let n = rig.bones.len()
+        bleedner.text.put2(mut node_ids, bleedner.text.sep(), top)
+        let kids: str = ""
+        let joints: str = ""
+        let bones: str = ""
+        let at = bin.len()
+        let i: u64 = 0
+        while i < n * 2 {
+            let half = i >= n
+            let b = rig.get(i % n)
+            let me = top + 1 + i
+            bleedner.text.put2(mut joints, bleedner.text.sep(), me)
+            let p = yup(b.head)
+            let xs: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -p.x, -p.y, -p.z, 1.0]
+            let xi: u64 = 0
+            while xi < 16 {
+                push_f32(mut bin, xs[xi])
+                xi += 1
+            }
+            let under: str = ""
+            let k: u64 = 0
+            while k < n * 2 {
+                if !half && rig.get(k % n).up == i {
+                    bleedner.text.put2(mut under, bleedner.text.sep(), top + 1 + k)
+                }
+                k += 1
+            }
+            if b.up == bleedner.rig.ROOT {
+                bleedner.text.put2(mut kids, bleedner.text.sep(), me)
+            }
+            let alias_name = bleedner.text.cat2(rig.alias(i % n), if half { "_half" } else { "" })
+            bleedner.text.put2(mut bones, ",{\"name\":", bleedner.text.quoted(alias_name, false))
+            let tr = track(rig, i, 1)
+            numbers(mut bones, ",\"translation\":", tr, 1)
+            let ro = track(rig, i, 0)
+            numbers(mut bones, ",\"rotation\":", ro, 0)
+            if !under.is_empty() {
+                bleedner.text.put3(mut bones, ",\"children\":[", under, "]")
+            }
+            bleedner.text.put1(mut bones, "}")
+            i += 1
+        }
+        bleedner.text.put4(mut nodes, ",{\"name\":\"skeleton\",\"children\":[", kids, "]}", bones)
+        table(mut views, mut accessors, n_acc, at, bin.len() - at, n * 2, "5126,\"type\":\"MAT4\"", "", "")
+        bleedner.text.put8(mut out, bleedner.text.sep(), "{\"skeleton\":", top, ",\"inverseBindMatrices\":", n_acc, ",\"joints\":[", joints, "]}")
+        n_acc = n_acc + 1
+        top = top + 1 + n * 2
+        ki += 1
+    }
+    if !out.is_empty() {
+        out = bleedner.text.cat3(",\"skins\":[", out, "]")
+    }
+    let clips: str = ""
+    let si: u64 = 0
+    while si < spans.len() {
+        top = node
+        let ki2: u64 = 0
+        while ki2 < skins.len() {
+            let take_i = skins[ki2]
+            let rig = rest(takes[take_i], named)
+            let n = rig.bones.len()
+            // Only what moves is in the animation: turns, and shifts of joints.
+            let i: u64 = 0
+            while i < n * 4 {
+                let k = i / 2
+                let path = i % 2
+                let home = track(rig, k, path)
+                let q: Vec<[f64; 4]> = Vec.new()
+                let fi: u64 = 0
+                while fi < spans[si].n {
+                    let fr = spans[si].at + fi
+                    match takes[take_i].pose(fr) {
+                        .Some(r) => q.push(track(r, k, path)),
+                        .None => {
+                            assert false
+                            q.push([0.0, 0.0, 0.0, 0.0])
+                        }
+                    }
+                    fi += 1
+                }
+                curve(mut clip, mut spans, si, k % n == rig.base(), top + 1 + k, path, home, mut q, mut n_acc, mut bin, mut views, mut accessors)
+                i += 1
+            }
+            top = top + 1 + n * 2
+            ki2 += 1
+        }
+        let mi: u64 = 0
+        while mi < movers.len() {
+            let nodei = movers[mi].node
+            let arm: u64 = if takes[movers[mi].take].path.is_empty() { 0 } else { 3 }
+            let what: u64 = 0
+            while what < arm {
+                let home = mover_at(movers[mi], takes, what, 0)
+                let q: Vec<[f64; 4]> = Vec.new()
+                let fi: u64 = 0
+                while fi < spans[si].n {
+                    q.push(mover_at(movers[mi], takes, what, spans[si].at + fi))
+                    fi += 1
+                }
+                curve(mut clip, mut spans, si, false, nodei, what, home, mut q, mut n_acc, mut bin, mut views, mut accessors)
+                what += 1
+            }
+            mi += 1
+        }
+        if !clip.samplers.is_empty() {
+            bleedner.text.put3(mut clips, bleedner.text.sep(), "{\"name\":", bleedner.text.quoted(if named { spans[si].name.clone() } else { "clip".clone() }, false))
+            if named {
+                bleedner.text.put5(mut clips, ",\"extras\":{\"loop\":", if spans[si].loops { "true" } else { "false" }, ",\"speed\":", Jf { v: spans[si].speed }, "}")
+            }
+            let ch = std.mem.replace(mut clip.channels, "")
+            let sa = std.mem.replace(mut clip.samplers, "")
+            bleedner.text.put5(mut clips, ",\"channels\":[", ch, "],\"samplers\":[", sa, "]}")
+            clip.samples = 0
+        }
+        si += 1
+    }
+    if !clips.is_empty() {
+        bleedner.text.put3(mut out, ",\"animations\":[", clips, "]")
+    }
+    out
+}
+
+/// The animations of a GLB as they are written: where the times in the data are, their length and accessor,
+/// and the channels and samplers of the clip so far.
+priv struct Film {
+    fps: f64,
+    times: Vec<(u64, u64, u64)>,
+    samples: u64,
+    channels: str,
+    samplers: str,
+}
+
+priv fn mover_at(n: Mover, takes: Vec<Take>, what: u64, f: u64) -> [f64; 4] {
+    let m = takes[n.take].path[f]
+    let origin = n.origin
+    let above = n.above
+    let v = if what == 0 { yup(m.q.v) } else if what == 1 { yup(m.of(origin).sub(above)) } else { bleedner.math.v3(m.s.x, m.s.z, m.s.y) }
+    [v.x, v.y, v.z, m.q.w]
+}
+
+/// Animates the rotation (`path` 0), translation (1) or scale (2) of a node, which is `q` in the frames
+/// and else rests at `home`, if it moves. A `free` one need not end where it starts. Keys that lie between their neighbours are left out.
+@inline(never)
+priv fn curve(mut c: Film, mut spans: Vec<bleedner.lang.Clip>, si: u64, free: bool, node: u64, path: u64, home: [f64; 4], mut q: Vec<[f64; 4]>, mut n_acc: u64, mut bin: Vec<u8>, mut views: str, mut accessors: str) {
+    let n = 4 - std.num.min(path, 1)
+    let near = home
+    let qi0: u64 = 0
+    while qi0 < q.len() {
+        // Of the two quaternions of a turn, the one near that before.
+        let p0 = q[qi0]
+        let p = if path == 0 && apart(p0, near, -1.0, 4) < apart(p0, near, 1.0, 4) {
+            [-p0[0], -p0[1], -p0[2], -p0[3]]
+        } else {
+            p0
+        }
+        q[qi0] = p
+        near = p
+        qi0 += 1
+    }
+    let end = spans[si].n - 1
+    if spans[si].loops && !free {
+        // The last key of a clip that repeats is its first.
+        let d = apart(q[0], q[end], 1.0, n)
+        spans[si].open = bleedner.math.fmax(spans[si].open, d)
+        if d < 0.002 {
+            q[end] = q[0]
+        }
+    }
+    let keys: Vec<u64> = Vec.new()
+    keys.push(0)
+    let still = true
+    let qi: u64 = 0
+    while qi < q.len() {
+        still = still && apart(q[qi], q[0], 1.0, n) < 1e-9
+        qi += 1
+    }
+    if still && apart(home, q[0], 1.0, n) < 1e-9 {
+        return
+    }
+    let lim: u64 = if still { 1 } else { spans[si].n }
+    let f: u64 = 1
+    while f < lim {
+        // A key at f is needed if a line from the last key to f + 1 misses a frame between.
+        let k = keys[keys.len() - 1]
+        let ok = f < end
+        let to = std.num.min(f + 1, end)
+        let mi = k + 1
+        while mi < to {
+            let x = (mi - k).to_f64() / (to - k).to_f64()
+            let mixv = mixed(q[k], q[to], x)
+            ok = ok && apart(mixv, q[mi], 1.0, n) < 1e-4
+            mi += 1
+        }
+        if !ok {
+            keys.push(f)
+        }
+        f += 1
+    }
+    // The accessor of times that an earlier curve has too, or a new one.
+    let from = bin.len()
+    let ki: u64 = 0
+    while ki < keys.len() {
+        push_f32(mut bin, keys[ki].to_f64() / c.fps)
+        ki += 1
+    }
+    let len = bin.len() - from
+    let times = n_acc
+    let ti: u64 = 0
+    while ti < c.times.len() {
+        let (at0, had, acc) = c.times[ti]
+        if had == len && std.bytes.eq(bin[at0..at0 + len], bin[from..bin.len()]) {
+            times = acc
+        }
+        ti += 1
+    }
+    if times == n_acc {
+        c.times.push((from, len, times))
+        table(mut views, mut accessors, times, from, len, keys.len(), "5126,\"type\":\"SCALAR\"", "", "")
+        // The accessor of times must give its range.
+        accessors = accessors[0..accessors.len() - 1].clone()
+        bleedner.text.put3(mut accessors, ",\"min\":[0],\"max\":[", Jf { v: keys[keys.len() - 1].to_f64() / c.fps }, "]}")
+        n_acc = n_acc + 1
+    } else {
+        bin.truncate(from)
+    }
+    let from = bin.len()
+    ki = 0
+    while ki < keys.len() {
+        let arr = q[keys[ki]]
+        let j: u64 = 0
+        while j < n {
+            push_f32(mut bin, arr[j])
+            j += 1
+        }
+        ki += 1
+    }
+    table(mut views, mut accessors, n_acc, from, bin.len() - from, keys.len(), if path == 0 { "5126,\"type\":\"VEC4\"" } else { "5126,\"type\":\"VEC3\"" }, "", "")
+    bleedner.text.put6(mut c.samplers, bleedner.text.sep(), "{\"input\":", times, ",\"output\":", n_acc, "}")
+    let pname: str = if path % 3 == 0 { "rotation" } else if path % 3 == 1 { "translation" } else { "scale" }
+    bleedner.text.put8(mut c.channels, bleedner.text.sep(), "{\"sampler\":", c.samples, ",\"target\":{\"node\":", node, ",\"path\":\"", pname, "\"}}")
+    n_acc = n_acc + 1
+    c.samples = c.samples + 1
+}
+
+/// The numbers a part `x` of the way from `a` to `b`.
+priv fn mixed(a: [f64; 4], b: [f64; 4], x: f64) -> [f64; 4] {
+    [a[0] + (b[0] - a[0]) * x, a[1] + (b[1] - a[1]) * x, a[2] + (b[2] - a[2]) * x, a[3] + (b[3] - a[3]) * x]
+}
+
+/// The most that the first `n` numbers of `a` differ from those of `b` times `s`.
+@inline(never)
+priv fn apart(a: [f64; 4], b: [f64; 4], s: f64, n: u64) -> f64 {
+    let d = 0.0
+    let lim = std.num.min(n, 4)
+    let i: u64 = 0
+    while i < lim {
+        d = bleedner.math.fmax(d, (a[i] - b[i] * s).abs())
+        i += 1
+    }
+    d
+}
+
+/// The skeleton as its nodes have it: in the first pose or, with named clips, in none.
+@inline(never)
+priv fn rest(t: Take, named: bool) -> bleedner.rig.Rig {
+    let rig = match t.pose(0) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            bleedner.rig.Rig { names: "", like: 0, bones: Vec.new() }
+        }
+    }
+    if named {
+        let i: u64 = 0
+        while i < rig.bones.len() {
+            rig.bones[i].q = bleedner.rig.Quat.one()
+            rig.bones[i].mv = bleedner.math.V3.zero()
+            i += 1
+        }
+    }
+    rig
+}
+
+/// How a camera that rests at the origin, looking down, is moved to `c`.
+pub fn seen(c: bleedner.lang.Camera) -> bleedner.anim.Moved {
+    let q = quat_look(yup(c.target.sub(c.pos).norm()))
+    bleedner.anim.Moved { q: bleedner.rig.Quat { w: q[3], v: bleedner.math.v3(q[0], -q[2], q[1]) }, s: bleedner.math.V3.splat(1.0), by: c.pos }
+}
+
+/// The turn (`path` 0, a glTF quaternion) or the place (1) of bone `i` from its parent, Y up. Numbers
+/// from the bone count up are half bones.
+@inline(never)
+priv fn track(rig: bleedner.rig.Rig, i: u64, path: u64) -> [f64; 4] {
+    let n = rig.bones.len()
+    let b = rig.get(i % n)
+    let from = if b.up == bleedner.rig.ROOT { bleedner.math.V3.zero() } else { rig.get(b.up).head }
+    let q = if i < n { b.q } else { b.q.half() }
+    let v = yup(if path == 0 { q.v } else { b.head.add(b.mv).sub_far(from) })
+    [v.x, v.y, v.z, if path == 0 { q.w } else { 0.0 }]
+}
+
+/// `name` and the first 4 - `path` of `q` as JSON.
+priv fn numbers(mut out: str, name: str, q: [f64; 4], path: u64) {
+    bleedner.text.put1(mut out, name.clone())
+    let lim = 4 - path
+    let c: str = "["
+    let i: u64 = 0
+    while i < lim {
+        bleedner.text.put2(mut out, c.clone(), Jf { v: q[i] })
+        c = ","
+        i += 1
+    }
+    bleedner.text.put1(mut out, "]")
+}
+
+/// The kernel lays out the container, proved against the glTF 2.0 binary layout.
+@inline(never)
+priv fn glb_container(mut json: Vec<u8>, mut bin: Vec<u8>) -> Vec<u8> {
+    match bleedner.kernel.glb(mut json, mut bin) {
+        .Some(out) => out,
+        .None => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+pub fn yup(p: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(p.x, p.z, -p.y)
+}
+
+/// Quaternion (x, y, z, w) of a node looking along `d` with no roll
+/// (glTF cameras and lights look down -Z with +Y up).
+priv fn quat_look(d: bleedner.math.V3) -> [f64; 4] {
+    let f = d.norm()
+    let r = f.cross(bleedner.math.vf(0.0, 1.0, 0.0))
+    if r.len() < 1e-6 {
+        r = bleedner.math.vf(1.0, 0.0, 0.0)
+    }
+    let r = r.norm_in()
+    let u = r.cross(f)
+    quat_of(r, u, f.neg())
+}
+
+/// The turn that takes the axes to x, y and z, as a glTF quaternion.
+@inline(never)
+pub fn quat_of(x: bleedner.math.V3, y: bleedner.math.V3, z: bleedner.math.V3) -> [f64; 4] {
+    let m00 = x.x
+    let m01 = y.x
+    let m02 = z.x
+    let m10 = x.y
+    let m11 = y.y
+    let m12 = z.y
+    let m20 = x.z
+    let m21 = y.z
+    let m22 = z.z
+    let tr = m00 + m11 + m22
+    let q: [f64; 4] = if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0
+        [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s]
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0
+        [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s]
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0
+        [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s]
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0
+        [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s]
+    }
+    let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt()
+    [q[0] / l, q[1] / l, q[2] / l, q[3] / l]
+}
+
+// ------------------------------------------------------------------ PNG
+
+priv fn push_be(mut b: Vec<u8>, v: u32) {
+    b.push_u32_be(v)
+}
+
+/// The bits of deflate data, the first the lowest.
+priv struct BitWriter {
+    out: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+
+/// Adds `count` bits, 32 at most. Fewer than 32 wait in `acc`.
+@inline(always)
+@overflow(wrap)
+priv fn BitWriter.put(mut w: BitWriter, bits: u32, count: u32) {
+    w.acc |= bits.to_u64() << w.n
+    w.n = w.n + count
+    if w.n >= 32 {
+        w.out.push_u32_le((w.acc & 0xffff_ffff).to_u32())
+        w.acc >>= 32
+        w.n -= 32
+    }
+}
+priv fn BitWriter.flush(mut w: BitWriter) {
+    let k: u32 = 0
+    while k < w.n {
+        w.out.push((w.acc >> k & 255).to_u8())
+        k += 8
+    }
+    w.acc = 0
+    w.n = 0
+}
+
+/// Adds the bits of `o`.
+@inline(never)
+@overflow(wrap)
+priv fn BitWriter.join(mut w: BitWriter, o: BitWriter) {
+    let b: [u8] = o.out
+    w.out.reserve(b.len() + 16)
+    let i: u64 = 0
+    if w.n == 0 {
+        w.out.push_bytes(b)
+        i = b.len()
+    }
+    while i + 8 <= b.len() {
+        let x = std.bytes.load_u64_le(b, i)
+        w.out.push_u64_le(w.acc | x << w.n)
+        w.acc = x >> (64 - w.n)
+        i += 8
+    }
+    // There are whole fours of them.
+    while i + 4 <= b.len() {
+        w.put(std.bytes.load_u32_le(b, i), 32)
+        i += 4
+    }
+    w.put((o.acc & 0xffff_ffff).to_u32(), o.n)
+}
+
+/// The fixed code of literal or length symbol `v`, the first bit the lowest, and above 2^24 how many bits it has.
+priv fn fixed_code(v: u32) -> u32 {
+    let (c, l): (u32, u32) = if v < 144 {
+        (0x30 + v, 8)
+    } else if v < 256 {
+        (0x190 + v - 144, 9)
+    } else if v < 280 {
+        (v - 256, 7)
+    } else {
+        (0xC0 + v - 280, 8)
+    }
+    bleedner.math.rev32(c) >> (32 - l) | l << 24
+}
+
+/// `fixed_code` of the bytes and of the end, then at 256 + n that of the length n with its extra bits.
+@inline(never)
+priv fn fixed_codes() -> Vec<u32> {
+    let t: Vec<u32> = bleedner.math.room(515)
+    let v: u32 = 0
+    while v < 257 {
+        t.push(fixed_code(v))
+        v += 1
+    }
+    t.push(0)
+    t.push(0)
+    let li: u64 = 0
+    let len: u64 = 3
+    while len < 259 {
+        while li < 28 && LBASE[li + 1].to_u64() <= len {
+            li += 1
+        }
+        let c = fixed_code(257 + li.to_u32())
+        let l = c >> 24
+        t.push((c & 0xff_ffff) | (len - LBASE[li].to_u64()).to_u32() << l | (l + extra(li, 4).to_u32()) << 24)
+        len += 1
+    }
+    t
+}
+
+/// The code of a distance, with its extra bits, as `fixed_code` gives them.
+@inline(always)
+@overflow(wrap)
+priv fn far_code(d: u64) -> u32 {
+    let x = (d - 1).to_u32()
+    let k: u32 = if x < 4 { 0 } else { 30 - x.leading_zeros() }
+    let c = k * 2 + (x >> k)
+    // Its five bits turned round.
+    let r = (c & 1) << 4 | (c & 2) << 2 | (c & 4) | (c & 8) >> 2 | c >> 4
+    r | (x & ((1u32 << k) - 1)) << 5 | (5 + k) << 24
+}
+
+/// The places of the last 32768 bytes, or of all if there are fewer, by their next three bytes: the last of each, and
+/// for each place the one before it.
+priv struct Chains {
+    head: Vec<u32>,
+    prev: Vec<u32>,
+}
+
+priv fn Chains.new(n: u64) -> Chains {
+    let size: u64 = 64
+    while size < n && size < 32768 {
+        size = size * 2
+    }
+    Chains { head: bleedner.math.filled32(32768, std.u32.MAX), prev: bleedner.math.filled32(size, 0) }
+}
+
+/// The three bytes of `data` at `i`.
+@inline(always)
+@overflow(wrap)
+priv fn three_at(data: [u8], i: u64) -> u32 {
+    if i + 4 <= data.len() {
+        std.bytes.load_u32_le(data, i) & 0xff_ffff
+    } else {
+        data[i].to_u32() | data[i + 1].to_u32() << 8 | data[i + 2].to_u32() << 16
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash3(x: u32) -> u64 {
+    ((x << 10 ^ x >> 3 & 0x1fe0 ^ x >> 16) & 32767).to_u64()
+}
+
+/// Adds the places from `i` up to `to` that have three bytes.
+@inline(always)
+@overflow(wrap)
+priv fn Chains.add(mut c: Chains, data: [u8], i: u64, to: u64) {
+    let k = i
+    let end = std.num.min(to, data.len().saturating_sub(2))
+    let mask = c.prev.len() - 1
+    while k < end {
+        let h = hash3(three_at(data, k))
+        c.prev[k & mask] = c.head[h]
+        c.head[h] = k.to_u32()
+        k += 1
+    }
+}
+
+/// Packs `data` from `i0` on, up to the first piece that starts at `to` or after it, and gives where that is. What a
+/// place is packed as depends on the bytes before it alone, not on where the pieces before it started.
+@inline(never)
+@overflow(wrap)
+priv fn Chains.pack(mut c: Chains, data: [u8], codes: [u32], i0: u64, to: u64, mut w: BitWriter) -> u64 {
+    let n = data.len()
+    let mask = c.prev.len() - 1
+    let i = i0
+    while i < to {
+        if i + 3 > n {
+            let e = codes[data[i].to_u64()]
+            w.put(e & 0xff_ffff, e >> 24)
+            i += 1
+            continue
+        }
+        let x = three_at(data, i)
+        let h = hash3(x)
+        let cand = c.head[h]
+        c.head[h] = i.to_u32()
+        let last = cand
+        let best_len: u64 = 2
+        let best_d: u64 = 0
+        let most = std.num.min(n - i, 258)
+        // What a longer one has: its first three bytes, then those up to the first after the best so far.
+        let at: u64 = 0
+        let want = x
+        let bits: u32 = 0xff_ffff
+        let chain: u64 = 0
+        while cand != std.u32.MAX && chain < 32 && i - cand.to_u64() <= 32768 {
+            let from = cand.to_u64()
+            if std.bytes.load_u32_le(data, from + at) & bits == want {
+                let l = alike(data, from, i, most)
+                if l > best_len {
+                    best_len = l
+                    best_d = i - from
+                    if l == most {
+                        break
+                    }
+                    at = l - 3
+                    want = std.bytes.load_u32_le(data, i + at)
+                    bits = 0xffff_ffff
+                }
+            }
+            cand = c.prev[from & mask]
+            chain += 1
+        }
+        c.prev[i & mask] = last
+        if best_len > 2 {
+            let e = codes[256 + best_len]
+            let f = far_code(best_d)
+            let l = e >> 24
+            w.put((e & 0xff_ffff) | (f & 0xff_ffff) << l, l + (f >> 24))
+            c.add(data, i + 1, i + best_len)
+            i += best_len
+        } else {
+            let e = codes[(x & 255).to_u64()]
+            w.put(e & 0xff_ffff, e >> 24)
+            i += 1
+        }
+    }
+    i
+}
+
+/// The same places as `Chains` has, and in its order, for one stretch of much data: for each hash the last place, times 32,
+/// and which of its ring the next one goes to; and in that ring how far before each of the last 32 the one before it is. They
+/// lie side by side, so that a look at one does not wait for the one before.
+priv struct Rings {
+    head: Vec<u32>,
+    gaps: Vec<u16>,
+}
+
+/// Places count from here on, so that what is not there is too far away.
+priv const AWAY: u64 = 65536
+priv const GAPS: u64 = 1048576
+
+priv fn Rings.new() -> Rings {
+    Rings { head: bleedner.math.filled32(32768, 0), gaps: std.Vec.filled<u16>(GAPS, 0u16) }
+}
+
+/// Adds place `p` with hash `h`, of which `head` has `e`.
+@inline(always)
+@overflow(wrap)
+priv fn enter(mut head: [u32], mut gaps: [u16], h: u64, e: u64, p: u64) {
+    gaps[h << 5 | e & 31] = std.num.min(p - (e >> 5), 65535).to_u16()
+    head[h] = (p << 5 | (e + 1) & 31).to_u32()
+}
+
+/// Takes the places from `i` up to `to` in place of those that are there.
+@inline(never)
+@overflow(wrap)
+priv fn Rings.add(mut c: Rings, data: [u8], i: u64, to: u64) {
+    let head = c.head.slice_mut(0, 32768)
+    let gaps = c.gaps.slice_mut(0, GAPS)
+    let h: u64 = 0
+    while h < 32768 {
+        head[h] = 0
+        h += 1
+    }
+    let end = std.num.min(to, data.len().saturating_sub(2))
+    let k = i
+    while k < end {
+        let h = hash3(three_at(data, k))
+        enter(mut head, mut gaps, h, head[h].to_u64(), AWAY + k - i)
+        k += 1
+    }
+}
+
+/// What `Chains.pack` does, for places that count from `base` on. It is 64 MB at most from there to `to`.
+@inline(never)
+@overflow(wrap)
+priv fn Rings.pack(mut c: Rings, data: [u8], codes: [u32], base: u64, i0: u64, to: u64, mut w: BitWriter) -> u64 {
+    let head = c.head.slice_mut(0, 32768)
+    let gaps = c.gaps.slice_mut(0, GAPS)
+    let codes = codes[0..515]
+    let n = data.len()
+    let away = AWAY - base
+    let i = i0
+    while i < to {
+        if i + 3 > n {
+            let e = codes[data[i].to_u64()]
+            w.put(e & 0xff_ffff, e >> 24)
+            i += 1
+            continue
+        }
+        let x = three_at(data, i)
+        let h = hash3(x)
+        let own = head[h].to_u64()
+        let best_len: u64 = 2
+        let best_d: u64 = 0
+        let most = std.num.min(n - i, 258)
+        // What a longer one has: its first three bytes, then those up to the first after the best so far.
+        let end = i
+        let want = x
+        let bits: u32 = 0xff_ffff
+        let d = i + away - (own >> 5)
+        let k: u64 = 1
+        while k < 33 && d <= 32768 {
+            if (std.bytes.load_u32_le(data, end - d) ^ want) & bits == 0 {
+                let l = alike(data, i - d, i, most)
+                if l > best_len {
+                    best_len = l
+                    best_d = d
+                    if l == most {
+                        break
+                    }
+                    end = i + l - 3
+                    want = std.bytes.load_u32_le(data, end)
+                    bits = 0xffff_ffff
+                }
+            }
+            d = d + gaps[h << 5 | (own - k) & 31].to_u64()
+            k += 1
+        }
+        enter(mut head, mut gaps, h, own, i + away)
+        if best_len > 2 {
+            let e = codes[256 + best_len]
+            let f = far_code(best_d)
+            let l = e >> 24
+            w.put((e & 0xff_ffff) | (f & 0xff_ffff) << l, l + (f >> 24))
+            let k = i + 1
+            i += best_len
+            let end = std.num.min(i, n - 2)
+            while k < end {
+                let h = hash3(three_at(data, k))
+                enter(mut head, mut gaps, h, head[h].to_u64(), k + away)
+                k += 1
+            }
+        } else {
+            let e = codes[(x & 255).to_u64()]
+            w.put(e & 0xff_ffff, e >> 24)
+            i += 1
+        }
+    }
+    i
+}
+
+/// A stretch of packed data: its bits, where its first piece starts and where the one after it does.
+priv struct Stretch {
+    w: BitWriter,
+    first: u64,
+    last: u64,
+}
+
+/// Whether the 32768 places from `i` on have few hashes, so that the rings they use stay near at hand. Noise has many.
+@inline(never)
+@overflow(wrap)
+priv fn few(data: [u8], i: u64) -> bool {
+    let seen: [u64; 512] = [0u64; 512]
+    let end = std.num.min(i + 32768, data.len().saturating_sub(2))
+    let k = i
+    while k < end {
+        let h = hash3(three_at(data, k))
+        seen[h >> 6] = seen[h >> 6] | 1u64 << (h & 63)
+        k += 1
+    }
+    let n: u64 = 0
+    for x in seen {
+        n += x.popcount()
+    }
+    n < 8192
+}
+
+/// The pieces of `data` that start from `from` on and before `to`, if one starts at `lead`. `c` may have others.
+@inline(never)
+priv fn stretch(mut c: Rings, data: [u8], codes: [u32], lead: u64, from: u64, to: u64) -> Stretch {
+    let base = lead.saturating_sub(32768)
+    let w = BitWriter { out: bleedner.math.room((to - lead) / 4 + 64), acc: 0, n: 0 }
+    if !few(data, lead) {
+        let c = Chains.new(data.len())
+        c.add(data, base, lead)
+        let first = if lead < from { c.pack(data, codes, lead, from, mut w) } else { from }
+        w.out.clear()
+        w.acc = 0
+        w.n = 0
+        let last = c.pack(data, codes, first, to, mut w)
+        return Stretch { w, first, last }
+    }
+    if c.head.is_empty() {
+        c = Rings.new()
+    }
+    c.add(data, base, lead)
+    let first = if lead < from { c.pack(data, codes, base, lead, from, mut w) } else { from }
+    w.out.clear()
+    w.acc = 0
+    w.n = 0
+    let last = c.pack(data, codes, base, first, to, mut w)
+    Stretch { w, first, last }
+}
+
+pub const LBASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+pub const DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+
+/// How many more bits a length (`per` 4) or a distance (`per` 2) with code `i` has.
+pub fn extra(i: u64, per: u64) -> u64 {
+    if per > 2 && i > 27 {
+        0
+    } else {
+        let q = std.num.min(i, 29) / std.num.max(per, 2)
+        std.num.max(q, 1) - 1
+    }
+}
+
+/// How many bytes from `a` and from `b` on are the same, `most` at most; b is after a and has so many.
+@inline(always)
+pub fn alike(data: [u8], a: u64, b: u64, most: u64) -> u64 {
+    let l: u64 = 0
+    while l + 8 <= most {
+        let x = std.bytes.load_u64_le(data, a + l) ^ std.bytes.load_u64_le(data, b + l)
+        if x != 0 {
+            return l + x.trailing_zeros() / 8
+        }
+        l += 8
+    }
+    while l < most && data[a + l] == data[b + l] {
+        l += 1
+    }
+    l
+}
+
+/// How many bytes one thread packs at a time.
+priv const STRETCH: u64 = 1u64 << 17
+
+/// DEFLATE: one block of fixed Huffman codes, with greedy LZ77 over hash chains.
+@inline(never)
+pub fn deflate(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    let w = BitWriter { out: bleedner.math.room(n / 4 + 64), acc: 0, n: 0 }
+    w.put(3, 3) // final block, fixed Huffman
+    let c = Chains.new(n)
+    let _ = c.pack(data, fixed_codes(), 0, n, mut w)
+    w.put(0, 7)
+    w.flush()
+    w.out
+}
+
+/// `deflate` by all threads if there is much, each from a little before its stretch: the pieces soon start where those
+/// of the stretch before do. Where they do not, the stretch is packed again.
+@inline(never)
+pub fn deflate_all(data: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let n = data.len()
+    let count = n / STRETCH
+    let workers = std.num.min(std.tasks.Tasks.width(), count)
+    if workers < 2 {
+        return deflate(data)
+    }
+    let codes = fixed_codes()
+    let w = BitWriter { out: bleedner.math.room(n / 4 + 64), acc: 0, n: 0 }
+    w.put(3, 3)
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let parts = std.tasks.run_workers(workers) { r: u64 =>
+        let out: Vec<(u64, Stretch)> = Vec.new()
+        let c = Rings { head: Vec.new(), gaps: Vec.new() }
+        loop {
+            let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if k >= count {
+                break
+            }
+            let from = k * STRETCH
+            let to = if k + 1 == count { n } else { from + STRETCH }
+            out.push((k, stretch(mut c, data, codes, from.saturating_sub(4096), from, to)))
+        }
+        out
+    }
+    let all: Vec<Stretch> = bleedner.math.room(count)
+    while all.len() < count {
+        all.push(Stretch { w: BitWriter { out: Vec.new(), acc: 0, n: 0 }, first: 0, last: 0 })
+    }
+    for part in move parts {
+        for item in move part {
+            let (k, s) = item
+            all[k] = s
+        }
+    }
+    let i: u64 = 0
+    let k: u64 = 0
+    // The places before `i`, if the stretch before was packed again.
+    let c = Chains.new(0)
+    let again = false
+    for s in move all {
+        k += 1
+        if s.first == i {
+            w.join(s.w)
+            i = s.last
+            again = false
+            continue
+        }
+        if !again {
+            c = Chains.new(n)
+            c.add(data, i.saturating_sub(32768), i)
+            again = true
+        }
+        i = c.pack(data, codes, i, if k == count { n } else { k * STRETCH }, mut w)
+    }
+    w.put(0, 7)
+    w.flush()
+    w.out
+}
+
+/// The checksum of zlib data.
+@inline(never)
+pub fn adler(data: [u8]) -> u32 {
+    std.compress.deflate.adler32(data)
+}
+
+/// RGB or RGBA 8-bit PNG.
+@inline(never)
+pub fn png(w: u64, h: u64, channels: u64, px: Vec<u8>) -> Vec<u8> {
+    let raw = lefts(w, h, channels, px)
+    png_of(w, h, channels, raw, deflate(raw))
+}
+
+/// `png` as a smaller file, packed by `squeeze`.
+@inline(never)
+pub fn png_small(w: u64, h: u64, channels: u64, px: Vec<u8>) -> Vec<u8> {
+    let raw = lefts(w, h, channels, px)
+    png_of(w, h, channels, raw, bleedner.squeeze.deflate(raw))
+}
+
+/// `png` by all threads.
+@inline(never)
+pub fn png_all(w: u64, h: u64, channels: u64, px: Vec<u8>) -> Vec<u8> needs { std.tasks.Tasks } {
+    let raw = lefts(w, h, channels, px)
+    png_of(w, h, channels, raw, deflate_all(raw))
+}
+
+/// The rows of a picture as a PNG has them.
+@inline(never)
+priv fn lefts(w: u64, h: u64, channels: u64, px: [u8]) -> Vec<u8> {
+    let stride = w * channels
+    let raw = Vec.zeroed_u8((stride + 1) * h)
+    let y: u64 = 0
+    while y < h {
+        let from = y * (stride + 1)
+        left(px[(y * stride)..((y + 1) * stride)], channels, mut raw.items.slice_mut(from, from + stride + 1))
+        y += 1
+    }
+    raw
+}
+
+/// Fills `to` with a row as a PNG has it: each byte less that of the pixel to the left.
+@inline(never)
+priv fn left(row: [u8], channels: u64, mut to: [u8]) {
+    // Paeth filter is usually best for renders; use Sub for speed and size.
+    to[0] = 1
+    let n = row.len()
+    let x = std.num.min(channels, n)
+    let i: u64 = 0
+    while i < x {
+        to[i + 1] = row[i]
+        i += 1
+    }
+    while x + 8 <= n {
+        // Eight bytes at once, none borrows from the next.
+        let a = std.bytes.load_u64_le(row, x)
+        let b = std.bytes.load_u64_le(row, x - channels)
+        let top = 0x8080_8080_8080_8080u64
+        std.bytes.store_u64_le_slice(mut to, x + 1, ((a | top) - (b & (top ^ std.u64.MAX))) ^ ((a ^ b ^ std.u64.MAX) & top))
+        x += 8
+    }
+    while x < n {
+        to[x + 1] = row[x].wrapping_sub(row[x - channels])
+        x += 1
+    }
+}
+
+/// A PNG of the rows `raw`, packed as `packed`.
+@inline(never)
+priv fn png_of(w: u64, h: u64, channels: u64, raw: [u8], packed: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(packed.len() + 64)
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    add(mut out, sig)
+    push_be(mut out, 13)
+    add(mut out, b"IHDR")
+    push_be(mut out, w.to_u32())
+    push_be(mut out, h.to_u32())
+    out.push(8)
+    out.push(if channels == 4 { 6 } else { 2 })
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    summed(mut out, 17)
+    push_be(mut out, (packed.len() + 6).to_u32())
+    add(mut out, b"IDAT")
+    out.push(0x78)
+    out.push(0x01)
+    add(mut out, packed)
+    push_be(mut out, adler(raw))
+    summed(mut out, packed.len() + 10)
+    push_be(mut out, 0)
+    add(mut out, b"IEND")
+    summed(mut out, 4)
+    out
+}
+
+/// Adds the checksum of the last `n` bytes.
+priv fn summed(mut out: Vec<u8>, n: u64) {
+    let c = std.hash.crc32(out[out.len() - n..out.len()])
+    push_be(mut out, c)
+}
+
+/// Appends bytes (one copy of the code for all).
+@inline(never)
+pub fn add(mut out: Vec<u8>, b: [u8]) {
+    out.push_bytes(b)
+}
+
+/// Per plane of BT.601 YUV: an offset, then weights (in 256ths) added and taken away for R, G, B.
+priv const YUV: [[u64; 7]; 3] = [[0, 77, 150, 29, 0, 0, 0], [128, 0, 0, 128, 43, 85, 0], [128, 128, 0, 0, 0, 107, 21]]
+
+/// One frame of a YUV4MPEG2 stream, after the stream header when `head`: BT.601 full range,
+/// 4:2:0 with each chroma sample the mean of a 2x2 block.
+@inline(never)
+pub fn y4m(w: u64, h: u64, fps: u64, px: Vec<u8>, head: bool) -> Vec<u8> {
+    let cw = (w + 1) / 2
+    let ch = (h + 1) / 2
+    let uv_len = cw * ch
+    let out: Vec<u8> = Vec.with_capacity(w * h + uv_len * 2 + 80)
+    if head {
+        let hd = bleedner.text.cat7("YUV4MPEG2 W", w, " H", h, " F", fps, ":1 Ip A1:1 C420jpeg XCOLORRANGE=FULL\n")
+        let hb: [u8] = hd
+        add(mut out, hb)
+    }
+    add(mut out, b"FRAME\n")
+    // Y plane: (128 + 77*r + 150*g + 29*b) >> 8 (always <= 255).
+    let n = w * h
+    let i: u64 = 0
+    while i < n {
+        let p = i * 3
+        let r = px[p].to_u64()
+        let g = px[p + 1].to_u64()
+        let b = px[p + 2].to_u64()
+        out.push(((128 + 77 * r + 150 * g + 29 * b) >> 8).to_u8())
+        i += 1
+    }
+    // U and V planes in one pass over 2x2 blocks; V is buffered separately then appended.
+    let vplane: Vec<u8> = Vec.with_capacity(uv_len)
+    let row_bytes = w * 3
+    let y: u64 = 0
+    while y < h {
+        let r0 = y * row_bytes
+        let r1 = if y + 1 < h { r0 + row_bytes } else { r0 }
+        let x: u64 = 0
+        while x + 1 < w {
+            let p00 = r0 + x * 3
+            let p10 = r1 + x * 3
+            let r = px[p00].to_u64() + px[p00 + 3].to_u64() + px[p10].to_u64() + px[p10 + 3].to_u64()
+            let g = px[p00 + 1].to_u64() + px[p00 + 4].to_u64() + px[p10 + 1].to_u64() + px[p10 + 4].to_u64()
+            let b = px[p00 + 2].to_u64() + px[p00 + 5].to_u64() + px[p10 + 2].to_u64() + px[p10 + 5].to_u64()
+            let u = (131584 + 128 * b - 43 * r - 85 * g) >> 10
+            let v = (131584 + 128 * r - 107 * g - 21 * b) >> 10
+            out.push(std.num.min(u, 255).to_u8())
+            vplane.push(std.num.min(v, 255).to_u8())
+            x += 2
+        }
+        if x < w {
+            let p00 = r0 + x * 3
+            let p10 = r1 + x * 3
+            let r = (px[p00].to_u64() + px[p10].to_u64()) * 2
+            let g = (px[p00 + 1].to_u64() + px[p10 + 1].to_u64()) * 2
+            let b = (px[p00 + 2].to_u64() + px[p10 + 2].to_u64()) * 2
+            let u = (131584 + 128 * b - 43 * r - 85 * g) >> 10
+            let v = (131584 + 128 * r - 107 * g - 21 * b) >> 10
+            out.push(std.num.min(u, 255).to_u8())
+            vplane.push(std.num.min(v, 255).to_u8())
+        }
+        y += 2
+    }
+    add(mut out, vplane[0..vplane.len()])
+    out
+}
+
+priv const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+
+/// The colour-cube index of an RGB pixel with Bayer bias `b`, exact for 0..=255 without division.
+@inline(always)
+priv fn cube_at(px: Vec<u8>, off: u64, b: u64) -> u64 {
+    let q0 = ((px[off].to_u64() * 160 + b) * 526345) >> 32
+    let q1 = ((px[off + 1].to_u64() * 192 + b) * 526345) >> 32
+    let q2 = ((px[off + 2].to_u64() * 160 + b) * 526345) >> 32
+    q0 * 42 + q1 * 6 + q2
+}
+
+/// One frame of a looping GIF89a, after the screen and its palette (a 6x7x6 colour cube) when
+/// `k` is 0: ordered dither to the cube, then LZW. A frame lasts whole hundredths of a second, so
+/// the frames of 30 a second take 3, 3 and 4 of them in turn and the whole keeps its time.
+@overflow(wrap)
+pub fn gif(w: u64, h: u64, fps: u64, px: Vec<u8>, k: u64) -> Vec<u8> {
+    let w0 = (w & 255).to_u8()
+    let w1 = (w >> 8 & 255).to_u8()
+    let h0 = (h & 255).to_u8()
+    let h1 = (h >> 8 & 255).to_u8()
+    let out: Vec<u8> = Vec.with_capacity(w * h / 2 + 1024)
+    if k == 0 {
+        add(mut out, b"GIF89a")
+        let desc: [u8; 7] = [w0, w1, h0, h1, 0xf7, 0, 0]
+        add(mut out, desc)
+        let i: u64 = 0
+        while i < 256 {
+            let rgb: [u8; 3] = [(std.num.min(i / 42, 5) * 51).to_u8(), (i / 6 % 7 * 85 / 2).to_u8(), (i % 6 * 51).to_u8()]
+            add(mut out, rgb)
+            i += 1
+        }
+        add(mut out, b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00")
+    }
+    let fpmax = std.num.max(fps, 1)
+    let end1 = (k + 1) * 100 / fpmax
+    let end0 = k * 100 / fpmax
+    let d = std.num.max(end1 - end0, 2)
+    let hd: [u8; 19] = [0x21, 0xf9, 4, 4, (d & 255).to_u8(), 0, 0, 0, 0x2c, 0, 0, 0, 0, w0, w1, h0, h1, 0, 8]
+    add(mut out, hd)
+    let bw = BitWriter { out: Vec.with_capacity(w * h / 2 + 64), acc: 0, n: 0 }
+    // Open-addressed LZW hash table (64 KiB, fits in L2): (era << 32) | (key << 12) | code.
+    let dict: Vec<u64> = bleedner.math.filled(8192u64, 0u64)
+    let era: u64 = 1
+    let next: u64 = 258
+    let width: u32 = 9
+    bw.put(256, 9)
+    let cur = cube_at(px, 0, (BAYER[0] & 15).to_u64() * 510 + 255)
+    let y: u64 = 0
+    let off: u64 = 3
+    while y < h {
+        let ry = (y & 3) * 4
+        let rb: [u64; 4] = [
+            (BAYER[ry] & 15).to_u64() * 510 + 255,
+            (BAYER[ry + 1] & 15).to_u64() * 510 + 255,
+            (BAYER[ry + 2] & 15).to_u64() * 510 + 255,
+            (BAYER[ry + 3] & 15).to_u64() * 510 + 255,
+        ]
+        let x: u64 = if y == 0 { 1u64 } else { 0u64 }
+        while x < w {
+            let c = cube_at(px, off, rb[x & 3])
+            off += 3
+            x += 1
+            let key = (cur << 8) | c
+            let tag = (era << 20) | key
+            let slot = ((key * 2654435761u64) >> 19) & 8191u64
+            let found = std.u64.MAX
+            loop {
+                let e = dict[slot]
+                if (e >> 32) != era {
+                    break
+                }
+                if (e >> 12) == tag {
+                    found = e & 4095
+                    break
+                }
+                slot = (slot + 1) & 8191u64
+            }
+            if found != std.u64.MAX {
+                cur = found
+                continue
+            }
+            bw.put(cur.to_u32(), width)
+            dict[slot] = (tag << 12) | (next & 4095)
+            if next == 1u64 << width {
+                width = width + 1
+            }
+            next = next + 1
+            if next == 4096 {
+                bw.put(256, width)
+                era = era + 1
+                next = 258
+                width = 9
+            }
+            cur = c
+        }
+        y += 1
+    }
+    bw.put(cur.to_u32(), width)
+    if next == 1u64 << width {
+        width = width + 1
+    }
+    bw.put(257, width)
+    bw.flush()
+    let boff: u64 = 0
+    while boff < bw.out.len() {
+        let n = std.num.min(255, bw.out.len() - boff)
+        out.push((n & 255).to_u8())
+        add(mut out, bw.out[boff..boff + n])
+        boff += n
+    }
+    add(mut out, b"\0")
+    out
+}

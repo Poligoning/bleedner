@@ -1,0 +1,411 @@
+// Building pieces for Roblox: walls, slabs, stairs, roofs and what goes with them, in studs.
+//
+// Each stands on z = 0 in the middle of its footprint, its outside to -y; a slab has its top at 0.
+// Pieces set side by side on the grid touch and do not overlap.
+
+namespace bleedner.kit
+
+const NAMES: str = "wall slab stairs ramp roof pillar fence door_frame window pane collision"
+
+pub const HELP: str = """
+Building pieces for Roblox, in studs: start the script with units("stud"). A character is 5 to 5.5 studs tall and jumps 7.2.
+All stand on z=0, centred in x and y, outside to -y, and take at=, rot=, z0= and any op (cut, bevel, mat). One storey is 11: wall 10, slab 1.
+wall(w=10,h=10,t=1,door=x|[x,...],door_size=(6,8),window=x|[x,...],window_size=(4,4),sill=3,miter=none|both|left|right)
+  x is from the middle of the wall. miter=both: ends cut at 45 degrees, so four walls close a room:
+  a room W by D: wall(W,miter=both,at=(0,-D/2+0.5,0)), wall(D,miter=both,rot=(0,0,90),at=(W/2-0.5,0,0)), then rot 180 at y=D/2-0.5, rot 270 at x=-W/2+0.5
+  An inner wall that ends at such walls is W-2 long.
+slab(w=10,d=10,t=1,hole=(x,y,w,d)|[...]): a floor or ceiling, its top at z=0: at=(0,0,11) is the next storey. (floor() is the maths function.)
+stairs(w=5,h=11,run=15,step=1,solid=true): up towards +y; steps of at most `step`; solid=false: free below. ramp(w=5,h=11,run=22)
+  Leave a hole of w by run in the slab above; the last step is level with its top.
+roof(w=20,d=20,h=6,over=1,t=1,wall=1,gable=true): the ridge along x; stands on walls whose outside is w by d
+pillar(w=2,h=10,base=0.5,round=false): base = how far foot and head stand out, 0 = none
+fence(w=10,h=4,gap=5,end=false): a post at the left end and every gap; the next fence brings the next post, end=true ends the row
+door_frame(w=6,h=8,t=1,frame=0.5) fits the wall's door, window(w=4,h=4,t=1,frame=0.4,bars=1) its window (at z = sill)
+pane(w=4,h=4,frame=0.4): the glass for that window: ... | mat("glass"). A part of its own, as a part has one material.
+collision(part,most=8,ramps=false): the collision boxes of a part as a part, to look at. _name them, or they are exported.
+"""
+
+fn v2(x: f64, y: f64) -> (f64, f64) {
+  (x, y)
+}
+
+// A box from corner to corner.
+fn block(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64) -> bleedner.mesh.Mesh {
+  let m = bleedner.mesh.make_box(x1 - x0, y1 - y0, z1 - z0)
+  m.transform(bleedner.math.Mat.translate(bleedner.math.v3((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5)))
+  m
+}
+
+// The outline, of (y, z), from x0 to x1.
+fn along_x(outline: Vec<(f64, f64)>, x0: f64, x1: f64) -> bleedner.mesh.Mesh {
+  let m = bleedner.mesh.extrude2d(outline, x0, x1)
+  for p in mut m.verts {
+    p = bleedner.math.v3(p.z, p.x, p.y)
+  }
+  m
+}
+
+fn joined(move ms: Vec<bleedner.mesh.Mesh>) -> bleedner.mesh.Mesh {
+  bleedner.csg.union_all(ms)
+}
+
+fn without(move m: bleedner.mesh.Mesh, tools: Vec<bleedner.mesh.Mesh>) -> bleedner.mesh.Mesh {
+  let out = m
+  for t in tools {
+    out = bleedner.csg.boolean_in(out, t, bleedner.csg.Op.Subtract)
+  }
+  out
+}
+
+pub struct Opening {
+  pub x: f64,
+  pub z: f64,
+  pub w: f64,
+  pub h: f64,
+}
+
+// `left` and `right`: whether that end is cut at 45 degrees, short on the inside.
+pub fn wall(w: f64, h: f64, t: f64, holes: Vec<Opening>, left: bool, right: bool) -> bleedner.mesh.Mesh {
+  let (x, y) = (w * 0.5, t * 0.5)
+  let l = if left { t } else { 0.0 }
+  let r = if right { t } else { 0.0 }
+  let m = bleedner.mesh.extrude2d([v2(-x, -y), v2(x, -y), v2(x - r, y), v2(-x + l, y)], 0.0, h)
+  let tools: Vec<bleedner.mesh.Mesh> = []
+  for o in holes {
+    let low = if o.z <= 0.0 { -1.0 } else { o.z }
+    tools.push(block(o.x - o.w * 0.5, o.x + o.w * 0.5, -t, t, low, o.z + o.h))
+  }
+  without(m, tools)
+}
+
+pub fn stairs(w: f64, h: f64, run: f64, step: f64, solid: bool) -> bleedner.mesh.Mesh {
+  let n = bleedner.math.fmax((h / step - 1e-9).ceil(), 1.0)
+  let (r, t) = (h / n, run / n)
+  let from = -run * 0.5
+  let line: Vec<(f64, f64)> = [v2(from, 0.0)]
+  let i = 0.0
+  while i < n {
+    line.push(v2(from + i * t, (i + 1.0) * r))
+    line.push(v2(from + (i + 1.0) * t, (i + 1.0) * r))
+    i += 1.0
+  }
+  if solid || n < 3.0 {
+    line.push(v2(-from, 0.0))
+  } else {
+    // The underside runs along the steps, one step deep.
+    line.push(v2(-from, h - 2.0 * r))
+    line.push(v2(from + 2.0 * t, 0.0))
+  }
+  along_x(line, -w * 0.5, w * 0.5)
+}
+
+pub fn ramp(w: f64, h: f64, run: f64) -> bleedner.mesh.Mesh {
+  along_x([v2(-run * 0.5, 0.0), v2(run * 0.5, 0.0), v2(run * 0.5, h)], -w * 0.5, w * 0.5)
+}
+
+pub fn roof(w: f64, d: f64, h: f64, over: f64, t: f64, thick: f64, gable: bool) -> bleedner.mesh.Mesh {
+  let out = d * 0.5
+  let inner = out - thick
+  let k = h / inner
+  let up = t * (1.0 + k * k).sqrt()
+  let far = out + over
+  let line: Vec<(f64, f64)> = []
+  if over > 0.0 {
+    line.push(v2(far, -(far - inner) * k))
+    line.push(v2(far, -(far - inner) * k + up))
+  } else {
+    line.push(v2(out, 0.0))
+    line.push(v2(out, -(out - inner) * k + up))
+  }
+  line.push(v2(0.0, h + up))
+  let i = line.len() - 1
+  while i > 0 {
+    i -= 1
+    line.push(v2(-line[i].0, line[i].1))
+  }
+  // Below: flat on top of the walls, and down their outside.
+  let under: Vec<(f64, f64)> = [v2(-out, -(out - inner) * k), v2(-out, 0.0), v2(-inner, 0.0), v2(0.0, h), v2(inner, 0.0), v2(out, 0.0), v2(out, -(out - inner) * k)]
+  let j: u64 = 0
+  while j < under.len() {
+    if over > 0.0 || (j > 1 && j < 5) {
+      line.push(under[j])
+    }
+    j += 1
+  }
+  let x = w * 0.5
+  let m = along_x(line, -x - over, x + over)
+  if !gable {
+    return m
+  }
+  let lift = up * 0.5
+  let tri: Vec<(f64, f64)> = [v2(-inner, 0.0), v2(inner, 0.0), v2(inner, lift), v2(0.0, h + lift), v2(-inner, lift)]
+  joined([m, along_x(tri, -x, -x + thick), along_x(tri, x - thick, x)])
+}
+
+pub fn pillar(w: f64, h: f64, base: f64, round: bool) -> bleedner.mesh.Mesh {
+  let a = w * 0.5
+  let b = a + base
+  let foot = bleedner.math.fmin(1.0, h * 0.15)
+  if round {
+    let line: Vec<(f64, f64)> = if base > 0.0 {
+      [v2(0.0, 0.0), v2(b, 0.0), v2(b, foot), v2(a, foot), v2(a, h - foot), v2(b, h - foot), v2(b, h), v2(0.0, h)]
+    } else {
+      [v2(0.0, 0.0), v2(a, 0.0), v2(a, h), v2(0.0, h)]
+    }
+    return bleedner.mesh.revolve(line, 24, 0.0)
+  }
+  if base <= 0.0 {
+    return block(-a, a, -a, a, 0.0, h)
+  }
+  joined([block(-b, b, -b, b, 0.0, foot), block(-a, a, -a, a, foot * 0.5, h - foot * 0.5), block(-b, b, -b, b, h - foot, h)])
+}
+
+pub fn fence(w: f64, h: f64, gap: f64, end: bool) -> bleedner.mesh.Mesh {
+  let p = 0.6
+  let n = bleedner.math.fmax((w / gap).round(), 1.0)
+  let x = w * 0.5
+  let ms: Vec<bleedner.mesh.Mesh> = []
+  let i = 0.0
+  while i < n {
+    let at = -x + i * w / n
+    ms.push(block(at, at + p, -p * 0.5, p * 0.5, 0.0, h))
+    i += 1.0
+  }
+  if end {
+    ms.push(block(x, x + p, -p * 0.5, p * 0.5, 0.0, h))
+  }
+  // Rails from inside the first post to the face of the next.
+  ms.push(block(-x + p * 0.5, x, -0.15, 0.15, h * 0.3, h * 0.3 + 0.6))
+  ms.push(block(-x + p * 0.5, x, -0.15, 0.15, h * 0.7, h * 0.7 + 0.6))
+  joined(ms)
+}
+
+pub fn door_frame(w: f64, h: f64, t: f64, f: f64) -> bleedner.mesh.Mesh {
+  let (x, y) = (w * 0.5, t * 0.5 + 0.2)
+  without(block(-x, x, -y, y, 0.0, h), [block(-x + f, x - f, -y - 1.0, y + 1.0, -1.0, h - f)])
+}
+
+pub fn window(w: f64, h: f64, t: f64, f: f64, bars: u64) -> bleedner.mesh.Mesh {
+  let (x, y) = (w * 0.5, t * 0.5 + 0.2)
+  let tools: Vec<bleedner.mesh.Mesh> = []
+  // Panes between the bars, which are half as wide as the frame.
+  let n = bars.to_f64() + 1.0
+  let b = f * 0.5
+  let (pw, ph) = ((w - 2.0 * f - (n - 1.0) * b) / n, (h - 2.0 * f - (n - 1.0) * b) / n)
+  let i = 0.0
+  while i < n {
+    let j = 0.0
+    while j < n {
+      let (x0, z0) = (-x + f + i * (pw + b), f + j * (ph + b))
+      tools.push(block(x0, x0 + pw, -y - 1.0, y + 1.0, z0, z0 + ph))
+      j += 1.0
+    }
+    i += 1.0
+  }
+  without(block(-x, x, -y, y, 0.0, h), tools)
+}
+
+// The collision boxes of `m` as one mesh, each a shell of its own.
+pub fn shown(m: bleedner.mesh.Mesh, most: u64, stud: f64, ramps: bool) -> bleedner.mesh.Mesh {
+  let out = bleedner.mesh.Mesh.new()
+  for b in bleedner.collide.cover(m, most, stud, ramps) {
+    let x = bleedner.mesh.make_box(b.half.x * 2.0, b.half.y * 2.0, b.half.z * 2.0)
+    for p in mut x.verts {
+      p = b.center.add(b.axes[0].mul(p.x)).add(b.axes[1].mul(p.y)).add(b.axes[2].mul(p.z))
+    }
+    out.append(x)
+  }
+  out
+}
+
+// Sizes that must be over 0, by name.
+fn over_zero(f: str, names: str, vs: Vec<f64>) -> Result<(), str> {
+  let i: u64 = 0
+  while i < vs.len() {
+    if !(vs[i] > 0.0) {
+      return .Err(bleedner.text.cat4(f.clone(), ": ", bleedner.text.nth(names, i), " must be more than 0"))
+    }
+    i += 1
+  }
+  .Ok(())
+}
+
+// Places along a wall: a number, a list of them, or true for the middle.
+fn places(mut a: bleedner.lang.Args, i: u64, name: str) -> Vec<f64> {
+  match a.get_of(i, name) {
+    .Some(bleedner.lang.Value.Sym(s)) if bleedner.lang.is_false(s) => [],
+    .Some(bleedner.lang.Value.Sym(s)) if bleedner.lang.is_true(s) => [0.0],
+    .Some(bleedner.lang.Value.List(xs)) if xs.is_empty() => [],
+    .Some(v) => match bleedner.lang.nums_in(v) {
+      .Some(x) => x,
+      .None => a.fail(bleedner.text.cat4(a.fname.clone(), ": ", name.clone(), " must be a place along the wall, 0 = its middle, or a list of them"), []),
+    },
+    .None => [],
+  }
+}
+
+// Two numbers, as (w, h).
+fn both(mut a: bleedner.lang.Args, i: u64, name: str, w: f64, h: f64) -> (f64, f64) {
+  match a.get_of(i, name) {
+    .None => (w, h),
+    .Some(v) => match bleedner.lang.nums_in(v) {
+      .Some(x) if x.len() == 2 && x[0] > 0.0 && x[1] > 0.0 => (x[0], x[1]),
+      _ => a.fail(bleedner.text.cat4(a.fname.clone(), ": ", name.clone(), " must be (width, height)"), (w, h)),
+    },
+  }
+}
+
+// The piece that `name` makes, before at= and rot=; None if it is none of these.
+@inline(never)
+pub fn piece(name: str, mut a: bleedner.lang.Args, stud: f64) -> Result<Option<bleedner.mesh.Mesh>, str> {
+  let m = match bleedner.text.which(name, NAMES) {
+    0 => {
+      let (w, h, t) = (a.num(0, "w", 10.0), a.num(1, "h", 10.0), a.num(2, "t", 1.0))
+      over_zero(name, "w h t", [w, h, t])?
+      let doors = places(mut a, 3, "door")
+      let (dw, dh) = both(mut a, 99, "door_size", 6.0, 8.0)
+      let windows = places(mut a, 99, "window")
+      let (ww, wh) = both(mut a, 99, "window_size", 4.0, 4.0)
+      let sill = a.num(99, "sill", 3.0)
+      let miter = a.choice(99, "miter", 0, "none both left right")
+      let holes: Vec<Opening> = []
+      for x in doors {
+        holes.push(Opening { x, z: 0.0, w: dw, h: dh })
+      }
+      for x in windows {
+        holes.push(Opening { x, z: sill, w: ww, h: wh })
+      }
+      if miter > 0 && w <= 2.0 * t {
+        return .Err("wall: w must be more than 2 t to miter its ends")
+      }
+      let i: u64 = 0
+      while i < holes.len() {
+        let o = holes[i]
+        let end = w * 0.5 - (if miter > 0 { t } else { 0.0 })
+        if o.x.abs() + o.w * 0.5 >= end || o.z + o.h >= h || o.z < 0.0 {
+          return .Err(bleedner.text.cat5("wall: the ", if i < doors.len() { "door" } else { "window" }, " at ", bleedner.lang.fmt_num(o.x), " does not fit in the wall; make it smaller, move it, or make the wall longer or higher"))
+        }
+        let j: u64 = 0
+        while j < i {
+          let p = holes[j]
+          if (o.x - p.x).abs() <= (o.w + p.w) * 0.5 && o.z <= p.z + p.h && p.z <= o.z + o.h {
+            return .Err(bleedner.text.cat5("wall: the openings at ", bleedner.lang.fmt_num(p.x), " and ", bleedner.lang.fmt_num(o.x), " meet; move them apart"))
+          }
+          j += 1
+        }
+        i += 1
+      }
+      wall(w, h, t, holes, miter == 1 || miter == 2, miter == 1 || miter == 3)
+    }
+    1 => {
+      let w = a.num(0, "w", 10.0)
+      let (d, t) = (a.num(1, "d", w), a.num(2, "t", 1.0))
+      over_zero(name, "w d t", [w, d, t])?
+      let hs: Vec<f64> = match a.get_of(99, "hole") {
+        .None => [],
+        .Some(bleedner.lang.Value.List(xs)) => {
+          let all: Vec<f64> = []
+          let ok = true
+          for x in xs {
+            match bleedner.lang.nums_in(x) {
+              .Some(v) => for n in v {
+                all.push(n)
+              },
+              .None => ok = false,
+            }
+          }
+          if ok && all.len() % 4 == 0 { all } else { a.fail("slab: hole must be (x, y, w, d), or a list of them", []) }
+        }
+        .Some(_) => a.fail("slab: hole must be (x, y, w, d), or a list of them", []),
+      }
+      let tools: Vec<bleedner.mesh.Mesh> = []
+      let i: u64 = 0
+      while i + 3 < hs.len() {
+        let (x, y, hw, hd) = (hs[i], hs[i + 1], hs[i + 2] * 0.5, hs[i + 3] * 0.5)
+        if hw <= 0.0 || hd <= 0.0 || x.abs() - hw >= w * 0.5 || y.abs() - hd >= d * 0.5 {
+          return .Err("slab: hole is empty or beside the slab; give (x, y, w, d) from the middle of the slab")
+        }
+        // Up to the edge is through it.
+        let x0 = if x - hw <= -w * 0.5 + 1e-6 { -w } else { x - hw }
+        let x1 = if x + hw >= w * 0.5 - 1e-6 { w } else { x + hw }
+        let y0 = if y - hd <= -d * 0.5 + 1e-6 { -d } else { y - hd }
+        let y1 = if y + hd >= d * 0.5 - 1e-6 { d } else { y + hd }
+        tools.push(block(x0, x1, y0, y1, -2.0 * t, t))
+        i += 4
+      }
+      let m = without(block(-w * 0.5, w * 0.5, -d * 0.5, d * 0.5, -t, 0.0), tools)
+      if m.faces.is_empty() {
+        return .Err("slab: nothing is left beside the holes")
+      }
+      m
+    }
+    2 => {
+      let (w, h, run, step) = (a.num(0, "w", 5.0), a.num(1, "h", 11.0), a.num(2, "run", 15.0), a.num(3, "step", 1.0))
+      over_zero(name, "w h run step", [w, h, run, step])?
+      if h / step > 500.0 {
+        return .Err("stairs: more than 500 steps; make step larger")
+      }
+      stairs(w, h, run, step, a.boolean(99, "solid", true))
+    }
+    3 => {
+      let (w, h, run) = (a.num(0, "w", 5.0), a.num(1, "h", 11.0), a.num(2, "run", 22.0))
+      over_zero(name, "w h run", [w, h, run])?
+      ramp(w, h, run)
+    }
+    4 => {
+      let w = a.num(0, "w", 20.0)
+      let (d, h, over) = (a.num(1, "d", w), a.num(2, "h", 6.0), a.num(3, "over", 1.0))
+      let (t, thick) = (a.num(99, "t", 1.0), a.num(99, "wall", 1.0))
+      over_zero(name, "w d h t wall", [w, d, h, t, thick])?
+      if over < 0.0 || 2.0 * thick >= d || 2.0 * thick >= w {
+        return .Err("roof: over must not be below 0, and w and d more than twice the wall")
+      }
+      roof(w, d, h, over, t, thick, a.boolean(99, "gable", true))
+    }
+    5 => {
+      let (w, h, base) = (a.num(0, "w", 2.0), a.num(1, "h", 10.0), a.num(2, "base", 0.5))
+      over_zero(name, "w h", [w, h])?
+      pillar(w, h, base, a.boolean(99, "round", false))
+    }
+    6 => {
+      let (w, h, gap) = (a.num(0, "w", 10.0), a.num(1, "h", 4.0), a.num(2, "gap", 5.0))
+      over_zero(name, "w h gap", [w, h, gap])?
+      if w < 1.2 || gap < 1.2 || h < 2.0 || w / gap > 200.0 {
+        return .Err("fence: w and gap must be 1.2 or more, h 2 or more, with at most 200 posts")
+      }
+      fence(w, h, gap, a.boolean(99, "end", false))
+    }
+    7 => {
+      let (w, h, t, f) = (a.num(0, "w", 6.0), a.num(1, "h", 8.0), a.num(2, "t", 1.0), a.num(3, "frame", 0.5))
+      over_zero(name, "w h t frame", [w, h, t, f])?
+      if 2.0 * f >= w || f >= h {
+        return .Err("door_frame: the frame leaves no way through; make frame smaller")
+      }
+      door_frame(w, h, t, f)
+    }
+    8 => {
+      let (w, h, t, f) = (a.num(0, "w", 4.0), a.num(1, "h", 4.0), a.num(2, "t", 1.0), a.num(3, "frame", 0.4))
+      let bars = a.num(99, "bars", 1.0)
+      over_zero(name, "w h t frame", [w, h, t, f])?
+      if !(bars >= 0.0) || bars > 20.0 || 2.0 * f + bars * f * 0.5 >= bleedner.math.fmin(w, h) {
+        return .Err("window: the frame and bars leave no opening; make frame smaller or bars fewer (0 to 20)")
+      }
+      window(w, h, t, f, bars.floor().to_u64())
+    }
+    9 => {
+      let (w, h, f) = (a.num(0, "w", 4.0), a.num(1, "h", 4.0), a.num(2, "frame", 0.4))
+      over_zero(name, "w h", [w, h])?
+      if f < 0.0 || 2.0 * f >= bleedner.math.fmin(w, h) {
+        return .Err("pane: frame leaves no glass; make it smaller")
+      }
+      block(-w * 0.5 + f, w * 0.5 - f, -0.1, 0.1, f, h - f)
+    }
+    10 => {
+      let m = a.mesh(0, "part")?
+      let most = bleedner.math.clamp(a.num(1, "most", 8.0), 1.0, 256.0).to_u64()
+      shown(m, most, stud, a.boolean(2, "ramps", false))
+    }
+    _ => return .Ok(.None),
+  }
+  .Ok(.Some(m))
+}

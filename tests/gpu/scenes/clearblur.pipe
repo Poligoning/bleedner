@@ -1,0 +1,7 @@
+# Transparent, moving, out of focus and with bloom: soft edges in the alpha.
+ball = sphere(0.3, at=(-0.5+3*t,0,0.4), segs=32) | mat("red_plastic")
+near = box(0.25, at=(0.3,-1.2,0.3)) | rot(0,0,20) | mat("gold")
+lamp = sphere(0.1, at=(0.5,0.6,0.9), segs=24) | mat(emissive=(1,0.8,0.5), emission=15)
+light("area", at=(1,-2,2.5), look=(0,0,0.3), size=1, power=120)
+camera((0,-3.5,1.2), (0,0,0.4), fov=36, aperture=0.05, focus=3.5)
+render(size=(480,270), spp=64, transparent=true, fps=10, shutter=0.5, bloom=0.3)

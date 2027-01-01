@@ -1,0 +1,379 @@
+// Animation: easing, paths, ready-made cycles for skeletons, and the motion of a mesh between frames.
+
+namespace bleedner.anim
+
+/// How far a change has come after the part `x` (0..1) of its time, by the name of its easing.
+@inline(never)
+pub fn shape(name: str, x: f64) -> Option<f64> {
+    let x = bleedner.math.clamp(x, 0.0, 1.0)
+    let y = 1.0 - x
+    .Some(match bleedner.text.which(name, "smooth linear hold in out spring bounce") {
+        0 => x * x * (3.0 - x * 2.0),
+        1 => x,
+        2 => x.floor(),
+        3 => x * x,
+        4 => 1.0 - y * y,
+        // Swings past the end twice.
+        5 => 1.0 - y * y * y * bleedner.elementary.cos(x * 14.0),
+        // Falls, then three lower hops: the least of four parabolas (Penner's bounce).
+        6 => {
+            let b = 1.0
+            let rows: [(f64, f64); 4] = [(0.0, 0.0), (1.5, 0.75), (2.25, 0.9375), (2.625, 0.984375)]
+            for (c, h) in rows {
+                let d = x * 2.75 - c
+                b = bleedner.math.fmin(b, d * d + h)
+            }
+            b
+        }
+        _ => return .None,
+    })
+}
+
+// A turn and the shift after it: where something that rests at the origin and faces -y is.
+// (Rattle's `Place` alias is inlined as `(bleedner.rig.Quat, bleedner.math.V3)`: Blood has no plain type aliases.)
+
+/// `p`, which moves with something at `f`.
+pub fn placed(f: (bleedner.rig.Quat, bleedner.math.V3), p: bleedner.math.V3) -> bleedner.math.V3 {
+    f.0.turn(p).add(f.1)
+}
+
+/// A curve through points, and how far along it each point is. One that ends where it starts goes round.
+pub struct Path {
+    /// Points with the way to them.
+    p: Vec<(bleedner.math.V3, f64)>,
+    pub len: f64,
+    pub closed: bool,
+}
+
+/// None if the points are not two apart. Without points the way goes straight to the front.
+@inline(never)
+pub fn Path.new(points: Vec<bleedner.math.V3>) -> Option<Path> {
+    if points.is_empty() {
+        return .Some(Path { p: Vec.new(), len: 0.0, closed: false })
+    }
+    let c = points.clone()
+    let closed = c.len() > 3 && c[0].sub(c[c.len() - 1]).len() < 1e-6
+    if closed {
+        let _ = c.try_pop()
+    }
+    let c = bleedner.mesh.spline(c, 16, closed)
+    if closed {
+        c.push(points[0])
+    }
+    let p: Vec<(bleedner.math.V3, f64)> = Vec.new()
+    let len = 0.0
+    for q in c {
+        let d = if p.len() == 0 { 1.0 } else { q.sub(p[p.len() - 1].0).len() }
+        if d > 0.0 {
+            len = if p.is_empty() { 0.0 } else { len + d }
+            p.push((q, len))
+        }
+    }
+    if p.len() > 1 && len.is_finite() { .Some(Path { p, len, closed }) } else { .None }
+}
+
+/// The point `d` along. Past an open end the path runs straight on.
+@inline(never)
+pub fn Path.point(path: Path, d: f64) -> bleedner.math.V3 {
+    let d = if path.closed { d - (d / path.len).floor() * path.len } else { d }
+    let lo = 0u64
+    let hi = path.p.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if path.p[mid].1 <= d { lo = mid } else { hi = mid }
+    }
+    let (p, a) = path.p[lo]
+    let (q, b) = path.p[hi]
+    p.lerp(q, (d - a) / (b - a))
+}
+
+/// The direction at `d`, over a hundredth of the path: degrees up and degrees around, from -y.
+@inline(never)
+fn Path.heading(path: Path, d: f64) -> (f64, f64) {
+    let h = path.len * 0.005
+    let v = path.point(d + h).sub(path.point(d - h)).norm()
+    (bleedner.elementary.asin(bleedner.math.clamp(v.z, -1.0, 1.0)) * 180.0 / bleedner.math.PI, bleedner.elementary.atan2(v.x, -v.y) * 180.0 / bleedner.math.PI)
+}
+
+/// The place at `d`, facing along the path and leaning into its turns as at `bank` metres a
+/// second. What stands on the path (`level`) does not tilt with it.
+@inline(never)
+pub fn Path.place(path: Path, d: f64, bank: f64, level: bool) -> (bleedner.rig.Quat, bleedner.math.V3) {
+    if path.p.is_empty() {
+        return (bleedner.rig.Quat.one(), bleedner.math.v3(0.0, -d, 0.0))
+    }
+    let (up, turn) = path.heading(d)
+    let h = path.len * 0.02
+    let bend = wrapped(path.heading(d + h).1 - path.heading(d - h).1) * bleedner.math.PI / 180.0 / (h * 2.0)
+    let lean = bleedner.elementary.atan(bank * bank * bend / 9.81) * 180.0 / bleedner.math.PI
+    let q = bleedner.rig.Quat.euler(bleedner.math.v3(if level { 0.0 } else { -up }, 0.0, turn)).mul(bleedner.rig.Quat.euler(bleedner.math.v3(0.0, lean, 0.0)))
+    (q, path.point(d))
+}
+
+/// An angle in degrees, brought to -180..180.
+fn wrapped(a: f64) -> f64 {
+    a - (a / 360.0).round() * 360.0
+}
+
+/// The ready-made motions: how long each takes in seconds, and the ground it covers by the length of a
+/// leg, or the wingspan. Those from `ONCE` on do not repeat.
+pub const MOVES: [(f64, f64); 9] = [(1.1, 1.25), (0.7, 2.4), (4.0, 0.0), (0.5, 2.5), (2.0, 5.0), (1.3, 0.0), (1.0, 0.0), (2.0, 0.0), (1.0, 0.0)];
+pub const NAMES: str = "walk run idle flap glide jump turn wave attack"
+pub const ONCE: u64 = 5;
+
+/// Which motion a name like `walk` or `walk_loop` is.
+@inline(never)
+pub fn kind_of(w: str) -> Option<u64> {
+    let i = 0u64
+    while i < MOVES.len() {
+        if bleedner.text.starts(w, bleedner.text.nth(NAMES, i)) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Moves the whole skeleton to `f`.
+@inline(never)
+pub fn moved(mut r: bleedner.rig.Rig, f: (bleedner.rig.Quat, bleedner.math.V3)) {
+    for b in mut r.bones {
+        if b.up == bleedner.rig.ROOT {
+            b.mv = placed(f, b.head.add(b.mv)).sub(b.head)
+            b.q = f.0.mul(b.q)
+        }
+    }
+    let _ = r.settle(0)
+}
+
+// The motions are in anim.txt, in Bleedner's language: _NAME() gives [pose, turn, foot, ...] of the skeleton _r after
+// _n cycles, _s how large, _L the length of its legs or its wingspan. A foot is [height, heel up, turn,
+// way forward], lengths by _L, and stands where that puts it. Timing and angles are those of adults
+// (Perry, Gait Analysis; Novacheck, The biomechanics of running). _go has them for one gait g: the
+// part of a cycle a foot is down, the ground covered, degrees the toes are up as the heel lands and
+// the heel is up as they leave, the lift; how low the hips are and go up, down and aside; twist, arms,
+// elbow, lean; where in its cycle a front leg is when the hind leg of its side lands.
+
+/// Puts foot `k` of a skeleton with 2 or 4 down at the place `f`, as _ft in anim.txt gives it.
+@inline(never)
+pub fn stand(mut r: bleedner.rig.Rig, k: u64, four: bool, up_tip_yaw: [f64; 3], size: f64, f: (bleedner.rig.Quat, bleedner.math.V3)) {
+    let up = up_tip_yaw[0]
+    let tip = up_tip_yaw[1]
+    let yaw = up_tip_yaw[2]
+    let zero = 0.0
+    let .Some(i) = r.find(bleedner.text.nth("foot_l foot_r hand_l hand_r", k % 4), false) else { return }
+    // The foot rolls over the heel as it lands and over the ball as it leaves.
+    let b = r.bones[i]
+    let back = if tip < zero { (b.tail.y - b.head.y) * 0.4 } else { b.head.y - b.tail.y }
+    let (s, c) = (bleedner.elementary.sin(bleedner.math.deg(tip)), bleedner.elementary.cos(bleedner.math.deg(tip)))
+    let to = bleedner.math.v3(b.head.x, b.head.y + back * c - b.head.z * s - back, back * s + b.head.z * c + up * size)
+    let q = f.0.mul(bleedner.rig.Quat.euler(bleedner.math.v3(zero, zero, yaw)))
+    let d = q.turn(bleedner.math.vf(0.0, -1.0, 0.0))
+    let pole = if four { bleedner.math.V3.splat(std.f64.INFINITY) } else { q.turn(bleedner.math.v3(b.head.x * 0.9 / size, -1.0, zero)) }
+    let _ = r.reach(i, [q.turn(to).add(f.1), pole, bleedner.math.v3(tip, zero, bleedner.elementary.atan2(d.x, -d.y) * 180.0 / bleedner.math.PI)])
+    // The toes stay on the ground while the heel is up.
+    if r.find(bleedner.text.nth("toes_l toes_r", k % 4), false) is .Some(i) {
+        r.bones[i].q = r.bones[i].q.mul(bleedner.rig.Quat.euler(bleedner.math.v3(bleedner.math.fmax(tip, zero) * if up > zero { -0.5 } else { -1.0 }, zero, zero)))
+    }
+    let _ = r.settle(0)
+}
+
+/// How bones swing after the body: `hz` times a second, losing the part `damp` of what would just stop
+/// them, with `sag` the place where they come to rest. Bones to avoid are `radius` thick.
+@derive(Copy)
+pub struct Spring {
+    pub hz: f64,
+    pub damp: f64,
+    pub sag: bleedner.math.V3,
+    pub radius: f64,
+    /// The bones bend less than this angle, in radians.
+    pub bend: f64,
+    /// Whether the bones shift rather than turn.
+    pub slide: bool,
+}
+
+/// The end of a bone: whether it swings (1) or is one to avoid (2), where the pose had it, how far off
+/// that it is, its speed, and that of the pose.
+@derive(Copy)
+pub struct Tip {
+    pub does: u64,
+    pub was: bleedner.math.V3,
+    pub off: bleedner.math.V3,
+    pub v: bleedner.math.V3,
+    pub pace: bleedner.math.V3,
+}
+
+/// The swing that the statement at `line` gives the bones of a skeleton in a clip, after `step` steps.
+pub struct Swing {
+    pub line: u64,
+    pub clip: u64,
+    pub step: u64,
+    pub b: Vec<Tip>,
+    /// The pose and the wind at each step of one round, for the next.
+    pub seen: bleedner.lang.Value,
+}
+
+/// Moves the ends of the chosen bones and of all after them on by `h` seconds, to the pose `r`.
+/// With `jump` the pose is the one a loop starts over with, and goes on as fast as before.
+@inline(never)
+pub fn Spring.swing(spring: Spring, mut r: bleedner.rig.Rig, mut s: Swing, h: f64, jump: bool, last: bool) {
+    // Exact for a spring whose rest moves evenly, so no stiffness makes it blow up.
+    let w = spring.hz * 2.0 * bleedner.math.PI
+    let (a, wd) = (spring.damp * w, w * (1.0 - spring.damp * spring.damp).sqrt())
+    let (e, c, n) = (bleedner.elementary.exp(-a * h), bleedner.elementary.cos(wd * h), bleedner.elementary.sin(wd * h))
+    for i in 0..r.bones.len() {
+        let tip = s.b[i]
+        let up = r.bones[i].up
+        if tip.does != 1 {
+            if up == bleedner.rig.ROOT || s.b[up].does != 1 {
+                continue
+            }
+            s.b[i].does = 1
+            tip.does = 1
+        }
+        let (head, to) = (r.posed(i, 0.0), r.posed(i, 1.0))
+        if s.step > 0 && !jump && h > 0.0 {
+            tip.pace = to.sub(tip.was).mul(1.0 / h)
+        }
+        // The first step starts in the motion that is under way.
+        let v = if s.step == 1 { bleedner.math.V3.zero() } else { tip.v.sub(tip.pace) }
+        let y = tip.off.sub(spring.sag)
+        let q = v.add(y.mul(a)).mul(1.0 / wd)
+        let y1 = y.mul(c).add(q.mul(n)).mul(e)
+        tip.v = q.mul(c).sub(y.mul(n)).mul(e * wd).sub(y1.mul(a)).add(tip.pace)
+        let x = to.add(y1).add(spring.sag)
+        for o in 0..s.b.len() {
+            let b = s.b[o]
+            if b.does == 2 {
+                // Out of a capsule around the bone.
+                let p = r.posed(o, 0.0)
+                let l = r.posed(o, 1.0).sub(p)
+                let near = p.add(l.mul(bleedner.math.clamp(x.sub(p).dot(l) / l.len2(), 0.0, 1.0)))
+                let d = x.sub(near)
+                if d.len() < spring.radius {
+                    x = near.add(d.norm().mul(spring.radius))
+                }
+            }
+        }
+        if !spring.slide {
+            x = head.add(x.sub(head).norm().mul(to.sub(head).len()))
+        }
+        tip.was = to
+        tip.off = x.sub(to)
+        if !last {
+            s.b[i] = tip
+        }
+        if !spring.slide {
+            // The spring goes on freely; what shows of it nears the limit softly.
+            let (n, d) = (to.sub(head).norm(), x.sub(head).norm())
+            let side = d.sub(n.mul(d.dot(n)))
+            let f = bleedner.elementary.atan2(side.len(), d.dot(n))
+            let f1 = f / (1.0 + (f / spring.bend) * (f / spring.bend)).sqrt()
+            x = head.add(n.mul(bleedner.elementary.cos(f1)).add(side.norm().mul(bleedner.elementary.sin(f1))).mul(to.sub(head).len()))
+        }
+        r.aim(i, x, spring.slide)
+        let _ = r.settle(i)
+    }
+    s.step = s.step + (if last { 0u64 } else { 1u64 })
+}
+
+/// How something is moved from where it rests: scaled along its axes, turned, then shifted.
+@derive(Copy, Eq)
+pub struct Moved {
+    pub q: bleedner.rig.Quat,
+    pub s: bleedner.math.V3,
+    pub by: bleedner.math.V3,
+}
+
+/// The way from `a` to the point of `rest` farthest from it (`k` 0), from the line through it along `e` (1)
+/// or from the plane through it across `e` (2). If it is `new`, `spread` gets which one that is, and how
+/// far.
+@inline(never)
+fn farthest(rest: Vec<bleedner.math.V3>, a: bleedner.math.V3, k: u64, e0: bleedner.math.V3, mut spread: [(u64, f64); 3], new: bool) -> bleedner.math.V3 {
+    if new {
+        let e = e0.norm()
+        let most: (u64, f64) = (0, 0.0)
+        for i in 0..rest.len() {
+            let d = rest[i].sub(a)
+            let w = if k == 0 { d.len() } else if k == 1 { d.cross(e).len() } else { d.dot(e).abs() }
+            if w > most.1 * 1.000001 {
+                most = (i, w)
+            }
+        }
+        spread[k] = most
+    }
+    rest[spread[k].0].sub(a)
+}
+
+/// x f0 + y f1 + z f2, for the numbers of f by columns.
+fn mixed(f: [bleedner.math.V3; 3], x: f64, y: f64, z: f64) -> bleedner.math.V3 {
+    f[0].mul(x).add(f[1].mul(y)).add(f[2].mul(z))
+}
+
+/// How `now` is `rest` moved without a change of shape, if it is. `spread` is that of `rest`, or gets it if
+/// it is `new`: which three points of a part are far from each other, and how far.
+/// (Rattle's `Spread` alias is inlined as `[(u64, f64); 3]`.)
+@inline(never)
+pub fn motion(rest: Vec<bleedner.math.V3>, mut spread: [(u64, f64); 3], new: bool, now: Vec<bleedner.math.V3>) -> Option<Moved> {
+    if rest.len() == 0 || now.len() == 0 {
+        return .None
+    }
+    let a = rest[0]
+    let fa = now[0]
+    if rest.len() != now.len() {
+        return .None
+    }
+    // Three points as far from the first, from the line and from the plane of those before as can be.
+    let c = farthest(rest, a, 0, a, mut spread, new)
+    let e1 = farthest(rest, a, 1, c, mut spread, new)
+    let normal = c.cross(e1)
+    let e2 = farthest(rest, a, 2, normal, mut spread, new)
+    let (i, size) = spread[0]
+    let (j, far) = spread[1]
+    let (k, deep) = spread[2]
+    let f0 = now[i].sub(fa)
+    let f1 = now[j].sub(fa)
+    let f2 = now[k].sub(fa)
+    if !(far > size * 1e-6) {
+        return .None
+    }
+    if !(deep > size * 1e-6) {
+        // A flat part: its normal, as long as it grew, stands in for the fourth point.
+        e2 = normal
+        f2 = f0.cross(f1).mul(size / f0.len())
+    }
+    // The matrix that takes each point to where it is now, by columns.
+    let vol = 1.0 / e2.dot(normal)
+    let (g0, g1, g2) = (e1.cross(e2).mul(vol), e2.cross(c).mul(vol), normal.mul(vol))
+    let f = [f0, f1, f2]
+    let (x, y, z) = (mixed(f, g0.x, g1.x, g2.x), mixed(f, g0.y, g1.y, g2.y), mixed(f, g0.z, g1.z, g2.z))
+    let s = bleedner.math.v3(x.len(), y.len(), z.len())
+    if x.cross(y).dot(z) < 0.0 {
+        s.z = -s.z
+    }
+    let qv = bleedner.export.quat_of(x.mul(1.0 / s.x), y.mul(1.0 / s.y), z.mul(1.0 / s.z))
+    let i = qv[0]
+    let j = qv[1]
+    let k = qv[2]
+    let w = qv[3]
+    let q = bleedner.rig.Quat { w, v: bleedner.math.v3(i, j, k) }
+    let m = Moved { q, s, by: fa.sub(q.turn(a.hadamard(s))) }
+    let most = f0.len() * 1e-5
+    for idx in 0..rest.len() {
+        let p = rest[idx]
+        let o = now[idx]
+        if !(m.of(p).sub(o).len() <= most) {
+            return .None
+        }
+    }
+    .Some(m)
+}
+
+/// The same move, for two `Moved`.
+pub fn Moved.same(m: Moved, o: Moved) -> bool {
+    m == o
+}
+
+/// The point `p` moved.
+@inline(never)
+pub fn Moved.of(m: Moved, p: bleedner.math.V3) -> bleedner.math.V3 {
+    m.q.turn(p.hadamard(m.s)).add(m.by)
+}

@@ -1,0 +1,1404 @@
+// The tree of boxes that rays go through, and what they meet in it. Part of upstream's render.rt, in the namespace of render.blood.
+
+namespace bleedner.render
+
+
+const B: u64 = 12
+
+// ------------------------------------------------------------------ small helpers
+
+fn pow5(x: f64) -> f64 {
+    let s = x * x
+    x * (s * s)
+}
+
+
+fn imod(a: i64, m: i64) -> i64 {
+    let q = a % m
+    if q < 0 { q + m } else { q }
+}
+
+fn splat4(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+fn splat8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+
+fn lt4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(a < b, a, b) }
+fn lt8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+fn gt8(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+fn swap_halves8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let a = x.to_array()
+    std.simd.f32x8.from_array([a[4], a[5], a[6], a[7], a[0], a[1], a[2], a[3]])
+}
+fn floor4(x: simd<f64, 4>) -> simd<f64, 4> {
+    let a = x.to_array()
+    std.simd.f64x4.from_array([a[0].floor(), a[1].floor(), a[2].floor(), a[3].floor()])
+}
+fn abs4(x: simd<f64, 4>) -> simd<f64, 4> {
+    let a = x.to_array()
+    std.simd.f64x4.from_array([a[0].abs(), a[1].abs(), a[2].abs(), a[3].abs()])
+}
+
+fn var_of(s: f64, m: bleedner.math.V3, inv: f64) -> f64 {
+    bleedner.math.fmax(s * inv - m.mul(inv).len2(), 0.0) * inv
+}
+
+fn finite_v(c: bleedner.math.V3) -> bleedner.math.V3 {
+    if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c } else { bleedner.math.V3.zero() }
+}
+
+fn cut_v(v: f64, m: f64, se: f64) -> f64 {
+    if v > m * 2.0 + 0.02 && se > v { m * 2.0 + 0.02 } else { v }
+}
+
+fn studio_light(c: bleedner.math.V3, r: f64, y: bleedner.math.V3, at: bleedner.math.V3, power: f64, size: f64, color: bleedner.math.V3) -> bleedner.lang.Light {
+    let pos = c.add(bleedner.math.v3(y.y * at.x + y.x * at.y, y.y * at.y - y.x * at.x, at.z).mul(r))
+    bleedner.lang.Light {
+        kind: "area",
+        pos,
+        dir: c.sub(pos).norm_in(),
+        color,
+        power: power * r * r,
+        radius: 0.0,
+        angle: 60.0,
+        blend: 0.2,
+        size: size * r,
+        size2: 0.0,
+    }
+}
+
+fn walk_co(alb: bleedner.math.V3, raw: bleedner.mesh.Material, k: u64) -> (f64, f64) {
+    let a = bleedner.math.clamp(alb.axis(k), 0.0, 0.999)
+    let t = 1.0 / bleedner.math.fmax(raw.sss_radius.axis(k), 1e-7)
+    (t, t * (1.0 - bleedner.elementary.exp(a * (-5.09406 + a * (2.61188 - a * 4.31805)))))
+}
+
+
+fn face_n(sh: bleedner.export.Shaded, t: u64) -> bleedner.math.V3 {
+    sh.pos[t * 3 + 1].sub(sh.pos[t * 3]).cross(sh.pos[t * 3 + 2].sub(sh.pos[t * 3])).norm_in()
+}
+
+// ------------------------------------------------------------------ geometry
+
+@derive(Copy)
+struct Tri {
+    p0: bleedner.math.V3,
+    e1: bleedner.math.V3,
+    e2: bleedner.math.V3,
+}
+
+/// Where a strand for a file goes through: a section of three corners, `low` under `p` and `side` to each side of it. The
+/// piece up to there is as dark as `dark`, and `near` the corner of the part's triangles that is nearest to the root.
+/// Hair = Vec<Section>
+@derive(Copy)
+pub struct Section {
+    pub p: bleedner.math.V3,
+    pub low: bleedner.math.V3,
+    pub side: bleedner.math.V3,
+    pub dark: bleedner.math.V3,
+    pub near: u32,
+    /// Which strand it is of, from 1 on, and whether it is the first of that.
+    pub strand: u32,
+    pub root: bool,
+}
+
+/// Shading attributes, kept apart from Tri so traversal touches less memory.
+@derive(Copy)
+struct TriAttr {
+    n0: bleedner.math.V3,
+    n1: bleedner.math.V3,
+    n2: bleedner.math.V3,
+    mat: u32,
+    edge: u32, // rounded-edge record (Ctx::edges), std.u32.MAX = none
+}
+
+@derive(Copy)
+struct Node {
+    b: [f32; 6],
+    // Leaf when count > 0: tris [start, start+count). Otherwise the first of its two comes right after it, and the
+    // second `start` after it.
+    start: u32,
+    count: u32,
+}
+
+/// Up to eight nodes of the tree: the low and the high ends of their boxes on each axis, rounded outward to
+/// single precision, and what each is: 32 k for the eight below it at k, 32 k + n for a leaf of n
+/// triangles from quad k. Unused ones have boxes that no ray meets, and lead to a quad without triangles, as
+/// numbers beyond single precision or that are none do meet them.
+@derive(Copy)
+struct Wide {
+    b: [[simd<f32, 8>; 2]; 3],
+    kid: [u32; 8],
+}
+
+/// Up to four triangles of a leaf as lanes: p0, e1 and e2 by component (zero in unused lanes),
+/// their indices, and the numbers that they had before the tree put them in its order.
+@derive(Copy)
+struct Quad {
+    p: [simd<f64, 4>; 9],
+    tri: [u32; 4],
+    was: [u32; 4],
+}
+
+/// Up to eight pieces of strands of a leaf as lanes, in single precision: p0 from that of the first of all, e1,
+/// the radius and how much that grows; and the index of the first. Unused lanes are 0, which no ray meets.
+@derive(Copy)
+struct Lock {
+    p: [simd<f32, 8>; 8],
+    base: u32,
+}
+
+struct Bvh {
+    wides: Vec<Wide>,
+    quads: Vec<Quad>,
+    locks: Vec<Lock>,
+    /// Pieces of strands, too, go from p0 along e1, with the radius e2.x and how much that grows, e2.y. Their
+    /// attributes are the way of the strand at both ends, n0 and n1, its colour at the first, n2, and at the
+    /// second, `edge` (see `pack`).
+    tris: Vec<Tri>,
+    attrs: Vec<TriAttr>,
+    /// The number of each material in the order of the parts, if that is another.
+    rank: Vec<u32>,
+}
+
+// Where the pattern of a piece lies: its centre, its half height, the way its grain runs, and the
+// way across it that is thinnest. Place = (V3, Real, V3, V3)
+
+const STACK: u64 = 512
+const DEEP: u64 = 40
+const DONE: u32 = 1 << 31
+const BINS: u64 = 12
+const MANY: u64 = 1 << 14
+
+/// A ray on its way through a tree, as lanes in single precision: where it starts, moved outward for the near
+/// and for the far planes of the boxes, 1 / its direction, which plane of a box it meets first on each axis,
+/// how far it goes, and how many nodes are deferred.
+struct Ray {
+    o: [f32; 4],
+    f: [f32; 4],
+    i: [f32; 4],
+    side: u64,
+    best: [f32; 2],
+    sp: u64,
+}
+
+/// How far a ray goes, and a little more, as rounding may not lose a box.
+@inline(always)
+fn bound(t: f64) -> [f32; 2] {
+    [t.to_f32(), (t * 1.000001).to_f32()]
+}
+
+/// The root of the tree is the first node deferred.
+@inline(always)
+fn Ray.new(o0: bleedner.math.V3, d: bleedner.math.V3, best: f64) -> Ray {
+    let o = std.simd.f32x4.from_array([o0.x.to_f32(), o0.y.to_f32(), o0.z.to_f32(), 0.0f32])
+    let i = std.simd.f32x4.splat(1.0f32) / std.simd.f32x4.from_array([d.x.to_f32(), d.y.to_f32(), d.z.to_f32(), 0.0f32])
+    // More than rounding to single precision moves it.
+    let e0 = std.simd.f32x4.abs(o) * std.simd.f32x4.splat(2e-7f32) + std.simd.f32x4.splat(1e-40f32)
+    let back = i < std.simd.f32x4.splat(0.0f32)
+    let e = std.simd.f32x4.select(back, -e0, e0)
+    Ray { o: (o + e).to_array(), f: (o - e).to_array(), i: i.to_array(), side: back.bitmask().to_u64(), best: bound(best), sp: 1 }
+}
+
+struct Hit {
+    t: f64,
+    u: f64,
+    v: f64,
+    tri: u64,
+}
+
+/// A vector as lanes, the last 0.
+fn wide(p: bleedner.math.V3) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([p.x, p.y, p.z, 0.0])
+}
+
+fn low(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> {
+    lt4(a, b)
+}
+
+// A box in single precision, rounded outward: its low corner, then the high one with the other sign, so that
+// the box around two is the lower of each. The fourth lane of a triangle's box has its number (see `number`).
+// Bin = f32x8
+
+/// No box.
+@inline(always)
+fn none() -> simd<f32, 8> {
+    splat8(1e30f32)
+}
+
+/// The box around two boxes.
+@inline(always)
+fn both(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    lt8(a, b)
+}
+
+/// Twice the middle of a box, as the box around it.
+@inline(always)
+fn middle(b: simd<f32, 8>) -> simd<f32, 8> {
+    b - swap_halves8(b)
+}
+
+/// The box around p, `r` to each side, with the number `n`.
+fn boxed(p: bleedner.math.V3, r: f64, n: f32) -> simd<f32, 8> {
+    let a = p.sub(bleedner.math.V3.splat(r))
+    let b = p.neg().sub(bleedner.math.V3.splat(r))
+    std.simd.f32x8.from_array([below(a.x), below(a.y), below(a.z), n, below(b.x), below(b.y), below(b.z), n])
+}
+
+/// The low corner of a box and the negative of the high one.
+@inline(always)
+fn ends(b: simd<f32, 8>) -> [f32; 6] {
+    let q = b.to_array()
+    [q[0], q[1], q[2], q[4], q[5], q[6]]
+}
+
+/// Half the surface of a box.
+fn area(b: [f32; 6]) -> f64 {
+    let x = -b[0].to_f64() - b[3].to_f64()
+    let y = -b[1].to_f64() - b[4].to_f64()
+    let z = -b[2].to_f64() - b[5].to_f64()
+    if x < 0.0 { 0.0 } else { x * y + y * z + z * x }
+}
+
+/// The ray (o, d) against the triangles of a quad, as lanes: a bit for each that it meets before
+/// tbest (Moller-Trumbore), and u, v and t of each in `at` when it meets any.
+@inline(never)
+fn meet(qd: Quad, o: bleedner.math.V3, d: bleedner.math.V3, tbest: f64, mut at: [simd<f64, 4>; 4]) -> u64 {
+    let p = qd.p
+    let dx = splat4(d.x)
+    let dy = splat4(d.y)
+    let dz = splat4(d.z)
+    let pvx = dy * p[8] - dz * p[7]
+    let pvy = dz * p[6] - dx * p[8]
+    let pvz = dx * p[7] - dy * p[6]
+    let det = p[3] * pvx + p[4] * pvy + p[5] * pvz
+    let id = splat4(1.0) / det
+    let tx = splat4(o.x) - p[0]
+    let ty = splat4(o.y) - p[1]
+    let tz = splat4(o.z) - p[2]
+    let u = (tx * pvx + ty * pvy + tz * pvz) * id
+    let qx = ty * p[5] - tz * p[4]
+    let qy = tz * p[3] - tx * p[5]
+    let qz = tx * p[4] - ty * p[3]
+    let v = (dx * qx + dy * qy + dz * qz) * id
+    let tt = (p[6] * qx + p[7] * qy + p[8] * qz) * id
+    let zero = splat4(0.0)
+    let one = splat4(1.0)
+    let ok = (abs4(det) > splat4(1e-14)) & (u >= zero) & (v >= zero) & ((u + v) <= one) & (tt > splat4(1e-7)) & (tt < splat4(tbest))
+    let bits = ok.bitmask().to_u64()
+    if bits != 0 {
+        at[0] = u
+        at[1] = v
+        at[2] = tt
+        at[3] = id
+    }
+    bits
+}
+
+/// The same for pieces of strands, which are ribbons that face the ray: where along the piece the ray
+/// meets it, how far off its axis (-1 to 1, which side as `strand` has it) and t. A strand does not
+/// stop a ray that starts on it.
+@inline(always)
+fn touch(p: [simd<f32, 8>; 8], o: [simd<f32, 8>; 3], d: [simd<f32, 8>; 3], tbest: f32, at: [simd<f32, 8>; 3]) -> (u64, [simd<f32, 8>; 3]) {
+    let ox = o[0]
+    let oy = o[1]
+    let oz = o[2]
+    let dx = d[0]
+    let dy = d[1]
+    let dz = d[2]
+    let zero = splat8(0.0)
+    let one = splat8(1.0)
+    let wx = ox - p[0]
+    let wy = oy - p[1]
+    let wz = oz - p[2]
+    // Where the two lines are closest.
+    let b = dx * p[3] + dy * p[4] + dz * p[5]
+    let c = p[3] * p[3] + p[4] * p[4] + p[5] * p[5]
+    let f = dx * wx + dy * wy + dz * wz
+    let e = p[3] * wx + p[4] * wy + p[5] * wz
+    let s0 = (e - b * f) / (c - b * b)
+    let s1 = std.simd.f32x8.select(s0 > zero, s0, zero)
+    let s = std.simd.f32x8.select(s1 < one, s1, one)
+    let tt = s * b - f
+    let qx = wx + dx * tt - p[3] * s
+    let qy = wy + dy * tt - p[4] * s
+    let qz = wz + dz * tt - p[5] * s
+    let r = p[6] + p[7] * s
+    let q2 = qx * qx + qy * qy + qz * qz
+    let ok = (q2 < r * r) & (tt > r + r) & (tt < splat8(tbest))
+    let bits = ok.bitmask().to_u64()
+    if bits == 0 {
+        return (0u64, at)
+    }
+    let side = (dy * p[5] - dz * p[4]) * qx + (dz * p[3] - dx * p[5]) * qy + (dx * p[4] - dy * p[3]) * qz
+    let h = q2.sqrt() / r
+    let h2 = std.simd.f32x8.select(side > zero, zero - h, h)
+    let out = [s, h2, tt]
+    (bits, out)
+}
+
+/// Component c of p0 (from `mid`), e1, e2, in that order, of triangle k.
+@inline(never)
+fn part(tris: [Tri], k: u64, c: u64, mid: bleedner.math.V3) -> f64 {
+    let t = tris[k]
+    let q = if c < 3 { t.p0.sub(mid) } else if c < 6 { t.e1 } else { t.e2 }
+    q.axis(c % 3)
+}
+
+/// Each leaf's pieces of strands by eight, after one that has none, and the first eight of each node.
+fn locks(nodes: Vec<Node>, tris: [Tri]) -> (Vec<Lock>, Vec<u32>) {
+    // The first has none.
+    let out: Vec<Lock> = Vec.new<Lock>()
+    out.push(Lock { p: [splat8(0.0); 8], base: 0 })
+    let first: Vec<u32> = bleedner.math.room<u32>(nodes.len())
+    let mid = if tris.len() == 0 { bleedner.math.V3.zero() } else { tris[0].p0 }
+    for nd in nodes {
+        first.push(out.len().to_u32())
+        let k = nd.start.to_u64()
+        let end = k + nd.count.to_u64()
+        let kk = k
+        while kk < end {
+            let l = Lock { p: [splat8(0.0); 8], base: kk.to_u32() }
+            let c = 0u64
+            while c < 8 {
+                let a: [f32; 8] = [0.0f32; 8]
+                let j = 0u64
+                while j < 8 && kk + j < end {
+                    a[j] = part(tris, kk + j, c, mid).to_f32()
+                    j += 1
+                }
+                l.p[c] = std.simd.f32x8.from_array(a)
+                c += 1
+            }
+            out.push(l)
+            kk += 8
+        }
+    }
+    (out, first)
+}
+
+/// Adds each leaf's triangles, which are those of `tris` after `from` others, to `qs` in quads, after one that has none.
+/// Gives the first quad of each node. If there are `places`, a leaf has those of them that it tells, not of `tris`.
+fn quads(nodes: Vec<Node>, tris: [Tri], from: u64, idx: Vec<u32>, places: Vec<u32>, mut qs: Vec<Quad>) -> Vec<u32> {
+    if qs.is_empty() {
+        qs = bleedner.math.room<Quad>(nodes.len() + tris.len() / 4 + 1)
+    }
+    let first: Vec<u32> = bleedner.math.room<u32>(nodes.len())
+    qs.push(Quad { p: [splat4(0.0); 9], tri: [0u32; 4], was: [0u32; 4] })
+    for nd in nodes {
+        first.push(qs.len().to_u32())
+        let k = nd.start.to_u64()
+        let end = k + nd.count.to_u64()
+        let kk = k
+        while kk < end {
+            let q = Quad { p: [splat4(0.0); 9], tri: [0u32; 4], was: [0u32; 4] }
+            let c = 0u64
+            while c < 9 {
+                let a: [f64; 4] = [0.0; 4]
+                let j = 0u64
+                while j < 4 && kk + j < end {
+                    let t = if places.is_empty() { kk + j } else { places[kk + j].to_u64() }
+                    a[j] = part(tris, t, c, bleedner.math.V3.zero())
+                    q.tri[j] = (from + t).to_u32()
+                    q.was[j] = idx[t] & (DONE - 1)
+                    j += 1
+                }
+                q.p[c] = std.simd.f64x4.from_array(a)
+                c += 1
+            }
+            qs.push(q)
+            kk += 4
+        }
+    }
+    first
+}
+
+/// `x` in single precision, rounded down.
+@inline(never)
+fn below(x: f64) -> f32 {
+    let v = x.to_f32()
+    if v > 0.0f32 {
+        std.f32.from_bits(v.to_bits() - 1u32)
+    } else if v < 0.0f32 {
+        std.f32.from_bits(v.to_bits() + 1u32)
+    } else if v == 0.0f32 {
+        -1.4012985e-45f32
+    } else {
+        v
+    }
+}
+
+/// Adds the nodes with up to eight children each to `wides`: of a node's children, the largest gives way to its own two until
+/// there are eight or only leaves. If there were others, they are one tree then.
+fn widen(nodes: Vec<Node>, first: Vec<u32>, mut wides: Vec<Wide>) {
+    let from = wides.len()
+    if from == 0 {
+        // More than it takes: as much as was free again, so that it needs no new memory.
+        wides = bleedner.math.room<Wide>(nodes.len() / 4 + 1)
+    }
+    // The first keeps its last place free, for the root of others.
+    let most = 7u64
+    let todo: Vec<u64> = Vec.new<u64>()
+    todo.push(0u64)
+    let i = 0u64
+    while i < todo.len() {
+        let on: [u64; 8] = [0u64; 8]
+        let n = 1u64
+        on[0] = todo[i]
+        let grow = true
+        while grow && n < most {
+            let k = 8u64
+            let large: f64 = -1.0
+            let j = 0u64
+            while j < n {
+                let nd = nodes[on[j % 8]]
+                let a = area(nd.b)
+                if nd.count == 0 && nd.start > 0 && a > large {
+                    k = j
+                    large = a
+                }
+                j += 1
+            }
+            grow = k < 8
+            if grow {
+                let l = on[k % 8]
+                on[k % 8] = l + 1
+                on[n % 8] = l + nodes[l].start.to_u64()
+                n += 1
+            }
+        }
+        most = 8
+        let w = Wide { b: [[splat8(0.0); 2]; 3], kid: [1u32; 8] }
+        let j = 0u64
+        while j < n {
+            let k = on[j % 8]
+            let nd = nodes[k]
+            if nd.count > 0 {
+                w.kid[j % 8] = (first[k] << 5) | nd.count
+            } else if nd.start > 0 {
+                w.kid[j % 8] = (from + todo.len()).to_u32() << 5
+                todo.push(k)
+            }
+            j += 1
+        }
+        // The low sides and the high ones, of which a box has the negative. One that is not there is never met.
+        let c = 0u64
+        while c < 6 {
+            let a: [f32; 8] = [1e30f32; 8]
+            let j2 = 0u64
+            while j2 < n {
+                a[j2 % 8] = nodes[on[j2 % 8]].b[c % 2 * 3 + c / 2]
+                j2 += 1
+            }
+            let av = std.simd.f32x8.from_array(a)
+            w.b[c / 2][c % 2] = if c % 2 == 0 { av } else { -av }
+            c += 1
+        }
+        wides.push(w)
+        i += 1
+    }
+    if from > 0 {
+        wides[0].kid[7] = from.to_u32() << 5
+        let c = 0u64
+        while c < 6 {
+            let a = wides[0].b[c / 2][c % 2].to_array()
+            let x = nodes[0].b[c % 2 * 3 + c / 2]
+            a[7] = if c % 2 == 0 { x } else { -x }
+            wides[0].b[c / 2][c % 2] = std.simd.f32x8.from_array(a)
+            c += 1
+        }
+    }
+}
+
+fn split_place(b: simd<f32, 8>, mids: simd<f32, 8>, scale: simd<f32, 8>) -> [f32; 8] {
+    ((middle(b) - mids) * scale + splat8(2048.0f32)).to_array()
+}
+
+/// The tree of some triangles by their boxes, which end up in the order of the tree, the first one as number `from`.
+/// `at` is the box around them and the one around their middles, and `fork` how many threads may work on it; the
+/// tree is the same for any number.
+@inline(never)
+fn split(mut boxes: Vec<simd<f32, 8>>, from: u64, deep0: u64, at: (simd<f32, 8>, simd<f32, 8>), most: u64, fork: u64) -> Vec<Node> {
+    // Of the bins of each axis: the box, how many are in it, and the box with those after it.
+    let bins: Vec<(simd<f32, 8>, u64, simd<f32, 8>)> = bleedner.math.filled(BINS * 3, (none(), 0u64, none()))
+    let nodes: Vec<Node> = bleedner.math.room<Node>(boxes.len() * 2 + 1)
+    let boxes_none: Vec<simd<f32, 8>> = Vec.new()
+    let ids_none: Vec<u32> = Vec.new()
+    // Work stack: the node it is the second of, start, end, how deep it is, and the boxes as in `at`.
+    let stack: Vec<(u64, u64, u64, u64, (simd<f32, 8>, simd<f32, 8>))> = Vec.new<(u64, u64, u64, u64, (simd<f32, 8>, simd<f32, 8>))>()
+    stack.push((std.u64.MAX, 0u64, boxes.len(), deep0, at))
+    while !stack.is_empty() {
+        let pop = stack.try_pop()
+        if pop is .None {
+            break
+        }
+        let .Some(top) = pop else {
+            break
+        }
+        let up = top.0
+        let s = top.1
+        let e = top.2
+        let deep = top.3
+        let all0 = top.4.0
+        let ni = nodes.len()
+        if up != std.u64.MAX && up < nodes.len() {
+            nodes[up].start = (ni - up).to_u32()
+        }
+        let count = e - s
+        nodes.push(Node { b: ends(all0), start: (from + s).to_u32(), count: count.to_u32() })
+        let two = halves(mut boxes, boxes_none[0..0], mut ids_none, s, e, deep, top.4, most, mut bins)
+        if two is .Some(h) {
+            nodes[ni].count = 0
+            stack.push((ni, h.0, e, deep + 1, h.2))
+            stack.push((std.u64.MAX, s, h.0, deep + 1, h.1))
+        }
+    }
+    nodes
+}
+
+/// Puts the boxes from s to e, those of a node, in the order of its two sides: where the second starts, and the boxes of
+/// each as `at` in `split`. None if it is a leaf. With `ids` it puts those in order instead, the numbers of boxes in `all`.
+@inline(always)
+fn halves(mut boxes: Vec<simd<f32, 8>>, all: [simd<f32, 8>], mut ids: Vec<u32>, s: u64, e: u64, deep: u64, at: (simd<f32, 8>, simd<f32, 8>), most: u64, mut bins: Vec<(simd<f32, 8>, u64, simd<f32, 8>)>) -> Option<(u64, (simd<f32, 8>, simd<f32, 8>), (simd<f32, 8>, simd<f32, 8>))> {
+    let count = e - s
+    if count <= most {
+        return .None
+    }
+    let all0 = at.0
+    let mids = at.1
+    // Binned SAH. Along an axis without length all are in the first bin.
+    let size = -swap_halves8(mids) - mids
+    let zero = splat8(0.0f32)
+    let scale = std.simd.f32x8.select(size > splat8(1e-12f32), splat8(BINS.to_f32()) / size, zero)
+    // Its bin and 2048, whose last twelve bits are the fraction.
+    let bi = 0u64
+    while bi < bins.len() {
+        bins[bi] = (none(), 0u64, none())
+        bi += 1
+    }
+    // Of very many, some tell enough.
+    let step = count / MANY + 1
+    let i = s
+    let seen = 0u64
+    while i < e {
+        let bx = if ids.is_empty() { boxes[i] } else { all[ids[i].to_u64()] }
+        let atp = split_place(bx, mids, scale)
+        i += step
+        seen += 1
+        for axis in [0u64, 1u64, 2u64] {
+            let bq = ((atp[axis % 8].to_bits() >> 12) & 15).to_u64()
+            let b = std.num.min(bq, BINS - 1) + axis * BINS
+            let old = bins[b]
+            bins[b] = (both(old.0, bx), old.1 + 1, old.2)
+        }
+    }
+    let best_cost: f64 = 1e300
+    let best_axis = 0u64
+    let best_split = 0u64
+    let axis = 0u64
+    while axis < 3 {
+        let fst = axis * BINS
+        let sum = none()
+        let b = BINS
+        while b > 0 {
+            b -= 1
+            let old = bins[fst + b]
+            sum = both(sum, old.0)
+            bins[fst + b] = (old.0, old.1, sum)
+        }
+        sum = none()
+        let some = 0u64
+        let split_at = 1u64
+        while split_at < BINS {
+            let bcur = fst + split_at
+            let o = bins[bcur - 1]
+            some += o.1
+            // Past an empty bin the parts are those of the split before.
+            if o.1 > 0 && some < seen {
+                sum = both(sum, o.0)
+                let cost = area(ends(sum)) * some.to_f64() + area(ends(bins[bcur].2)) * (seen - some).to_f64()
+                if cost < best_cost {
+                    best_cost = cost
+                    best_axis = axis
+                    best_split = split_at
+                }
+            }
+            split_at += 1
+        }
+        axis += 1
+    }
+    let same = best_cost >= 1e299
+    if (same || best_cost >= area(ends(all0)) * count.to_f64() * 1.2) && count <= 16 {
+        return .None
+    }
+    // Where all middles coincide, or the tree gets too deep, it is split halfway.
+    let half = if same || deep >= DEEP { count / 2 } else { 0u64 }
+    let mid = s
+    let b = e
+    let sides: [(simd<f32, 8>, simd<f32, 8>); 2] = [(none(), none()), (none(), none())]
+    while mid < b {
+        let bx = if ids.is_empty() { boxes[mid] } else { all[ids[mid].to_u64()] }
+        // As its bin is below the split.
+        let k = if half > 0 {
+            if mid - s >= half { 1u64 } else { 0u64 }
+        } else {
+            if (((split_place(bx, mids, scale)[best_axis % 8].to_bits() >> 12) & 15).to_u64()) >= best_split { 1u64 } else { 0u64 }
+        }
+        let kk = k % 2
+        let at0 = sides[kk]
+        sides[kk] = (both(at0.0, bx), both(at0.1, middle(bx)))
+        if k == 0 {
+            mid += 1
+        } else {
+            b -= 1
+            if ids.is_empty() {
+                boxes.swap(mid, b)
+            } else {
+                ids.swap(mid, b)
+            }
+        }
+    }
+    .Some((mid, sides[0], sides[1]))
+}
+
+/// Fewer triangles than this are split on one thread.
+const FORK: u64 = 2000
+
+/// A node near the root while the threads split it: its triangles are those of `held[of]` from s to e.
+/// Its sides are the parts `kids`, 0 if it is not halved.
+@derive(Copy)
+struct Top {
+    at: (simd<f32, 8>, simd<f32, 8>),
+    of: u64,
+    s: u64,
+    e: u64,
+    from: u64,
+    deep: u64,
+    kids: [u64; 2],
+}
+
+/// The tree of a part, as `split` has it, and the numbers of the triangles in its order.
+fn split_part(all: [simd<f32, 8>], ids: [u32], t: Top, most: u64) -> (Vec<Node>, Vec<u32>) {
+    let own: Vec<simd<f32, 8>> = bleedner.math.room<simd<f32, 8>>(t.e - t.s)
+    for i in ids[t.s..t.e] {
+        own.push(all[i.to_u64()])
+    }
+    let nodes = split(mut own, t.from, t.deep, t.at, most, 1)
+    (nodes, numbers(own))
+}
+
+/// The numbers of a part's triangles, in the order of its two sides, and those (see `halves`).
+fn halve_part(all: [simd<f32, 8>], ids: [u32], t: Top, most: u64) -> (Vec<u32>, Option<(u64, (simd<f32, 8>, simd<f32, 8>), (simd<f32, 8>, simd<f32, 8>))>) {
+    let own = ids[t.s..t.e].to_vec()
+    let bins: Vec<(simd<f32, 8>, u64, simd<f32, 8>)> = bleedner.math.filled(BINS * 3, (none(), 0u64, none()))
+    let n = own.len()
+    let no: Vec<simd<f32, 8>> = Vec.new()
+    let two = halves(mut no, all, mut own, 0, n, t.deep, t.at, most, mut bins)
+    (own, two)
+}
+
+/// `split` of more than a few triangles on some threads: the same nodes, and the numbers of the triangles in their order.
+/// The large nodes are halved first, those of a level at the same time, then each thread takes the next part.
+fn split_on(all: Vec<simd<f32, 8>>, at: (simd<f32, 8>, simd<f32, 8>), most: u64, threads: u64) -> (Vec<Node>, Vec<u32>) needs { std.tasks.Tasks } {
+    let n = all.len()
+    let large = std.num.max(n / (threads * 4), FORK / 2)
+    let held: Vec<Vec<u32>> = Vec.new()
+    held.push(bleedner.math.room<u32>(n))
+    for i in 0..n {
+        held[0].push(i.to_u32())
+    }
+    let left: Vec<u64> = [1u64]
+    let tops: Vec<Top> = Vec.new()
+    tops.push(Top { at, of: 0, s: 0, e: n, from: 0, deep: 0, kids: [0u64; 2] })
+    let first = 0u64
+    while first < tops.len() {
+        let some: Vec<u64> = Vec.new()
+        for k in first..tops.len() {
+            if tops[k].e - tops[k].s > large {
+                some.push(k)
+            }
+        }
+        first = tops.len()
+        let next = std.sync.Atomic.new<u64>(0u64)
+        let parts = std.tasks.run_workers(std.num.min(threads, some.len())) { r: u64 =>
+            let made: Vec<(u64, Vec<u32>, Option<(u64, (simd<f32, 8>, simd<f32, 8>), (simd<f32, 8>, simd<f32, 8>))>)> = Vec.new()
+            loop {
+                let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if j >= some.len() {
+                    break
+                }
+                let t = tops[some[j]]
+                let (own, two) = halve_part(all[0..n], held[t.of], t, most)
+                made.push((some[j], move own, two))
+            }
+            made
+        }
+        for part in move parts {
+            for item in move part {
+                let (k, own, two) = item
+                if two is .Some(h) {
+                    let t = tops[k]
+                    // Once both sides have numbers of their own, those that they came from are of no more use.
+                    left[t.of] -= 1
+                    if left[t.of] == 0 {
+                        held[t.of] = Vec.new()
+                    }
+                    let of = held.len()
+                    let size = t.e - t.s
+                    tops[k].kids = [tops.len(), tops.len() + 1]
+                    tops.push(Top { at: h.1, of, s: 0, e: h.0, from: t.from, deep: t.deep + 1, kids: [0u64; 2] })
+                    tops.push(Top { at: h.2, of, s: h.0, e: size, from: t.from + h.0, deep: t.deep + 1, kids: [0u64; 2] })
+                    held.push(own)
+                    left.push(2u64)
+                }
+            }
+        }
+    }
+    // The parts that are left, each a tree of its own.
+    let rest: Vec<u64> = Vec.new()
+    for k in 0..tops.len() {
+        if tops[k].kids[0] == 0 {
+            rest.push(k)
+        }
+    }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let parts = std.tasks.run_workers(std.num.min(threads, rest.len())) { r: u64 =>
+        let made: Vec<(u64, Vec<Node>, Vec<u32>)> = Vec.new()
+        loop {
+            let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= rest.len() {
+                break
+            }
+            let t = tops[rest[j]]
+            let (ns, ids) = split_part(all[0..n], held[t.of], t, most)
+            made.push((rest[j], move ns, move ids))
+        }
+        made
+    }
+    let subs: Vec<(Vec<Node>, Vec<u32>)> = bleedner.math.room(tops.len())
+    let size: Vec<u64> = bleedner.math.filled(tops.len(), 1u64)
+    while subs.len() < tops.len() {
+        subs.push((Vec.new<Node>(), Vec.new<u32>()))
+    }
+    for part in move parts {
+        for item in move part {
+            let (k, ns, ids) = item
+            size[k] = ns.len()
+            subs[k] = (move ns, move ids)
+        }
+    }
+    // Both sides of a part come after it.
+    let k = tops.len()
+    while k > 0 {
+        k -= 1
+        let kids = tops[k].kids
+        if kids[0] > 0 {
+            size[k] = 1 + size[kids[0]] + size[kids[1]]
+        }
+    }
+    let nodes: Vec<Node> = bleedner.math.room<Node>(size[0])
+    let idx: Vec<u32> = bleedner.math.room<u32>(n)
+    let todo: Vec<u64> = [0u64]
+    while todo.len() > 0 {
+        let k = todo.pop() ?? 0
+        let kids = tops[k].kids
+        if kids[0] > 0 {
+            nodes.push(Node { b: ends(tops[k].at.0), start: (size[kids[0]] + 1).to_u32(), count: 0 })
+            todo.push(kids[1])
+            todo.push(kids[0])
+        } else {
+            nodes.append_copy(subs[k].0)
+            idx.append_copy(subs[k].1)
+        }
+    }
+    (nodes, idx)
+}
+
+/// Puts what `idx` tells at each place there, in place: round each circle of those that take the place of the next.
+fn order_tris(mut v: Vec<Tri>, from: u64, idx: Vec<u32>) {
+    let done: Vec<bool> = bleedner.math.filled(idx.len(), false)
+    for i in 0..idx.len() {
+        let j = i
+        while !done[j] {
+            done[j] = true
+            let next = idx[j].to_u64()
+            if next != i {
+                v.swap(from + j, from + next)
+                j = next
+            }
+        }
+    }
+}
+
+/// Puts what `idx` tells at each place there, in place: round each circle of those that take the place of the next.
+fn order_attrs(mut v: Vec<TriAttr>, from: u64, idx: Vec<u32>) {
+    let done: Vec<bool> = bleedner.math.filled(idx.len(), false)
+    for i in 0..idx.len() {
+        let j = i
+        while !done[j] {
+            done[j] = true
+            let next = idx[j].to_u64()
+            if next != i {
+                v.swap(from + j, from + next)
+                j = next
+            }
+        }
+    }
+}
+
+/// One of the two lists, as the threads have it.
+fn order_locked(tris: std.sync.Mutex<Vec<Tri>>, attrs: std.sync.Mutex<Vec<TriAttr>>, first: bool, from: u64, idx: Vec<u32>) {
+    if first {
+        tris.with { mut v => order_tris(mut v, from, idx) }
+    } else {
+        attrs.with { mut v => order_attrs(mut v, from, idx) }
+    }
+}
+
+/// The box of triangle `i`, or of a piece of a strand (`hair`), with its number.
+@inline(always)
+fn box_of(tris: [Tri], i: u64, hair: bool) -> simd<f32, 8> {
+    let t = tris[i]
+    // As the bits of a normal number, which cost no more than others.
+    let n = std.f32.from_bits(i.to_u32() ^ 0x4000_0000)
+    let r = if hair { t.e2.x } else { 0.0 }
+    let c = if hair { t.p0 } else { t.p0.add(t.e2) }
+    both(both(boxed(t.p0, r, n), boxed(t.p0.add(t.e1), r, n)), boxed(c, r, n))
+}
+
+/// The boxes of as many triangles as there is room for, from s on.
+fn put_boxes(tris: [Tri], s: u64, hair: bool, mut to: [simd<f32, 8>]) {
+    for i in 0..to.len() {
+        to[i] = box_of(tris, s + i, hair)
+    }
+}
+
+/// The box around what of a triangle lies between two planes across `axis`, with the number `n`.
+fn slab(t: Tri, axis: u64, lo: f64, hi: f64, n: f32) -> simd<f32, 8> {
+    let p: [bleedner.math.V3; 3] = [t.p0, t.p0.add(t.e1), t.p0.add(t.e2)]
+    // More than rounding can move where a side goes through a plane.
+    let r = 1e-9 * (t.e1.axis(axis).abs() + t.e2.axis(axis).abs())
+    let out = none()
+    for i in 0u64..3 {
+        let a = p[i]
+        let c = p[(i + 1) % 3]
+        let x = a.axis(axis)
+        let y = c.axis(axis)
+        if x >= lo && x <= hi {
+            out = both(out, boxed(a, r, n))
+        }
+        for at in [lo, hi] {
+            if (x < at && y > at) || (x > at && y < at) {
+                out = both(out, boxed(a.add(c.sub(a).mul((at - x) / (y - x))), r, n))
+            }
+        }
+    }
+    out
+}
+
+/// How much larger the half surface of a triangle's box is than a triangle needs, 0 if that is little for its size:
+/// long thin ones that lie across the axes have boxes that most rays meet for nothing.
+@inline(always)
+fn spare(t: Tri, b: simd<f32, 8>) -> f64 {
+    let c = t.e1.cross(t.e2)
+    let need = (c.x.abs() + c.y.abs() + c.z.abs()) * 0.5
+    let more = area(ends(b)) - need
+    if more > 4.0 * need { more } else { 0.0 }
+}
+
+/// How many boxes a triangle gets that has so much to spare.
+fn pieces_of(more: f64, much: f64) -> u64 {
+    if more <= much { 1u64 } else { std.num.min((more / much).sqrt().to_u64() + 1, 32u64) }
+}
+
+/// Whether the triangles have so much to spare that a ray meets more than some of their boxes for nothing. Not if light
+/// goes through any, as is not so for those of `solid` materials: it would do so once for each piece.
+@inline(never)
+fn too_long(tris: [Tri], attrs: [TriAttr], solid: Vec<bool>, all: simd<f32, 8>, boxes: Vec<simd<f32, 8>>) -> bool {
+    if solid.is_empty() {
+        return false
+    }
+    let sum = 0.0
+    for i in 0..boxes.len() {
+        sum += spare(tris[i], boxes[i])
+    }
+    if !(sum > 10.0 * area(ends(all))) || !sum.is_finite() {
+        return false
+    }
+    for a in attrs {
+        if !(a.mat.to_u64() < solid.len() && solid[a.mat.to_u64()]) {
+            return false
+        }
+    }
+    true
+}
+
+/// The boxes of triangles in `all`, and the box around their middles. Those with the most to spare have several, each
+/// around a piece, which come after the others.
+@inline(never)
+fn cut_long(tris: [Tri], all: simd<f32, 8>) -> (Vec<simd<f32, 8>>, simd<f32, 8>) {
+    let n = tris.len()
+    let boxes = bleedner.math.filled(n, none())
+    put_boxes(tris, 0, false, mut boxes[0..n])
+    // At most a quarter more boxes.
+    let much = 1e-3 * area(ends(all))
+    let long: Vec<(u64, f64)> = Vec.new()
+    for i in 0..n {
+        let more = spare(tris[i], boxes[i])
+        if more > much {
+            long.push((i, more))
+        }
+    }
+    loop {
+        let extra = 0u64
+        for l in long {
+            extra += pieces_of(l.1, much) - 1
+        }
+        if extra <= n / 4 + 64 {
+            break
+        }
+        much = much * 2.0
+    }
+    for l in long {
+        let k = pieces_of(l.1, much)
+        if k < 2 {
+            continue
+        }
+        let t = tris[l.0]
+        // Across the axis that its longest side goes along the most.
+        let e3 = t.e2.sub(t.e1)
+        let e = if t.e1.len2() >= t.e2.len2() && t.e1.len2() >= e3.len2() { t.e1 } else if t.e2.len2() >= e3.len2() { t.e2 } else { e3 }
+        let axis = if e.x.abs() >= e.y.abs() && e.x.abs() >= e.z.abs() { 0u64 } else if e.y.abs() >= e.z.abs() { 1u64 } else { 2u64 }
+        let x = t.p0.axis(axis)
+        let x1 = x + t.e1.axis(axis)
+        let x2 = x + t.e2.axis(axis)
+        let lo = bleedner.math.fmin(x, bleedner.math.fmin(x1, x2))
+        let step = (bleedner.math.fmax(x, bleedner.math.fmax(x1, x2)) - lo) / k.to_f64()
+        let number = boxes[l.0].to_array()[3]
+        for j in 0..k {
+            let from = if j == 0 { -1e300 } else { lo + step * j.to_f64() }
+            let to = if j + 1 == k { 1e300 } else { lo + step * (j + 1).to_f64() }
+            let b = slab(t, axis, from, to, number)
+            if j == 0 {
+                boxes[l.0] = b
+            } else {
+                boxes.push(b)
+            }
+        }
+    }
+    let mids = none()
+    for b in boxes {
+        mids = both(mids, middle(b))
+    }
+    (boxes, mids)
+}
+
+/// The numbers of the triangles of some boxes (see `boxed`).
+fn numbers(boxes: Vec<simd<f32, 8>>) -> Vec<u32> {
+    let idx: Vec<u32> = bleedner.math.room<u32>(boxes.len())
+    for b in boxes {
+        idx.push(b.to_array()[3].to_bits() ^ 0x4000_0000)
+    }
+    idx
+}
+
+// DONE above
+
+fn Bvh.none() -> Bvh {
+    Bvh.new(Vec.new<Tri>(), Vec.new<TriAttr>())
+}
+
+fn Bvh.new(move tris: Vec<Tri>, move attrs: Vec<TriAttr>) -> Bvh {
+    Bvh { wides: Vec.new<Wide>(), quads: Vec.new<Quad>(), locks: Vec.new<Lock>(), tris, attrs, rank: Vec.new<u32>() }
+}
+
+/// Puts the triangles after the first `from0`, which are in the tree, in it too; `hair` packs pieces of strands instead,
+/// and with `threads` 0 they are only to be drawn. `solid` tells which materials let no light through (see `too_long`).
+@inline(never)
+fn Bvh.build(mut b: Bvh, from0: u64, hair: bool, threads: u64, solid: Vec<bool>) {
+    if threads == 0 {
+        // Only to be drawn.
+        return
+    }
+    let from = std.num.min(std.num.min(from0, b.tris.len()), b.attrs.len())
+    let n = b.tris.len() - from
+    let boxes = bleedner.math.filled(n, none())
+    put_boxes(b.tris[from..from + n], 0, hair, mut boxes[0..n])
+    let all = none()
+    let mids = none()
+    for bx in boxes {
+        all = both(all, bx)
+        mids = both(mids, middle(bx))
+    }
+    let long = !hair && too_long(b.tris[from..from + n], b.attrs[from..from + n], solid, all, boxes)
+    let nodes = split(mut boxes, 0u64, 0u64, (all, mids), if hair { 8u64 } else { 4u64 }, if threads > 1 { threads * 2 } else { 1 })
+    let idx = numbers(boxes)
+    // Into the order of the tree, in place: round each circle of those that take the place of the next. The
+    // top bit marks the ones done.
+    let i = 0u64
+    while i < n {
+        let j = i
+        let k = idx[i]
+        while k < DONE {
+            idx[j] = k | DONE
+            let next = k.to_u64()
+            if next != i {
+                b.tris.swap(from + j, from + next)
+                b.attrs.swap(from + j, from + next)
+            }
+            j = next
+            k = idx[j]
+        }
+        i += 1
+    }
+    if hair {
+        let r = locks(nodes, b.tris[from..from + n])
+        widen(nodes, r.1, mut b.wides)
+        b.locks = r.0
+    } else {
+        // With several boxes for the long ones there is another tree, but they stay in the order of this one: by that lights
+        // are picked and strands made.
+        let places: Vec<u32> = Vec.new()
+        if long {
+            let (some, at) = cut_long(b.tris[from..from + n], all)
+            nodes = split(mut some, 0u64, 0u64, (all, at), 4u64, 1)
+            places = numbers(some)
+        }
+        let first = quads(nodes, b.tris[from..from + n], from, idx, places, mut b.quads)
+        widen(nodes, first, mut b.wides)
+    }
+}
+
+/// `build` on all threads, if there are enough triangles for that: the same tree.
+@inline(never)
+fn Bvh.build_on(mut b: Bvh, from0: u64, hair: bool, threads: u64, solid: Vec<bool>) needs { std.tasks.Tasks } {
+    if threads == 0 {
+        // Only to be drawn.
+        return
+    }
+    let from = std.num.min(std.num.min(from0, b.tris.len()), b.attrs.len())
+    let n = b.tris.len() - from
+    if threads < 2 || n < FORK {
+        b.build(from0, hair, threads, solid)
+        return
+    }
+    let boxes = bleedner.math.filled(n, none())
+    let each = std.num.max(n / (threads * 4), 512) + 1
+    std.tasks.par_for_chunks_mut(mut boxes[0..n], each) { k, mut to => put_boxes(b.tris[from..from + n], k * each, hair, mut to) }
+    let all = none()
+    let mids = none()
+    for bx in boxes {
+        all = both(all, bx)
+        mids = both(mids, middle(bx))
+    }
+    let long = !hair && too_long(b.tris[from..from + n], b.attrs[from..from + n], solid, all, boxes)
+    let (nodes, idx) = split_on(boxes, (all, mids), if hair { 8u64 } else { 4u64 }, threads)
+    boxes = Vec.new()
+    // Into the order of the tree, in place: the triangles and what goes with them at the same time.
+    let tris = std.sync.Mutex.new(std.mem.take(mut b.tris))
+    let attrs = std.sync.Mutex.new(std.mem.take(mut b.attrs))
+    let _ = std.tasks.run_workers(2) { k: u64 =>
+        if k == 0 {
+            order_locked(tris, attrs, true, from, idx)
+        } else {
+            order_locked(tris, attrs, false, from, idx)
+        }
+        k
+    }
+    b.tris = std.sync.Mutex.into_inner(move tris)
+    b.attrs = std.sync.Mutex.into_inner(move attrs)
+    if hair {
+        let r = locks(nodes, b.tris[from..from + n])
+        widen(nodes, r.1, mut b.wides)
+        b.locks = r.0
+    } else {
+        // With several boxes for the long ones there is another tree, but they stay in the order of this one: by that lights
+        // are picked and strands made.
+        let places: Vec<u32> = Vec.new()
+        if long {
+            let (some, at) = cut_long(b.tris[from..from + n], all)
+            let (ns, ps) = split_on(some, (all, at), 4u64, threads)
+            nodes = move ns
+            places = move ps
+        }
+        let first = quads(nodes, b.tris[from..from + n], from, idx, places, mut b.quads)
+        widen(nodes, first, mut b.wides)
+    }
+}
+
+/// Closest hit; with `opaque`, an any-hit query that returns a hit on an
+/// opaque triangle as soon as one is found and otherwise multiplies the
+/// transmittance of every see-through triangle into `tr` (order-free).
+@inline(never)
+@overflow(wrap)
+fn Bvh.traverse(bvh: Bvh, o: bleedner.math.V3, d: bleedner.math.V3, tmax: f64, shadow: Option<view Ctx>, mut tr: bleedner.math.V3, mut stack: [(u32, f32); 512]) -> Option<Hit> {
+    let ray = Ray.new(o, d, tmax)
+    stack[0] = (0u32, -1.0f32)
+    let at: [simd<f64, 4>; 4] = [splat4(0.0); 4]
+    let best: Option<Hit> = .None
+    // How far to look, and the nearest hit so far: how far off it counts as, coarsely, and which triangle.
+    let tbest = tmax
+    let nearest: (u64, u32) = (std.u64.MAX, std.u32.MAX)
+    loop {
+        let c = bvh.leaf(mut ray, mut stack)
+        if c == 0 {
+            return best
+        }
+        // Four triangles at a time, as lanes; then the hits in order.
+        let g = (c >> 5).to_u64()
+        let left = (c & 31).to_u64()
+        while left > 0 {
+            let qd: view Quad = bvh.quads[g]
+            let bits0 = meet(qd, o, d, tbest, mut at)
+            if bits0 != 0 {
+                let ua = at[0].to_array()
+                let va = at[1].to_array()
+                let ta = at[2].to_array()
+                let front = at[3].to_array()
+                let bits = bits0
+                while bits != 0 {
+                    let j = bits.trailing_zeros()
+                    bits &= bits - 1
+                    let u = ua[j % 4]
+                    let v = va[j % 4]
+                    let tt = ta[j % 4]
+                    if tt < tbest {
+                        let k = qd.tri[j % 4].to_u64()
+                        if shadow is .None {
+                            // Where two surfaces lie in one plane, as those of a glass and
+                            // the table under it, a ray enters the one, and does not leave
+                            // the other into a gap that is not there. Of two alike, it meets
+                            // the later part, as if that lay on top, whatever the tree.
+                            let far = tt * if front[j % 4] > 0.0 { 1.0 - 1e-9 } else { 1.0 + 1e-9 }
+                            let was = qd.was[j % 4]
+                            // Without the last 19 bits, equal is what differs by a ten billionth.
+                            let cell = far.to_bits() >> 19
+                            let take = cell < nearest.0
+                            if cell == nearest.0 && best is .Some(b) {
+                                take = bvh.above(k, b.tri, was < nearest.1)
+                            }
+                            if take {
+                                nearest = (cell, was)
+                                tbest = bleedner.math.fmin(tmax, far * (1.0 + 2e-9))
+                                ray.best = bound(tbest)
+                                best = .Some(Hit { t: tt, u, v, tri: k })
+                            }
+                        } else if shadow is .Some(c) {
+                            let mi = bvh.attrs[k].mat.to_u64()
+                            if c.opaque[mi] {
+                                return .Some(Hit { t: tt, u, v, tri: k })
+                            }
+                            let t = bvh.tris[k]
+                            let pt = pass_through(c.mats[mi], c.there(mi, (k, u, v)), across(t.e1, t.e2), d, tt)
+                            tr = tr.hadamard(pt)
+                            if tr.max_comp() < 1e-3 {
+                                return .Some(Hit { t: tt, u, v, tri: k })
+                            }
+                        }
+                    }
+                }
+            }
+            left -= std.num.min(left, 4)
+            g += 1
+        }
+        if ray.sp == 0 {
+            return best
+        }
+    }
+}
+
+fn lane_v(v: bleedner.math.V3) -> [simd<f32, 8>; 3] {
+    [splat8(v.x.to_f32()), splat8(v.y.to_f32()), splat8(v.z.to_f32())]
+}
+
+/// `traverse` for strands. Light goes on through one, and takes on its colour.
+@inline(never)
+@overflow(wrap)
+fn Bvh.strands(bvh: Bvh, o: bleedner.math.V3, d: bleedner.math.V3, tmax: f64, shadow: bool, mut tr: bleedner.math.V3, mut stack: [(u32, f32); 512]) -> Option<Hit> {
+    let ray = Ray.new(o, d, tmax)
+    stack[0] = (0u32, -1.0f32)
+    let from = lane_v(o.sub(bvh.tris[0].p0))
+    let to = lane_v(d)
+    let at: [simd<f32, 8>; 3] = [splat8(0.0); 3]
+    let best: Option<Hit> = .None
+    let near = tmax.to_f32()
+    loop {
+        let c = bvh.leaf(mut ray, mut stack)
+        if c == 0 {
+            return best
+        }
+        let g = (c >> 5).to_u64()
+        let left = (c & 31).to_u64()
+        while left > 0 {
+            let q: view Lock = bvh.locks[g]
+            let res = touch(q.p, from, to, near, at)
+            let bits0 = res.0
+            if bits0 != 0 {
+                let ua = res.1[0].to_array()
+                let va = res.1[1].to_array()
+                let ta = res.1[2].to_array()
+                let bits = bits0
+                while bits != 0 {
+                    let j = bits.trailing_zeros()
+                    bits &= bits - 1
+                    let t = ta[j % 8]
+                    let hit = Hit { t: t.to_f64(), u: ua[j % 8].to_f64(), v: va[j % 8].to_f64(), tri: q.base.to_u64() + j }
+                    if shadow {
+                        let e = bright(unpack(bvh.attrs[hit.tri].edge))
+                        tr = tr.hadamard(e.mul(0.5))
+                        // Of what is left when that is little, some goes on as if it were more, and the rest ends.
+                        let left2 = tr.max_comp() * 2.0
+                        if left2 < 1.0 {
+                            if bleedner.math.hash32(t.to_bits()).to_f64() * 2.3283064365386963e-10 >= left2 {
+                                return .Some(hit)
+                            }
+                            tr = tr.mul(1.0 / left2)
+                        }
+                    } else if t < near {
+                        near = t
+                        ray.best = bound(hit.t)
+                        best = .Some(hit)
+                    }
+                }
+            }
+            if left > 8u64 { left -= 8u64 } else { left = 0u64 }
+            g += 1
+        }
+        if ray.sp == 0 {
+            return best
+        }
+    }
+}
+
+/// Whether triangle `a` is of a later part than `b`, or `first` when they are of the same.
+fn Bvh.above(bvh: Bvh, a: u64, b: u64, first: bool) -> bool {
+    let ma = bvh.place(a)
+    let mb = bvh.place(b)
+    ma > mb || (ma == mb && first)
+}
+
+/// The number of the material of triangle `k` in the order of the parts.
+@inline(never)
+fn Bvh.place(bvh: Bvh, k: u64) -> u32 {
+    let m = bvh.attrs[k].mat
+    if m.to_u64() < bvh.rank.len() { bvh.rank[m.to_u64()] } else { m }
+}
+
+/// The next leaf that the ray meets, nearer ones first, as `Wide` has it, 0 when there are no more. On its
+/// own, so that all it needs stays in registers.
+@inline(never)
+@overflow(wrap)
+fn Bvh.leaf(bvh: Bvh, mut r: Ray, mut stack: [(u32, f32); 512]) -> u32 {
+    let ox = splat8(r.o[0])
+    let oy = splat8(r.o[1])
+    let oz = splat8(r.o[2])
+    let fx = splat8(r.f[0])
+    let fy = splat8(r.f[1])
+    let fz = splat8(r.f[2])
+    let ix = splat8(r.i[0])
+    let iy = splat8(r.i[1])
+    let iz = splat8(r.i[2])
+    let nx = r.side
+    let ny = r.side / 2
+    let nz = r.side / 4
+    let most = r.best[1]
+    let zero = splat8(0.0f32)
+    let best = splat8(r.best[0])
+    let sp = r.sp
+    while sp > 0 {
+        // The next deferred node that can still beat the best hit.
+        sp -= 1
+        let e = stack[sp]
+        let c = e.0
+        let on = e.1 <= most
+        while on {
+            if (c & 31) > 0 {
+                r.sp = sp
+                return c
+            }
+            // Test the children (the slab test of each, as lanes), descend into the nearest, defer the others.
+            let w: view Wide = bvh.wides[(c >> 5).to_u64()]
+            // The distances inside each box, from 0 and to the best hit. NaNs from 0 * inf
+            // leave the other operand.
+            let tn = gt8((w.b[0][nx % 2] - ox) * ix, gt8((w.b[1][ny % 2] - oy) * iy, gt8((w.b[2][nz % 2] - oz) * iz, zero)))
+            let tf = lt8((w.b[0][1 - nx % 2] - fx) * ix, lt8((w.b[1][1 - ny % 2] - fy) * iy, lt8((w.b[2][1 - nz % 2] - fz) * iz, best)))
+            let m = (tn <= tf * splat8(1.000001f32)).bitmask().to_u64()
+            if m == 0 {
+                on = false
+            } else {
+                let k = m.trailing_zeros()
+                m &= m - 1
+                c = w.kid[k % 8]
+                if m != 0 {
+                    let ts = tn.to_array()
+                    let t = ts[k % 8]
+                    let base = sp
+                    while m != 0 {
+                        // The nearest so far in hand, the others deferred, farther ones first.
+                        let kk = m.trailing_zeros()
+                        m &= m - 1
+                        let fc = w.kid[kk % 8]
+                        let ft = ts[kk % 8]
+                        if ft < t {
+                            let tc = c
+                            let tt = t
+                            c = fc
+                            t = ft
+                            fc = tc
+                            ft = tt
+                        }
+                        let at = sp
+                        while at > base && stack[at - 1].1 < ft {
+                            stack[at] = stack[at - 1]
+                            at -= 1
+                        }
+                        if at < 509 {
+                            stack[at] = (fc, ft)
+                            sp += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r.sp = 0
+    0
+}
+
+/// Fraction of light a shadow ray carries through a see-through surface:
+/// the alpha cutout passes untinted, glass passes what Fresnel does not
+/// reflect, tinted once on entry.
+fn pass_through(m: bleedner.mesh.Material, alpha: f64, ng: bleedner.math.V3, d: bleedner.math.V3, t: f64) -> bleedner.math.V3 {
+    let tm = alpha * bleedner.math.clamp(m.transmission, 0.0, 1.0) * (1.0 - bleedner.math.clamp(m.metallic, 0.0, 1.0))
+    let cos = ng.dot(d)
+    let front = cos < 0.0
+    let ior = bleedner.math.fmax(m.ior, 1.0001)
+    // Leaving glass or water too, Fresnel is that of the angle outside, as the ray goes on straight where light bends: through a
+    // pane it comes out at the angle at which it went in, and the sun reaches the bottom of a pond at every angle. Taken for the
+    // angle inside, nothing would come through a pane at more than 42 degrees.
+    let fr = fresnel_dielectric(cos.abs(), ior)
+    // With an absorption depth, the ray is taken to start inside the medium it leaves.
+    let tint = if m.depth > 0.0 {
+        if front { bleedner.math.V3.splat(1.0) } else { absorb(medium(m), t) }
+    } else if front {
+        m.color
+    } else {
+        bleedner.math.V3.splat(1.0)
+    }
+    bleedner.math.V3.splat(1.0 - alpha).add(tint.mul(tm * (1.0 - fr)))
+}
+
+/// Three numbers from 0 to 1, in ten bits each.
+@inline(never)
+fn pack(c: simd<f64, 4>) -> u32 {
+    let a = (c * splat4(1023.0)).to_array()
+    let f0 = a[0].to_u64()
+    let f1 = a[1].to_u64()
+    let f2 = a[2].to_u64()
+    std.num.min(f0, 1023u64).to_u32() | (std.num.min(f1, 1023u64).to_u32() << 10) | (std.num.min(f2, 1023u64).to_u32() << 20)
+}
+
+/// How dark a strand is, from `pack`. `bright` gives the share of light that it scatters: 1 less the
+/// square, as what counts in a coat is how little less than all that is.
+fn unpack(e: u32) -> bleedner.math.V3 {
+    bleedner.math.v3(((e >> 0u32) & 1023u32).to_f64() * (1.0 / 1023.0), ((e >> 10u32) & 1023u32).to_f64() * (1.0 / 1023.0), ((e >> 20u32) & 1023u32).to_f64() * (1.0 / 1023.0))
+}

@@ -1,0 +1,6 @@
+# A picture with holes: upstream leaves this to the CPU. Ours may do it on the card, if it is right.
+leaf = box(1.2,0.01,1.2, at=(0,0,0.65)) | mat(texture="holes.png", tscale=0.6)
+ball = sphere(0.3, segs=48, at=(0,0.6,0.4)) | mat("red_plastic")
+light("area", at=(-1.5,-2.5,2.5), look=(0,0,0.4), size=0.5, power=200)
+camera((0.6,-3,1.2), (0,0,0.55), fov=36)
+render(size=(480,270), spp=64)

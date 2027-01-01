@@ -1,0 +1,4 @@
+plate = (box(3,3,0.3) - cyl(0.17,1,segs=32,at=[(-1.2+0.48*i,-1.2+0.48*j,0) for i in range(6) for j in range(6)])) | bevel(all,0.03,segs=2) | move(0,0,0.16) | mat("m",color=(0.25,0.5,0.55),roughness=0.35)
+light("area",at=(-3,-3,4),look=(0,0,0),power=600,size=1.5)
+camera((-1.9,-2.9,1.5),(-0.45,-0.85,0.1),fov=32)
+render(size=(720,480),spp=128)

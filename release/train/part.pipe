@@ -1,0 +1,5 @@
+# A machine part: rims, holes, a pattern, and a second one as a copy.
+plate = box(0.12, 0.08, 0.012, z0=0) | bevel(vertical, 0.01, segs=4) | cut(cyl(0.004, 0.05, segs=24), at=[(x,y,0) for x in (-0.05,0.05) for y in (-0.03,0.03)])
+boss = cyl(0.02, 0.03, z0=0.01) | add(cyl(0.012, 0.05, z0=0.01)) | cut(cyl(0.007, 0.2)) | bevel(top_rim, 0.001)
+ring = torus(0.03, 0.004, at=(0,0,0.045)) | mat("brass")
+bolt = polygon(6, 0.008, 0.006) | add(cyl(0.004, 0.03, z0=-0.03)) | move(0.05, 0.03, 0.02) | mat("steel")

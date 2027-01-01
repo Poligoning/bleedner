@@ -1,0 +1,32 @@
+# A small house of 20 by 20 studs from the building pieces; `bleedner spec kit` explains them.
+units("stud")
+pivot(base)
+W = 20
+D = 20
+
+ground_floor = slab(W, D) | mat("concrete")
+front = wall(W, miter=both, door=0, window=[-6.5, 6.5], at=(0, -D/2 + 0.5, 0)) | mat("clay", color="#d9c3a0")
+right = wall(D, miter=both, window=[-4, 4], rot=(0, 0, 90), at=(W/2 - 0.5, 0, 0)) | mat("clay", color="#d9c3a0")
+back = wall(W, miter=both, window=[-5, 5], rot=(0, 0, 180), at=(0, D/2 - 0.5, 0)) | mat("clay", color="#d9c3a0")
+left = wall(D, miter=both, rot=(0, 0, 270), at=(-W/2 + 0.5, 0, 0)) | mat("clay", color="#d9c3a0")
+inner = wall(W - 2, door=5, at=(0, 2, 0)) | mat("clay", color="#e8dcc8")
+top = roof(W, D, 7, at=(0, 0, 10)) | mat("clay", color="#8a3b2a")
+
+door = door_frame(at=(0, -D/2 + 0.5, 0)) | mat("wood", color="#5a3c22")
+_front = [(x, -D/2 + 0.5, 3) for x in (-6.5, 6.5)]
+_back = [(x, D/2 - 0.5, 3) for x in (-5, 5)]
+_side = [(W/2 - 0.5, y, 3) for y in (-4, 4)]
+windows_front = window(at=_front) | mat("white_paint")
+windows_back = window(at=_back) | mat("white_paint")
+windows_right = window(rot=(0, 0, 90), at=_side) | mat("white_paint")
+panes = pane(at=_front + _back) | add(pane(rot=(0, 0, 90), at=_side)) | mat("glass")
+
+step = slab(8, 3, at=(0, -D/2 - 1.5, -0.5), t=0.5) | mat("concrete")
+porch = pillar(1, 8, base=0.25, at=[(-3.5, -D/2 - 2.4, -0.5), (3.5, -D/2 - 2.4, -0.5)]) | add(box(8.5, 3.5, 0.5, z0=7.5) | move(0, -D/2 - 1.75, 0)) | mat("white_paint")
+fence_left = fence(10, end=true, at=(-10, -D/2 - 6, -1)) | mat("white_paint")
+fence_right = fence(10, end=true, at=(10, -D/2 - 6, -1)) | mat("white_paint")
+group("House", ["ground_floor", "front", "right", "back", "left", "inner", "top", "door", "windows_front", "windows_back", "windows_right", "panes", "step", "porch", "fence_left", "fence_right"])
+
+camera((34, -46, 24), (0, -1, 5), fov=38)
+light("sun", dir=(-0.5, 0.7, -0.9), power=3)
+render(size=(800, 560), spp=48)

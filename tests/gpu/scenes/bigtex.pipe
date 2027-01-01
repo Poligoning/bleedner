@@ -1,0 +1,8 @@
+# Large pictures, not square, boxed on and by UVs, seen from close by and at a flat angle, and one of a single pixel.
+floor1 = box(8,8,0.1, at=(0,2,-0.05)) | mat(texture="big.png", tscale=2, rough_tex="long.png")
+wall = box(2.4,0.1,1.4, at=(-0.6,1,0.7)) | unwrap() | mat(texture="big.png", normal_tex="normal.png", bump=1)
+ball = sphere(0.35, segs=64, at=(0.9,0,0.35)) | unwrap() | mat(texture="long.png", clearcoat=1)
+dot = box(0.3, at=(0,-0.5,0.15)) | mat(texture="dot.png")
+light("area", at=(-1.5,-2.5,3), look=(0,0,0.4), size=1, power=250)
+camera((0.2,-3.2,0.9), (0,0.3,0.45), fov=42)
+render(size=(480,270), spp=64)

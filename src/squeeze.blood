@@ -1,0 +1,456 @@
+// Deflate for pictures that are made once and sent around, as those of bake.blood: with Huffman codes made for each block,
+// and a short look at the last places that began alike. Files are a fifth smaller than those of `export.deflate`, in less
+// time; that one stays as it is, for what it gives is known to the byte.
+
+namespace bleedner.squeeze
+
+/// Pieces in a block.
+const BLOCK: u64 = 32768
+/// For each hash of four bytes the last places that had it, the latest first.
+const WAYS: u64 = 4
+const SLOTS: u64 = 32768
+/// Places count from here on, so that what is not there is too far away.
+const AWAY: u64 = 65536
+const FAR: u64 = 32768
+/// The shortest stretch that is told as a copy of one before, and up to which length all places in one are remembered.
+const LEAST: u64 = 4
+const SHORT: u64 = 16
+
+/// Literals, the end and lengths; distances; lengths of codes.
+const SYMBOLS: u64 = 286
+const WAYS_BACK: u64 = 30
+/// The order in which a block tells how long the codes for lengths of codes are.
+const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Bits, the first the lowest. Fewer than 32 wait in `acc`.
+struct Bits {
+    out: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+
+/// Adds `count` bits, 32 at most.
+@inline(always)
+@overflow(wrap)
+fn Bits.put(mut w: Bits, bits: u32, count: u32) {
+    w.acc |= bits.to_u64() << w.n
+    w.n += count
+    if w.n >= 32 {
+        w.out.push_u32_le((w.acc & 0xffff_ffff).to_u32())
+        w.acc >>= 32
+        w.n -= 32
+    }
+}
+
+/// Adds a code as `codes` gives it.
+@inline(always)
+fn Bits.code(mut w: Bits, c: u32) {
+    w.put(c & 0xff_ffff, c >> 24)
+}
+
+/// How long a Huffman code for each symbol is, `most` at most, by how often it comes; 0 for what does not come.
+fn lengths(counts: [u32], most: u64) -> Vec<u8> {
+    let out = bleedner.math.filled(counts.len(), 0u8)
+    // Those that come, the rarest first.
+    let keys: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < counts.len() {
+        if counts[i] > 0 {
+            keys.push(counts[i].to_u64() << 16 | i)
+        }
+        i += 1
+    }
+    keys.sort()
+    let n = keys.len()
+    if n < 2 {
+        for k in keys {
+            out[k & 65535] = 1u8
+        }
+        return out
+    }
+    // Two rows that both grow: the symbols, and the pairs made of the two that come least. Of each the pair it is in.
+    let sums: Vec<u64> = Vec.new()
+    let up = bleedner.math.filled(n * 2 - 1, 0u64)
+    let a = 0u64
+    let b = 0u64
+    while sums.len() < n - 1 {
+        let sum = 0u64
+        for s in 0..2 {
+            if b >= sums.len() || a < n && keys[a] >> 16 <= sums[b] {
+                sum += keys[a] >> 16
+                up[a] = n + sums.len()
+                a += 1
+            } else {
+                sum += sums[b]
+                up[n + b] = n + sums.len()
+                b += 1
+            }
+        }
+        sums.push(sum)
+    }
+    // How many codes there are of each length. What would be longer than `most` takes room from shorter ones.
+    let deep = bleedner.math.filled(n * 2 - 1, 0u64)
+    let of: [u64; 16] = [0u64; 16]
+    let room = 0u64
+    i = n * 2 - 2
+    while i > 0 {
+        i -= 1
+        deep[i] = deep[up[i]] + 1
+        if i < n {
+            let l = std.num.min(deep[i], most)
+            of[l] += 1
+            room += 1u64 << (most - l)
+        }
+    }
+    while room > 1u64 << most {
+        let l = most - 1
+        while of[l] == 0 {
+            l -= 1
+        }
+        of[l] -= 1
+        of[l + 1] += 2
+        of[most] -= 1
+        room -= 1
+    }
+    i = 0
+    let l = most
+    while l > 0 {
+        let k = 0u64
+        while k < of[l] {
+            out[keys[i] & 65535] = l.to_u8()
+            i += 1
+            k += 1
+        }
+        l -= 1
+    }
+    out
+}
+
+/// The codes that deflate gives to symbols with codes so long: the first bit the lowest, and above 2^24 how many bits.
+@overflow(wrap)
+fn codes(long: [u8]) -> Vec<u32> {
+    let of: [u32; 17] = [0u32; 17]
+    for l in long {
+        if l > 0 {
+            of[l.to_u64() + 1] += 1
+        }
+    }
+    let next: [u32; 17] = [0u32; 17]
+    let k = 2u64
+    while k < 17 {
+        next[k] = (next[k - 1] + of[k]) << 1
+        k += 1
+    }
+    let out: Vec<u32> = Vec.new()
+    for l in long {
+        let at = l.to_u64()
+        if at == 0 {
+            out.push(0u32)
+        } else {
+            out.push(bleedner.math.rev32(next[at]) >> (32 - l.to_u32()) | l.to_u32() << 24)
+            next[at] += 1
+        }
+    }
+    out
+}
+
+/// The symbol of a distance less one, and how many more bits it has.
+@inline(always)
+@overflow(wrap)
+fn back(x: u32) -> (u32, u32) {
+    let k: u32 = if x < 4 { 0 } else { 30 - x.leading_zeros() }
+    (k * 2 + (x >> k), k)
+}
+
+/// What each length is told with, from 0 on: its symbol less 257, and above 256 how many more bits.
+fn spans() -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let c = 0u64
+    let l = 0u64
+    while l < 259 {
+        while c < 28 && bleedner.export.LBASE[c + 1].to_u64() <= l {
+            c += 1
+        }
+        out.push(c.to_u32() | bleedner.export.extra(c, 4).to_u32() << 8)
+        l += 1
+    }
+    out
+}
+
+/// A block of pieces: each a byte, or the length of a copy times 65536 and its distance less one.
+struct Block {
+    pieces: Vec<u32>,
+    marks: Vec<u32>,
+    backs: Vec<u32>,
+}
+
+/// How many bits symbols take that come so often, with codes so long.
+fn size(counts: [u32], long: [u8]) -> u64 {
+    let s = 0u64
+    let i = 0u64
+    while i < counts.len() {
+        s += counts[i].to_u64() * long[i].to_u64()
+        i += 1
+    }
+    s
+}
+
+/// Writes the block and empties it. `last`: no other comes.
+@inline(never)
+@overflow(wrap)
+fn Block.end(mut b: Block, spans: [u32], last: bool, mut w: Bits) {
+    b.marks[256] = 1
+    let long = lengths(b.marks, 15)
+    // Some readers want two distances at least.
+    let k = 0u64
+    while k < 2 {
+        b.backs[k] = std.num.max(b.backs[k], 1u32)
+        k += 1
+    }
+    let far = lengths(b.backs, 15)
+    let lits = SYMBOLS
+    while lits > 257 && long[lits - 1] == 0 {
+        lits -= 1
+    }
+    let fars = WAYS_BACK
+    while fars > 2 && far[fars - 1] == 0 {
+        fars -= 1
+    }
+    // The lengths of both in a row, with what is told for several alike: symbol, and its more bits above 256.
+    let all: Vec<u8> = Vec.new()
+    k = 0
+    while k < lits + fars {
+        all.push(if k < lits { long[k] } else { far[k - lits] })
+        k += 1
+    }
+    let told: Vec<u32> = Vec.new()
+    let often: [u32; 19] = [0u32; 19]
+    k = 0
+    while k < all.len() {
+        let x = all[k]
+        let run = 1u64
+        while k + run < all.len() && run < 138 && all[k + run] == x {
+            run += 1
+        }
+        let t = x.to_u32()
+        if x == 0 && run > 10 {
+            t = 18 | (run - 11).to_u32() << 8
+        } else if x == 0 && run > 2 {
+            t = 17 | (run - 3).to_u32() << 8
+        } else if k > 0 && all[k - 1] == x && run > 2 {
+            run = std.num.min(run, 6u64)
+            t = 16 | (run - 3).to_u32() << 8
+        } else {
+            run = 1
+        }
+        often[(t & 255).to_u64()] += 1
+        told.push(t)
+        k += run
+    }
+    let short = lengths(often[0..19], 7)
+    let tells = 19u64
+    while tells > 4 && short[ORDER[tells - 1].to_u64()] == 0 {
+        tells -= 1
+    }
+    // The codes that deflate knows by itself do for what is small.
+    let own = size(b.marks, long) + size(b.backs, far) + 14 + tells * 3 + size(often[0..19], short) + (often[16] * 2 + often[17] * 3 + often[18] * 7).to_u64()
+    let known: Vec<u8> = Vec.new()
+    k = 0
+    while k < 288 {
+        known.push(if k < 144 { 8u8 } else if k < 256 { 9u8 } else if k < 280 { 7u8 } else { 8u8 })
+        k += 1
+    }
+    let plain = bleedner.math.filled(WAYS_BACK, 5u8)
+    let fixed = size(b.marks, known) + size(b.backs, plain) <= own
+    w.put(if last { 1 } else { 0 }, 1)
+    w.put(if fixed { 1 } else { 2 }, 2)
+    if !fixed {
+        w.put((lits - 257).to_u32() | (fars - 1).to_u32() << 5 | (tells - 4).to_u32() << 10, 14)
+        k = 0
+        while k < tells {
+            w.put(short[ORDER[k].to_u64()].to_u32(), 3)
+            k += 1
+        }
+        let cs = codes(short)
+        for t in told {
+            let s = t & 255
+            w.code(cs[s.to_u64()])
+            if s > 15 {
+                w.put(t >> 8, if s == 16 { 2 } else if s == 17 { 3 } else { 7 })
+            }
+        }
+    }
+    let marks = if fixed { codes(known) } else { codes(long) }
+    let backs = if fixed { codes(plain) } else { codes(far) }
+    let marks = marks[0..SYMBOLS]
+    let backs = backs[0..WAYS_BACK]
+    for p in b.pieces {
+        if p < 65536 {
+            w.code(marks[p.to_u64()])
+            continue
+        }
+        let l = p >> 16
+        let s = spans[l.to_u64()]
+        let c = marks[257 + (s & 255).to_u64()]
+        w.put((c & 0xff_ffff) | (l - bleedner.export.LBASE[(s & 255).to_u64()].to_u32()) << (c >> 24), (c >> 24) + (s >> 8))
+        let (d, more) = back(p & 65535)
+        let c = backs[d.to_u64()]
+        w.put((c & 0xff_ffff) | (p & ((1u32 << more) - 1)) << (c >> 24), (c >> 24) + more)
+    }
+    w.code(marks[256])
+    b.pieces.clear()
+    for x in mut b.marks {
+        x = 0
+    }
+    for x in mut b.backs {
+        x = 0
+    }
+}
+
+/// Puts place i first among those of the four bytes x.
+@inline(always)
+@overflow(wrap)
+fn enter(mut seen: [u32], x: u32, i: u64) {
+    let h = slot(x)
+    seen[h + 3] = seen[h + 2]
+    seen[h + 2] = seen[h + 1]
+    seen[h + 1] = seen[h]
+    seen[h] = (i + AWAY).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+fn slot(x: u32) -> u64 {
+    (x.wrapping_mul(2654435761) >> 19).to_u64() * WAYS
+}
+
+/// `data` as deflate data (RFC 1951), for less than 2^31 bytes.
+@inline(never)
+@overflow(wrap)
+pub fn deflate(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    let w = Bits { out: bleedner.math.room(n / 4 + 64), acc: 0, n: 0 }
+    let spans = spans()
+    let b = Block { pieces: Vec.with_capacity(BLOCK), marks: bleedner.math.filled32(SYMBOLS, 0), backs: bleedner.math.filled32(WAYS_BACK, 0) }
+    let places = bleedner.math.filled32(SLOTS, 0)
+    let seen = places.slice_mut(0, SLOTS)
+    let i = 0u64
+    while i < n {
+        let best = LEAST - 1
+        let from = 0u64
+        if i + LEAST <= n {
+            let x = std.bytes.load_u32_le(data, i)
+            let most = std.num.min(n - i, 258u64)
+            let h = slot(x)
+            let k = 0u64
+            while k < WAYS {
+                let d = i + AWAY - seen[h + k].to_u64()
+                if d > FAR {
+                    break
+                }
+                // A longer one is as this up to the byte after the best so far.
+                if std.bytes.load_u32_le(data, i - d) == x && data[i - d + best] == data[i + best] {
+                    let l = bleedner.export.alike(data, i - d, i, most)
+                    if l > best {
+                        best = l
+                        from = d
+                        if l == most {
+                            break
+                        }
+                    }
+                }
+                k += 1
+            }
+            enter(mut seen, x, i)
+        }
+        if from > 0 {
+            b.pieces.push((best << 16 | (from - 1)).to_u32())
+            let c = 257 + (spans[best] & 255).to_u64()
+            b.marks[c] += 1
+            let c = back((from - 1).to_u32()).0.to_u64()
+            b.backs[c] += 1
+            // Of a long one the last places do.
+            let k = if best <= SHORT { i + 1 } else { i + best - 4 }
+            i += best
+            while k < i && k + 4 <= n {
+                enter(mut seen, std.bytes.load_u32_le(data, k), k)
+                k += 1
+            }
+        } else {
+            let x = data[i]
+            b.pieces.push(x.to_u32())
+            b.marks[x.to_u64()] += 1
+            i += 1
+        }
+        if b.pieces.len() >= BLOCK && i < n {
+            b.end(spans, false, mut w)
+        }
+    }
+    b.end(spans, true, mut w)
+    while w.n > 0 {
+        w.out.push((w.acc & 255).to_u8())
+        w.acc >>= 8
+        w.n = if w.n > 8 { w.n - 8 } else { 0 }
+    }
+    w.out
+}
+
+/// Whether what `deflate` makes of `data` gives it back.
+fn comes_back(data: Vec<u8>) -> bool {
+    let z: Vec<u8> = [0x78u8, 0x01u8]
+    z.append_copy(deflate(data))
+    let sum = std.compress.deflate.adler32(data)
+    for k in [24u32, 16, 8, 0] {
+        z.push((sum >> k & 255).to_u8())
+    }
+    let own = bleedner.uv.inflate(z, data.len())
+    let other = std.compress.deflate.inflate_zlib(z, std.compress.deflate.Options.default()) catch { _ => return false }
+    own == data && other == data
+}
+
+test "all kinds of data come back" {
+    let rng = bleedner.math.Rng.new(5, 0, 0)
+    for n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 257, 258, 259, 260, 4099, 32767, 32768, 32769, 200001] {
+        for kind in 0..7 {
+            let v: Vec<u8> = Vec.new()
+            while v.len() < n {
+                let i = v.len()
+                let r = rng.f()
+                v.push(if kind == 0 {
+                    0u8
+                } else if kind == 1 {
+                    (r * 256.0).to_u8()
+                } else if kind == 2 {
+                    (r * r * r * 9.0).to_u8()
+                } else if kind == 3 {
+                    (i % 251).to_u8()
+                } else if kind == 4 {
+                    // The same again from as far as can be told, and a little farther.
+                    if i < 32768 { (r * 256.0).to_u8() } else { v[i - 32768 - i / 65536] }
+                } else if kind == 5 {
+                    if r < 0.98 && i > 700 { v[i - 700] } else { (r * 5000.0).to_u64() .to_f64().to_u8() }
+                } else {
+                    (i / 5000).to_u8()
+                })
+            }
+            assert comes_back(v)
+        }
+    }
+}
+
+test "codes are never longer than they may be, and fill all there is" {
+    // Each as often as the two before it together: the deepest tree.
+    let counts: Vec<u32> = [1, 1]
+    while counts.len() < 40 {
+        let n = counts.len()
+        counts.push(counts[n - 1] + counts[n - 2])
+    }
+    for most in [7u64, 15] {
+        let sum = 0u64
+        for l in lengths(counts, most) {
+            assert l > 0 && l.to_u64() <= most
+            sum += 1u64 << (most - l.to_u64())
+        }
+        assert sum == 1u64 << most
+    }
+}

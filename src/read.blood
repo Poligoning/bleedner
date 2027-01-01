@@ -1,0 +1,2350 @@
+// Readers of mesh files beside OBJ and STL: GLB and glTF, 3MF, PLY and OFF. They get the bytes of a file
+// that may be broken or made to do harm: every number in it is looked at before it is used, and what
+// a small file can ask for is limited. What is missing reads as nothing or 0, and `Loaded::bad` says it.
+
+namespace bleedner.read
+
+/// The most colours that a part is split into by those of its vertices; one with more has their mean.
+const COLOURS: u64 = 64
+
+/// A file that load() read.
+pub struct Loaded {
+    pub path: str,
+    pub parts: Vec<(str, bleedner.mesh.Mesh)>,
+    /// The colours of parts of more than one, which load(parts=true) adds in their stead: with 8 bits each of
+    /// red, green and blue and above them the place of the part in `parts`.
+    pub shades: Vec<(u64, bleedner.mesh.Mesh)>,
+    /// The unit of its numbers, "" if it does not say.
+    pub unit: str,
+    /// Whether the file is broken or cut short.
+    pub bad: bool,
+    /// What is wrong with it, if there is more to say.
+    pub why: str,
+    /// How much may still be made of it: a small file can name a mesh again and again.
+    pub left: u64,
+    /// What the file was like, see `path_key`; 0 if others belong to it.
+    pub key: u64,
+    /// 0, or for a picture 4, and 2 if it has smaller copies, and 1 if it is a colour.
+    pub how: u64,
+    pub im: Option<bleedner.mesh.Img>,
+    /// How much of each pixel of it is there, if not all.
+    pub alpha: Option<bleedner.mesh.Img>,
+    /// The names of the pictures on its parts, as `place` reads them, "" for one that can not be read.
+    /// `Material::ti` counts in these.
+    pub pics: Vec<str>,
+    /// Whether some of its pictures are left out.
+    pub lost: bool,
+}
+
+/// A file with nothing in it.
+@inline(never)
+pub fn Loaded.new(path: str) -> Loaded {
+    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false }
+}
+
+/// Nothing: an index that is missing.
+const NO: u64 = std.u64.MAX
+
+/// The safe part of `s` from byte `from` to `to`, or the empty text.
+@inline(never)
+priv fn cut(s: str, from: u64, to: u64) -> view str from { s } {
+    if from <= to && to <= s.len() && s.is_char_boundary(from) && s.is_char_boundary(to) {
+        s[from..to]
+    } else {
+        s[0..0]
+    }
+}
+
+/// No pictures.
+const BARE: [u8; 6] = [0, 0, 0, 0, 0, 0]
+
+/// Whether this is the picture `w`, its path and its `how`.
+@inline(never)
+pub fn Loaded.is(l: Loaded, w: (str, u64)) -> bool {
+    l.how == w.1 && bleedner.text.is(l.path, w.0)
+}
+
+/// The mesh of the parts of that name, or of all without one. If they have pictures, but not one material, it has
+/// none, and just `Material::gl` says so.
+@inline(never)
+pub fn Loaded.mesh(l: Loaded, part: str) -> bleedner.mesh.Mesh {
+    let out = bleedner.mesh.Mesh.new()
+    let uv: Vec<bleedner.math.V3> = Vec.new()
+    // The UVs of all, or the others would get theirs from the first.
+    let some = false
+    let n = 0u64
+    for p in l.parts {
+        if part.is_empty() || bleedner.text.is(p.0, part) {
+            some = some || bleedner.mesh.Material.has_uv(p.1.mat.view())
+            n += 1
+        }
+    }
+    let all = some && n > 1
+    let i = 0u64
+    while i < l.parts.len() {
+        if part.is_empty() || bleedner.text.is(l.parts[i].0, part) {
+            if out.faces.is_empty() {
+                out = l.parts[i].1.dup()
+            } else {
+                if out.mat.view().gl != l.parts[i].1.mat.view().gl {
+                    let mb = out.mat.view_of_mut()
+                    mb[0].ti = BARE
+                    mb[0].gl = std.u32.MAX
+                }
+                out.append(l.parts[i].1)
+            }
+            if all || out.mat.view().ti != BARE {
+                l.parts[i].1.soup(mut uv)
+            }
+        }
+        i += 1
+    }
+    if all || out.mat.view().ti != BARE {
+        let mb = out.mat.view_of_mut()
+        mb[0].take_uv(.None, move uv)
+    }
+    out
+}
+
+/// Makes the pictures of `m` count in `tex` instead.
+@inline(never)
+pub fn Loaded.look(l: Loaded, mut m: bleedner.mesh.Material, mut tex: Vec<str>) {
+    let k = 0u64
+    while k < 6 {
+        let i = m.ti[k].to_u64().wrapping_sub(1)
+        if i < l.pics.len() {
+            m.ti[k] = if l.pics[i].is_empty() { 0 } else { bleedner.lang.picture(l.pics[i], mut tex) }
+        }
+        k += 1
+    }
+    if m.ti == BARE {
+        m.gl = 0
+    }
+}
+
+/// Whether `n` more steps are few enough. The file is bad if not, or if it was.
+@inline(never)
+fn Loaded.go(mut l: Loaded, n: u64) -> bool {
+    l.bad = l.bad || n > l.left
+    if !l.bad {
+        l.left = l.left - n
+    }
+    !l.bad
+}
+
+/// Adds a part with a name of its own, if it has faces.
+@inline(never)
+fn Loaded.add(mut l: Loaded, name: str, move m: bleedner.mesh.Mesh) {
+    if m.faces.is_empty() {
+        return
+    }
+    let nm = if name.is_empty() { "part" } else { name }
+    let s = bleedner.text.st(nm)
+    let k = l.parts.len()
+    // Each vertex counts for 64, so that there are some millions at most.
+    while !l.bad {
+        let steps = l.parts.len() + (m.verts.len() + m.faces.len()) * 32
+        if !l.go(steps) {
+            break
+        }
+        let taken = false
+        for p in l.parts {
+            if bleedner.text.is(p.0, s) {
+                taken = true
+            }
+        }
+        if !taken {
+            break
+        }
+        s = ""
+        bleedner.text.put3(mut s, nm.clone(), "_", k)
+        // Not one by one, for which a file could have all names taken.
+        k = k.wrapping_mul(3).wrapping_add(1)
+    }
+    if !l.bad {
+        l.parts.push((s, move m))
+    }
+}
+
+/// The number of `n` bytes at `i`, the last byte the highest or, with `big`, the first; there are
+/// zeros after the end.
+@inline(never)
+priv fn raw(b: [u8], i: u64, n: u64, big: bool) -> u64 {
+    let v = 0u64
+    let k = 0u64
+    while k < n {
+        let off = if big { k } else { n.wrapping_sub(k).wrapping_sub(1) }
+        v = (v << 8) | bleedner.uv.byte(b, i.wrapping_add(off))
+        k += 1
+    }
+    v
+}
+
+/// The text of `n` bytes at `i`, "" if they are none.
+@inline(never)
+priv fn text_of(b: [u8], i: u64, n: u64) -> str {
+    if i > b.len() || n > b.len() - i {
+        return ""
+    }
+    match bleedner.kernel.text(b[i..i + n]) {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+/// The little-endian number of four bytes at `i`.
+@inline(never)
+pub fn word(b: [u8], i: u64) -> u64 {
+    if b.len() >= 4 && i <= b.len() - 4 { std.bytes.load_u32_le(b, i).to_u64() } else { raw(b, i, 4, false) }
+}
+
+/// The bytes of a number of each type: char, uchar, short, ushort, int, uint, float and double.
+const SIZES: [u8; 8] = [1, 1, 2, 2, 4, 4, 4, 8]
+
+/// An `f32` loaded little-endian at `at`, widened; a NaN reads as 0.
+@inline(always)
+priv fn f32_le(b: [u8], at: u64) -> f64 {
+    let x = std.f32.from_bits(std.bytes.load_u32_le(b, at))
+    if std.f32.is_nan(x) { 0.0 } else { x.to_f64() }
+}
+
+/// An `f32` loaded big-endian at `at`, widened; a NaN reads as 0.
+@inline(always)
+priv fn f32_be(b: [u8], at: u64) -> f64 {
+    let x = std.f32.from_bits(std.bytes.load_u32_be(b, at))
+    if std.f32.is_nan(x) { 0.0 } else { x.to_f64() }
+}
+
+/// The number of type `t`, as `SIZES` has them, at `i`.
+@inline(never)
+priv fn number(b: [u8], i: u64, t: u64, big: bool) -> f64 {
+    let k = t & 7
+    let n = SIZES[k].to_u64()
+    if b.len() >= n && i <= b.len() - n {
+        if !big {
+            return match k {
+                0 => b[i].to_i8().to_f64(),
+                1 => b[i].to_f64(),
+                2 => std.bytes.load_i16_le(b, i).to_f64(),
+                3 => std.bytes.load_u16_le(b, i).to_f64(),
+                4 => std.bytes.load_i32_le(b, i).to_f64(),
+                5 => std.bytes.load_u32_le(b, i).to_f64(),
+                6 => f32_le(b, i),
+                _ => std.f64.from_bits(std.bytes.load_u64_le(b, i)),
+            }
+        } else {
+            return match k {
+                0 => b[i].to_i8().to_f64(),
+                1 => b[i].to_f64(),
+                2 => std.bytes.load_i16_be(b, i).to_f64(),
+                3 => std.bytes.load_u16_be(b, i).to_f64(),
+                4 => std.bytes.load_i32_be(b, i).to_f64(),
+                5 => std.bytes.load_u32_be(b, i).to_f64(),
+                6 => f32_be(b, i),
+                _ => std.f64.from_bits(std.bytes.load_u64_be(b, i)),
+            }
+        }
+    }
+    let v = raw(b, i, n, big)
+    let top = (128u64 << ((n & 7) * 8)) / 256
+    match k {
+        6 => bleedner.cli.wide_f32(v.to_u32()),
+        7 => std.f64.from_bits(v),
+        0 | 2 | 4 if v >= top => -((top * 2).wrapping_sub(v)).to_f64(),
+        _ => v.to_f64(),
+    }
+}
+
+/// `x` as an index: a wrong one becomes one that no mesh has.
+@inline(never)
+priv fn index(x: f64) -> u32 {
+    if x >= 0.0 {
+        std.num.min(x.to_u64(), NO >> 32).to_u32()
+    } else {
+        std.u32.MAX
+    }
+}
+
+// ------------------------------------------------------------------ JSON
+
+/// JSON as a list of its values in order: where each starts and ends in the text, and the number of the
+/// value after it and all in it. An object has its keys and values in turn.
+pub struct Json {
+    s: str,
+    t: Vec<(u64, u64, u64)>,
+    /// Whether it is cut short.
+    bad: bool,
+}
+
+/// The lists of a glTF file that are read, in the order of `Gltf::lists`. (Upstream has the place of each key in
+/// a text of all; here a key is its own text, which finds the same.)
+const LISTS: [str; 10] = ["accessors", "bufferViews", "nodes", "meshes", "materials", "scenes", "textures", "images", "samplers", "buffers"]
+
+@inline(never)
+pub fn Json.new(move s: str) -> Json {
+    let t: Vec<(u64, u64, u64)> = Vec.new()
+    let open: Vec<u64> = Vec.new()
+    {
+        let b: [u8] = s
+        let len = b.len()
+        let i = 0u64
+        while i < len {
+            let from = i
+            let c = b[i]
+            i += 1
+            if c == 123u8 || c == 91u8 {
+                open.push(t.len())
+                t.push((from, i, 0))
+            } else if c == 125u8 || c == 93u8 {
+                let n = t.len()
+                match open.try_pop() {
+                    .Some(o) => {
+                        if o < t.len() {
+                            t[o].1 = i
+                            t[o].2 = n
+                        }
+                    }
+                    .None => {}
+                }
+            } else if c == 34u8 {
+                loop {
+                    i = std.bytes.find_byte2(b, i, len, 34u8, 92u8)
+                    if i >= len || b[i] == 34u8 {
+                        break
+                    }
+                    i += 2
+                    if i >= len {
+                        break
+                    }
+                }
+                t.push((from + 1, i, t.len() + 1))
+                i += 1
+            } else if c == 58u8 || c == 44u8 || c <= 32u8 {
+            } else {
+                while i < len && !(b[i] == 58u8 || b[i] == 44u8 || b[i] == 125u8 || b[i] == 93u8 || b[i] <= 32u8) {
+                    i += 1
+                }
+                t.push((from, i, t.len() + 1))
+            }
+        }
+    }
+    let bad = !open.is_empty() || t.is_empty()
+    Json { s: move s, t, bad }
+}
+
+/// The text of value `v`, without its quotes.
+@inline(never)
+fn Json.text(j: Json, v: u64) -> view str from { j } {
+    if v < j.t.len() {
+        let e = j.t[v]
+        return cut(j.s, e.0, e.1)
+    }
+    cut(j.s, 0, 0)
+}
+
+/// The first `most` values in `v`, none of a missing one: the items of a list, or keys and values.
+@inline(never)
+fn Json.items(j: Json, v: u64, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if v < j.t.len() {
+        let o = j.t[v]
+        let txt = j.text(v)
+        let fb: u8 = if txt.len() > 0 { txt.byte(0) } else { 0u8 }
+        if fb == 91u8 || fb == 123u8 {
+            let i = v + 1
+            while i < o.2 && out.len() < most {
+                out.push(i)
+                let step = if j.t[i].2 > i + 1 { j.t[i].2 } else { i + 1 }
+                i = step
+            }
+        }
+    }
+    out
+}
+
+/// The items of the list under `key`.
+@inline(never)
+fn Json.list(j: Json, o: u64, key: str) -> Vec<u64> {
+    j.items(j.get(o, key), NO)
+}
+
+/// The value of `key` in object `o`, or `NO`. No object of a glTF file has many keys.
+@inline(never)
+fn Json.get(j: Json, o: u64, key: str) -> u64 {
+    let l = j.items(o, 128)
+    let i = 0u64
+    while i < l.len() && !bleedner.text.is(j.text(l[i]), key) {
+        i += 2
+    }
+    if i + 1 < l.len() {
+        l[i + 1]
+    } else {
+        NO
+    }
+}
+
+/// The number at `v`, or `or`.
+@inline(never)
+fn Json.num(j: Json, v: u64, or: f64) -> f64 {
+    match bleedner.num.parse_f64(j.text(v)) {
+        .Some(x) => if x.is_finite() { x } else { or },
+        .None => or,
+    }
+}
+
+/// The whole number under `key`, or `NO`.
+@inline(never)
+fn Json.int(j: Json, o: u64, key: str) -> u64 {
+    let x = j.real(o, key, -1.0)
+    if x < 0.0 { NO } else { x.to_u64() }
+}
+
+/// The first three numbers in the list under `key` and the fourth, `or` where there is none.
+@inline(never)
+fn Json.nums(j: Json, o: u64, key: str, or: f64) -> (bleedner.math.V3, f64) {
+    let l = j.items(j.get(o, key), 4)
+    let x0 = j.num(if 0 < l.len() { l[0] } else { NO }, or)
+    let x1 = j.num(if 1 < l.len() { l[1] } else { NO }, or)
+    let x2 = j.num(if 2 < l.len() { l[2] } else { NO }, or)
+    let x3 = j.num(if 3 < l.len() { l[3] } else { NO }, or)
+    (bleedner.math.v3(x0, x1, x2), x3)
+}
+
+/// The number under `key`, or `or`.
+@inline(never)
+fn Json.real(j: Json, o: u64, key: str, or: f64) -> f64 {
+    j.num(j.get(o, key), or)
+}
+
+/// The text under `key`, with what is written with a `\` in it read.
+@inline(never)
+fn Json.name(j: Json, o: u64, key: str) -> str {
+    let out: str = ""
+    let s = j.text(j.get(o, key))
+    let sb: [u8] = s
+    let i = 0u64
+    while (bleedner.text.find(s, "\\", i)) is .Some(k) {
+        out.push(cut(s, i, k))
+        i = k + 2
+        let c = bleedner.uv.byte(sb, k + 1)
+        let n = if c == 110u64 { 10u64 } else if c == 116u64 { 9u64 } else { c }
+        if c == 117u64 {
+            n = 0
+            let kk = i
+            while kk < i + 4 {
+                let d = bleedner.uv.byte(sb, kk)
+                n = (n << 4 | if d > 64 { (d & 7) + 9 } else { d & 15 }) & 0xffff
+                kk += 1
+            }
+            i += 4
+        }
+        let cp = n.to_u32()
+        if cp >= 0xd800u32 && cp <= 0xdfffu32 {
+            out.push("_")
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    out.push(cut(s, i, s.len()))
+    out
+}
+
+// ------------------------------------------------------------------ glTF
+
+/// The JSON of a GLB or glTF file, and the binary chunk of the first.
+pub fn gltf_text(b: [u8]) -> (str, [u8]) from { b } {
+    let n = word(b, 12)
+    let glb = std.bytes.starts_with(b, b"glTF")
+    let json = if glb { text_of(b, 20, n) } else { text_of(b, 0, b.len()) }
+    let n2 = n + 28
+    let bin: [u8] = if glb {
+        if n2 <= b.len() { b[n2..b.len()] } else { b[0..0] }
+    } else {
+        b[0..0]
+    }
+    (json, bin)
+}
+
+/// The names of the files that a glTF file has its data in, and, where it is in the file itself, that
+/// data: for each buffer one of the two. Adds to `why` an extension that it needs and Bleedner does not read.
+pub fn buffers(j: Json, mut why: str) -> Vec<(str, Vec<u8>)> {
+    for e in j.list(0, "extensionsRequired") {
+        let t = j.text(e)
+        if bleedner.text.has(t, "_compression") || bleedner.text.has(t, "_instancing") {
+            bleedner.text.put3(mut why, ": it needs the glTF extension ", t.clone(), ", which Bleedner does not read")
+            break
+        }
+    }
+    let out: Vec<(str, Vec<u8>)> = Vec.new()
+    for b in j.list(0, "buffers") {
+        let s = j.name(b, "uri")
+        let d: Vec<u8> = if bleedner.text.starts(s, "data:") { base64(s) } else { Vec.new() }
+        if d.is_empty() {
+            out.push((s, d))
+        } else {
+            out.push(("", d))
+        }
+    }
+    out
+}
+
+/// The path of the file `name` beside the one at `path`, "" if it is not there.
+@inline(never)
+pub fn beside(path: str, name: str) -> str {
+    let b: [u8] = name
+    let own: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 37u8 {
+            // %20 stands for a space.
+            c = ((nibble(b, i + 1) << 4 | nibble(b, i + 2)) & 255).to_u8()
+            i += 2
+        }
+        own.push(c)
+        i += 1
+    }
+    let name = text_of(own, 0, own.len())
+    if name.is_empty() || bleedner.text.starts(name, "/") || bleedner.text.has(name, "..") || bleedner.text.has(name, "\\") || bleedner.text.has(name, ":") {
+        return ""
+    }
+    bleedner.text.cat2(cut(path, 0, path.len() - bleedner.text.after(path, 47u8).len()).to_owned(), name)
+}
+
+/// The hex digit at `i`, or 0.
+@inline(never)
+priv fn nibble(b: [u8], i: u64) -> u64 {
+    bleedner.lang.hexd((bleedner.uv.byte(b, i) & 255).to_u8()) ?? 0
+}
+
+/// The file that the picture `path` is in, where it starts there, how many bytes it has (0: all that follow) and how
+/// it is used: bits 0 and 1 are 0 if it comes again and again from left to right, 1 if only once with its last pixels
+/// going on, and 2 if every other one is turned round; the next two say the same from top to bottom; bit 4 is
+/// that its alpha does not count, and bit 5 just sets those that are no colours apart. If it is in base 64, above them
+/// stands 1 + how many bytes there are of something else before it. A picture of a model has a name of its file, `#`
+/// and these three numbers.
+@inline(never)
+pub fn place(path: str) -> (str, [u64; 3]) {
+    let e = bleedner.text.after(path, 35u8)
+    let n: [u64; 3] = [
+        bleedner.text.parse_usize(bleedner.text.nth(e, 0)) ?? NO,
+        bleedner.text.parse_usize(bleedner.text.nth(e, 1)) ?? NO,
+        bleedner.text.parse_usize(bleedner.text.nth(e, 2)) ?? NO,
+    ]
+    if n[2] == NO {
+        (path.clone(), [0, 0, 0])
+    } else {
+        (cut(path, 0, (path.len() - e.len()).saturating_sub(1)).to_owned(), n)
+    }
+}
+
+/// The bytes of a picture in the file `b`, where `place` says.
+@inline(never)
+pub fn part(b: [u8], at: [u64; 3]) -> Vec<u8> {
+    let from = if at[0] <= b.len() { at[0] } else { b.len() }
+    let left = b.len() - from
+    let n = if at[1] > 0 && at[1] <= left { at[1] } else { left }
+    let skip = at[2] >> 6
+    if skip == 0 {
+        return b[from..from + n].to_vec()
+    }
+    let d = base64(text_of(b, from, n))
+    if skip - 1 <= d.len() { d.view_of()[skip - 1..d.len()].to_vec() } else { Vec.new() }
+}
+
+/// Base64 value per byte, 255 for skipped bytes.
+const B64: [u8; 256] = [
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255, 62,255,255,255, 63,
+     52, 53, 54, 55, 56, 57, 58, 59, 60, 61,255,255,255,255,255,255,
+    255,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14,
+     15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,255,255,255,255,255,
+    255, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+     41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+    255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,
+]
+
+/// The bytes that stand after the comma of `s` in base 64.
+@inline(never)
+priv fn base64(s: str) -> Vec<u8> {
+    let sb: [u8] = s
+    let len = sb.len()
+    let comma = std.bytes.find_byte(sb, 0, len, 44u8)
+    let i = if comma < len { comma + 1 } else { 0u64 }
+    let out: Vec<u8> = Vec.with_capacity_u8((len - i) / 4 * 3 + 3)
+    let v = 0u32
+    let n = 0u32
+    while i < len {
+        if n == 0 && i + 4 <= len {
+            let k0 = B64[sb[i].to_u64()]
+            let k1 = B64[sb[i + 1].to_u64()]
+            let k2 = B64[sb[i + 2].to_u64()]
+            let k3 = B64[sb[i + 3].to_u64()]
+            if (k0 | k1 | k2 | k3) < 64u8 {
+                let w = (k0.to_u32() << 18) | (k1.to_u32() << 12) | (k2.to_u32() << 6) | k3.to_u32()
+                out.push((w >> 16).to_u8())
+                out.push(((w >> 8) & 255).to_u8())
+                out.push((w & 255).to_u8())
+                i += 4
+                continue
+            }
+        }
+        let k = B64[sb[i].to_u64()]
+        i += 1
+        if k >= 64u8 {
+            continue
+        }
+        v = ((v & 0xffff) << 6) | k.to_u32()
+        n += 6
+        if n >= 8 {
+            n -= 8
+            out.push(((v >> n) & 255).to_u8())
+        }
+    }
+    out
+}
+
+struct Gltf {
+    j: view Json,
+    files: view Vec<(str, Vec<u8>)>,
+    bin: [u8],
+    /// Where in the file its text starts, and where `bin`.
+    at: [u64; 2],
+    /// The lists of the file that are read, those of `LISTS`.
+    lists: Vec<Vec<u64>>,
+}
+
+// How the UVs of a picture come from those of the mesh is six numbers: by which set, how far they are moved, how
+// much turned and how much larger they are.
+const PLAIN: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
+
+/// The folded extension value under `key` in `l`.
+@inline(never)
+priv fn extension(j: Json, l: Vec<u64>, key: str, x: f64) -> f64 {
+    let y = x
+    for e in l {
+        y = j.real(e, key, y)
+    }
+    y
+}
+
+/// Item `i` of list `k`, or `NO`.
+@inline(never)
+fn Gltf.item(g: Gltf, k: u64, i: u64) -> u64 {
+    if k < g.lists.len() && i < g.lists[k].len() {
+        g.lists[k][i]
+    } else {
+        NO
+    }
+}
+
+/// The item of list `k` that `key` in `o` names, or `NO`.
+@inline(never)
+fn Gltf.to(g: Gltf, o: u64, key: str, k: u64) -> u64 {
+    g.item(k, g.j.int(o, key))
+}
+
+/// The numbers of accessor `a0`, `n` to an item, or 1; none if they are not all there.
+@inline(never)
+fn Gltf.values(g: Gltf, a0: u64, n: u64) -> Vec<bleedner.math.V3> {
+    let j = g.j
+    let out: Vec<bleedner.math.V3> = Vec.new()
+    let a = g.item(0, a0)
+    let v = g.to(a, "bufferView", 1)
+    let k = j.int(v, "buffer")
+    let fx: [u8] = if k < g.files.len() { g.files[k].1.view_of() } else { g.bin[0..0] }
+    let b: [u8] = if k == 0 && fx.is_empty() { g.bin } else { fx }
+    let t = j.int(a, "componentType").wrapping_sub(5120)
+    let size = SIZES[t & 7].to_u64()
+    let count = std.num.min(j.real(a, "count", 0.0).to_u64(), 1u64 << 40)
+    let stride = std.num.min(j.real(v, "byteStride", 0.0).to_u64(), 1u64 << 40)
+    // A colour may have an alpha, which is stepped over.
+    let wide = if bleedner.text.is(j.text(j.get(a, "type")), "VEC4") { 4 } else { n }
+    let step = if stride == 0 { size.wrapping_mul(wide) } else { stride }
+    let i0 = std.num.min(j.real(v, "byteOffset", 0.0).to_u64(), 1u64 << 40)
+    let i1 = std.num.min(j.real(a, "byteOffset", 0.0).to_u64(), 1u64 << 40)
+    let i = i0.wrapping_add(i1)
+    // The highest number of the type may stand for 1.
+    let norm = bleedner.text.is(j.text(j.get(a, "normalized")), "true")
+    let top: f64 = if t < 4 && norm {
+        let raw_top: u64 = if size == 1 { 255 } else { 65535 }
+        let sh = 1u32 - (t & 1).to_u32()
+        (raw_top >> sh).to_f64()
+    } else {
+        1.0
+    }
+    if t > 6
+        || count > b.len()
+        || i.saturating_add(step.saturating_mul(count.saturating_sub(1))).saturating_add(size.wrapping_mul(n)) > b.len()
+    {
+        return out
+    }
+    out.reserve(count)
+    let pos = i
+    if t == 6 && n == 3 {
+        let idx = 0u64
+        while idx < count {
+            let x0 = bleedner.math.fmax(f32_le(b, pos), -1e300)
+            let x1 = bleedner.math.fmax(f32_le(b, pos + 4), -1e300)
+            let x2 = bleedner.math.fmax(f32_le(b, pos + 8), -1e300)
+            out.push(bleedner.math.v3(x0, x1, x2))
+            pos = pos.wrapping_add(step)
+            idx += 1
+        }
+        return out
+    }
+    if t == 6 && n == 2 {
+        let idx = 0u64
+        while idx < count {
+            let x0 = bleedner.math.fmax(f32_le(b, pos), -1e300)
+            let x1 = bleedner.math.fmax(f32_le(b, pos + 4), -1e300)
+            out.push(bleedner.math.v3(x0, 1.0 - x1, 1.0))
+            pos = pos.wrapping_add(step)
+            idx += 1
+        }
+        return out
+    }
+    // Of a signed type the lowest number stands for -1 too, as the one above it.
+    let least = bleedner.math.V3.splat(if top > 1.0 { -1.0 } else { -1e300 })
+    while out.len() < count {
+        let x0 = if 0 < n { number(b, pos, t, false) / top } else { 0.0 }
+        let x1 = if 1 < n { number(b, pos.wrapping_add(size), t, false) / top } else { 0.0 }
+        let x2 = if 2 < n { number(b, pos.wrapping_add(size.wrapping_mul(2)), t, false) / top } else { 0.0 }
+        let p = bleedner.math.v3(x0, x1, x2).max(least)
+        // Two are a UV, as `More::uv` has them: here v runs down.
+        out.push(if n == 2 { bleedner.math.v3(p.x, 1.0 - p.y, 1.0) } else { p })
+        pos = pos.wrapping_add(step)
+    }
+    out
+}
+
+/// Reads transformed positions from accessor `a0` directly into `verts`.
+@inline(never)
+fn Gltf.positions(g: Gltf, a0: u64, at: bleedner.math.Mat, mut verts: Vec<bleedner.math.V3>) {
+    let j = g.j
+    let a = g.item(0, a0)
+    let v = g.to(a, "bufferView", 1)
+    let k = j.int(v, "buffer")
+    let fx: [u8] = if k < g.files.len() { g.files[k].1.view_of() } else { g.bin[0..0] }
+    let b: [u8] = if k == 0 && fx.is_empty() { g.bin } else { fx }
+    let t = j.int(a, "componentType").wrapping_sub(5120)
+    let size = SIZES[t & 7].to_u64()
+    let count = std.num.min(j.real(a, "count", 0.0).to_u64(), 1u64 << 40)
+    let stride = std.num.min(j.real(v, "byteStride", 0.0).to_u64(), 1u64 << 40)
+    let wide = if bleedner.text.is(j.text(j.get(a, "type")), "VEC4") { 4 } else { 3 }
+    let step = if stride == 0 { size.wrapping_mul(wide) } else { stride }
+    let i0 = std.num.min(j.real(v, "byteOffset", 0.0).to_u64(), 1u64 << 40)
+    let i1 = std.num.min(j.real(a, "byteOffset", 0.0).to_u64(), 1u64 << 40)
+    let i = i0.wrapping_add(i1)
+    if t > 6
+        || count > b.len()
+        || i.saturating_add(step.saturating_mul(count.saturating_sub(1))).saturating_add(size.wrapping_mul(3)) > b.len()
+    {
+        return
+    }
+    if t == 6 {
+        verts.reserve(count)
+        let pos = i
+        let idx = 0u64
+        while idx < count {
+            let x0 = bleedner.math.fmax(f32_le(b, pos), -1e300)
+            let x1 = bleedner.math.fmax(f32_le(b, pos + 4), -1e300)
+            let x2 = bleedner.math.fmax(f32_le(b, pos + 8), -1e300)
+            let q = at.point(bleedner.math.v3(x0, x1, x2))
+            verts.push(bleedner.math.v3(q.x, -q.z, q.y))
+            pos = pos.wrapping_add(step)
+            idx += 1
+        }
+        return
+    }
+    let ps = g.values(a0, 3)
+    verts.reserve(ps.len())
+    for p in ps {
+        let q = at.point(p)
+        verts.push(bleedner.math.v3(q.x, -q.z, q.y))
+    }
+}
+
+/// Reads scalar indices from accessor `a0` directly as `u32`.
+@inline(never)
+fn Gltf.indices(g: Gltf, a0: u64) -> Vec<u32> {
+    let j = g.j
+    let out: Vec<u32> = Vec.new()
+    let a = g.item(0, a0)
+    let v = g.to(a, "bufferView", 1)
+    let k = j.int(v, "buffer")
+    let fx: [u8] = if k < g.files.len() { g.files[k].1.view_of() } else { g.bin[0..0] }
+    let b: [u8] = if k == 0 && fx.is_empty() { g.bin } else { fx }
+    let t = j.int(a, "componentType").wrapping_sub(5120)
+    let size = SIZES[t & 7].to_u64()
+    let count = std.num.min(j.real(a, "count", 0.0).to_u64(), 1u64 << 40)
+    let stride = std.num.min(j.real(v, "byteStride", 0.0).to_u64(), 1u64 << 40)
+    let wide = if bleedner.text.is(j.text(j.get(a, "type")), "VEC4") { 4 } else { 1 }
+    let step = if stride == 0 { size.wrapping_mul(wide) } else { stride }
+    let i0 = std.num.min(j.real(v, "byteOffset", 0.0).to_u64(), 1u64 << 40)
+    let i1 = std.num.min(j.real(a, "byteOffset", 0.0).to_u64(), 1u64 << 40)
+    let i = i0.wrapping_add(i1)
+    let norm = bleedner.text.is(j.text(j.get(a, "normalized")), "true")
+    if t > 6
+        || count > b.len()
+        || i.saturating_add(step.saturating_mul(count.saturating_sub(1))).saturating_add(size) > b.len()
+    {
+        return out
+    }
+    out.reserve(count)
+    let pos = i
+    if !norm && t == 3 {
+        let idx = 0u64
+        while idx < count {
+            out.push(std.bytes.load_u16_le(b, pos).to_u32())
+            pos = pos.wrapping_add(step)
+            idx += 1
+        }
+        return out
+    }
+    if !norm && t == 5 {
+        let idx = 0u64
+        while idx < count {
+            out.push(std.bytes.load_u32_le(b, pos))
+            pos = pos.wrapping_add(step)
+            idx += 1
+        }
+        return out
+    }
+    if !norm && t == 1 {
+        let idx = 0u64
+        while idx < count {
+            out.push(b[pos].to_u32())
+            pos = pos.wrapping_add(step)
+            idx += 1
+        }
+        return out
+    }
+    for x in g.values(a0, 1) {
+        out.push(index(x.x))
+    }
+    out
+}
+
+/// The name (see `place`) of the picture in the file that `o` gives, with `n0` bytes from `off` on, or all, used as
+/// `how0` says; "" if it is none that can be read.
+@inline(never)
+fn Gltf.named(g: Gltf, o: u64, off: u64, n0: u64, how0: u64, path: str) -> str {
+    let j = g.j
+    let u = j.get(o, "uri")
+    let s = j.text(u)
+    let from = std.num.min(off, 1u64 << 40)
+    let n = std.num.min(n0, 1u64 << 40)
+    let how = how0
+    let own = path.clone()
+    if u == NO {
+        from = from + g.at[1]
+        if o == NO || n == 0 {
+            own = ""
+        }
+    } else if bleedner.text.starts(s, "data:") {
+        // Three bytes are four letters there.
+        let k = match bleedner.text.find(if s.len() >= 99 && s.is_char_boundary(99) { cut(s, 0, 99) } else { s }, ",", 0) {
+            .Some(x) => x + 1,
+            .None => 0u64,
+        }
+        from = g.at[0] + j.t[u].0 + k + from / 3 * 4
+        n = if n > 0 { n / 3 * 4 + 8 } else { s.len() - k }
+        how |= (off % 3 + 1) << 6
+    } else {
+        own = beside(path, j.name(o, "uri"))
+    }
+    if !own.is_empty() {
+        bleedner.text.put6(mut own, "#", from, " ", n, " ", how)
+    }
+    own
+}
+
+/// How the pictures of sampler `s` go on past their sides, by `key`.
+@inline(never)
+priv fn way(j: Json, s: u64, key: str) -> u64 {
+    match j.int(s, key) {
+        33071 => 1,
+        33648 => 2,
+        _ => 0,
+    }
+}
+
+/// Puts the picture under `key` in `o` on `m` as map `k`, used as `how` says. All of a material lie as the first, `lay`.
+@inline(never)
+fn Gltf.map(g: Gltf, o: u64, key: str, k: u64, how: u64, mut m: bleedner.mesh.Material, mut lay: Option<[f64; 6]>, mut got: Loaded) {
+    let j = g.j
+    let t0 = j.get(o, key)
+    if t0 == NO {
+        return
+    }
+    if k == 4 {
+        m.bump = j.real(t0, "scale", 1.0)
+        if m.bump <= 0.0 {
+            return
+        }
+    }
+    let x = j.get(j.get(t0, "extensions"), "KHR_texture_transform")
+    let by = j.nums(x, "scale", 1.0).0
+    let to = j.nums(x, "offset", 0.0).0
+    let set = j.real(x, "texCoord", j.real(t0, "texCoord", 0.0))
+    let mine: [f64; 6] = [set, to.x, to.y, j.real(x, "rotation", 0.0), by.x, by.y]
+    let t = g.to(t0, "index", 6)
+    let im = g.to(t, "source", 7)
+    let s = g.to(t, "sampler", 8)
+    let v = g.to(im, "bufferView", 1)
+    let n = j.real(v, "byteLength", 0.0).to_u64()
+    let from = if v == NO { im } else if n == 0 { NO } else { g.to(v, "buffer", 9) }
+    let name = g.named(from, j.real(v, "byteOffset", 0.0).to_u64(), n, how | way(j, s, "wrapS") | way(j, s, "wrapT") << 2, got.path)
+    let i = 0u64
+    while i < got.pics.len() && !bleedner.text.is(got.pics[i], name) {
+        i += 1
+    }
+    let other = false
+    if !name.is_empty() {
+        match lay {
+            .Some(l) => {
+                other = l != mine
+            }
+            .None => {
+                lay = .Some(mine)
+            }
+        }
+    }
+    if name.is_empty() || other || set > 1.0 || i > 253 {
+        got.lost = true
+        return
+    }
+    if i == got.pics.len() {
+        got.pics.push(name)
+    }
+    m.ti[k] = (i + 1).to_u8()
+}
+
+/// The look of material `k`, which is the `nth` one. Gives how its pictures lie, if it has some.
+@inline(never)
+fn Gltf.material(g: Gltf, k: u64, nth: u64, mut m: bleedner.mesh.Material, mut got: Loaded) -> Option<[f64; 6]> {
+    let j = g.j
+    let p = j.get(k, "pbrMetallicRoughness")
+    let e = j.get(k, "extensions")
+    m.name = j.name(k, "name")
+    let base = j.nums(p, "baseColorFactor", 1.0)
+    m.color = base.0
+    m.alpha = base.1
+    m.emissive = j.nums(k, "emissiveFactor", 0.0).0
+    m.metallic = j.real(p, "metallicFactor", 1.0)
+    m.roughness = j.real(p, "roughnessFactor", 1.0)
+    // Each extension has its own names.
+    let l = j.items(e, 64)
+    m.emission_strength = extension(j, l, "emissiveStrength", 1.0)
+    m.transmission = extension(j, l, "transmissionFactor", 0.0)
+    m.ior = extension(j, l, "ior", 1.5)
+    m.clearcoat = extension(j, l, "clearcoatFactor", 0.0)
+    let mode = j.text(j.get(k, "alphaMode"))
+    let least = j.real(k, "alphaCutoff", 0.5)
+    m.cut = if bleedner.text.is(mode, "BLEND") { 2.0 } else if bleedner.text.is(mode, "MASK") { bleedner.math.fmin(least, 1.0) } else { 0.0 }
+    let solid = m.cut <= 0.0
+    if solid {
+        m.alpha = 1.0
+    }
+    let lay: Option<[f64; 6]> = .None
+    let how = if solid { 16u64 } else { 0u64 }
+    g.map(p, "baseColorTexture", 0, how, mut m, mut lay, mut got)
+    g.map(p, "metallicRoughnessTexture", 1, 48, mut m, mut lay, mut got)
+    g.map(k, "normalTexture", 4, 48, mut m, mut lay, mut got)
+    if m.emissive.max_comp() > 0.0 {
+        g.map(k, "emissiveTexture", 5, how, mut m, mut lay, mut got)
+    }
+    if m.ti != BARE {
+        m.gl = (nth + 1).to_u32()
+    }
+    lay
+}
+
+/// Adds one part of a mesh to `m`, where `at` puts it, with its UVs as `lay` has them. Returns whether it is all there.
+@inline(never)
+fn Gltf.primitive(g: Gltf, p0: u64, at: bleedner.math.Mat, lay: [f64; 6], mut m: bleedner.mesh.Mesh) -> bool {
+    let j = g.j
+    let of = j.get(p0, "attributes")
+    g.positions(j.int(of, "POSITION"), at, mut m.verts)
+    let k = j.int(p0, "indices")
+    let ids: Vec<u32> = if k == NO {
+        bleedner.math.iota32(m.verts.len().to_u32())
+    } else {
+        g.indices(k)
+    }
+    // Triangles one by one, or in a strip or a fan; no points and lines.
+    let mode = j.int(p0, "mode")
+    let flip = at.det() < 0.0
+    if mode > 3 && ids.len() >= 3 {
+        if mode != 5 && mode != 6 {
+            m.faces.reserve(ids.len() / 3)
+            let i = 2u64
+            if flip {
+                while i < ids.len() {
+                    m.faces.push([ids[i - 2], ids[i], ids[i - 1]].to_vec())
+                    i += 3
+                }
+            } else {
+                while i < ids.len() {
+                    m.faces.push([ids[i - 2], ids[i - 1], ids[i]].to_vec())
+                    i += 3
+                }
+            }
+        } else {
+            m.faces.reserve(ids.len() - 2)
+            let i = 2u64
+            while i < ids.len() {
+                let first = if mode == 6 { 0 } else { i - 2 }
+                let a = ids[first]
+                let b = ids[i - 1]
+                let c = ids[i]
+                if flip != (mode == 5 && i & 1 == 1) {
+                    m.faces.push([a, c, b].to_vec())
+                } else {
+                    m.faces.push([a, b, c].to_vec())
+                }
+                i += 1
+            }
+        }
+    }
+    let ok = !m.verts.is_empty() && !ids.is_empty()
+    let vt = g.values(j.int(of, if lay[0] > 0.0 { "TEXCOORD_1" } else { "TEXCOORD_0" }), 2)
+    if lay[1] != 0.0 || lay[2] != 0.0 || lay[3] != 0.0 || lay[4] != 1.0 || lay[5] != 1.0 {
+        let s = bleedner.elementary.sin(lay[3])
+        let c = bleedner.elementary.cos(lay[3])
+        for t in mut vt {
+            let u = t.x * lay[4]
+            let v = (1.0 - t.y) * lay[5]
+            t = bleedner.math.v3(u * c + v * s + lay[1], 1.0 - (v * c - u * s + lay[2]), t.z)
+        }
+    }
+    let on: Vec<bleedner.math.V3> = Vec.new()
+    if !vt.is_empty() {
+        for f in m.faces {
+            bleedner.uv.face(m, f, f, vt, mut on)
+        }
+    }
+    let mb = m.mat.view_of_mut()
+    mb[0].take_uv(.None, move on)
+    ok
+}
+
+/// Where node `o` is in the one above it.
+@inline(never)
+fn Gltf.place(g: Gltf, o: u64) -> bleedner.math.Mat {
+    let j = g.j
+    let at = bleedner.math.Mat.translate(j.nums(o, "translation", 0.0).0)
+    // Without numbers it turns nothing.
+    let rot = j.nums(o, "rotation", 0.0)
+    let q = bleedner.rig.Quat { w: rot.1, v: rot.0 }
+    let s = j.nums(o, "scale", 1.0).0
+    let l = j.list(o, "matrix")
+    let i = 0u64
+    while i < 12 {
+        // By rows here, by columns in the file.
+        let c = i & 3
+        let r = i / 4
+        if l.len() == 16 {
+            at.m[i] = j.num(l[c * 4 + r], 0.0)
+        } else if c < 3 {
+            at.m[i] = q.turn(bleedner.math.AXES[c]).axis(r) * s.axis(c)
+        }
+        i += 1
+    }
+    at
+}
+
+/// Adds the parts of mesh `k`, by `name` or its own.
+@inline(never)
+fn Gltf.mesh(g: Gltf, k: u64, name: str, at: bleedner.math.Mat, mut got: Loaded) {
+    let j = g.j
+    let nm = if name.is_empty() { j.name(k, "name") } else { name.clone() }
+    for p in j.list(k, "primitives") {
+        let m = bleedner.mesh.Mesh.new()
+        let nth = j.int(p, "material")
+        let mk = g.item(4, nth)
+        let lay: Option<[f64; 6]> = .None
+        if mk != NO {
+            let mb = m.mat.view_of_mut()
+            lay = g.material(mk, nth, mut mb[0], mut got)
+        }
+        let ok = !got.bad && g.primitive(p, at, lay ?? PLAIN, mut m)
+        got.bad = !ok
+        if got.bad {
+            break
+        }
+        if m.mat.view().gl > 0 && !bleedner.mesh.Material.has_uv(m.mat.view()) {
+            let mb = m.mat.view_of_mut()
+            mb[0].bare()
+            got.lost = true
+        }
+        let colors = g.values(j.int(j.get(p, "attributes"), "COLOR_0"), 3)
+        let from = got.shades.len()
+        if !m.faces.is_empty() && colors.len() == m.verts.len() {
+            // They are times the colour of the material, and without one they are on white.
+            if mk == NO {
+                let mb = m.mat.view_of_mut()
+                mb[0].color = bleedner.math.V3.splat(1.0)
+            }
+            let mean = shading(colors, m, got.parts.len(), mut got.shades)
+            let mb = m.mat.view_of_mut()
+            mb[0].color = mb[0].color.hadamard(mean)
+            let _ = got.go(colors.len() * (got.shades.len() - from))
+        }
+        got.add(nm, move m)
+    }
+}
+
+/// The mean over the area of `m` of the colours `c` of its vertices, each triangle in that of its
+/// corners. If the triangles have 2 to `COLOURS` colours, `out` gets a mesh of each in that, for part `at`.
+@inline(never)
+fn shading(c: Vec<bleedner.math.V3>, m: bleedner.mesh.Mesh, at: u64, mut out: Vec<(u64, bleedner.mesh.Mesh)>) -> bleedner.math.V3 {
+    let one = bleedner.math.V3.splat(1.0)
+    let from = out.len()
+    let sum = bleedner.math.V3.zero()
+    let area = 0.0
+    let many = false
+    let uv = bleedner.mesh.Material.uv(m.mat.view())
+    // The UVs of each new mesh.
+    let uvs: Vec<Vec<bleedner.math.V3>> = Vec.new()
+    let i = 0u64
+    while i < m.faces.len() {
+        let f: [u32; 3] = [m.faces[i][0], m.faces[i][1], m.faces[i][2]]
+        // Those that a broken file lacks are 0 here, and finish() says so.
+        let w = bleedner.uv.corners(c, f)
+        let p = bleedner.uv.corners(m.verts, f)
+        // 0 to 1, and 0 for what is no number.
+        let v = w[0].add(w[1]).add(w[2]).mul(one.x / 3.0).max(bleedner.math.V3.zero()).min(one)
+        let size = bleedner.math.fmax(p[1].sub(p[0]).cross(p[2].sub(p[0])).len(), 1e-300)
+        sum = sum.add(v.mul(size))
+        area += size
+        // Steps of 255 in the root of the light are about even to the eye.
+        let key = ((at << 8 | bleedner.export.level(v.x.sqrt(), false).to_u64()) << 8 | bleedner.export.level(v.y.sqrt(), false).to_u64()) << 8 | bleedner.export.level(v.z.sqrt(), false).to_u64()
+        let g = from
+        while g < out.len() && out[g].0 != key {
+            g += 1
+        }
+        many = many || g == from + COLOURS
+        if many {
+            i += 1
+            continue
+        }
+        if g == out.len() {
+            let s = bleedner.mesh.Mesh.new()
+            let mt = m.mat.view().to_owned()
+            mt.color = mt.color.hadamard(v)
+            s.mat = Box.new(mt)
+            out.push((key, move s))
+            uvs.push(Vec.new())
+        }
+        let a = out[g].1.add_vert(p[0])
+        let b = out[g].1.add_vert(p[1])
+        let d = out[g].1.add_vert(p[2])
+        out[g].1.tri(a, b, d)
+        // Three points and three UVs of each triangle, as `uv::face` puts them.
+        if i * 6 + 6 <= uv.len() {
+            let q = i * 6
+            while q < i * 6 + 6 {
+                uvs[g - from].push(uv[q])
+                q += 1
+            }
+        }
+        i += 1
+    }
+    if many || out.len() == from + 1 {
+        out.truncate(from)
+    }
+    let g = from
+    while g < out.len() {
+        let mb = out[g].1.mat.view_of_mut()
+        mb[0].set(.None, uvs[g - from])
+        g += 1
+    }
+    sum.mul(one.x / area)
+}
+
+/// The parts of a glTF file, Z up: one for each mesh that a node of its scene shows, by the name of the
+/// node, or for each material on it. `files` has the data of the buffers, `bin` that of a GLB, which ends the file `b`.
+@inline(never)
+pub fn gltf(j: Json, files: Vec<(str, Vec<u8>)>, b: [u8], bin: [u8], mut got: Loaded) {
+    let lists: Vec<Vec<u64>> = Vec.new()
+    let kk = 0u64
+    while kk < 10 {
+        lists.push(j.list(0, LISTS[kk]))
+        kk += 1
+    }
+    let g = Gltf { j: j, files: files, bin: bin, at: [if bleedner.uv.byte(b, 0) == 103 { 20 } else { 0 }, b.len() - bin.len()], lists: lists }
+    got.bad = j.bad
+    // The nodes to go through, each with where its parent puts it: those of the scene, then all under
+    // them. A node that comes twice is in a circle, or in two places.
+    let scene = g.item(5, j.real(0, "scene", 0.0).to_u64())
+    let todo: Vec<(u64, bleedner.math.Mat)> = Vec.new()
+    todo.push((scene, bleedner.math.Mat.ident()))
+    let done = 0u64
+    while done < todo.len() && got.go(1 << 10) {
+        let pair = todo[done]
+        let o = pair.0
+        let at = pair.1
+        if done > 0 {
+            got.bad = o == NO || todo.len() > g.lists[2].len() + 1
+            at = at.mul(g.place(o))
+        }
+        let kids = j.list(o, if done > 0 { "children" } else { "nodes" })
+        for n in kids {
+            todo.push((g.item(2, j.num(n, -1.0).to_u64()), at))
+        }
+        g.mesh(g.item(3, j.int(o, "mesh")), j.name(o, "name"), at, mut got)
+        done += 1
+    }
+}
+
+// ------------------------------------------------------------------ zip and XML
+
+/// The low 16 bits of the number of four bytes at `i`.
+@inline(never)
+priv fn two(b: [u8], i: u64) -> u64 {
+    word(b, i) & 0xffff
+}
+
+/// The text of the files in a zip archive whose names end in `.model`, each after a tag with its name. In front is the
+/// one that says which of them is the root.
+@inline(never)
+pub fn unzip(b: [u8], mut got: Loaded) -> str {
+    let i = b.len().saturating_sub(22)
+    while word(b, i) != 0x0605_4b50 && i > 0 {
+        i -= 1
+    }
+    let at = word(b, i + 16)
+    let out: str = ""
+    let idx = 0u64
+    let count = two(b, i + 10)
+    while idx < count {
+        let packed = word(b, at + 20)
+        let size = word(b, at + 24)
+        let long = two(b, at + 28)
+        let from = word(b, at + 42)
+        let name = text_of(b, at + 46, long)
+        let stored = two(b, at + 10) == 0
+        got.bad = got.bad || word(b, at) != 0x0201_4b50
+        let rels = bleedner.text.is(name, "_rels/.rels")
+        if rels || bleedner.text.ends(name, ".model") {
+            // `inflate` starts after two bytes. Nothing is packed closer than 1032 to 1.
+            let zfrom = from + 28 + two(b, from + 26) + two(b, from + 28)
+            let zend = zfrom + packed + 2
+            let z: [u8] = if zfrom <= b.len() && zend <= b.len() { b[zfrom..zend] } else { b[0..0] }
+            let _ = got.go(size.saturating_mul(if size / 1032 > packed { NO } else { 1 }))
+            if got.bad {
+                break
+            }
+            let d: Vec<u8> = if stored {
+                if z.len() >= 2 { z[2..z.len()].to_vec() } else { Vec.new() }
+            } else {
+                bleedner.uv.inflate(z, size)
+            }
+            got.bad = d.len() != size
+            let txt = text_of(d, 0, d.len())
+            let rest = if rels { std.mem.take(mut out) } else { "" }
+            bleedner.text.put5(mut out, "<file path=\"/", name.clone(), "\">", txt, rest)
+        }
+        at = at + 46 + long + two(b, at + 30) + two(b, at + 32)
+        idx += 1
+    }
+    out
+}
+
+/// The files in a zip archive whose names end in `.model`, plus `_rels/.rels` in front, as raw valid-UTF8 bytes.
+@inline(never)
+priv fn unzip_bytes(b: [u8], mut got: Loaded) -> Vec<(str, Vec<u8>)> {
+    let i = b.len().saturating_sub(22)
+    while word(b, i) != 0x0605_4b50 && i > 0 {
+        i -= 1
+    }
+    let at = word(b, i + 16)
+    let front: Vec<(str, Vec<u8>)> = Vec.new()
+    let back: Vec<(str, Vec<u8>)> = Vec.new()
+    let idx = 0u64
+    let count = two(b, i + 10)
+    while idx < count {
+        let packed = word(b, at + 20)
+        let size = word(b, at + 24)
+        let long = two(b, at + 28)
+        let from = word(b, at + 42)
+        let name = text_of(b, at + 46, long)
+        let stored = two(b, at + 10) == 0
+        got.bad = got.bad || word(b, at) != 0x0201_4b50
+        let rels = bleedner.text.is(name, "_rels/.rels")
+        if rels || bleedner.text.ends(name, ".model") {
+            // `inflate` starts after two bytes. Nothing is packed closer than 1032 to 1.
+            let zfrom = from + 28 + two(b, from + 26) + two(b, from + 28)
+            let zend = zfrom + packed + 2
+            let z: [u8] = if zfrom <= b.len() && zend <= b.len() { b[zfrom..zend] } else { b[0..0] }
+            let _ = got.go(size.saturating_mul(if size / 1032 > packed { NO } else { 1 }))
+            if got.bad {
+                break
+            }
+            let d: Vec<u8> = if stored {
+                if z.len() >= 2 { z[2..z.len()].to_vec() } else { Vec.new() }
+            } else {
+                bleedner.uv.inflate(z, size)
+            }
+            got.bad = d.len() != size
+            if !std.bytes.is_valid_utf8(d) {
+                d.clear()
+            }
+            let safe_name = !bleedner.text.has(name, "\"") && !bleedner.text.has(name, ">") && !bleedner.text.has(name, "<")
+            let entry: (str, Vec<u8>) = if safe_name {
+                (name, move d)
+            } else {
+                let tag: str = ""
+                bleedner.text.put3(mut tag, "<file path=\"/", name, "\">")
+                let combined: Vec<u8> = Vec.with_capacity_u8(tag.len() + d.len())
+                combined.push_str(tag)
+                combined.push_bytes(d)
+                ("", move combined)
+            }
+            if rels {
+                front.push(move entry)
+            } else {
+                back.push(move entry)
+            }
+        }
+        at = at + 46 + long + two(b, at + 30) + two(b, at + 32)
+        idx += 1
+    }
+    // Later `_rels/.rels` entries were prepended in front of earlier ones.
+    let out: Vec<(str, Vec<u8>)> = Vec.with_capacity(front.len() + back.len())
+    while (front.try_pop()) is .Some(e) {
+        out.push(move e)
+    }
+    for e in move back {
+        out.push(move e)
+    }
+    out
+}
+
+/// The next XML tag in valid UTF-8 bytes `b` from `pos`, advancing `pos`: `[name_start, name_end, tag_end]`.
+@inline(never)
+priv fn next_tag(b: [u8], mut pos: u64) -> Option<[u64; 3]> {
+    let len = b.len()
+    loop {
+        let lt = std.bytes.find_byte(b, pos, len, 60u8)
+        if lt >= len {
+            return .None
+        }
+        let from = lt + 1
+        let note = from + 3 <= len && b[from] == 33u8 && b[from + 1] == 45u8 && b[from + 2] == 45u8
+        let end = if note {
+            std.bytes.find(b, from, len, b"-->")
+        } else {
+            std.bytes.find_byte(b, from, len, 62u8)
+        }
+        if end >= len {
+            return .None
+        }
+        pos = end + 1
+        if note {
+            continue
+        }
+        let k = from
+        while k < end && b[k] > 32u8 {
+            k += 1
+        }
+        if k == end && k > from + 1 && b[k - 1] == 47u8 {
+            k -= 1
+        }
+        let p = from
+        let i = from
+        while i < k {
+            if b[i] == 58u8 {
+                p = i + 1
+                break
+            }
+            i += 1
+        }
+        return .Some([p, k, end])
+    }
+}
+
+/// A cursor over the tags of an XML text.
+struct Tags {
+    s: str,
+    i: u64,
+}
+
+/// The next tag: where its name starts, without a prefix, with `/` in front if it ends an element, and where it
+/// ends, and where the tag ends.
+@inline(never)
+fn Tags.next(mut t: Tags) -> Option<[u64; 3]> {
+    let b: [u8] = t.s
+    loop {
+        let from = match bleedner.text.find(t.s, "<", t.i) {
+            .Some(x) => x + 1,
+            .None => return .None,
+        }
+        let note = raw(b, from, 3, true) == 0x21_2d2d
+        let end = match bleedner.text.find(t.s, if note { "-->" } else { ">" }, from) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        t.i = end + 1
+        if note {
+            continue
+        }
+        let k = from
+        while k < end && b[k] > 32u8 {
+            k += 1
+        }
+        if k == end && k > from + 1 && b[k - 1] == 47u8 {
+            k -= 1
+        }
+        let p = from
+        let i = from
+        while i < k {
+            if b[i] == 58u8 {
+                p = i + 1
+                break
+            }
+            i += 1
+        }
+        return .Some([p, k, end])
+    }
+}
+
+/// The first place from `q` on that has no space.
+@inline(never)
+priv fn gap(b: [u8], q0: u64) -> u64 {
+    let q = q0
+    while q < b.len() && b[q] >= 1u8 && b[q] <= 32u8 {
+        q += 1
+    }
+    q
+}
+
+/// The value of attribute `key`, or "".
+@inline(never)
+priv fn attr(t: str, key: str) -> view str from { t } {
+    let b: [u8] = t
+    let i = 0u64
+    while (bleedner.text.find(t, key, i)) is .Some(k) {
+        let q = gap(b, k + key.len())
+        // A prefix may stand before it.
+        let prev = bleedner.uv.byte(b, k.wrapping_sub(1))
+        if k > 0 && (prev <= 32 || prev == 58) && bleedner.uv.byte(b, q) == 61 {
+            let q = gap(b, q + 1)
+            let from = q + 1
+            let to = bleedner.text.find(t, if bleedner.uv.byte(b, q) == 39 { "'" } else { "\"" }, from) ?? from
+            return cut(t, from, to)
+        }
+        i = q
+    }
+    cut(t, 0, 0)
+}
+
+/// Text of XML with `&lt;` and the like read.
+@inline(never)
+priv fn plain(s: str) -> str {
+    let out: str = ""
+    let i = 0u64
+    let sb: [u8] = s
+    while (bleedner.text.find(s, "&", i)) is .Some(k) {
+        let n = 0u64
+        while n < 6 && bleedner.uv.byte(sb, k + n) != 59 {
+            n += 1
+        }
+        let ent = cut(s, k, k + n)
+        let c = bleedner.text.which(ent, "&amp &lt &gt &quot &apos")
+        out.push(cut(s, i, k))
+        let data = b"&<>\"'&"
+        let ci = std.num.min(c, 5)
+        let ch = data[ci].to_u32()
+        std.text.push_scalar(mut out, ch)
+        i = k + if c < 5 { n + 1 } else { 1 }
+    }
+    out.push(cut(s, i, s.len()))
+    out
+}
+
+// ------------------------------------------------------------------ 3MF
+
+/// An object by the file it is in and its number, and where it goes.
+struct Place {
+    file: str,
+    id: str,
+    at: bleedner.math.Mat,
+}
+
+/// The matrix in a transform attribute.
+@inline(never)
+fn matrix(s: str) -> bleedner.math.Mat {
+    let m = bleedner.math.Mat.ident()
+    let n = 0u64
+    while n < 12 && !bleedner.text.nth(s, n).is_empty() {
+        // By columns, the shift last.
+        m.m[n % 3 * 4 + n / 3] = real(bleedner.text.nth(s, n))
+        n += 1
+    }
+    m
+}
+
+/// The number that `s` is, or none.
+@inline(never)
+fn real(s: str) -> f64 {
+    match bleedner.num.parse_f64(s) {
+        .Some(x) => x,
+        .None => std.f64.NAN,
+    }
+}
+
+/// The number under `key` in a tag.
+@inline(never)
+fn num(a: str, key: str) -> f64 {
+    real(attr(a, key))
+}
+
+const TENS: [f64; 19] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18]
+
+/// The plain number at `i`, as `parse_f64` reads it, and where it ends: digits, with a point or none, that are exact as
+/// a whole number, so one division rounds them right. For others that is `i`.
+@inline(always)
+@overflow(wrap)
+pub fn quick(b: [u8], i0: u64) -> (f64, u64) {
+    let i = i0
+    let minus = i < b.len() && b[i] == 45u8
+    if minus {
+        i += 1
+    }
+    let n = 0u64
+    let from = i
+    while i < b.len() && b[i] - 48u8 < 10u8 {
+        n = n * 10 + (b[i] - 48u8).to_u64()
+        i += 1
+    }
+    let count = i - from
+    let after = 0u64
+    if count > 0 && i < b.len() && b[i] == 46u8 {
+        i += 1
+        let dot = i
+        while i < b.len() && b[i] - 48u8 < 10u8 {
+            n = n * 10 + (b[i] - 48u8).to_u64()
+            i += 1
+        }
+        after = i - dot
+        if after == 0 {
+            return (0.0, i0)
+        }
+    }
+    if count == 0 || count + after > 18 || n > 1u64 << 53 {
+        return (0.0, i0)
+    }
+    let x = n.to_f64() / TENS[after]
+    (if minus { -x } else { x }, i)
+}
+
+/// Whether `w` is at `i`.
+@inline(always)
+pub fn stands(b: [u8], i: u64, w: [u8]) -> bool {
+    if i > b.len() || w.len() > b.len() - i {
+        return false
+    }
+    let k = 0u64
+    while k < w.len() {
+        if b[i + k] != w[k] {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+/// The three numbers of a tag that has them as nearly all files do, `head`, `y` and `z` between and `/>` around them, and
+/// where it ends, or `i` if it is written in another way.
+@inline(always)
+fn usual(b: [u8], i: u64, head: [u8], y: [u8], z: [u8]) -> (bleedner.math.V3, u64) {
+    let no = (bleedner.math.V3.zero(), i)
+    if !stands(b, i, head) {
+        return no
+    }
+    let p = quick(b, i + head.len())
+    if !stands(b, p.1, y) {
+        return no
+    }
+    let q = quick(b, p.1 + y.len())
+    if !stands(b, q.1, z) {
+        return no
+    }
+    let r = quick(b, q.1 + z.len())
+    if p.1 == i + head.len() || q.1 == p.1 + y.len() || r.1 == q.1 + z.len() {
+        return no
+    }
+    let end = if stands(b, r.1, b"\"/>") { r.1 + 3 } else if stands(b, r.1, b"\" />") { r.1 + 4 } else { i }
+    (bleedner.math.v3(p.0, q.0, r.0), end)
+}
+
+/// Parses a non-negative integer (< 10^9) at `i0` in XML attribute text; returns `(val, end)` or `(0, i0)`.
+@inline(always)
+@overflow(wrap)
+priv fn quick_u32(b: [u8], i0: u64) -> (u32, u64) {
+    let i = i0
+    let len = b.len()
+    let n = 0u64
+    while i < len && b[i] - 48u8 < 10u8 {
+        n = n * 10 + (b[i] - 48u8).to_u64()
+        i += 1
+    }
+    let cnt = i - i0
+    if cnt == 0 || cnt > 9 {
+        return (0u32, i0)
+    }
+    (n.to_u32(), i)
+}
+
+/// Reads `<triangle v1="..." v2="..." v3="..."/>` directly as three `u32` indices, returning `([v1, v2, v3], end)`.
+@inline(always)
+priv fn usual_tri(b: [u8], i: u64) -> ([u32; 3], u64) {
+    let no: ([u32; 3], u64) = ([0u32, 0u32, 0u32], i)
+    if !stands(b, i, b"<triangle v1=\"") {
+        return no
+    }
+    let p = quick_u32(b, i + 14)
+    if p.1 == i + 14 || !stands(b, p.1, b"\" v2=\"") {
+        return no
+    }
+    let q = quick_u32(b, p.1 + 6)
+    if q.1 == p.1 + 6 || !stands(b, q.1, b"\" v3=\"") {
+        return no
+    }
+    let r = quick_u32(b, q.1 + 6)
+    if r.1 == q.1 + 6 {
+        return no
+    }
+    let end = if stands(b, r.1, b"\"/>") { r.1 + 3 } else if stands(b, r.1, b"\" />") { r.1 + 4 } else { i }
+    ([p.0, q.0, r.0], end)
+}
+
+/// Reads the vertices and triangles that stand one after the other from `i` on, and gives where they end.
+@inline(never)
+fn Model.points(mut m: Model, b: [u8], i0: u64) -> u64 {
+    let i = i0
+    let last = m.meshes.len().wrapping_sub(1)
+    if last >= m.meshes.len() {
+        return i
+    }
+    let len = b.len()
+    loop {
+        // The space before a tag.
+        let k = i
+        while k < len && b[k] <= 32u8 {
+            k += 1
+        }
+        if k + 1 >= len || b[k] != 60u8 {
+            return i
+        }
+        let next_ch = b[k + 1]
+        if next_ch == 118u8 {
+            let (p, end) = usual(b, k, b"<vertex x=\"", b"\" y=\"", b"\" z=\"")
+            if end > k {
+                m.meshes[last].verts.push(p)
+                i = end
+                continue
+            }
+            return i
+        }
+        if next_ch == 116u8 {
+            let (tr, end) = usual_tri(b, k)
+            if end > k {
+                m.meshes[last].faces.push([tr[0], tr[1], tr[2]].to_vec())
+                i = end
+                continue
+            }
+            let (p, end) = usual(b, k, b"<triangle v1=\"", b"\" v2=\"", b"\" v3=\"")
+            if end > k {
+                m.meshes[last].faces.push([index(p.x), index(p.y), index(p.z)].to_vec())
+                i = end
+                continue
+            }
+            return i
+        }
+        return i
+    }
+}
+
+/// What is read of a 3MF.
+struct Model {
+    /// The root model, if the archive says which one it is; the file that is read now, its unit and the list of looks in it.
+    root: str,
+    file: str,
+    unit: str,
+    list: str,
+    /// The objects: the file each is in, its number and its name; and its mesh.
+    objects: Vec<(str, str, str)>,
+    meshes: Vec<bleedner.mesh.Mesh>,
+    /// What objects are made of, and what is on the plate (`NO`), or on that of a file which is not the root (`NO - 1`):
+    /// the object, and what goes where.
+    links: Vec<(u64, Place)>,
+    /// The looks: file, list, name; and their colours.
+    looks: Vec<(str, str, str)>,
+    colors: Vec<bleedner.math.V3>,
+}
+
+/// Reads tag `tag` with the attributes `a`.
+@inline(never)
+fn Model.tag(mut m: Model, tag: str, a: str, mut got: Loaded) {
+    let kind = bleedner.text.which(tag, "vertex triangle item component object basematerials base model file Relationship")
+    // Most of a file.
+    if kind < 2 {
+        let last = m.meshes.len().wrapping_sub(1)
+        if last < m.meshes.len() {
+            if kind == 0 {
+                m.meshes[last].verts.push(bleedner.math.v3(num(a, "x"), num(a, "y"), num(a, "z")))
+            } else {
+                m.meshes[last].tri(index(num(a, "v1")), index(num(a, "v2")), index(num(a, "v3")))
+            }
+        }
+        return
+    }
+    let file = m.file.clone()
+    let path0 = attr(a, "path")
+    let path = cut(path0, 1, path0.len()).to_owned()
+    if kind == 9 && bleedner.text.ends(attr(a, "Type"), "/3dmodel") {
+        m.root = attr(a, "Target").to_owned()
+    }
+    if kind == 2 || kind == 3 {
+        let of = m.meshes.len().wrapping_sub(1)
+        if kind == 2 {
+            of = if m.root.is_empty() || bleedner.text.is(bleedner.text.after(m.root, 47u8), bleedner.text.after(file, 47u8)) { NO } else { NO - 1 }
+            if of == NO || got.unit.is_empty() {
+                got.unit = m.unit.clone()
+            }
+        }
+        let pf = if path.is_empty() { file.clone() } else { path.clone() }
+        m.links.push((of, Place { file: pf, id: attr(a, "objectid").to_owned(), at: matrix(attr(a, "transform")) }))
+    }
+    if kind == 4 {
+        let mesh = bleedner.mesh.Mesh.new()
+        let n0 = index(num(a, "pindex")).to_u64()
+        let pid = attr(a, "pid")
+        let k = 0u64
+        while k < m.looks.len() {
+            let l0 = m.looks[k].0
+            let l1 = m.looks[k].1
+            let l2 = m.looks[k].2
+            if bleedner.text.is(l0, file) && bleedner.text.is(l1, pid) {
+                if n0 == 0 {
+                    let matbox = mesh.mat.view_of_mut()
+                    matbox[0].name = plain(l2)
+                    matbox[0].color = m.colors[k]
+                    break
+                }
+                n0 = n0.wrapping_sub(1)
+            }
+            k += 1
+        }
+        let _ = got.go(m.looks.len() * 8)
+        m.objects.push((file.clone(), attr(a, "id").to_owned(), attr(a, "name").to_owned()))
+        m.meshes.push(move mesh)
+    }
+    if kind == 5 {
+        m.list = attr(a, "id").to_owned()
+    }
+    if kind == 8 {
+        m.file = path
+    }
+    if kind == 6 {
+        m.looks.push((file.clone(), m.list.clone(), attr(a, "name").to_owned()))
+        let dc = attr(a, "displaycolor")
+        let hx = cut(dc, 0, 7)
+        let col = match bleedner.lang.hex(hx) {
+            .Some(c) => c,
+            .None => bleedner.math.V3.splat(0.8),
+        }
+        m.colors.push(col)
+    }
+    if kind == 7 {
+        m.unit = attr(a, "unit").to_owned()
+    }
+}
+
+/// Adds to `todo` what object `of` is made of, where `at` puts it, `deep` in others.
+@inline(never)
+fn Model.open(m: Model, of: u64, at: bleedner.math.Mat, deep: u64, mut todo: Vec<(u64, Place)>) {
+    let i = m.links.len()
+    while i > 0 {
+        i -= 1
+        let k = m.links[i].0
+        if k == of {
+            let p = m.links[i].1
+            todo.push((deep, Place { file: p.file.clone(), id: p.id.clone(), at: at.mul(p.at) }))
+        }
+    }
+}
+
+/// The parts of a 3MF, one for each mesh that is on its build plate, in the unit that it gives.
+@inline(never)
+pub fn mf3(b: [u8], mut got: Loaded) {
+    let entries = unzip_bytes(b, mut got)
+    let all = Model { root: "", file: "", unit: "", list: "", objects: Vec.new(), meshes: Vec.new(), links: Vec.new(), looks: Vec.new(), colors: Vec.new() }
+    for entry in move entries {
+        if got.bad {
+            break
+        }
+        let (name, data) = entry
+        if !name.is_empty() {
+            all.file = name
+        }
+        let db: [u8] = data.view_of()
+        let pos = 0u64
+        while !got.bad {
+            pos = all.points(db, pos)
+            match next_tag(db, mut pos) {
+                .Some(p) => all.tag(text_of(db, p[0], p[1] - p[0]), text_of(db, p[1], p[2] - p[1]), mut got),
+                .None => break,
+            }
+        }
+    }
+    let refs: Vec<u64> = bleedner.math.filled(all.objects.len(), 0u64)
+    for lk in all.links {
+        let lp = lk.1
+        let oi = 0u64
+        while oi < all.objects.len() {
+            let o = all.objects[oi]
+            if bleedner.text.is(o.1, lp.id) && bleedner.text.is(o.0, lp.file) {
+                refs[oi] += 1
+                break
+            }
+            oi += 1
+        }
+    }
+    let todo: Vec<(u64, Place)> = Vec.new()
+    all.open(NO, bleedner.math.Mat.ident(), 0, mut todo)
+    // Only the plate of the root counts, if there is something on it.
+    if todo.is_empty() {
+        all.open(NO - 1, bleedner.math.Mat.ident(), 0, mut todo)
+    }
+    while (todo.try_pop()) is .Some(pair) {
+        let deep = pair.0
+        let p = pair.1
+        let k = NO
+        let oi = 0u64
+        while oi < all.objects.len() {
+            let o = all.objects[oi]
+            if bleedner.text.is(o.1, p.id) && bleedner.text.is(o.0, p.file) {
+                k = oi
+                break
+            }
+            oi += 1
+        }
+        // An object is not made of itself.
+        got.bad = got.bad || k == NO || deep > 64
+        let n = todo.len()
+        if !got.bad {
+            all.open(k, p.at, deep + 1, mut todo)
+        }
+        // What is left to place takes memory.
+        if !got.go((todo.len() - n) * 64 + all.links.len() + all.objects.len()) {
+            break
+        }
+        let s = plain(all.objects[k].2)
+        if deep == 0 && refs[k] == 1 {
+            let moved = std.mem.replace(mut all.meshes[k], bleedner.mesh.Mesh.new())
+            moved.transform(p.at)
+            got.add(s, move moved)
+        } else {
+            let moved = all.meshes[k].transformed(p.at)
+            got.add(s, move moved)
+        }
+    }
+}
+
+// ------------------------------------------------------------------ PLY and OFF
+
+/// The numbers of a file one after the other: as text, or (1) little or (2) big endian.
+struct Numbers {
+    b: [u8],
+    i: u64,
+    kind: u64,
+    bad: bool,
+}
+
+/// The types of numbers in a PLY file: each by its two names.
+const TYPES: str = "char uchar short ushort int uint float double int8 uint8 int16 uint16 int32 uint32 float32 float64 list"
+
+/// Goes to the end of the line.
+@inline(always)
+fn Numbers.line(mut r: Numbers) {
+    if r.i < r.b.len() {
+        r.i = std.bytes.find_byte(r.b, r.i, r.b.len(), 10u8)
+    }
+}
+
+/// The next word of the text, "" at the end. What follows a `#` is not read.
+@inline(never)
+fn Numbers.word(mut r: Numbers) -> str {
+    while r.i < r.b.len() && bleedner.uv.byte(r.b, r.i) <= 35 {
+        if bleedner.uv.byte(r.b, r.i) == 35 {
+            r.line()
+        }
+        r.i += 1
+    }
+    let from = r.i
+    while bleedner.uv.byte(r.b, r.i) > 32 {
+        r.i += 1
+    }
+    text_of(r.b, from, r.i - from)
+}
+
+/// The next number, of type `t`.
+@inline(never)
+fn Numbers.next(mut r: Numbers, t: u64) -> f64 {
+    let x: f64 = if r.kind == 0 {
+        while r.i < r.b.len() && r.b[r.i] <= 32u8 {
+            r.i += 1
+        }
+        let (x, end) = quick(r.b, r.i)
+        if end > r.i && bleedner.uv.byte(r.b, end) <= 32 {
+            r.i = end
+            x
+        } else {
+            real(r.word())
+        }
+    } else {
+        let i = r.i
+        r.i = i + SIZES[t & 7].to_u64()
+        r.bad = r.bad || r.i > r.b.len()
+        number(r.b, i, t, r.kind == 2)
+    }
+    r.bad = r.bad || !x.is_finite()
+    x
+}
+
+/// A list of as many indices of type `t` as the number of type `l` before them says.
+@inline(never)
+fn Numbers.list(mut r: Numbers, l: u64, t: u64) -> Vec<u32> {
+    let n = r.next(l).to_u64()
+    let f: Vec<u32> = Vec.new()
+    while f.len() < n && !r.bad {
+        let x = r.next(t)
+        f.push(index(x))
+    }
+    f
+}
+
+/// The mesh of a binary STL file, or none if it is cut short.
+@inline(never)
+pub fn stl(b: [u8], mut m: bleedner.mesh.Mesh) -> bool {
+    let n = word(b, 80)
+    let cap = b.len().saturating_sub(84) / 50
+    if n > cap {
+        return false
+    }
+    // As many as n says are all there.
+    m.verts.reserve(n * 3)
+    m.faces.reserve(n)
+    let bad = false
+    let at = 84u64
+    let idx = 0u64
+    while idx < n {
+        at += 12
+        let base = m.verts.len().to_u32()
+        let x0 = f32_le(b, at)
+        let y0 = f32_le(b, at + 4)
+        let z0 = f32_le(b, at + 8)
+        let x1 = f32_le(b, at + 12)
+        let y1 = f32_le(b, at + 16)
+        let z1 = f32_le(b, at + 20)
+        let x2 = f32_le(b, at + 24)
+        let y2 = f32_le(b, at + 28)
+        let z2 = f32_le(b, at + 32)
+        bad = bad
+            || !x0.is_finite() || !y0.is_finite() || !z0.is_finite()
+            || !x1.is_finite() || !y1.is_finite() || !z1.is_finite()
+            || !x2.is_finite() || !y2.is_finite() || !z2.is_finite()
+        m.verts.push(bleedner.math.v3(x0, y0, z0))
+        m.verts.push(bleedner.math.v3(x1, y1, z1))
+        m.verts.push(bleedner.math.v3(x2, y2, z2))
+        m.faces.push([base, base + 1, base + 2].to_vec())
+        at += 38
+        idx += 1
+    }
+    !bad
+}
+
+/// Reads a non-negative ASCII integer (< 10^9) at `i`, advancing `i` on success.
+@inline(always)
+@overflow(wrap)
+priv fn quick_uint(b: [u8], mut i: u64) -> Option<u32> {
+    let len = b.len()
+    let p = i
+    while p < len && b[p] <= 32u8 {
+        p += 1
+    }
+    let start = p
+    let n = 0u64
+    while p < len && b[p] - 48u8 < 10u8 {
+        n = n * 10 + (b[p] - 48u8).to_u64()
+        p += 1
+    }
+    let cnt = p - start
+    if cnt > 0 && cnt <= 9 && (p >= len || b[p] <= 32u8) {
+        i = p
+        .Some(n.to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Reads an ASCII float using `quick`, falling back to `r.next(0)`.
+@inline(always)
+priv fn ascii_f64(mut r: Numbers) -> f64 {
+    let b = r.b
+    let len = b.len()
+    let i = r.i
+    while i < len && b[i] <= 32u8 {
+        i += 1
+    }
+    let (x, end) = quick(b, i)
+    if end > i && (end >= len || b[end] <= 32u8) {
+        r.i = end
+        x
+    } else {
+        r.i = i
+        r.next(0)
+    }
+}
+
+/// Reads one of element `e`, whose kind is 0 for a vertex and 1 for a face, into `m`. Gives the
+/// colour of a vertex. `eprops` holds only the properties of element `e` (with `nm = prop.2`).
+@inline(never)
+fn Numbers.row_fast(mut r: Numbers, eprops: Vec<(u64, u64, u64)>, kind: u64, mut m: bleedner.mesh.Mesh) -> bleedner.math.V3 {
+    let v: [f64; 16] = [0.0; 16]
+    for prop in eprops {
+        let t = prop.0
+        let l = prop.1
+        let nm = prop.2
+        if l == NO {
+            let x = r.next(t)
+            v[nm] = if t & 7 == 1 { x / 255.0 } else { x }
+            continue
+        }
+        let f = r.list(l, t)
+        if kind == 1 && f.len() > 2 && nm > 5 && nm < 8 {
+            m.faces.push(move f)
+        }
+    }
+    if kind == 0 {
+        m.verts.push(bleedner.math.v3(v[0], v[1], v[2]))
+    }
+    bleedner.math.v3(v[3], v[4], v[5])
+}
+
+/// The one mesh of a PLY file, in the colour of its vertices if they all have the same, or of an OFF
+/// file, whose colours are not read.
+@inline(never)
+pub fn ply(b: [u8], mut got: Loaded, mut m: bleedner.mesh.Mesh) {
+    let blen = b.len()
+    let r = Numbers { b: b, i: 0, kind: 0, bad: false }
+    // The elements: 0 vertices, 1 faces or others, how many, and how many properties. The properties:
+    // the type of each, that of its length if it is a list, and 16 times its element, with its name.
+    let all: Vec<(u64, u64, u64)> = Vec.new()
+    let props: Vec<(u64, u64, u64)> = Vec.new()
+    let text = bleedner.text.ends(r.word(), "OFF")
+    if text {
+        let k = 0u64
+        while k < 3 {
+            props.push((7, NO, k))
+            k += 1
+        }
+        props.push((5, 5, 22))
+        let k = 0u64
+        while k < 2 {
+            all.push((k, r.next(0).to_u64(), 1))
+            k += 1
+        }
+        // The number of edges.
+        let _ = r.next(0)
+    }
+    while !text && !r.bad {
+        let k = bleedner.text.which(r.word(), "comment obj_info format element property end_header")
+        if k == 0 || k == 1 {
+            r.line()
+        } else if k == 2 {
+            r.kind = bleedner.text.which(r.word(), "ascii binary_little_endian binary_big_endian")
+        } else if k == 3 {
+            let ek = bleedner.text.which(r.word(), "vertex face")
+            let cnt = match bleedner.text.parse_usize(r.word()) {
+                .Some(x) => x,
+                .None => NO,
+            }
+            all.push((ek, cnt, 0))
+        } else if k == 4 {
+            let t = bleedner.text.which(r.word(), TYPES)
+            let l = NO
+            if t == 16 {
+                l = std.num.min(bleedner.text.which(r.word(), TYPES), 16)
+                t = bleedner.text.which(r.word(), TYPES)
+            }
+            r.bad = t > 15 || l == 16 || props.len() > 999
+            let name = std.num.min(bleedner.text.which(r.word(), "x y z red green blue vertex_indices vertex_index"), 8)
+            if all.len() > 0 {
+                let last = all.len() - 1
+                all[last].2 = 1
+                props.push((t, l, last * 16 + name))
+            }
+        } else if k == 5 {
+            break
+        } else {
+            r.bad = r.i >= blen
+        }
+    }
+    r.bad = r.bad || r.kind > 2
+    // Binary data starts on the next line.
+    if !text {
+        r.line()
+        r.i += 1
+    }
+    // The colour, and whether it is that of all.
+    let look = bleedner.math.V3.zero()
+    let same = false
+    for prop in props {
+        if prop.2 & 15 == 3 {
+            same = true
+        }
+    }
+    let e = 0u64
+    while e < all.len() {
+        let kind = all[e].0
+        let n = all[e].1
+        let some = all[e].2
+        if r.bad || some == 0 || n == 0 {
+            e += 1
+            continue
+        }
+        let eprops: Vec<(u64, u64, u64)> = Vec.new()
+        for prop in props {
+            if prop.2 / 16 == e {
+                eprops.push((prop.0, prop.1, prop.2 & 15))
+            }
+        }
+        let rem = blen.saturating_sub(r.i)
+        if kind == 0 {
+            let is_xyz = eprops.len() == 3
+                && eprops[0].1 == NO && eprops[1].1 == NO && eprops[2].1 == NO
+                && eprops[0].2 == 0 && eprops[1].2 == 1 && eprops[2].2 == 2
+            let is_xyz_rgb = eprops.len() == 6
+                && eprops[0].1 == NO && eprops[1].1 == NO && eprops[2].1 == NO
+                && eprops[3].1 == NO && eprops[4].1 == NO && eprops[5].1 == NO
+                && eprops[0].2 == 0 && eprops[1].2 == 1 && eprops[2].2 == 2
+                && eprops[3].2 == 3 && eprops[4].2 == 4 && eprops[5].2 == 5
+                && (eprops[3].0 & 7) == 1 && (eprops[4].0 & 7) == 1 && (eprops[5].0 & 7) == 1
+            if r.kind == 0 && (is_xyz || is_xyz_rgb) && (eprops[0].0 & 7) != 1 && (eprops[1].0 & 7) != 1 && (eprops[2].0 & 7) != 1 {
+                m.verts.reserve(std.num.min(n, rem / 5))
+                let k = 0u64
+                if is_xyz {
+                    while k < n && !r.bad {
+                        let x = ascii_f64(mut r)
+                        let y = ascii_f64(mut r)
+                        let z = ascii_f64(mut r)
+                        m.verts.push(bleedner.math.v3(x, y, z))
+                        let c = bleedner.math.V3.zero()
+                        same = same && (k == 0 || c == look)
+                        look = c
+                        if text {
+                            r.line()
+                        }
+                        k += 1
+                    }
+                } else {
+                    while k < n && !r.bad {
+                        let x = ascii_f64(mut r)
+                        let y = ascii_f64(mut r)
+                        let z = ascii_f64(mut r)
+                        let cr = ascii_f64(mut r) / 255.0
+                        let cg = ascii_f64(mut r) / 255.0
+                        let cb = ascii_f64(mut r) / 255.0
+                        m.verts.push(bleedner.math.v3(x, y, z))
+                        let c = bleedner.math.v3(cr, cg, cb)
+                        same = same && (k == 0 || c == look)
+                        look = c
+                        if text {
+                            r.line()
+                        }
+                        k += 1
+                    }
+                }
+                e += 1
+                continue
+            }
+            if (r.kind == 1 || r.kind == 2) && (is_xyz || is_xyz_rgb) && (eprops[0].0 & 7) == 6 && (eprops[1].0 & 7) == 6 && (eprops[2].0 & 7) == 6 {
+                let stride: u64 = if is_xyz_rgb { 15 } else { 12 }
+                let avail = rem / stride
+                let take = std.num.min(n, avail)
+                m.verts.reserve(take)
+                let big = r.kind == 2
+                let pos = r.i
+                let k = 0u64
+                if is_xyz {
+                    while k < take {
+                        let x = if big { f32_be(b, pos) } else { f32_le(b, pos) }
+                        let y = if big { f32_be(b, pos + 4) } else { f32_le(b, pos + 4) }
+                        let z = if big { f32_be(b, pos + 8) } else { f32_le(b, pos + 8) }
+                        pos += 12
+                        m.verts.push(bleedner.math.v3(x, y, z))
+                        let c = bleedner.math.V3.zero()
+                        same = same && (k == 0 || c == look)
+                        look = c
+                        k += 1
+                        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                            r.bad = true
+                            break
+                        }
+                    }
+                } else {
+                    while k < take {
+                        let x = if big { f32_be(b, pos) } else { f32_le(b, pos) }
+                        let y = if big { f32_be(b, pos + 4) } else { f32_le(b, pos + 4) }
+                        let z = if big { f32_be(b, pos + 8) } else { f32_le(b, pos + 8) }
+                        let cr = b[pos + 12].to_f64() / 255.0
+                        let cg = b[pos + 13].to_f64() / 255.0
+                        let cb = b[pos + 14].to_f64() / 255.0
+                        pos += 15
+                        m.verts.push(bleedner.math.v3(x, y, z))
+                        let c = bleedner.math.v3(cr, cg, cb)
+                        same = same && (k == 0 || c == look)
+                        look = c
+                        k += 1
+                        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                            r.bad = true
+                            break
+                        }
+                    }
+                }
+                r.i = pos
+                if !r.bad && take < n {
+                    let c = r.row_fast(eprops, kind, mut m)
+                    same = same && (take == 0 || c == look)
+                    look = c
+                }
+                e += 1
+                continue
+            }
+            m.verts.reserve(std.num.min(n, rem / 3))
+        } else if kind == 1 && eprops.len() == 1 && eprops[0].1 != NO && eprops[0].2 > 5 && eprops[0].2 < 8 {
+            let t = eprops[0].0
+            let l = eprops[0].1
+            if r.kind == 0 {
+                m.faces.reserve(std.num.min(n, rem / 6))
+                let k = 0u64
+                while k < n && !r.bad {
+                    let save = r.i
+                    if quick_uint(b, mut r.i) is .Some(cnt) {
+                        if cnt == 3 {
+                            if quick_uint(b, mut r.i) is .Some(i0) && quick_uint(b, mut r.i) is .Some(i1) && quick_uint(b, mut r.i) is .Some(i2) {
+                                m.faces.push([i0, i1, i2].to_vec())
+                                if text {
+                                    r.line()
+                                }
+                                k += 1
+                                continue
+                            }
+                        } else if cnt == 4 {
+                            if quick_uint(b, mut r.i) is .Some(i0) && quick_uint(b, mut r.i) is .Some(i1) && quick_uint(b, mut r.i) is .Some(i2) && quick_uint(b, mut r.i) is .Some(i3) {
+                                m.faces.push([i0, i1, i2, i3].to_vec())
+                                if text {
+                                    r.line()
+                                }
+                                k += 1
+                                continue
+                            }
+                        }
+                    }
+                    r.i = save
+                    let _ = r.row_fast(eprops, kind, mut m)
+                    if text {
+                        r.line()
+                    }
+                    k += 1
+                }
+                e += 1
+                continue
+            }
+            if (r.kind == 1 || r.kind == 2) && (l & 7) == 1 && ((t & 7) == 4 || (t & 7) == 5) {
+                m.faces.reserve(std.num.min(n, rem / 13))
+                let big = r.kind == 2
+                let signed = (t & 7) == 4
+                let pos = r.i
+                let k = 0u64
+                while k < n {
+                    if pos >= blen {
+                        r.bad = true
+                        break
+                    }
+                    let cnt = b[pos].to_u64()
+                    pos += 1
+                    let bytes = cnt * 4
+                    if bytes > blen - pos {
+                        r.bad = true
+                        break
+                    }
+                    if cnt == 3 {
+                        let a = if big { std.bytes.load_u32_be(b, pos) } else { std.bytes.load_u32_le(b, pos) }
+                        let bb = if big { std.bytes.load_u32_be(b, pos + 4) } else { std.bytes.load_u32_le(b, pos + 4) }
+                        let cc = if big { std.bytes.load_u32_be(b, pos + 8) } else { std.bytes.load_u32_le(b, pos + 8) }
+                        pos += 12
+                        if signed {
+                            if a >= 0x8000_0000u32 { a = std.u32.MAX }
+                            if bb >= 0x8000_0000u32 { bb = std.u32.MAX }
+                            if cc >= 0x8000_0000u32 { cc = std.u32.MAX }
+                        }
+                        m.faces.push([a, bb, cc].to_vec())
+                    } else if cnt > 2 {
+                        let f: Vec<u32> = Vec.with_capacity(cnt)
+                        let j = 0u64
+                        while j < cnt {
+                            let v = if big { std.bytes.load_u32_be(b, pos) } else { std.bytes.load_u32_le(b, pos) }
+                            pos += 4
+                            if signed && v >= 0x8000_0000u32 {
+                                v = std.u32.MAX
+                            }
+                            f.push(v)
+                            j += 1
+                        }
+                        m.faces.push(move f)
+                    } else {
+                        pos += bytes
+                    }
+                    k += 1
+                }
+                r.i = pos
+                e += 1
+                continue
+            }
+            m.faces.reserve(std.num.min(n, rem / 4))
+        }
+        let k = 0u64
+        while k < n && !r.bad {
+            let c = r.row_fast(eprops, kind, mut m)
+            if kind == 0 {
+                same = same && (k == 0 || c == look)
+                look = c
+            }
+            if text {
+                r.line()
+            }
+            k += 1
+        }
+        e += 1
+    }
+    if same {
+        let matbox = m.mat.view_of_mut()
+        matbox[0].color = bleedner.lang.lin(look)
+    }
+    got.bad = r.bad
+}

@@ -1,0 +1,450 @@
+// Edges that shade as if they were rounded: which hard edges are near each triangle, and how wide each may be.
+//
+// How a point of a face is bent depends on its distances to the hard edges of that face alone, and not on the triangle
+// it is in, so that no triangle shows. Part of the namespace of render.blood.
+
+namespace bleedner.render
+
+/// As many edges as a triangle has near it at most.
+const RIMS: u64 = 32
+/// As many triangles as are looked at for one edge at most.
+const RIM_WALK: u64 = 2048
+/// What a triangle has in place of its first normal if it has a list: this and the length of it, where that starts, and
+/// the widest radius in it.
+const LISTED: f64 = 2.0
+/// The numbers of an edge in `Rims.of`, for a card as they are, in fours: its start and the radius there; the way to its end and how much
+/// more the radius is there; the normal beyond its start and its chain; that beyond its end and one over the square of its length.
+const RIM: u64 = 16
+
+/// The hard edges of all parts, `RIM` numbers each, and the lists of the triangles near them: where in `of` each edge starts,
+/// by fours.
+pub struct Rims {
+    of: Vec<f32>,
+    lists: Vec<u32>,
+}
+
+fn Rims.new() -> Rims {
+    Rims { of: Vec.new(), lists: Vec.new() }
+}
+
+/// How far points a to b are from points c to d at least.
+fn span_gap(a: bleedner.math.V3, b: bleedner.math.V3, c: bleedner.math.V3, d: bleedner.math.V3) -> f64 {
+    let u = b.sub(a)
+    let v = d.sub(c)
+    let w = a.sub(c)
+    let uu = bleedner.math.fmax(u.len2(), 1e-300)
+    let vv = bleedner.math.fmax(v.len2(), 1e-300)
+    let uv = u.dot(v)
+    let uw = u.dot(w)
+    let vw = v.dot(w)
+    let det = uu * vv - uv * uv
+    let s = if det > 1e-12 * uu * vv { bleedner.math.clamp((uv * vw - vv * uw) / det, 0.0, 1.0) } else { 0.0 }
+    let t = (uv * s + vw) / vv
+    if t < 0.0 {
+        t = 0.0
+        s = bleedner.math.clamp(-uw / uu, 0.0, 1.0)
+    } else if t > 1.0 {
+        t = 1.0
+        s = bleedner.math.clamp((uv - uw) / uu, 0.0, 1.0)
+    }
+    w.add(u.mul(s)).sub(v.mul(t)).len()
+}
+
+/// How far the triangle p is from a to b, or a little less.
+fn tri_gap(p: [bleedner.math.V3; 3], a: bleedner.math.V3, b: bleedner.math.V3) -> f64 {
+    let least = bleedner.math.fmin(bleedner.math.fmin(span_gap(p[0], p[1], a, b), span_gap(p[1], p[2], a, b)), span_gap(p[2], p[0], a, b))
+    let e1 = p[1].sub(p[0])
+    let e2 = p[2].sub(p[0])
+    let n = e1.cross(e2)
+    let nn = n.len2()
+    if nn > 0.0 {
+        let ends: [bleedner.math.V3; 2] = [a, b]
+        for i in 0..2 {
+            let q = ends[i].sub(p[0])
+            let u = q.cross(e2).dot(n)
+            let v = e1.cross(q).dot(n)
+            if u >= 0.0 && v >= 0.0 && u + v <= nn {
+                least = bleedner.math.fmin(least, q.dot(n).abs() / nn.sqrt())
+            }
+        }
+    }
+    least * 0.999999
+}
+
+/// The root of x.
+fn rim_root(mut of: Vec<u32>, x0: u32) -> u32 {
+    let x = x0
+    while of[x.to_u64()] != x {
+        of[x.to_u64()] = of[of[x.to_u64()].to_u64()]
+        x = of[x.to_u64()]
+    }
+    x
+}
+
+/// A hard edge as one of the two faces at it has it: its ends, and which way the face lies.
+@derive(Copy)
+struct Rim {
+    a: bleedner.math.V3,
+    b: bleedner.math.V3,
+    inward: bleedner.math.V3,
+    side: u32,
+    /// The side of the other face there.
+    other: u32,
+}
+
+/// The normal of the other face at the start of edge e (`end` 0) or at its end.
+fn beyond(sh: bleedner.export.Shaded, e: Rim, end: u64) -> bleedner.math.V3 {
+    let c1 = next(e.side.to_u64())
+    let c = if end == 0 { c1 } else { next(c1) }
+    let o1 = next(e.other.to_u64())
+    sh.nrm[if sh.idx[o1] == sh.idx[c] { o1 } else { next(o1) }]
+}
+
+/// The largest circle in the face that touches it at p, where the face lies along m, and that q does not reach into: its radius.
+fn round_at(p: bleedner.math.V3, m: bleedner.math.V3, q: bleedner.math.V3) -> f64 {
+    let x = q.sub(p)
+    let h = x.dot(m)
+    if h <= 0.0 { 1e300 } else { x.len2() / (2.0 * h) }
+}
+
+/// The radius that edge q leaves at the end p of an edge whose face lies along m: at most r, and no more than half a strip.
+fn room_beside(p: bleedner.math.V3, along: bleedner.math.V3, m: bleedner.math.V3, q: Rim, r: f64) -> f64 {
+    // Only what faces the edge limits it, not what meets it as the sides of a box do.
+    let g = bleedner.math.clamp((-m.dot(q.inward) - 0.5) / 0.36, 0.0, 1.0)
+    if g <= 0.0 {
+        return r
+    }
+    let d = q.b.sub(q.a)
+    let l2 = bleedner.math.fmax(d.len2(), 1e-300)
+    let near = bleedner.math.clamp(p.sub(q.a).dot(d) / l2, 0.0, 1.0)
+    let least = bleedner.math.fmin(bleedner.math.fmin(round_at(p, m, q.a), round_at(p, m, q.b)), round_at(p, m, q.a.add(d.mul(near))))
+    let slope = d.dot(along)
+    if slope.abs() > 1e-30 {
+        // Right across.
+        least = bleedner.math.fmin(least, round_at(p, m, q.a.add(d.mul(bleedner.math.clamp(p.sub(q.a).dot(along) / slope, 0.0, 1.0)))))
+    }
+    r + (bleedner.math.fmin(least, r) - r) * g
+}
+
+/// For edges lo to hi the radius that there is room for at both ends, and the triangles that are near them, with how far they are.
+@inline(never)
+fn walk_rims(sh: bleedner.export.Shaded, beside: Vec<u32>, rims: Vec<Rim>, rim_of: Vec<u32>, r: f64, lo: u64, hi: u64, mut room: Vec<f64>, mut reach: Vec<(u32, u32, f32)>) {
+    // From each edge over its face as far as anything there can matter: the triangles that it reaches, and how much room it has.
+    let seen: Vec<u32> = bleedner.math.filled(sh.idx.len() / 3, 0u32)
+    let mark = 0u32
+    let todo: Vec<u32> = Vec.new()
+    for i in lo..hi {
+        let e = rims[i]
+        let along = e.b.sub(e.a).norm()
+        let far = r * 2.0
+        let start = reach.len()
+        loop {
+            reach.truncate(start)
+            let ra = r
+            let rb = r
+            mark += 1
+            todo.clear()
+            todo.push(e.side / 3)
+            seen[(e.side / 3).to_u64()] = mark
+            let at = 0u64
+            while at < todo.len() && todo.len() <= RIM_WALK {
+                let t = todo[at].to_u64()
+                at += 1
+                let gap = tri_gap([sh.at(t * 3), sh.at(t * 3 + 1), sh.at(t * 3 + 2)], e.a, e.b)
+                if gap >= far {
+                    continue
+                }
+                if gap < r {
+                    // Rounded down, to stay the least that it can be.
+                    reach.push((t.to_u32(), i.to_u32(), (gap * 0.999999).to_f32()))
+                }
+                for c in 0..3 {
+                    let to = beside[t * 3 + c]
+                    if to == std.u32.MAX {
+                        continue
+                    }
+                    if to % 2 == 0 {
+                        let o = to / 6
+                        if seen[o.to_u64()] != mark {
+                            seen[o.to_u64()] = mark
+                            todo.push(o)
+                        }
+                    } else if t * 3 + c != e.side.to_u64() {
+                        let q = rims[rim_of[t * 3 + c].to_u64()]
+                        ra = bleedner.math.fmin(ra, room_beside(e.a, along, e.inward, q, r))
+                        rb = bleedner.math.fmin(rb, room_beside(e.b, along, e.inward, q, r))
+                    }
+                }
+            }
+            if todo.len() <= RIM_WALK {
+                room.push(bleedner.math.fmin(ra, far))
+                room.push(bleedner.math.fmin(rb, far))
+                break
+            }
+            // Too fine a mesh for so wide a radius.
+            far *= 0.5
+        }
+    }
+}
+
+/// Gives each triangle that has hard edges near it, but for a single one of its own as wide as r, a list of them. `beside` has for each side of a triangle the side it lies on, twice that and one more if the two make a
+/// hard edge; `base` is where the records of the part start.
+@inline(never)
+fn list_rims(sh: bleedner.export.Shaded, beside: Vec<u32>, r: f64, base: u64, mut edges: Vec<bleedner.math.V3>, mut out: Rims) needs { std.tasks.Tasks } {
+    let n = sh.idx.len()
+    let rims: Vec<Rim> = Vec.new()
+    let rim_of: Vec<u32> = bleedner.math.filled(n, std.u32.MAX)
+    for s in 0..n {
+        let to = beside[s]
+        if to != std.u32.MAX && to % 2 == 1 {
+            let c1 = next(s)
+            let c2 = next(c1)
+            let a = sh.at(c1)
+            let b = sh.at(c2)
+            let d = b.sub(a).norm()
+            let x = sh.at(s).sub(a)
+            rim_of[s] = rims.len().to_u32()
+            rims.push(Rim { a, b, inward: x.sub(d.mul(x.dot(d))).norm(), side: s.to_u32(), other: to / 2 })
+        }
+    }
+    let many = rims.len()
+    if many == 0 {
+        return
+    }
+    // Pieces of one smooth rim: they meet in a face, and what is beyond them goes on without an edge.
+    let face: Vec<u32> = bleedner.math.filled(n / 3, 0u32)
+    for t in 0..n / 3 {
+        face[t] = t.to_u32()
+    }
+    for s in 0..n {
+        let to = beside[s]
+        if to != std.u32.MAX && to % 2 == 0 {
+            let x = rim_root(mut face, (s / 3).to_u32())
+            let y = rim_root(mut face, to / 6)
+            if x < y { face[y.to_u64()] = x } else { face[x.to_u64()] = y }
+        }
+    }
+    let chain: Vec<u32> = bleedner.math.filled(many, 0u32)
+    let ends: Vec<u64> = Vec.new()
+    for i in 0..many {
+        chain[i] = i.to_u32()
+        let c1 = next(rims[i].side.to_u64())
+        ends.push(sh.idx[c1].to_u64())
+        ends.push(sh.idx[next(c1)].to_u64())
+    }
+    // The ends at each corner, one after the other, and the first of those that are one point of one chain.
+    let ord = bleedner.math.sort_order(ends)
+    let knot: Vec<u32> = bleedner.math.filled(many * 2, 0u32)
+    let k = 0u64
+    while k < ord.len() {
+        let e = ord[k]
+        knot[e] = e.to_u32()
+        let j = k
+        while j > 0 && ends[ord[j - 1]] == ends[e] {
+            j -= 1
+            let f = ord[j]
+            let x = beyond(sh, rims[e / 2], e % 2)
+            let y = beyond(sh, rims[f / 2], f % 2)
+            if x.dot(y) > 0.99999 && rim_root(mut face, rims[e / 2].side / 3) == rim_root(mut face, rims[f / 2].side / 3) {
+                knot[e] = knot[f]
+                let p = rim_root(mut chain, (e / 2).to_u32())
+                let q = rim_root(mut chain, (f / 2).to_u32())
+                if p < q { chain[q.to_u64()] = p } else { chain[p.to_u64()] = q }
+                break
+            }
+        }
+        k += 1
+    }
+    let room: Vec<f64> = bleedner.math.room(many * 2)
+    let reach: Vec<(u32, u32, f32)> = Vec.new()
+    let team = if many < 2048 { 1u64 } else { std.num.min(std.tasks.Tasks.width(), 8u64) }
+    if team < 2 {
+        walk_rims(sh, beside, rims, rim_of, r, 0, many, mut room, mut reach)
+    } else {
+        // Each takes as many, and what they find is joined in their order.
+        let parts = std.tasks.run_workers(team) { k: u64 =>
+            let some: Vec<f64> = Vec.new()
+            let found: Vec<(u32, u32, f32)> = Vec.new()
+            walk_rims(sh, beside, rims, rim_of, r, many * k / team, many * (k + 1) / team, mut some, mut found)
+            (some, found)
+        }
+        for part in parts {
+            room.append_copy(part.0)
+            reach.append_copy(part.1)
+        }
+    }
+    // What meets in a point of a chain has one radius there. Of too many edges at a triangle the farthest are made so narrow that
+    // they just do not reach it.
+    let first: Vec<u32> = Vec.new()
+    let list: Vec<(u32, u32, f32)> = Vec.new()
+    for turn in 0..2 {
+        for e in 0..many * 2 {
+            let f = knot[e].to_u64()
+            room[f] = bleedner.math.fmin(room[f], room[e])
+        }
+        for e in 0..many * 2 {
+            room[e] = room[knot[e].to_u64()]
+        }
+        // By triangle; in each they stay in the order of the edges.
+        first = bleedner.math.filled(n / 3 + 1, 0u32)
+        for x in reach {
+            if x.2.to_f64() < bleedner.math.fmax(room[x.1.to_u64() * 2], room[x.1.to_u64() * 2 + 1]) {
+                first[x.0.to_u64() + 1] += 1
+            }
+        }
+        for t in 0..n / 3 {
+            first[t + 1] += first[t]
+        }
+        let put = first.clone()
+        list = bleedner.math.filled(first[n / 3].to_u64(), (0u32, 0u32, 0.0f32))
+        for x in reach {
+            if x.2.to_f64() < bleedner.math.fmax(room[x.1.to_u64() * 2], room[x.1.to_u64() * 2 + 1]) {
+                list[put[x.0.to_u64()].to_u64()] = x
+                put[x.0.to_u64()] += 1
+            }
+        }
+        if turn == 0 {
+            for t in 0..n / 3 {
+                let lo = first[t].to_u64()
+                let hi = first[t + 1].to_u64()
+                if hi - lo > RIMS {
+                    let gaps: Vec<f64> = Vec.new()
+                    for j in lo..hi {
+                        gaps.push(list[j].2.to_f64())
+                    }
+                    gaps.sort()
+                    let most = gaps[RIMS]
+                    for j in lo..hi {
+                        if list[j].2.to_f64() >= most {
+                            let i = list[j].1.to_u64()
+                            room[i * 2] = bleedner.math.fmin(room[i * 2], list[j].2.to_f64())
+                            room[i * 2 + 1] = bleedner.math.fmin(room[i * 2 + 1], list[j].2.to_f64())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let from = out.of.len()
+    out.of.reserve(many * RIM)
+    out.lists.reserve(list.len())
+    for i in 0..many {
+        let e = rims[i]
+        let d = e.b.sub(e.a)
+        push_4f(mut out.of, e.a, room[i * 2])
+        push_4f(mut out.of, d, room[i * 2 + 1] - room[i * 2])
+        push_4f(mut out.of, beyond(sh, e, 0), rim_root(mut chain, i.to_u32()).to_f64())
+        push_4f(mut out.of, beyond(sh, e, 1), 1.0 / bleedner.math.fmax(d.len2(), 1e-30))
+    }
+    for t in 0..n / 3 {
+        let lo = first[t].to_u64()
+        let hi = first[t + 1].to_u64()
+        if hi - lo == 1 && {
+            // Is it one of its own, with all of the triangle beside it, and a flat face beyond?
+            let i = list[lo].1.to_u64()
+            let e = rims[i]
+            let flat = edges[base + e.side.to_u64()]
+            let x = sh.at(e.side.to_u64()).sub(e.a).dot(e.b.sub(e.a))
+            (e.side / 3).to_u64() == t && room[i * 2] >= r && room[i * 2 + 1] >= r && x >= 0.0 && x <= e.b.sub(e.a).len2() && beyond(sh, e, 0).dot(flat) > 0.9999999 && beyond(sh, e, 1).dot(flat) > 0.9999999
+        } {
+            continue
+        }
+        for c in 0..3 {
+            edges[base + t * 3 + c] = bleedner.math.V3.zero()
+        }
+        if hi == lo {
+            continue
+        }
+        // One chain after the other.
+        let by: Vec<u64> = Vec.new()
+        let widest: f64 = 0.0
+        for j in lo..hi {
+            let i = list[j].1.to_u64()
+            by.push((rim_root(mut chain, list[j].1).to_u64() << 32) | i)
+            widest = bleedner.math.fmax(widest, bleedner.math.fmax(room[i * 2], room[i * 2 + 1]))
+        }
+        by.sort()
+        edges[base + t * 3] = bleedner.math.v3(LISTED + (hi - lo).to_f64(), out.lists.len().to_f64(), widest)
+        for x in by {
+            out.lists.push(((from + (x & 0xffff_ffff) * RIM) / 4).to_u32())
+        }
+    }
+}
+
+fn push_4f(mut to: Vec<f32>, v: bleedner.math.V3, w: f64) {
+    to.push(v.x.to_f32())
+    to.push(v.y.to_f32())
+    to.push(v.z.to_f32())
+    to.push(w.to_f32())
+}
+
+/// Three of the numbers of an edge.
+@inline(always)
+fn rim_v(e: [f32], i: u64) -> bleedner.math.V3 {
+    bleedner.math.v3(e[i].to_f64(), e[i + 1].to_f64(), e[i + 2].to_f64())
+}
+
+/// The normal n at p, bent toward what is beyond the hard edges near it; `at` tells where their list is. An edge alone bends it
+/// to n (1 - s) + m s, where m is the normal beyond and s goes from 1/2 on the edge to 0 at its radius: n + m k, with k = s / (1 - s).
+/// Of a smooth rim only the nearest point counts. Several rims add up, so that the faces that meet in the corner of a box have the same
+/// normal there; but as far as two lead to the same normal they share, by the fourth power of k, or a joint of two would bend twice as much.
+/// Past its end an edge bends as far as p lies beside it and not ahead: round a corner where the face turns inwards two edges take
+/// turns, and do not both bend it.
+/// What is finer than a pixel, which is `fine` over the radius, fades.
+@inline(never)
+fn Ctx.rounded(c: Ctx, at: bleedner.math.V3, n: bleedner.math.V3, p: bleedner.math.V3, fine: f64) -> bleedner.math.V3 {
+    let many = (at.x - LISTED).to_u64()
+    let list = at.y.to_u64()
+    let chain: f64 = -1.0
+    let to: [bleedner.math.V3; 32] = [bleedner.math.V3.zero(); 32]
+    let ks: [f64; 32] = [0.0; 32]
+    let m = 0u64
+    let i = 0u64
+    while i < many {
+        let at4 = c.rims.lists[list + i].to_u64() * 4
+        let e: [f32] = c.rims.of[at4..at4 + RIM]
+        i += 1
+        let d = rim_v(e, 4)
+        let q = p.sub(rim_v(e, 0))
+        let along = q.dot(d) * e[15].to_f64()
+        let t = bleedner.math.clamp(along, 0.0, 1.0)
+        let gap2 = q.sub(d.mul(t)).len2()
+        let r = e[3].to_f64() + e[7].to_f64() * t
+        if gap2 < r * r {
+            if e[11].to_f64() != chain {
+                if ks[m % 32] > 0.0 {
+                    m += 1
+                }
+                chain = e[11].to_f64()
+            }
+            let much = if fine > 0.0 { bleedner.math.clamp(1.5 - fine / bleedner.math.fmax(r, 1e-30), 0.0, 1.0) } else { 1.0 }
+            let s = (0.5 - 0.5 * gap2.sqrt() / r) * much
+            let k = s / (1.0 - s)
+            if along != t && gap2 > 0.0 {
+                k *= bleedner.math.fmin((q.sub(d.mul(along)).len2() / gap2).sqrt(), 1.0)
+            }
+            if k > ks[m % 32] {
+                ks[m % 32] = k
+                to[m % 32] = rim_v(e, 8).lerp(rim_v(e, 12), t)
+            }
+        }
+    }
+    if ks[m % 32] > 0.0 {
+        m += 1
+    }
+    let out = n
+    for a in 0..m {
+        let k = ks[a % 32]
+        if m > 1 {
+            let k4 = k * k * k * k
+            let sum: f64 = 0.0
+            for b in 0..m {
+                let o = ks[b % 32] * ks[b % 32]
+                sum += if a == b { k4 } else { o * o * bleedner.math.fmax(to[a % 32].dot(to[b % 32]), 0.0) }
+            }
+            k = k * k4 / sum
+        }
+        out = out.add(to[a % 32].mul(k))
+    }
+    out.norm_in()
+}

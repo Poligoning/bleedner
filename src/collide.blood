@@ -1,0 +1,929 @@
+// Collision boxes for a part: few boxes that cover its solid and leave its openings free.
+//
+// The part is cut into cells along the planes of its own faces, and finer where it is round. Boxes
+// then grow from cells of the solid as long as they take in more of it than of the open space.
+// Sloping rectangles, as of ramps and roofs, get a turned box each, whose top is the slope.
+
+namespace bleedner.collide
+
+// One box: its centre, its half sizes along its axes, and the axes (of length 1, right-handed).
+@derive(Copy)
+pub struct Block {
+  pub center: bleedner.math.V3,
+  pub half: bleedner.math.V3,
+  pub axes: [bleedner.math.V3; 3],
+}
+
+// At most `most` boxes that cover the mesh `m`, in its own space, the largest first. It is in studs.
+pub fn boxes(m: bleedner.mesh.Mesh, most: u64) -> Vec<Block> {
+  cover(m, most, 1.0, false)
+}
+
+// The same for a mesh in which one stud is `stud` long. With `ramps`, or if it has more steps than
+// `most`, a stair gets a slope to walk on.
+@inline(never)
+pub fn cover(m: bleedner.mesh.Mesh, most: u64, stud: f64, ramps: bool) -> Vec<Block> {
+  if m.verts.is_empty() || m.faces.is_empty() || most == 0 || !(stud > 0.0) {
+    return []
+  }
+  let (vs, ts) = m.tri_mesh()
+  let total = bleedner.mesh.tri_volume(vs, ts).abs()
+  let groups = planes(vs, ts)
+  let ax = frame(vs, groups, total)
+  let ps: Vec<bleedner.math.V3> = bleedner.math.room(vs.len())
+  for p in vs {
+    ps.push(bleedner.math.v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2])))
+  }
+  let (lo, hi) = bleedner.mesh.extent(ps)
+  let d = hi.sub(lo)
+  let whole = d.x * d.y * d.z
+  let thin = bleedner.math.fmin(d.x, bleedner.math.fmin(d.y, d.z)) < 0.05 * stud
+  if thin || total > 0.98 * whole || !bleedner.mesh.is_watertight(m) {
+    return [turned(upright(lo, hi), ax)]
+  }
+  let g = cells(ps, ts, lo, hi, stud)
+  // On the axes of the space the planes are those found already.
+  let slopes = if ax == bleedner.math.AXES { ramps_of(ps, ts, groups, stud) } else { ramps_of(ps, ts, planes(ps, ts), stud) }
+  let out: Vec<Block> = []
+  if ramps {
+    out = walk(g, slopes, most, stud, true, false).0
+  } else {
+    let (first, gaps) = walk(g, slopes, most, stud, false, false)
+    out = first
+    let stair = (out.len() > 6 || out.len() == most) && stairs(g, stud) is .Some(_)
+    if stair && out.len() == most && left(g, out) > 0.03 {
+      // Too many steps for so few boxes. What is no stair would get the same boxes again.
+      out = walk(g, slopes, most, stud, true, false).0
+    }
+    // Nor does it get others where there are no gaps to fill.
+    if out.len() > 6 && !stair && gaps {
+      let r = walk(g, slopes, most, stud, false, true).0
+      if r.len() * 2 <= out.len() || left(g, r) + 0.02 < left(g, out) {
+        out = r
+      }
+    }
+  }
+  if out.is_empty() {
+    out.push(upright(lo, hi))
+  }
+  out.sort_by { (a: Block, b: Block) -> std.Ordering => size(b).cmp(size(a)) }
+  let all: Vec<Block> = []
+  for b in out {
+    all.push(turned(b, ax))
+  }
+  all
+}
+
+// Meshes seen so far, to tell copies that were only moved. It keeps a copy of each kind.
+pub struct Kinds {
+  seen: Map<u64, Vec<u64>>,
+  first: Vec<(Vec<bleedner.math.V3>, Vec<Vec<u32>>)>,
+}
+
+pub fn Kinds.new() -> Kinds {
+  Kinds { seen: Map.new(), first: [] }
+}
+
+// The number of the kind of `m`, from 0 on, and how far it is from the first of them. Of kinds that agree in all
+// that is asked first, only some are compared: a copy that is missed is a kind of its own.
+@overflow(wrap)
+pub fn Kinds.of(mut k: Kinds, m: bleedner.mesh.Mesh) -> (u64, bleedner.math.V3) {
+  let zero = bleedner.math.V3.zero()
+  if m.verts.is_empty() {
+    k.first.push(([], []))
+    return (k.first.len() - 1, zero)
+  }
+  let (lo, hi) = m.bbox()
+  let d = hi.sub(lo)
+  let near = d.len() * 1e-10
+  let key = m.verts.len() * 0x9E3779B97F4A7C15 + m.faces.len()
+  for x in [d.x, d.y, d.z] {
+    key = (key ^ x.to_f32().to_bits().to_u64()) * 0x9E3779B97F4A7C15
+    key = key ^ (key >> 29)
+  }
+  let all = k.seen.lookup(key) ?? []
+  let n: u64 = 0
+  while n < all.len() && n < 16 {
+    let i = all[n]
+    let by = m.verts[0].sub(k.first[i].0[0])
+    if moved(k.first[i].0, m.verts, by, near) && k.first[i].1 == m.faces {
+      return (i, by)
+    }
+    n += 1
+  }
+  k.first.push((m.verts.clone(), m.faces.clone()))
+  let i = k.first.len() - 1
+  all.push(i)
+  k.seen.insert(key, all)
+  (i, zero)
+}
+
+// Whether the points `b` are `a` moved by `by`.
+fn moved(a: Vec<bleedner.math.V3>, b: Vec<bleedner.math.V3>, by: bleedner.math.V3, near: f64) -> bool {
+  if a.len() != b.len() {
+    return false
+  }
+  for i in 0..a.len() {
+    if !(b[i].sub(a[i]).sub(by).len() <= near) {
+      return false
+    }
+  }
+  true
+}
+
+// `b` moved by `by`.
+pub fn Block.moved(b: Block, by: bleedner.math.V3) -> Block {
+  Block { center: b.center.add(by), half: b.half, axes: b.axes }
+}
+
+// The slope over the steps of a stair, in studs, without its last step; None if it is no stair.
+@inline(never)
+pub fn ramp(m: bleedner.mesh.Mesh) -> Option<Block> {
+  let (vs, ts) = m.tri_mesh()
+  if ts.is_empty() || !bleedner.mesh.is_watertight(m) {
+    return .None
+  }
+  let (lo, hi) = bleedner.mesh.extent(vs)
+  stairs(cells(vs, ts, lo, hi, 1.0), 1.0)
+}
+
+// What part of the solid is in none of the blocks, 0 to 1, for a mesh in which a stud is `stud` long.
+@inline(never)
+pub fn uncovered(m: bleedner.mesh.Mesh, bs: Vec<Block>, stud: f64) -> f64 {
+  let (vs, ts) = m.tri_mesh()
+  if ts.is_empty() || !bleedner.mesh.is_watertight(m) {
+    return 0.0
+  }
+  let (lo, hi) = bleedner.mesh.extent(vs)
+  let g = cells(vs, ts, lo, hi, stud)
+  for b in bs {
+    // On a stair with a slope only the edges of the steps and the underside are left out.
+    if b.axes[2].z < 0.9999 && b.axes[2].z > 0.1 && stairs(g, stud) is .Some(_) {
+      return 0.0
+    }
+  }
+  left(g, bs)
+}
+
+fn size(b: Block) -> f64 {
+  b.half.x * b.half.y * b.half.z
+}
+
+fn upright(lo: bleedner.math.V3, hi: bleedner.math.V3) -> Block {
+  Block { center: lo.add(hi).mul(0.5), half: hi.sub(lo).mul(0.5), axes: bleedner.math.AXES }
+}
+
+// The block of the space whose axes are `ax`, in the space those are given in.
+fn turned(b: Block, ax: [bleedner.math.V3; 3]) -> Block {
+  Block {
+    center: out_of(b.center, ax),
+    half: b.half,
+    axes: [out_of(b.axes[0], ax), out_of(b.axes[1], ax), out_of(b.axes[2], ax)],
+  }
+}
+
+fn out_of(p: bleedner.math.V3, ax: [bleedner.math.V3; 3]) -> bleedner.math.V3 {
+  ax[0].mul(p.x).add(ax[1].mul(p.y)).add(ax[2].mul(p.z))
+}
+
+fn holds(b: Block, p: bleedner.math.V3, more: f64) -> bool {
+  let q = p.sub(b.center)
+  q.dot(b.axes[0]).abs() <= b.half.x + more && q.dot(b.axes[1]).abs() <= b.half.y + more
+    && q.dot(b.axes[2]).abs() <= b.half.z + more
+}
+
+// The triangles of one plane: its normal, how far out it is, their area, and themselves.
+struct Plane {
+  n: bleedner.math.V3,
+  off: f64,
+  area: f64,
+  tris: Vec<u32>,
+}
+
+// The planes of the triangles, up to 256 of them; what is on others is left out.
+fn planes(vs: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>) -> Vec<Plane> {
+  let (lo, hi) = bleedner.mesh.extent(vs)
+  let near = 1e-5 * hi.sub(lo).len()
+  let out: Vec<Plane> = []
+  let i: u64 = 0
+  while i < ts.len() {
+    let t = bleedner.mesh.tri_points(vs, ts[i])
+    let n = bleedner.math.tri_normal(t[0], t[1], t[2])
+    let a = n.len() * 0.5
+    if a > 0.0 {
+      let u = n.mul(0.5 / a)
+      let off = u.dot(t[0])
+      let j: u64 = 0
+      while j < out.len() && !(out[j].n.dot(u) > 0.999999 && (out[j].off - off).abs() < near) {
+        j += 1
+      }
+      if j < out.len() {
+        out[j].area += a
+        out[j].tris.push(i.to_u32())
+      } else if j < 256 {
+        out.push(Plane { n: u, off, area: a, tris: [i.to_u32()] })
+      }
+    }
+    i += 1
+  }
+  out
+}
+
+// The axes the part is built along: those of the space, or turned about z as its walls are, or, for
+// a box, its own.
+fn frame(vs: Vec<bleedner.math.V3>, gs: Vec<Plane>, volume: f64) -> [bleedner.math.V3; 3] {
+  let all: f64 = 0.0
+  let along: f64 = 0.0
+  let wall = bleedner.math.V3.zero()
+  let side = bleedner.math.V3.zero()
+  let wide: f64 = 0.0
+  let big: f64 = 0.0
+  for g in gs {
+    all += g.area
+    if g.n.abs_max() > 0.99999 {
+      along += g.area
+    }
+    if g.n.z.abs() < 1e-4 && g.area > wide {
+      wide = g.area
+      wall = g.n
+    }
+    if g.area > big {
+      big = g.area
+      side = g.n
+    }
+  }
+  if along >= 0.5 * all {
+    return bleedner.math.AXES
+  }
+  let next = bleedner.math.V3.zero()
+  let far = 0.0
+  for g in gs {
+    if g.n.dot(side).abs() < 1e-4 && g.area > far {
+      far = g.area
+      next = g.n
+    }
+  }
+  if far > 0.0 {
+    let ax = [side, next, side.cross(next)]
+    let ps: Vec<bleedner.math.V3> = []
+    for p in vs {
+      ps.push(bleedner.math.v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2])))
+    }
+    let (lo, hi) = bleedner.mesh.extent(ps)
+    let d = hi.sub(lo)
+    if volume > 0.98 * d.x * d.y * d.z {
+      return ax
+    }
+  }
+  if wide > 0.0 {
+    let up = bleedner.math.v3(0.0, 0.0, 1.0)
+    let x = bleedner.math.v3(wall.x, wall.y, 0.0).norm()
+    let ax = [x, up.cross(x), up]
+    let on = 0.0
+    for g in gs {
+      if g.n.dot(ax[0]).abs() > 0.99999 || g.n.dot(ax[1]).abs() > 0.99999 || g.n.z.abs() > 0.99999 {
+        on += g.area
+      }
+    }
+    if on > along * 1.2 {
+      return ax
+    }
+  }
+  bleedner.math.AXES
+}
+
+fn bleedner.math.V3.abs_max(a: bleedner.math.V3) -> f64 {
+  bleedner.math.fmax(a.x.abs(), bleedner.math.fmax(a.y.abs(), a.z.abs()))
+}
+
+// The cells: the planes between them on each axis, and which are solid.
+struct Cells {
+  cut: Vec<Vec<f64>>,
+  solid: Vec<bool>,
+  volume: f64,
+}
+
+fn Cells.n(g: Cells, k: u64) -> u64 {
+  g.cut[k].len() - 1
+}
+
+fn Cells.at(g: Cells, i: u64, j: u64, k: u64) -> u64 {
+  (k * g.n(1) + j) * g.n(0) + i
+}
+
+fn Cells.wide(g: Cells, axis: u64, i: u64) -> f64 {
+  g.cut[axis][i + 1] - g.cut[axis][i]
+}
+
+// Where in a cell it is asked for the solid: not in the middle, where edges often are.
+const ASK: [f64; 3] = [0.4871, 0.5137, 0.5]
+
+fn cells(ps: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, lo: bleedner.math.V3, hi: bleedner.math.V3, stud: f64) -> Cells {
+  let d = hi.sub(lo)
+  let long = d.abs_max()
+  let cut: Vec<Vec<f64>> = []
+  let round = false
+  let on: Vec<Vec<f64>> = [[lo.x, hi.x], [lo.y, hi.y], [lo.z, hi.z]]
+  for t in ts {
+    let p = bleedner.mesh.tri_points(ps, t)
+    let n = bleedner.math.tri_normal(p[0], p[1], p[2])
+    let l = n.len()
+    if l > 0.0 {
+      let k: u64 = 0
+      while k < 3 && n.axis(k).abs() < 0.99999 * l {
+        k += 1
+      }
+      if k < 3 {
+        on[k].push(p[0].axis(k))
+      } else {
+        round = true
+      }
+    }
+  }
+  let k: u64 = 0
+  while k < 3 {
+    on[k].sort_by { (a: f64, b: f64) -> std.Ordering => a.cmp(b) }
+    let end = hi.axis(k)
+    let least = bleedner.math.fmax(long / 400.0, 0.02 * stud)
+    let line: Vec<f64> = [lo.axis(k)]
+    for x in on[k] {
+      if x - line[line.len() - 1] > least && end - x > least {
+        line.push(x)
+      }
+    }
+    line.push(end)
+    if line.len() > 90 {
+      let few: Vec<f64> = [line[0]]
+      for x in line {
+        if x - few[few.len() - 1] > d.axis(k) / 60.0 && end - x > d.axis(k) / 120.0 {
+          few.push(x)
+        }
+      }
+      few.push(end)
+      line = few
+    }
+    if round {
+      let most = bleedner.math.fmax(long / 48.0, 0.1 * stud)
+      let fine: Vec<f64> = [line[0]]
+      let i: u64 = 1
+      while i < line.len() {
+        let (a, b) = (line[i - 1], line[i])
+        let n = bleedner.math.clamp(((b - a) / most).ceil(), 1.0, 60.0)
+        let j = 1.0
+        while j < n {
+          fine.push(a + (b - a) * j / n)
+          j += 1.0
+        }
+        fine.push(b)
+        i += 1
+      }
+      line = fine
+    }
+    cut.push(line)
+    k += 1
+  }
+  let g = Cells { cut, solid: [], volume: 0.0 }
+  let (nx, ny, nz) = (g.n(0), g.n(1), g.n(2))
+  // How often a line up through each column of cells goes into the solid less how often it comes
+  // out, at the first cell above.
+  let turns: Vec<i32> = bleedner.math.filled(nx * ny * (nz + 1), 0i32)
+  for t in ts {
+    let p = bleedner.mesh.tri_points(ps, t)
+    let n = bleedner.math.tri_normal(p[0], p[1], p[2])
+    if n.z == 0.0 {
+      continue
+    }
+    let a = p[0].min(p[1]).min(p[2])
+    let b = p[0].max(p[1]).max(p[2])
+    let j: u64 = 0
+    while j < ny {
+      let y = g.cut[1][j] + g.wide(1, j) * ASK[1]
+      let i: u64 = if y < a.y || y > b.y { nx } else { 0 }
+      while i < nx {
+        let x = g.cut[0][i] + g.wide(0, i) * ASK[0]
+        if x >= a.x && x <= b.x && over(p, n.z, x, y) {
+          let z = p[0].z - ((x - p[0].x) * n.x + (y - p[0].y) * n.y) / n.z
+          let k: u64 = 0
+          while k < nz && g.cut[2][k] + g.wide(2, k) * ASK[2] < z {
+            k += 1
+          }
+          turns[(k * ny + j) * nx + i] += if n.z < 0.0 { 1i32 } else { -1i32 }
+        }
+        i += 1
+      }
+      j += 1
+    }
+  }
+  let solid: Vec<bool> = bleedner.math.filled(nx * ny * nz, false)
+  let volume = 0.0
+  let c: u64 = 0
+  while c < nx * ny {
+    let w: i32 = 0
+    let k: u64 = 0
+    while k < nz {
+      w += turns[k * nx * ny + c]
+      if w > 0 {
+        solid[k * nx * ny + c] = true
+        volume += g.wide(0, c % nx) * g.wide(1, c / nx) * g.wide(2, k)
+      }
+      k += 1
+    }
+    c += 1
+  }
+  g.solid = solid
+  g.volume = volume
+  g
+}
+
+// Whether the triangle is over or under (x, y); `up` is the z of its normal.
+fn over(p: [bleedner.math.V3; 3], up: f64, x: f64, y: f64) -> bool {
+  let i: u64 = 0
+  while i < 3 {
+    let a = p[i]
+    let b = p[(i + 1) % 3]
+    let s = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+    if s * up < 0.0 {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// A turned box under each large sloping rectangle that faces up.
+fn ramps_of(ps: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, gs: Vec<Plane>, stud: f64) -> Vec<Block> {
+  let all = 0.0
+  for g in gs {
+    all += g.area
+  }
+  let out: Vec<Block> = []
+  for g in gs {
+    if g.n.z < 0.1 || g.n.z > 0.996 || g.area < 0.06 * all || g.area < stud * stud {
+      continue
+    }
+    let e = bleedner.math.v3(g.n.y, -g.n.x, 0.0).norm()
+    let f = g.n.cross(e)
+    let e0: f64 = 1e300
+    let e1: f64 = -1e300
+    let f0: f64 = 1e300
+    let f1: f64 = -1e300
+    for t in g.tris {
+      for v in ts[t.to_u64()] {
+        let p = ps[v.to_u64()]
+        e0 = bleedner.math.fmin(e0, p.dot(e))
+        e1 = bleedner.math.fmax(e1, p.dot(e))
+        f0 = bleedner.math.fmin(f0, p.dot(f))
+        f1 = bleedner.math.fmax(f1, p.dot(f))
+      }
+    }
+    if g.area < 0.9 * (e1 - e0) * (f1 - f0) {
+      continue
+    }
+    // As thick as the plate it is the top of, or a stud.
+    let deep = bleedner.math.fmin(stud, 0.4 * (f1 - f0) * (1.0 - g.n.z * g.n.z).sqrt())
+    for o in gs {
+      let t = g.off + o.off
+      if o.n.dot(g.n) < -0.9999 && o.area > 0.3 * g.area && t > 0.0 && t < 3.0 * stud {
+        deep = t
+      }
+    }
+    out.push(Block {
+      center: e.mul((e0 + e1) * 0.5).add(f.mul((f0 + f1) * 0.5)).add(g.n.mul(g.off - deep * 0.5)),
+      half: bleedner.math.v3((e1 - e0) * 0.5, (f1 - f0) * 0.5, deep * 0.5),
+      axes: [e, f, g.n],
+    })
+  }
+  out
+}
+
+// The slope over the steps, if the solid is a stair: from the foot of the first step to the edge of
+// the last.
+fn stairs(g: Cells, stud: f64) -> Option<Block> {
+  let base = g.cut[2][0]
+  let way: u64 = 0
+  while way < 4 {
+    let axis = way / 2
+    let other = 1 - axis
+    let n = g.n(axis)
+    let m = g.n(other)
+    let edges: Vec<(f64, f64)> = []
+    let top = base
+    let ok = true
+    let s: u64 = 0
+    while s < n && ok {
+      let i = if way % 2 == 0 { s } else { n - 1 - s }
+      let high = -1e300
+      let o: u64 = 0
+      while o < m && ok {
+        let k = g.n(2)
+        while k > 0 && !g.solid[if axis == 0 { g.at(i, o, k - 1) } else { g.at(o, i, k - 1) }] {
+          k -= 1
+        }
+        let z = g.cut[2][k]
+        ok = o == 0 || (z - high).abs() < 0.05 * stud
+        high = z
+        o += 1
+      }
+      let rise = high - top
+      ok = ok && rise > -1e-6 && rise < 2.1 * stud
+      if ok && rise > 0.05 * stud {
+        edges.push((if way % 2 == 0 { g.cut[axis][i] } else { -g.cut[axis][i + 1] }, high))
+        top = high
+      }
+      s += 1
+    }
+    if ok && edges.len() >= 3 {
+      let (from, to) = (edges[0].0, edges[edges.len() - 1].0)
+      let (run, rise) = (to - from, top - base)
+      let long = (run * run + rise * rise).sqrt()
+      let sign = if way % 2 == 0 { 1.0 } else { -1.0 }
+      let dir = if axis == 0 { bleedner.math.v3(sign, 0.0, 0.0) } else { bleedner.math.v3(0.0, sign, 0.0) }
+      let up = bleedner.math.v3(0.0, 0.0, 1.0)
+      let f = dir.mul(run / long).add(up.mul(rise / long))
+      let norm = dir.mul(-rise / long).add(up.mul(run / long))
+      let e = f.cross(norm)
+      let line = g.cut[other]
+      let mid = (line[0] + line[line.len() - 1]) * 0.5
+      let side = if axis == 0 { bleedner.math.v3(0.0, mid, 0.0) } else { bleedner.math.v3(mid, 0.0, 0.0) }
+      let deep = bleedner.math.fmin(stud, 0.5 * rise)
+      return .Some(Block {
+        center: side.add(dir.mul((from + to) * 0.5)).add(up.mul((base + top) * 0.5)).sub(norm.mul(deep * 0.5)),
+        half: bleedner.math.v3((line[line.len() - 1] - line[0]) * 0.5, long * 0.5, deep * 0.5),
+        axes: [e, f, norm],
+      })
+    }
+    way += 1
+  }
+  .None
+}
+
+// What part of the solid is in no block.
+fn left(g: Cells, bs: Vec<Block>) -> f64 {
+  let (nx, ny, nz) = (g.n(0), g.n(1), g.n(2))
+  let taken: Vec<bool> = bleedner.math.filled(nx * ny * nz, false)
+  for b in bs {
+    let level = b.axes == bleedner.math.AXES
+    let xs = if level { within(g, b, 0, 0.5, 0.5, 0.0) } else { [] }
+    let ys = if level { within(g, b, 1, 0.5, 0.5, 0.0) } else { [] }
+    let zs = if level { within(g, b, 2, 0.5, 0.5, 0.0) } else { [] }
+    for k in 0..nz {
+      if level && !zs[k] {
+        continue
+      }
+      for j in 0..ny {
+        if level && !ys[j] {
+          continue
+        }
+        let c = g.at(0, j, k)
+        for i in 0..nx {
+          if if level { xs[i] } else { g.solid[c + i] && !taken[c + i] && holds(b, g.point(i, j, k, 0.5, 0.5, 0.5), 0.0) } {
+            taken[c + i] = true
+          }
+        }
+      }
+    }
+  }
+  let out = 0.0
+  let k: u64 = 0
+  while k < g.n(2) {
+    let j: u64 = 0
+    while j < g.n(1) {
+      let i: u64 = 0
+      while i < g.n(0) {
+        if g.solid[g.at(i, j, k)] {
+          if !taken[g.at(i, j, k)] {
+            out += g.wide(0, i) * g.wide(1, j) * g.wide(2, k)
+          }
+        }
+        i += 1
+      }
+      j += 1
+    }
+    k += 1
+  }
+  if g.volume > 0.0 { out / g.volume } else { 0.0 }
+}
+
+fn Cells.point(g: Cells, i: u64, j: u64, k: u64, x: f64, y: f64, z: f64) -> bleedner.math.V3 {
+  bleedner.math.v3(g.cut[0][i] + g.wide(0, i) * x, g.cut[1][j] + g.wide(1, j) * y, g.cut[2][k] + g.wide(2, k) * z)
+}
+
+// How dear a unit of open space in a box is, where it is close to the solid and where it is not.
+const NEAR: f64 = 2.0
+const OPEN: f64 = 60.0
+
+// The boxes: first the slopes, then upright ones that grow. `close` lets them fill gaps narrower
+// than a player. Second, whether there are such gaps.
+fn walk(g: Cells, slopes: Vec<Block>, most: u64, stud: f64, ramp: bool, close: bool) -> (Vec<Block>, bool) {
+  let out: Vec<Block> = []
+  for s in slopes {
+    if out.len() < most {
+      out.push(s)
+    }
+  }
+  if ramp && out.len() < most && stairs(g, stud) is .Some(b) {
+    out.push(b)
+  }
+  let (nx, ny, nz) = (g.n(0), g.n(1), g.n(2))
+  let (cost, gaps) = open_cost(g, stud, close)
+  let todo: Vec<f64> = bleedner.math.filled(nx * ny * nz, 0.0)
+  let k: u64 = 0
+  while k < nz {
+    let j: u64 = 0
+    while j < ny {
+      let i: u64 = 0
+      while i < nx {
+        let c = g.at(i, j, k)
+        let v = g.wide(0, i) * g.wide(1, j) * g.wide(2, k)
+        cost[c] *= v
+        if g.solid[c] {
+          todo[c] = v
+        }
+        for s in out {
+          let at = beside(g, s, i, j, k)
+          if at == OVER {
+            // A box here would stick out of the slope.
+            cost[c] = OPEN * v
+            todo[c] = 0.0
+          } else if at == IN {
+            todo[c] = 0.0
+          }
+        }
+        i += 1
+      }
+      j += 1
+    }
+    k += 1
+  }
+  let sums = Sums.of(todo, cost, nx, ny, nz)
+  // The boxes that one has grown to, of this round.
+  let seen: Set<u64> = Set.new()
+  while out.len() < most {
+    seen.clear()
+    let seeds: Vec<u64> = []
+    let c: u64 = 0
+    while c < todo.len() {
+      if todo[c] > 0.0 {
+        seeds.push(c)
+      }
+      c += 1
+    }
+    let step = seeds.len() / 160 + 1
+    let best = bleedner.math.fmin(0.01 * g.volume, 0.5 * stud * stud * stud)
+    let found: Option<[u64; 6]> = .None
+    let s: u64 = 0
+    while s < seeds.len() {
+      let c = seeds[s]
+      if grown(sums, [c % nx, c / nx % ny, c / (nx * ny)], mut seen) is .Some(r) && r.1 > best {
+        best = r.1
+        found = .Some(r.0)
+      }
+      s += step
+    }
+    let .Some(b) = found else { break }
+    out.push(upright(
+      bleedner.math.v3(g.cut[0][b[0]], g.cut[1][b[1]], g.cut[2][b[2]]),
+      bleedner.math.v3(g.cut[0][b[3]], g.cut[1][b[4]], g.cut[2][b[5]]),
+    ))
+    // Slivers beside it, as round a pole, need no box of their own.
+    let slim = out[out.len() - 1]
+    slim.half = slim.half.add(bleedner.math.v3(0.2 * stud, 0.2 * stud, 0.0))
+    // It is upright, so each axis can be asked by itself.
+    let xs = within(g, slim, 0, 0.0, 1.0, 1e-9)
+    let ys = within(g, slim, 1, 0.0, 1.0, 1e-9)
+    let zs = within(g, slim, 2, 0.5, 0.5, 1e-9)
+    let k = b[2]
+    while k < b[5] {
+      if zs[k] {
+        for j in 0..ny {
+          if ys[j] {
+            let c = g.at(0, j, k)
+            for i in 0..nx {
+              if xs[i] {
+                todo[c + i] = 0.0
+              }
+            }
+          }
+        }
+      }
+      k += 1
+    }
+    sums.fill(todo, cost, b[2])
+  }
+  (out, gaps)
+}
+
+// Of each cell along `axis`, whether its places `x` and `y`, 0 to 1 of its width, are both in the upright block:
+// what `holds` says of it on that axis.
+fn within(g: Cells, b: Block, axis: u64, x: f64, y: f64, more: f64) -> Vec<bool> {
+  let out: Vec<bool> = bleedner.math.room(g.n(axis))
+  for i in 0..g.n(axis) {
+    let from = g.cut[axis][i]
+    let wide = g.wide(axis, i)
+    let far = b.half.axis(axis) + more
+    out.push((from + wide * x - b.center.axis(axis)).abs() <= far && (from + wide * y - b.center.axis(axis)).abs() <= far)
+  }
+  out
+}
+
+// Where a cell is to a slope: a corner of it over the top, or else its middle in it, or neither.
+const OVER: u8 = 2
+const IN: u8 = 1
+const OUT: u8 = 0
+
+fn beside(g: Cells, s: Block, i: u64, j: u64, k: u64) -> u8 {
+  // From the middle of the cell no point of it is farther along an axis of the slope than `r`, so that most cells need
+  // no look at their corners. Those are a little inside the cell, which is more than the rounding here.
+  let q = g.point(i, j, k, 0.5, 0.5, 0.5).sub(s.center)
+  let w = bleedner.math.v3(g.wide(0, i) * 0.5, g.wide(1, j) * 0.5, g.wide(2, k) * 0.5)
+  let (x, rx) = (q.dot(s.axes[0]).abs(), reach(w, s.axes[0]))
+  if x > s.half.x + rx {
+    return OUT
+  }
+  let (y, ry) = (q.dot(s.axes[1]).abs(), reach(w, s.axes[1]))
+  if y > s.half.y + ry {
+    return OUT
+  }
+  let (z, rz) = (q.dot(s.axes[2]), reach(w, s.axes[2]))
+  let top = s.half.z + 0.02 * s.half.z
+  if s.axes[2].z <= 0.9999 && z + rz > top {
+    if x + rx < s.half.x && y + ry < s.half.y && z - rz > top || above(g, s, i, j, k) {
+      return OVER
+    }
+  }
+  if x <= s.half.x && y <= s.half.y && z.abs() <= s.half.z { IN } else { OUT }
+}
+
+fn reach(w: bleedner.math.V3, a: bleedner.math.V3) -> f64 {
+  w.x * a.x.abs() + w.y * a.y.abs() + w.z * a.z.abs()
+}
+
+// Whether a corner of the cell is over the top of the slope.
+fn above(g: Cells, s: Block, i: u64, j: u64, k: u64) -> bool {
+  let c: u64 = 0
+  while c < 8 {
+    let p = g.point(i, j, k, if c & 1 == 0 { 0.02 } else { 0.98 }, if c & 2 == 0 { 0.02 } else { 0.98 }, if c & 4 == 0 { 0.02 } else { 0.98 })
+    let q = p.sub(s.center)
+    if q.dot(s.axes[0]).abs() < s.half.x && q.dot(s.axes[1]).abs() < s.half.y
+      && q.dot(s.axes[2]) > s.half.z + 0.02 * s.half.z {
+      return true
+    }
+    c += 1
+  }
+  false
+}
+
+// The price of the space of each cell, by how far along an axis it reaches from the solid. Second, whether there are
+// gaps that `close` makes cheap.
+fn open_cost(g: Cells, stud: f64, close: bool) -> (Vec<f64>, bool) {
+  let gaps = false
+  let n = [g.n(0), g.n(1), g.n(2)]
+  let out: Vec<f64> = bleedner.math.filled(g.solid.len(), OPEN)
+  let axis: u64 = 0
+  while axis < 3 {
+    let (p, q) = ((axis + 1) % 3, (axis + 2) % 3)
+    let a: u64 = 0
+    while a < n[p] {
+      let b: u64 = 0
+      while b < n[q] {
+        // From run to run of open cells on this line.
+        let i: u64 = 0
+        while i < n[axis] {
+          let at = [0u64; 3]
+          at[p] = a
+          at[q] = b
+          at[axis] = i
+          if g.solid[g.at(at[0], at[1], at[2])] {
+            out[g.at(at[0], at[1], at[2])] = 0.0
+            i += 1
+            continue
+          }
+          let end = i
+          loop {
+            at[axis] = end
+            if end >= n[axis] || g.solid[g.at(at[0], at[1], at[2])] {
+              break
+            }
+            end += 1
+          }
+          let line = g.cut[axis]
+          let (from, to) = (line[i], line[end])
+          let narrow = i > 0 && end < n[axis] && to - from < 0.9 * stud
+          let gap = close && narrow
+          gaps = gaps || narrow
+          let k = i
+          while k < end {
+            at[axis] = k
+            let c = g.at(at[0], at[1], at[2])
+            let reach = 0.35 * stud
+            if i > 0 && line[k + 1] - from <= reach || end < n[axis] && to - line[k] <= reach {
+              out[c] = bleedner.math.fmin(out[c], NEAR)
+            }
+            if gap {
+              out[c] = bleedner.math.fmin(out[c], 0.1)
+            }
+            k += 1
+          }
+          i = end
+        }
+        b += 1
+      }
+      a += 1
+    }
+    axis += 1
+  }
+  (out, gaps)
+}
+
+// Sums over all cells before each corner, for the sum over any box: of what is wanted and, beside it, of what it costs.
+struct Sums {
+  s: Vec<simd<f64, 2>>,
+  n: [u64; 3],
+}
+
+fn Sums.of(want: Vec<f64>, cost: Vec<f64>, nx: u64, ny: u64, nz: u64) -> Sums {
+  let t = Sums { s: bleedner.math.filled((nx + 1) * (ny + 1) * (nz + 1), std.simd.f64x2.splat(0.0)), n: [nx, ny, nz] }
+  t.fill(want, cost, 0)
+  t
+}
+
+// The sums anew, where no cell below layer `from` has changed.
+fn Sums.fill(mut t: Sums, want: Vec<f64>, cost: Vec<f64>, from: u64) {
+  let (nx, ny, nz) = (t.n[0], t.n[1], t.n[2])
+  let (mx, my) = (nx + 1, ny + 1)
+  let k = from
+  while k < nz {
+    let j: u64 = 0
+    while j < ny {
+      let row = std.simd.f64x2.splat(0.0)
+      let i: u64 = 0
+      while i < nx {
+        let at = (k * ny + j) * nx + i
+        row += std.simd.f64x2.from_array([want[at], cost[at]])
+        let c = ((k + 1) * my + j + 1) * mx + i + 1
+        t.s[c] = row + t.s[c - mx] + t.s[c - mx * my] - t.s[c - mx * my - mx]
+        i += 1
+      }
+      j += 1
+    }
+    k += 1
+  }
+}
+
+// What is wanted in the box less what it costs.
+fn Sums.gain(t: Sums, b: [u64; 6]) -> f64 {
+  let mx = t.n[0] + 1
+  let my = t.n[1] + 1
+  let hi = b[5] * my
+  let lo = b[2] * my
+  let v = t.s[(hi + b[4]) * mx + b[3]] - t.s[(hi + b[4]) * mx + b[0]] - t.s[(hi + b[1]) * mx + b[3]] + t.s[(hi + b[1]) * mx + b[0]]
+    - t.s[(lo + b[4]) * mx + b[3]] + t.s[(lo + b[4]) * mx + b[0]] + t.s[(lo + b[1]) * mx + b[3]] - t.s[(lo + b[1]) * mx + b[0]]
+  let two = std.simd.f64x2.to_array(v)
+  two[0] - two[1]
+}
+
+// The box from one cell that grew, side by side, as long as that gained. None if it came to one of `seen`, from
+// where it would end as that did: there are far less than 1024 cells on an axis.
+fn grown(sums: Sums, at: [u64; 3], mut seen: Set<u64>) -> Option<([u64; 6], f64)> {
+  let b = [at[0], at[1], at[2], at[0] + 1, at[1] + 1, at[2] + 1]
+  let now = sums.gain(b)
+  loop {
+    let best = now
+    let next = b
+    let side: u64 = 0
+    while side < 6 {
+      let t = b
+      loop {
+        if side < 3 {
+          if t[side] == 0 {
+            break
+          }
+          t[side] -= 1
+        } else {
+          if t[side] == sums.n[side - 3] {
+            break
+          }
+          t[side] += 1
+        }
+        let v = sums.gain(t)
+        if v > best + 1e-9 * best.abs() {
+          best = v
+          next = t
+        }
+        // On through solid that has a box already, not through open space.
+        if v < now - 0.05 * now.abs() {
+          break
+        }
+      }
+      side += 1
+    }
+    if best <= now {
+      return .Some((b, now))
+    }
+    now = best
+    b = next
+    if !seen.insert(b[0] | b[1] << 10 | b[2] << 20 | b[3] << 30 | b[4] << 40 | b[5] << 50) {
+      return .None
+    }
+  }
+}

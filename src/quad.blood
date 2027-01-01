@@ -1,0 +1,739 @@
+// The patterns of shade.blood at four points of one triangle at once, for bake.blood: the same sums in the same order, so
+// that each lane gives to the last bit what `eval_material` gives for its point. In the namespace of render.blood.
+
+namespace bleedner.render
+
+/// Four vectors, a coordinate to each.
+@derive(Copy)
+pub struct Four {
+    pub x: simd<f64, 4>,
+    pub y: simd<f64, 4>,
+    pub z: simd<f64, 4>,
+}
+
+@inline(always)
+fn pick4(m: simd<bool, 4>, a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { std.simd.f64x4.select(m, a, b) }
+
+@inline(always)
+fn both4(a: simd<bool, 4>, b: simd<bool, 4>) -> simd<bool, 4> {
+    pick4(a, pick4(b, splat4(1.0), splat4(0.0)), splat4(0.0)) > splat4(0.0)
+}
+
+@inline(always)
+fn either4(a: simd<bool, 4>, b: simd<bool, 4>) -> simd<bool, 4> {
+    pick4(a, splat4(1.0), pick4(b, splat4(1.0), splat4(0.0))) > splat4(0.0)
+}
+
+@inline(always)
+fn any4(m: simd<bool, 4>) -> bool { std.simd.boolx4.bitmask(m) != 0 }
+
+/// As `fmin`, `fmax` and `clamp` of math.blood.
+@inline(always)
+pub fn least4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { pick4(a < b, a, b) }
+@inline(always)
+pub fn most4(a: simd<f64, 4>, b: simd<f64, 4>) -> simd<f64, 4> { pick4(a > b, a, b) }
+@inline(always)
+pub fn clamp4(a: simd<f64, 4>, lo: simd<f64, 4>, hi: simd<f64, 4>) -> simd<f64, 4> { least4(most4(a, lo), hi) }
+
+@inline(always)
+fn step4(a: f64, b: f64, x: simd<f64, 4>) -> simd<f64, 4> {
+    let t = clamp4((x - splat4(a)) / splat4(b - a), splat4(0.0), splat4(1.0))
+    t * t * (splat4(3.0) - splat4(2.0) * t)
+}
+
+@inline(always)
+fn fract4(x: simd<f64, 4>) -> simd<f64, 4> { x - floor4(x) }
+
+/// As `again`.
+@inline(always)
+fn again4(x: simd<f64, 4>) -> simd<f64, 4> { fract4(x * splat4(61.0)) }
+
+@inline(always)
+pub fn Four.of(v: bleedner.math.V3) -> Four { Four { x: splat4(v.x), y: splat4(v.y), z: splat4(v.z) } }
+@inline(always)
+pub fn Four.add(a: Four, b: Four) -> Four { Four { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline(always)
+pub fn Four.sub(a: Four, b: Four) -> Four { Four { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always)
+pub fn Four.mul(a: Four, k: simd<f64, 4>) -> Four { Four { x: a.x * k, y: a.y * k, z: a.z * k } }
+@inline(always)
+fn Four.by(a: Four, k: f64) -> Four { a.mul(splat4(k)) }
+@inline(always)
+fn Four.each(a: Four, b: bleedner.math.V3) -> Four { Four { x: a.x * splat4(b.x), y: a.y * splat4(b.y), z: a.z * splat4(b.z) } }
+@inline(always)
+pub fn Four.dot(a: Four, b: Four) -> simd<f64, 4> { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always)
+pub fn Four.cross(a: Four, b: Four) -> Four {
+    Four { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+@inline(always)
+pub fn Four.norm(a: Four) -> Four {
+    let l = std.simd.f64x4.sqrt(a.dot(a))
+    let some = l > splat4(1e-300)
+    let u = a.mul(splat4(1.0) / l)
+    Four { x: pick4(some, u.x, splat4(0.0)), y: pick4(some, u.y, splat4(0.0)), z: pick4(some, u.z, splat4(1.0)) }
+}
+@inline(always)
+fn Four.pick(m: simd<bool, 4>, a: Four, b: Four) -> Four { Four { x: pick4(m, a.x, b.x), y: pick4(m, a.y, b.y), z: pick4(m, a.z, b.z) } }
+/// `a.lerp(b, t)` of two colours.
+@inline(always)
+fn mixed(a: bleedner.math.V3, b: bleedner.math.V3, t: simd<f64, 4>) -> Four { Four.of(a).add(Four.of(b.sub(a)).mul(t)) }
+
+// ------------------------------------------------------------------ noise
+
+/// Cells of the noise that were asked for lately. Points next to each other are mostly in the same.
+pub struct Cells4 {
+    all: Vec<Cell>,
+}
+
+const KEEP: u64 = 1024
+
+pub fn Cells4.none() -> Cells4 {
+    // No cell starts at 0.5.
+    let one = Cell { x: 0.5, y: 0.5, z: 0.5, k: [0.0; 8] }
+    Cells4 { all: bleedner.math.filled(KEEP, one) }
+}
+
+/// Where in `Cells4` the cells that start at four places are, in the lowest bits of each: whole numbers this far from 0 have
+/// their last bits there. What is not a whole number, or too large, gets some place too.
+@inline(always)
+fn places(x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4>) -> [f64; 4] {
+    (x * splat4(11.0) + y * splat4(53.0) + z * splat4(151.0) + splat4(6755399441055744.0)).to_array()
+}
+
+/// The cell that starts at (x, y, z), three whole numbers, for which `places` gave h.
+@inline(always)
+fn Cells4.cell(mut c: Cells4, h: f64, x: f64, y: f64, z: f64) -> [f64; 8] {
+    let i = h.to_bits() & (KEEP - 1)
+    if c.all[i].x != x || c.all[i].y != y || c.all[i].z != z {
+        c.all[i] = Cell.far(x, y, z)
+    }
+    c.all[i].k
+}
+
+/// Whether all four are true.
+@inline(always)
+fn all4(m: simd<bool, 4>) -> bool { std.simd.boolx4.bitmask(m) == 15 }
+
+/// `noise_at` at four points.
+@inline(always)
+fn noise4(p: Four, slope: bool, mut c: Cells4) -> (simd<f64, 4>, Four) {
+    let xi = floor4(p.x)
+    let yi = floor4(p.y)
+    let zi = floor4(p.z)
+    let tx = p.x - xi
+    let ty = p.y - yi
+    let tz = p.z - zi
+    let three = splat4(3.0)
+    let two = splat4(2.0)
+    let fx = tx * tx * (three - two * tx)
+    let fy = ty * ty * (three - two * ty)
+    let fz = tz * tz * (three - two * tz)
+    let h = places(xi, yi, zi)
+    let x0 = std.simd.f64x4.lane(xi, 0)
+    let y0 = std.simd.f64x4.lane(yi, 0)
+    let z0 = std.simd.f64x4.lane(zi, 0)
+    let k: [simd<f64, 4>; 8] = [splat4(0.0); 8]
+    if all4((xi == splat4(x0)) & (yi == splat4(y0)) & (zi == splat4(z0))) {
+        let q = c.cell(h[0], x0, y0, z0)
+        for j in 0..8 {
+            k[j] = splat4(q[j])
+        }
+    } else {
+        let x = xi.to_array()
+        let y = yi.to_array()
+        let z = zi.to_array()
+        let q = c.cell(h[0], x0, y0, z0)
+        let r = c.cell(h[1], x[1], y[1], z[1])
+        let s = c.cell(h[2], x[2], y[2], z[2])
+        let t = c.cell(h[3], x[3], y[3], z[3])
+        for j in 0..8 {
+            k[j] = std.simd.f64x4.from_array([q[j], r[j], s[j], t[j]])
+        }
+    }
+    let v = k[0] + k[1] * fx + k[2] * fy + k[3] * fz + k[4] * fx * fy + k[5] * fy * fz + k[6] * fz * fx + k[7] * fx * fy * fz
+    if !slope {
+        return (v, Four { x: splat4(0.0), y: splat4(0.0), z: splat4(0.0) })
+    }
+    let six = splat4(6.0)
+    let one1 = splat4(1.0)
+    (v, Four {
+        x: six * tx * (one1 - tx) * (k[1] + k[4] * fy + k[6] * fz + k[7] * fy * fz),
+        y: six * ty * (one1 - ty) * (k[2] + k[4] * fx + k[5] * fz + k[7] * fx * fz),
+        z: six * tz * (one1 - tz) * (k[3] + k[5] * fy + k[6] * fx + k[7] * fx * fy),
+    })
+}
+
+/// As `noise_v`.
+@inline(never)
+fn noise_v4(p: Four, mut c: Cells4) -> simd<f64, 4> { noise4(p, false, mut c).0 }
+
+/// As `value_noise`.
+@inline(never)
+fn noise_d4(p: Four, mut c: Cells4) -> (simd<f64, 4>, Four) { noise4(p, true, mut c) }
+
+/// Heightfield value at four `(x, y)` points sharing one `z`, bit-identical to scalar `terrain_h`.
+@inline(never)
+pub fn terrain_h4(x: simd<f64, 4>, y: simd<f64, 4>, z: f64, oct: u64, ridged: f64, mut c: Cells4) -> simd<f64, 4> {
+    let zv = splat4(z)
+    let s = splat4(0.0)
+    let a = splat4(0.5)
+    let w = splat4(1.0)
+    let gx = splat4(0.0)
+    let gy = splat4(0.0)
+    let px = x
+    let py = y
+    let two = splat4(2.0)
+    let one = splat4(1.0)
+    let zero = splat4(0.0)
+    let rv = splat4(ridged)
+    let irv = splat4(1.0 - ridged)
+    let half = splat4(0.5)
+    let c16 = splat4(1.6)
+    let c12 = splat4(1.2)
+    let c31 = splat4(3.1)
+    let c77 = splat4(7.7)
+    let i = 0u64
+    while i < oct {
+        let (n, dn) = noise4(Four { x: px, y: py, z: zv }, true, mut c)
+        let n2 = two * n - one
+        let r0 = one - std.simd.f64x4.abs(n2)
+        let r = r0 * r0 * w
+        w = clamp4(r * two, zero, one)
+        gx = gx + dn.x * a
+        gy = gy + dn.y * a
+        s = s + a * (rv * r + irv * n2 / (one + gx * gx + gy * gy))
+        let qx = px * c16 - py * c12 + c31
+        py = px * c12 + py * c16 + c77
+        px = qx
+        a = a * half
+        i += 1
+    }
+    s
+}
+
+/// As `fbm_d`.
+fn fbm_d4(p: Four, oct: u64, fp: f64, mut c: Cells4) -> (simd<f64, 4>, Four) {
+    let s = splat4(0.0)
+    let g = Four.of(bleedner.math.V3.zero())
+    let a: f64 = 0.5
+    let f: f64 = 1.0
+    let q = p
+    let i = 0u64
+    while i < oct {
+        let vd: (simd<f64, 4>, Four) = if f * fp <= 2.0 { noise_d4(q, mut c) } else { (splat4(0.5), Four.of(bleedner.math.V3.zero())) }
+        s = s + splat4(a) * vd.0
+        g = g.add(vd.1.by(a * f))
+        q = q.by(2.03).add(Four.of(bleedner.math.vf(1.7, 9.2, 3.1)))
+        a *= 0.5
+        f *= 2.03
+        i += 1
+    }
+    let k = 1.0 / (1.0 - 2.0 * a)
+    (s * splat4(k), g.by(k))
+}
+
+/// As `fbm_v`.
+fn fbm_v4(p: Four, oct: u64, fp: f64, mut c: Cells4) -> simd<f64, 4> {
+    let s = splat4(0.0)
+    let a: f64 = 0.5
+    let f: f64 = 1.0
+    let q = p
+    let i = 0u64
+    while i < oct {
+        s = s + splat4(a) * if f * fp <= 2.0 { noise_v4(q, mut c) } else { splat4(0.5) }
+        q = q.by(2.03).add(Four.of(bleedner.math.vf(1.7, 9.2, 3.1)))
+        a *= 0.5
+        f *= 2.03
+        i += 1
+    }
+    s * splat4(1.0 / (1.0 - 2.0 * a))
+}
+
+/// As `fbm` at four points, bit-identical to scalar `fbm`.
+@inline(never)
+pub fn fbm4(p: Four, oct: u64, mut c: Cells4) -> simd<f64, 4> {
+    let s = splat4(0.0)
+    let a: f64 = 0.5
+    let q = p
+    let shift = Four.of(bleedner.math.vf(1.7, 9.2, 3.1))
+    let i = 0u64
+    while i < oct {
+        s = s + splat4(a) * noise4(q, false, mut c).0
+        q = q.by(2.03).add(shift)
+        a *= 0.5
+        i += 1
+    }
+    s * splat4(1.0 / (1.0 - 2.0 * a))
+}
+
+/// As `chance`, which most often is asked for one place by all four.
+@inline(never)
+fn chance4(x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4>) -> simd<f64, 4> {
+    let a = x.to_array()
+    let b = y.to_array()
+    let c = z.to_array()
+    let r: [f64; 4] = [chance(a[0], b[0], c[0]), 0.0, 0.0, 0.0]
+    for i in 1..4 {
+        r[i] = if a[i] == a[i - 1] && b[i] == b[i - 1] && c[i] == c[i - 1] { r[i - 1] } else { chance(a[i], b[i], c[i]) }
+    }
+    std.simd.f64x4.from_array(r)
+}
+
+// ------------------------------------------------------------------ patterns
+
+/// Whether whole numbers are even.
+@inline(always)
+fn even4(x: simd<f64, 4>) -> simd<bool, 4> {
+    let h = x * splat4(0.5)
+    h == floor4(h)
+}
+
+/// As `mortar`.
+@inline(always)
+fn mortar4(q: Four) -> simd<bool, 4> {
+    let row = floor4(q.z)
+    let off = pick4(even4(row), splat4(0.0), splat4(0.5))
+    let bx = q.x * splat4(0.5) + off
+    let by = q.y * splat4(0.5) + off
+    let m = 0.06
+    either4(either4(bx - floor4(bx) < splat4(m), q.z - row < splat4(m * 2.0)), both4(by - floor4(by) < splat4(m), abs4(q.y) > splat4(1e-9)))
+}
+
+@inline(always)
+fn axis4(x: simd<f64, 4>, n: simd<f64, 4>) -> simd<f64, 4> {
+    pick4(both4(abs4(n) > splat4(0.99999), x - floor4(x) < splat4(2.5e-4)), x + splat4(0.5), x)
+}
+
+/// As `pattern_at`.
+@inline(always)
+fn pattern_at4(p: Four, scale: f64, n: Four, brick: bool) -> Four {
+    let q = p.by(scale).add(Four.of(bleedner.math.V3.splat(1.234e-4)))
+    if !brick {
+        return q
+    }
+    Four { x: axis4(q.x, n.x), y: axis4(q.y, n.y), z: axis4(q.z * splat4(1.6), n.z) }
+}
+
+/// As `pattern`, for those that `Skin.wide` takes.
+@inline(never)
+fn pattern4(kind: u8, p: Four, scale: f64, fp0: f64, mut c: Cells4) -> simd<f64, 4> {
+    let q = p.by(scale).add(Four.of(bleedner.math.V3.splat(1.234e-4)))
+    let fp = fp0 * scale
+    if kind == bleedner.mesh.SH_CHECKER {
+        pick4(even4(floor4(q.x) + floor4(q.y) + floor4(q.z)), splat4(0.0), splat4(1.0))
+    } else if kind == bleedner.mesh.SH_MARBLE {
+        let t = (q.x * splat4(0.6) + q.z * splat4(0.4) + splat4(6.0) * fbm_v4(q.by(0.8), 6, fp * 0.8, mut c)).to_array()
+        let v: [f64; 4] = [0.0; 4]
+        for i in 0..4 {
+            v[i] = bleedner.elementary.powi(1.0 - bleedner.elementary.sin(t[i]).abs(), 6)
+        }
+        std.simd.f64x4.from_array(v) * splat4(0.85) + splat4(0.15) * fbm_v4(q.by(3.0), 3, fp * 3.0, mut c)
+    } else if kind == bleedner.mesh.SH_WOOD {
+        let y = q.y + splat4(3.7)
+        let z = q.z * splat4(1.6) + splat4(2.3)
+        let r = std.simd.f64x4.sqrt(y * y + z * z) + splat4(0.8) * fbm_v4(q.each(bleedner.math.vf(0.35, 0.7, 0.7)), 3, fp * 0.7, mut c)
+        let f = r * splat4(8.0)
+        let fl = floor4(f)
+        let ring = f - fl
+        let late = ring * ring * ring * step4(1.0, 0.9, ring) * (splat4(0.4) + splat4(0.6) * chance4(fl, splat4(5.0), splat4(9.0)))
+        if fp > 0.08 {
+            return splat4(0.75) * late + splat4(0.16)
+        }
+        let fibre = noise_v4(q.each(bleedner.math.vf(0.8, 24.0, 24.0)), mut c) * splat4(0.6) + noise_v4(q.each(bleedner.math.vf(2.0, 80.0, 80.0)), mut c) * splat4(0.4)
+        let pore = step4(0.7, 0.85, noise_v4(q.each(bleedner.math.vf(7.0, 130.0, 130.0)), mut c))
+        clamp4(splat4(0.75) * late + splat4(0.55) * (fibre - splat4(0.25)) + splat4(0.3) * pore, splat4(0.0), splat4(1.0))
+    } else if kind == bleedner.mesh.SH_STRIPES {
+        pick4(even4(floor4(q.z)), splat4(0.0), splat4(1.0))
+    } else {
+        splat4(0.0)
+    }
+}
+
+/// As `planks`.
+@inline(never)
+fn planks4(p: Four, w0: f64, fp: f64) -> (Four, simd<f64, 4>, simd<f64, 4>) {
+    let glued = w0 < 0.0
+    let w = splat4(w0.abs())
+    let len = splat4(w0.abs() * if glued { 1e4 } else { 7.0 })
+    let j = floor4(p.y / w)
+    let u = p.x / len + chance4(j, splat4(3.0), splat4(11.0))
+    let fu = floor4(u)
+    let h = chance4(fu, j, splat4(5.0))
+    let fy = (p.y / w - j) * w
+    let fx = (u - fu) * len
+    let e = least4(least4(fy, w - fy), least4(fx, len - fx))
+    let h7 = h * splat4(7.0)
+    let gap = splat4(1.0) - step4(0.0008, 0.0008 + fp + 1e-4, e)
+    let p2 = p.add(Four { x: h * splat4(40.0), y: (h7 - floor4(h7)) * splat4(4.0), z: h })
+    if glued { (p2, splat4(0.88) + splat4(0.24) * h, gap * splat4(0.25)) } else { (p2, splat4(0.8) + splat4(0.35) * h, gap) }
+}
+
+/// As `brick_bump_at`; `gx` is the slope along the axis that `qq` is moved on by d.
+@inline(always)
+fn brick_bump4(qq: Four, d: f64, iv: simd<f64, 4>, gx: simd<f64, 4>, s: simd<f64, 4>, e: f64) -> simd<f64, 4> {
+    (pick4(mortar4(qq), splat4(1.0), iv + gx * splat4(d)) - s) / splat4(e)
+}
+
+/// As `brick`.
+@inline(always)
+fn brick4(m: bleedner.mesh.Material, q: Four, s: simd<f64, 4>, v: simd<f64, 4>, far: f64) -> (Four, Four) {
+    let row = floor4(q.z)
+    let ax = floor4((q.x + row) * splat4(0.5))
+    let ay = floor4((q.y + row) * splat4(0.5))
+    let a = chance4(ax, ay, row)
+    let b = again4(a)
+    let k = pick4(s >= splat4(1.0), splat4(0.5) + v, pick4(b > splat4(0.95), splat4(0.7), splat4(0.86) + splat4(0.24) * a))
+    let s2 = least4(s + splat4(0.12) * b, splat4(1.0))
+    let near = 1.0 - far
+    let half = splat4(0.5)
+    (mixed(m.color, m.color2, s2 * splat4(near) + splat4(0.2 * far)).mul(k * splat4(near) + splat4(far)), Four { x: a - half, y: b - half, z: a - b }.by(near * 0.05))
+}
+
+/// As `grime`.
+@inline(never)
+fn grime4(p: Four, up: simd<f64, 4>, down: simd<f64, 4>, n: Four, k: f64, mut c: Cells4) -> simd<f64, 4> {
+    let one = splat4(1.0)
+    let v = noise_v4(p.by(0.4), mut c) - splat4(0.5)
+    let t = v * splat4(-1.0) * splat4(0.6)
+    let wall = abs4(n.z) < splat4(0.5)
+    if any4(wall) {
+        let s = step4(0.45, 0.9, noise_v4(Four { x: p.x * splat4(3.0), y: p.y * splat4(3.0), z: p.z * splat4(0.15) }, mut c))
+        t = pick4(wall, t + (splat4(0.55) * s * (splat4(0.25) + one / (one + down * down)) + splat4(0.4) * step4(1.5, 0.0, up + splat4(2.0) * v)), t)
+    }
+    one - splat4(k) * t
+}
+
+/// As `open`.
+@inline(always)
+fn open4(o: Four, fl: simd<f64, 4>, half: simd<f64, 4>) -> simd<bool, 4> {
+    let up = o.y - fl
+    both4(both4(abs4(o.x * splat4(2.0) - half - splat4(0.5)) < splat4(0.47), up < splat4(1.0)), up > pick4(fl > splat4(0.0), splat4(0.3), splat4(0.05)))
+}
+
+/// As `inside`.
+@inline(always)
+fn inside4(o: Four, e: Four, wide: simd<f64, 4>, bay: f64, r: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    let zero = splat4(0.0)
+    let one = splat4(1.0)
+    let half = splat4(0.5)
+    let up = e.y > zero
+    let tu = (pick4(e.x > zero, wide, zero) - o.x) / e.x
+    let tv = (pick4(up, splat4(0.96), splat4(0.1)) - o.y) / e.y
+    let t = least4(least4(tu, tv), one + splat4(1.5) * r)
+    let lamp = most4(abs4(fract4((o.x + e.x * t) * splat4(bay) * splat4(2.0)) - half) * splat4(3.0), abs4(fract4(t * splat4(1.6)) - half)) < splat4(0.36)
+    let shade = pick4(t == tv, pick4(up, pick4(lamp, splat4(5.0), splat4(0.75)), splat4(0.2)), splat4(0.45) + splat4(0.35) * r)
+    let deep = splat4(0.25) + splat4(0.4) * again4(r)
+    let k = again4(floor4((o.x + e.x * deep) * splat4(bay) * splat4(5.0)) * splat4(0.0137) + r)
+    let thing = both4(t > deep, o.y + e.y * deep < splat4(0.13) + splat4(0.25) * k * k)
+    let t2 = pick4(thing, deep, t)
+    let sh = pick4(thing, splat4(0.1) + splat4(0.4) * again4(k), shade)
+    (least4(sh, one) * splat4(0.4) / (one + splat4(4.0) * t2 * t2), sh * (splat4(0.4) + splat4(0.8) * most4(o.y + e.y * t2, zero)))
+}
+
+/// As `windows`.
+@inline(never)
+fn windows4(m: bleedner.mesh.Material, p: Four, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), n: Four, d: Four, fp: f64, wall: Four) -> (Four, Four, Four, simd<f64, 4>) {
+    let zero = splat4(0.0)
+    let one = splat4(1.0)
+    let half1 = splat4(0.5)
+    let side = abs4(n.x) > abs4(n.y)
+    let xpos = pick4(side, p.y, p.x)
+    let ex = pick4(side, d.y, d.x)
+    let nx = pick4(side, n.x, n.y * splat4(2.0))
+    let bay = if m.bump > 0.0 { m.bump } else { 1.0 }
+    let deep = most4(d.dot(n) * splat4(-1.0), splat4(0.05))
+    let scale = splat4(m.shader_scale)
+    let o = Four { x: xpos / splat4(bay) * scale, y: (p.z + splat4(tex.1)) * scale, z: zero }
+    let e = Four { x: ex / splat4(bay) / deep + splat4(1e-9), y: d.z / deep + splat4(1e-9), z: one }
+    let fl = floor4(o.y)
+    let half = floor4(o.x * splat4(2.0))
+    let hole = open4(o, fl, half)
+    o = o.add(e.by(0.03))
+    let gl0 = pick4(both4(hole, open4(o, fl, half)), one, zero)
+    let sides = nx.to_array()
+    let fs: [f64; 4] = [0.0; 4]
+    for i in 0..4 {
+        fs[i] = (tex.0.x * 7.3 + tex.0.y * 3.1 + sides[i].signum() * 5.0).trunc()
+    }
+    let f = std.simd.f64x4.from_array(fs)
+    let lit = if m.lit > 0.0 { m.lit } else { 0.5 }
+    let all = chance4(fl, f, splat4(7.0))
+    let wide = floor4(one + splat4(5.0) * all)
+    let g = floor4(o.x / wide)
+    let on = chance4(g, fl, f)
+    let r = again4(on)
+    let bright = pick4(either4(on < splat4(lit), again4(all) < splat4(lit * 0.3)), splat4(0.2) + splat4(0.8) * r * r, zero)
+    let h = chance4(half, fl, f)
+    let x = (h - half1) * splat4(0.016) + (o.x * splat4(2.0) - half - half1) * splat4(0.006)
+    o.x = o.x - g * wide
+    o.y = o.y - fl
+    let blind = both4(fl > zero, one - o.y < splat4(0.68) * r + splat4(0.45) * h - splat4(0.54))
+    let ci = inside4(o, e, wide, bay, r)
+    let c = pick4(blind, splat4(0.45), ci.0)
+    let light = pick4(blind, splat4(0.35), ci.1)
+    let a = bleedner.mesh.smooth_step(0.05, 0.7, fp)
+    let gl = gl0 * splat4(1.0 - a)
+    let light2 = bright * (light * gl + splat4(0.37 * a))
+    let c2 = c * gl + splat4(0.05 * a)
+    let gl2 = gl + splat4(0.64 * a)
+    let t = splat4(0.4) * again4(f * splat4(0.017)) + half1 * again4(r)
+    let tint = Four { x: one - splat4(0.18) * t, y: splat4(0.72) + splat4(0.2) * t, z: splat4(0.45) + splat4(0.55) * t }.mul(light2 * splat4(m.emission_strength))
+    let wall2 = wall.mul((one - gl2) * pick4(hole, half1, one))
+    (wall2.add(Four.of(m.color2).mul(c2 * splat4(5.0))), tint.each(m.emissive), Four { x, y: x, z: (again4(h) - half1) * splat4(0.016) }.mul(gl2), gl2)
+}
+
+/// As `turn`.
+@inline(always)
+fn turn4(q: Four) -> Four {
+    Four {
+        x: splat4(0.8) * q.y + splat4(0.6) * q.z,
+        y: splat4(0.36) * q.y - splat4(0.8) * q.x - splat4(0.48) * q.z,
+        z: splat4(0.64) * q.z - splat4(0.6) * q.x - splat4(0.48) * q.y,
+    }
+}
+
+/// As `unturn`.
+@inline(always)
+fn unturn4(g: Four) -> Four {
+    Four {
+        x: splat4(-0.8) * g.y - splat4(0.6) * g.z,
+        y: splat4(0.8) * g.x + splat4(0.36) * g.y - splat4(0.48) * g.z,
+        z: splat4(0.6) * g.x - splat4(0.48) * g.y + splat4(0.64) * g.z,
+    }
+}
+
+// ------------------------------------------------------------------ materials
+
+/// `Look` at four points.
+pub struct Look4 {
+    pub base: Four,
+    pub rough: simd<f64, 4>,
+    pub metal: simd<f64, 4>,
+    pub emit: Four,
+    pub n: Four,
+    pub bumped: Four,
+}
+
+/// Whether `look4` knows all that `eval_material` does with m.
+fn wide_kind(m: bleedner.mesh.Material) -> bool {
+    let k = m.sk
+    let known = k == 0u8 || k == bleedner.mesh.SH_CHECKER || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_WOOD || k == bleedner.mesh.SH_GRADIENT || k == bleedner.mesh.SH_BRICK || k == bleedner.mesh.SH_STRIPES || k == bleedner.mesh.SH_WINDOWS
+    known && m.fin != bleedner.mesh.FN_CLOTH && m.ti == [0u8; 6]
+}
+
+/// `eval_material` at four points of a triangle, seen straight on: colour, roughness, metal, light and normal.
+fn look4(m: bleedner.mesh.Material, pw: Four, n: Four, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), fp: f64, mut c: Cells4) -> (Four, simd<f64, 4>, simd<f64, 4>, Four, Four) {
+    let one = splat4(1.0)
+    let zero = splat4(0.0)
+    let base = Four.of(m.color)
+    let rough = splat4(m.roughness)
+    let metallic = splat4(m.metallic)
+    let emit = Four.of(m.emissive.mul(m.emission_strength))
+    let nn = n
+    let at = pw.sub(Four.of(tex.0))
+    let k = m.sk
+    if k != 0u8 {
+        let brick = k == bleedner.mesh.SH_BRICK
+        let far: f64 = 0.0
+        let lean = Four.of(bleedner.math.V3.zero())
+        let leans = false
+        let p = at
+        let along = k == bleedner.mesh.SH_WOOD || k == bleedner.mesh.SH_MARBLE
+        let ax = if along { grain(tex.2, tex.3) } else { bleedner.math.AXES }
+        if along {
+            p = Four { x: p.dot(Four.of(ax[0])), y: p.dot(Four.of(ax[1])), z: p.dot(Four.of(ax[2])) }
+        }
+        let pt = one
+        let gap = zero
+        if m.snow != 0.0 && k == bleedner.mesh.SH_WOOD {
+            let pl = planks4(p, m.snow, fp)
+            p = pl.0
+            pt = pl.1
+            gap = pl.2
+        }
+        let q = pattern_at4(p, m.shader_scale, n, brick)
+        let iv = zero
+        let s = zero
+        let gn = Four.of(bleedner.math.V3.zero())
+        if k == bleedner.mesh.SH_GRADIENT {
+            s = clamp4(splat4(0.5) + splat4(0.5) * p.z / splat4(bleedner.math.fmax(tex.1, 1e-9)), zero, one)
+        } else if k == bleedner.mesh.SH_NOISE {
+            if m.bump > 0.0 {
+                let r = fbm_d4(q, 5, 0.0, mut c)
+                s = r.0
+                gn = r.1
+            } else {
+                s = fbm_v4(q, 5, fp * m.shader_scale, mut c)
+            }
+        } else if brick {
+            let bv = fbm_d4(q.by(3.0), 3, fp * m.shader_scale * 3.0, mut c)
+            iv = splat4(0.15) * bv.0
+            s = pick4(mortar4(q), one, iv)
+            gn = bv.1.by(0.45)
+        } else {
+            s = pattern4(k, p, m.shader_scale, fp, mut c)
+        }
+        base = mixed(m.color, m.color2, s).mul(pt * (one - splat4(0.8) * gap))
+        rough = rough + (splat4(0.9) - rough) * gap
+        if m.lit > 0.0 {
+            emit = emit.mul(s)
+        }
+        let sm = m.shader_scale / if brick { 9.0 } else if k == bleedner.mesh.SH_WINDOWS { 0.3 } else { 4.0 }
+        if brick {
+            far = bleedner.mesh.smooth_step(0.3, 1.5, fp * m.shader_scale)
+            let bk = brick4(m, q, s, iv * splat4(3.0), far)
+            base = bk.0
+            lean = bk.1
+            leans = true
+        }
+        if m.snow > 0.0 && (brick || k == bleedner.mesh.SH_WINDOWS || k == bleedner.mesh.SH_NOISE) {
+            base = base.mul(grime4(pw.by(sm), (p.z + splat4(tex.1)) * splat4(sm), (splat4(tex.1) - p.z) * splat4(sm), n, m.snow, mut c))
+        }
+        let upright = abs4(n.z) < splat4(0.5)
+        if k == bleedner.mesh.SH_WINDOWS && any4(upright) {
+            let wr = windows4(m, p, tex, n, n.by(-1.0), fp * m.shader_scale, base)
+            base = Four.pick(upright, wr.0, base)
+            emit = Four.pick(upright, wr.1, emit)
+            lean = Four.pick(upright, wr.2, lean)
+            leans = true
+            let gloss = pick4(upright, wr.3, zero)
+            metallic = metallic * (one - gloss)
+            rough = rough + (splat4(0.03) - rough) * gloss
+        }
+        if leans {
+            let some = either4(either4(lean.x != zero, lean.y != zero), lean.z != zero)
+            nn = Four.pick(some, n.add(lean).norm(), n)
+        }
+        if along {
+            rough = clamp4(rough + (s - splat4(0.5)) * splat4(0.1), splat4(0.02), one)
+        }
+        if m.bump > 0.0 && k != bleedner.mesh.SH_WINDOWS && (k != bleedner.mesh.SH_WOOD || fp * m.shader_scale < 0.2) {
+            let e = 0.5 / bleedner.math.fmax(m.shader_scale, 1e-3) * 0.05
+            let g = if k == bleedner.mesh.SH_NOISE {
+                gn.by(m.shader_scale)
+            } else if brick {
+                let ds = e * m.shader_scale
+                let by = splat4(ds)
+                Four {
+                    x: brick_bump4(Four { x: q.x + by, y: q.y, z: q.z }, ds, iv, gn.x, s, e),
+                    y: brick_bump4(Four { x: q.x, y: q.y + by, z: q.z }, ds, iv, gn.y, s, e),
+                    z: brick_bump4(Four { x: q.x, y: q.y, z: q.z + by }, ds, iv, gn.z, s, e),
+                }
+            } else {
+                let by = splat4(e)
+                Four {
+                    x: (pattern4(k, Four { x: p.x + by, y: p.y, z: p.z }, m.shader_scale, fp, mut c) - s) / by,
+                    y: (pattern4(k, Four { x: p.x, y: p.y + by, z: p.z }, m.shader_scale, fp, mut c) - s) / by,
+                    z: (pattern4(k, Four { x: p.x, y: p.y, z: p.z + by }, m.shader_scale, fp, mut c) - s) / by,
+                }
+            }
+            let gv = Four.of(ax[0]).mul(g.x).add(Four.of(ax[1]).mul(g.y)).add(Four.of(ax[2]).mul(g.z))
+            let gt = gv.sub(n.mul(gv.dot(n)))
+            nn = nn.sub(gt.by((1.0 - far) * m.bump * 0.02 / bleedner.math.fmax(m.shader_scale, 1e-3) * m.shader_scale)).norm()
+        }
+    }
+    if m.fin > bleedner.mesh.FN_NONE && fp * m.fin_k < 0.3 {
+        // As `finish` of what is solid.
+        let fd = fbm_d4(turn4(at).by(m.fin_k), 3, fp * m.fin_k, mut c)
+        let v = fd.0 - splat4(0.5)
+        base = base.mul(one + splat4(0.4) * v)
+        rough = rough + (splat4(0.2) + rough) * most4(v, splat4(-0.1))
+        nn = nn.sub(unturn4(fd.1).by(0.02)).norm()
+    }
+    if m.fx.y > 0.0 {
+        // As `wear`.
+        let w = m.fx.y
+        let marks = if fp > 0.1 { splat4(0.534) } else { fbm_v4(at.by(25.0).add(Four.of(bleedner.math.vf(3.1, 7.7, 1.3))), 4, fp * 25.0, mut c) }
+        let near = w * 0.02 * (1.0 - fp * 500.0)
+        let gt = if near > 0.0 { unturn4(fbm_d4(turn4(at).by(250.0), 3, 0.0, mut c).1).by(near) } else { Four.of(bleedner.math.V3.zero()) }
+        base = base.mul(one - splat4(0.12 * w) * marks)
+        rough = rough + splat4(w * 0.25) * step4(0.4, 0.8, marks)
+        nn = nn.sub(gt.sub(nn.mul(gt.dot(nn)))).norm()
+    }
+    if m.rough_var > 0.0 {
+        let x = if fp > 0.1 { splat4(0.515) } else { fbm_v4(turn4(at).by(30.0), 5, 0.0, mut c) }
+        rough = rough + splat4(m.rough_var * 0.3) * step4(0.3, 0.85, x)
+    }
+    (base, clamp4(rough, splat4(0.02), one), clamp4(metallic, zero, one), emit, nn)
+}
+
+/// As `turned`.
+@inline(always)
+fn turned4(v: Four, from: [bleedner.math.V3; 3], to: [bleedner.math.V3; 3]) -> Four {
+    Four.of(to[0]).mul(v.dot(Four.of(from[0]))).add(Four.of(to[1]).mul(v.dot(Four.of(from[1])))).add(Four.of(to[2]).mul(v.dot(Four.of(from[2]))))
+}
+
+/// Whether `Skin.four` can tell the look of triangle t.
+pub fn Skin.wide(s: Skin, t: u64) -> bool { wide_kind(s.mats[s.attrs[t].mat.to_u64()]) }
+
+/// `Skin.at` at four places (u, v) of triangle t, to the same bits.
+@inline(never)
+pub fn Skin.four(s: Skin, t: u64, u: simd<f64, 4>, v: simd<f64, 4>, fp: f64, mut c: Cells4) -> Look4 {
+    let q = s.tris[t]
+    let a = s.attrs[t]
+    let k = a.mat.to_u64()
+    let m = s.mats[k]
+    let n = Four.of(a.n0).mul(splat4(1.0) - u - v).add(Four.of(a.n1).mul(u)).add(Four.of(a.n2).mul(v)).norm()
+    if m.rest == 0u32 {
+        let r = look4(m, Four.of(q.p0).add(Four.of(q.e1).mul(u)).add(Four.of(q.e2).mul(v)), n, s.tex[k], fp, mut c)
+        return Look4 { base: r.0, rough: r.1, metal: r.2, emit: r.3, n, bumped: r.4 }
+    }
+    let r = s.rest(t)
+    let e1 = r[1].sub(r[0])
+    let e2 = r[2].sub(r[0])
+    let from = frame(q.e1, q.e2)
+    let to = frame(e1, e2)
+    let x = look4(m, Four.of(r[0]).add(Four.of(e1).mul(u)).add(Four.of(e2).mul(v)), turned4(n, from, to), s.tex[k], fp, mut c)
+    Look4 { base: x.0, rough: x.1, metal: x.2, emit: x.3, n, bumped: turned4(x.4, to, from) }
+}
+
+test "four points at once are to the last bit what one after another are" {
+    let rng = bleedner.math.Rng.new(7, 0, 0)
+    let imgs: Vec<bleedner.mesh.Img> = Vec.new()
+    let zero = bleedner.math.V3.zero()
+    let none: [bleedner.math.V3; 3] = [zero, zero, zero]
+    let cells = Cells4.none()
+    let tex = (bleedner.math.vf(0.3, -0.2, 1.1), 1.7f64, bleedner.math.vf(0.0, 1.0, 0.0), bleedner.math.vf(0.0, 0.0, 1.0))
+    let seen = 0u64
+    let i = 0u64
+    while i < 6000 {
+        let m = bleedner.mesh.Material.default_mat()
+        m.sk = (i % 14).to_u8()
+        m.color = bleedner.math.v3(rng.f(), rng.f(), rng.f())
+        m.color2 = bleedner.math.v3(rng.f(), rng.f(), rng.f())
+        m.shader_scale = 0.5 + 9.0 * rng.f()
+        m.bump = if rng.f() < 0.5 { 0.0 } else { 2.0 * rng.f() }
+        m.snow = if rng.f() < 0.4 { 0.0 } else { rng.f() - 0.3 }
+        m.lit = if rng.f() < 0.5 { 0.0 } else { rng.f() }
+        m.emissive = bleedner.math.v3(rng.f(), rng.f(), rng.f())
+        m.emission_strength = 3.0 * rng.f()
+        m.fin = if rng.f() < 0.5 { bleedner.mesh.FN_NONE } else { bleedner.mesh.FN_SOLID }
+        m.fin_k = 3.0
+        m.fx.y = if rng.f() < 0.5 { 0.0 } else { rng.f() }
+        m.rough_var = if rng.f() < 0.5 { 0.0 } else { rng.f() }
+        let fp = if rng.f() < 0.5 { 0.001 } else { 0.3 * rng.f() }
+        // Flat faces along an axis are where joints are looked for.
+        let n = if rng.f() < 0.3 { bleedner.math.vf(0.0, 1.0, 0.0) } else { bleedner.math.v3(rng.f() - 0.5, rng.f() - 0.5, rng.f() - 0.5).norm() }
+        let wide = if rng.f() < 0.5 { 0.01 } else { 4.0 }
+        let from = bleedner.math.v3(rng.f() * 6.0 - 3.0, rng.f() * 6.0 - 3.0, rng.f() * 6.0 - 3.0)
+        let ps: [bleedner.math.V3; 4] = [zero; 4]
+        for k in 0..4 {
+            ps[k] = from.add(bleedner.math.v3(rng.f(), rng.f(), rng.f()).mul(wide))
+        }
+        if wide_kind(m) {
+            seen += 1
+            let p = Four { x: std.simd.f64x4.from_array([ps[0].x, ps[1].x, ps[2].x, ps[3].x]), y: std.simd.f64x4.from_array([ps[0].y, ps[1].y, ps[2].y, ps[3].y]), z: std.simd.f64x4.from_array([ps[0].z, ps[1].z, ps[2].z, ps[3].z]) }
+            let r = look4(m, p, Four.of(n), tex, fp, mut cells)
+            for k in 0..4 {
+                let w = eval_material(m, ps[k], n, tex, n.neg(), fp, imgs, none)
+                assert r.0.x.to_array()[k] == w.0.base.x && r.0.y.to_array()[k] == w.0.base.y && r.0.z.to_array()[k] == w.0.base.z
+                assert r.1.to_array()[k] == w.0.rough && r.2.to_array()[k] == w.0.metallic
+                assert r.3.x.to_array()[k] == w.0.emit.x && r.3.y.to_array()[k] == w.0.emit.y && r.3.z.to_array()[k] == w.0.emit.z
+                assert r.4.x.to_array()[k] == w.1.x && r.4.y.to_array()[k] == w.1.y && r.4.z.to_array()[k] == w.1.z
+            }
+        }
+        i += 1
+    }
+    assert seen > 3000
+}

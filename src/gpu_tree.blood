@@ -1,0 +1,1297 @@
+// The trees that the kernels on a graphics card walk, and the tiles for what falls. The tree is after
+// that of Benjamin Hornung's renderer for ROCm: the same nodes in the same order, for any number of threads.
+//
+// All lists are the words that go to the card: numbers in single precision by their bits.
+// A node is 16 words: the low corner of the first child's box and that child's reference, its high corner and the
+// second child's reference, then the low and the high corner of the second child's box, each with a 0.
+// A reference is the number of a node, or for a leaf 1 << 31 | (how many - 1) << 29 | the first of them.
+namespace bleedner.gpu_tree
+
+/// A tree over triangles: its nodes, and the triangles in the order of its leaves, 12 words each, the fourth its number.
+pub struct Tree { nodes: Vec<u32>, order: Vec<u32> }
+
+/// A tree over pieces of fur, and in the order of its leaves the pieces, 8 words each, and their looks, 4 words each.
+pub struct Hair { nodes: Vec<u32>, pieces: Vec<u32>, looks: Vec<u32> }
+
+/// For every 8 by 8 pixels, a row of them after the other, where its part of the list begins, and the end of the last:
+/// the numbers of the flakes that may be seen there. No `first` at all if the list would be too long for a card.
+pub struct Tiles { first: Vec<u32>, list: Vec<u32> }
+
+const LEAF: u64 = 4
+const BINS: u64 = 16
+/// The levels of a tree at most, which is what the stack of the walk holds.
+const DEEP: u64 = 32
+/// The bit of a reference to a leaf.
+const LEAVES: u32 = 1 << 31
+/// Boxes are kept in pieces of this many while all threads work on them.
+const SHIFT: u64 = 12
+const PIECE: u64 = 1 << SHIFT
+/// Parts with fewer boxes than this are not divided between threads.
+const FEW: u64 = 1 << 13
+/// So many entries of the list of `tiles` are too many: 1 GiB.
+const LONG: u64 = 1 << 28
+
+// A box is its low corner and its high one with the other sign, so that the box around two is the lower of each.
+// The fourth of each has the number of what lies in it (see `mark`). No number in a box is ever NaN.
+
+fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+fn swapped(x: simd<f32, 8>) -> simd<f32, 8> {
+    let a = x.to_array()
+    std.simd.f32x8.from_array([a[4], a[5], a[6], a[7], a[0], a[1], a[2], a[3]])
+}
+
+fn nothing() -> simd<f32, 8> { splat(std.f32.INFINITY) }
+
+/// The box around both. Of equal numbers, which can be 0 and -0, those of a stay, and NaN in b is left out.
+@inline(always)
+fn both(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(b < a, b, a) }
+
+/// Twice the middle of a box, as the box around it.
+@inline(always)
+fn middle(b: simd<f32, 8>) -> simd<f32, 8> { b - swapped(b) }
+
+/// The number of a thing as a normal number, which costs no more than others. Larger for larger ones.
+@inline(always)
+fn mark(i: u64) -> f32 { std.f32.from_bits(i.to_u32() | 0x4000_0000) }
+
+/// Half the surface.
+@inline(always)
+fn area(b: simd<f32, 8>) -> f32 {
+    let a = b.to_array()
+    let x = -a[4] - a[0]
+    let y = -a[5] - a[1]
+    let z = -a[6] - a[2]
+    if x < 0.0f32 { 0.0f32 } else { x * y + y * z + z * x }
+}
+
+/// The box around some, and the one around their middles.
+@derive(Copy)
+struct Around { all: simd<f32, 8>, mids: simd<f32, 8> }
+
+fn Around.none() -> Around { Around { all: nothing(), mids: nothing() } }
+
+@inline(always)
+fn Around.with(a: Around, b: simd<f32, 8>) -> Around {
+    Around { all: both(a.all, b), mids: both(a.mids, middle(b)) }
+}
+
+fn Around.join(a: Around, b: Around) -> Around {
+    Around { all: both(a.all, b.all), mids: both(a.mids, b.mids) }
+}
+
+fn Around.of(v: [simd<f32, 8>]) -> Around {
+    let a = Around.none()
+    for b in v {
+        a = a.with(b)
+    }
+    a
+}
+
+/// Whether a side of the box is at 0: only then the order in which things were joined shows, in the sign.
+@inline(always)
+fn at_zero(b: simd<f32, 8>) -> bool {
+    let zero = splat(0.0f32)
+    ((std.simd.boolx8.bitmask(b < zero) | std.simd.boolx8.bitmask(b > zero)) & 0x77) != 0x77
+}
+
+@derive(Copy)
+struct Node { w: [u32; 16] }
+
+fn pair(a: simd<f32, 8>, b: simd<f32, 8>) -> Node {
+    let p = a.to_array()
+    let q = b.to_array()
+    Node { w: [p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), 0, (-p[4]).to_bits(), (-p[5]).to_bits(), (-p[6]).to_bits(), 0,
+        q[0].to_bits(), q[1].to_bits(), q[2].to_bits(), 0, (-q[4]).to_bits(), (-q[5]).to_bits(), (-q[6]).to_bits(), 0] }
+}
+
+fn leaf(first: u64, n: u64) -> u32 { LEAVES | ((n - 1) << 29).to_u32() | first.to_u32() }
+
+/// How the things around whose middles `mids` lies are put into bins: along its longest side.
+@derive(Copy)
+struct Grid { axis: u64, low: f32, scale: f32, any: bool }
+
+fn Grid.new(mids: simd<f32, 8>) -> Grid {
+    let m = mids.to_array()
+    let size = [-m[4] - m[0], -m[5] - m[1], -m[6] - m[2]]
+    let axis = 0u64
+    if size[1] > size[axis] { axis = 1 }
+    if size[2] > size[axis] { axis = 2 }
+    let scale = BINS.to_f32() / size[axis]
+    Grid { axis, low: m[axis], scale, any: size[axis] > 0.0f32 && scale < std.f32.INFINITY }
+}
+
+/// The bin of a box. What is not a number is in the first.
+@inline(always)
+fn Grid.bin(g: Grid, b: simd<f32, 8>) -> u64 {
+    let q = b.to_array()
+    let axis = g.axis & 3
+    let t = (q[axis] - q[axis + 4] - g.low) * g.scale
+    let above = if t > 0.0f32 { t } else { 0.0f32 }
+    let last = (BINS - 1).to_f32()
+    (if above < last { above } else { last }).to_i32().to_u64() & 15
+}
+
+@derive(Copy)
+struct Bins { box: [simd<f32, 8>; 16], num: [u64; 16] }
+
+fn Bins.none() -> Bins { Bins { box: [nothing(); 16], num: [0u64; 16] } }
+
+/// The bins below the best cut, 0 if none will do: both sides must still fit under the levels that are left.
+fn Bins.cut(b: Bins, deep: u64) -> u64 {
+    let right: [f32; 16] = [0.0f32; 16]
+    let behind: [u64; 16] = [0u64; 16]
+    let all = nothing()
+    let n = 0u64
+    let k = BINS
+    while k > 1 {
+        k -= 1
+        if b.num[k & 15] > 0 {
+            all = both(all, b.box[k & 15])
+            n += b.num[k & 15]
+        }
+        right[k & 15] = area(all) * n.to_f32()
+        behind[k & 15] = n
+    }
+    let room = LEAF << std.num.min(deep - 1, 40u64)
+    let cut = 0u64
+    let best = std.f32.INFINITY
+    all = nothing()
+    n = 0
+    k = 1
+    while k < BINS {
+        // Past an empty bin the sides are those of the cut before.
+        if b.num[k - 1] > 0 {
+            all = both(all, b.box[k - 1])
+            n += b.num[k - 1]
+            let cost = area(all) * n.to_f32() + right[k]
+            if behind[k] > 0 && n <= room && behind[k] <= room && cost < best {
+                best = cost
+                cut = k
+            }
+        }
+        k += 1
+    }
+    cut
+}
+
+// ---- Halving where no cut will do. Rust's select_nth_unstable_by (library/core/src/slice/sort of Rust, by Lukas Bergdoll
+// and Orson Peters, MIT or Apache 2.0) decides the order within both halves, so this takes the same steps. No two keys
+// are the same: the number of the thing is in their low half.
+
+@derive(Copy)
+struct Key { k: u64, at: u64 }
+
+fn key(b: simd<f32, 8>, axis: u64, at: u64) -> Key {
+    let q = b.to_array()
+    let c = q[axis] - q[axis + 4]
+    // The order of f32::total_cmp. NaN comes from an empty box, and has the sign that processors give it.
+    let bits = if c != c { 0xffc0_0000u32 } else { c.to_bits() }
+    let up = if bits >= LEAVES { bits ^ 0xffff_ffff } else { bits | LEAVES }
+    Key { k: (up.to_u64() << 32) | q[3].to_bits().to_u64(), at }
+}
+
+fn insertion_sort(mut v: Vec<Key>, lo: u64, hi: u64) {
+    let i = lo + 1
+    while i < hi {
+        let x = v[i]
+        let j = i
+        while j > lo && x.k < v[j - 1].k {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+        i += 1
+    }
+}
+
+/// Puts what is below the key at `pivot` before it: where that ends up.
+fn partition(mut v: Vec<Key>, lo: u64, hi: u64, pivot: u64) -> u64 {
+    v.swap(lo, pivot)
+    let p = v[lo].k
+    let from = lo + 1
+    if from >= hi {
+        return lo
+    }
+    let first = v[from]
+    let gap = from
+    let m = from
+    let i = from + 1
+    while i < hi {
+        let x = v[i]
+        v[gap] = v[m]
+        v[m] = x
+        gap = i
+        m += if x.k < p { 1u64 } else { 0u64 }
+        i += 1
+    }
+    v[gap] = v[m]
+    v[m] = first
+    m += if first.k < p { 1u64 } else { 0u64 }
+    v.swap(lo, m - 1)
+    m - 1
+}
+
+fn median3(v: Vec<Key>, a: u64, b: u64, c: u64) -> u64 {
+    let x = v[a].k < v[b].k
+    if x == (v[a].k < v[c].k) {
+        if (v[b].k < v[c].k) != x { c } else { b }
+    } else {
+        a
+    }
+}
+
+fn median3_rec(v: Vec<Key>, a0: u64, b0: u64, c0: u64, n: u64) -> u64 {
+    if n * 8 < 64 {
+        return median3(v, a0, b0, c0)
+    }
+    let e = n / 8
+    let a = median3_rec(v, a0, a0 + e * 4, a0 + e * 7, e)
+    let b = median3_rec(v, b0, b0 + e * 4, b0 + e * 7, e)
+    let c = median3_rec(v, c0, c0 + e * 4, c0 + e * 7, e)
+    median3(v, a, b, c)
+}
+
+/// Orders the keys so that the one at `index` is in its place.
+fn select(mut v: Vec<Key>, index: u64) {
+    let lo = 0u64
+    let hi = v.len()
+    let limit = 16u64
+    while hi - lo > 16 {
+        if limit == 0 {
+            median_of_medians(mut v, lo, hi, index)
+            return
+        }
+        limit -= 1
+        let e = (hi - lo) / 8
+        let pivot = if hi - lo < 64 { median3(v, lo, lo + e * 4, lo + e * 7) } else { median3_rec(v, lo, lo + e * 4, lo + e * 7, e) }
+        let mid = partition(mut v, lo, hi, pivot)
+        if mid == index {
+            return
+        }
+        if mid < index { lo = mid + 1 } else { hi = mid }
+    }
+    insertion_sort(mut v, lo, hi)
+}
+
+fn median_of_medians(mut v: Vec<Key>, lo0: u64, hi0: u64, index: u64) {
+    let lo = lo0
+    let hi = hi0
+    while hi - lo > 16 {
+        if index == hi - 1 || index == lo {
+            let best = lo
+            for i in lo + 1..hi {
+                if (index == lo && v[i].k < v[best].k) || (index != lo && v[best].k < v[i].k) {
+                    best = i
+                }
+            }
+            v.swap(best, index)
+            return
+        }
+        let p = median_of_ninthers(mut v, lo, hi)
+        if p == index {
+            return
+        }
+        if p > index { hi = p } else { lo = p + 1 }
+    }
+    insertion_sort(mut v, lo, hi)
+}
+
+fn median_of_ninthers(mut v: Vec<Key>, from: u64, to: u64) -> u64 {
+    let n = to - from
+    let frac = if n <= 1024 { n / 12 } else if n <= 128 * 1024 { n / 64 } else { n / 1024 }
+    let pivot = frac / 2
+    let lo = from + n / 2 - pivot
+    let hi = frac + lo
+    let gap = (n - 9 * frac) / 4
+    let a = lo - 4 * frac - gap
+    let b = hi + gap
+    for i in lo..hi {
+        ninther(mut v, [a, i - frac, b, a + 1, i, b + 1, a + 2, i + frac, b + 2])
+        a += 3
+        b += 3
+    }
+    median_of_medians(mut v, lo, lo + frac, lo + pivot)
+    partition(mut v, from, to, lo + pivot)
+}
+
+fn median_idx(v: Vec<Key>, a0: u64, b: u64, c0: u64) -> u64 {
+    let swap = v[c0].k < v[a0].k
+    let a = if swap { c0 } else { a0 }
+    let c = if swap { a0 } else { c0 }
+    if v[c].k < v[b].k { c } else if v[b].k < v[a].k { a } else { b }
+}
+
+fn ninther(mut v: Vec<Key>, at: [u64; 9]) {
+    let b = median_idx(v, at[0], at[1], at[2])
+    let h = median_idx(v, at[6], at[7], at[8])
+    let d = at[3]
+    let e = at[4]
+    let f = at[5]
+    if v[h].k < v[b].k { std.mem.swap(mut b, mut h) }
+    if v[f].k < v[d].k { std.mem.swap(mut d, mut f) }
+    if v[e].k < v[d].k {
+    } else if v[f].k < v[e].k {
+        d = f
+    } else {
+        if v[e].k < v[b].k { v.swap(e, b) } else if v[h].k < v[e].k { v.swap(e, h) }
+        return
+    }
+    if v[d].k < v[b].k { d = b } else if v[h].k < v[d].k { d = h }
+    v.swap(d, e)
+}
+
+/// Puts the lower half of the boxes from s to e, along the axis, first.
+@inline(never)
+fn halve(mut v: Vec<simd<f32, 8>>, s: u64, e: u64, axis: u64) -> u64 {
+    let n = e - s
+    let keys: Vec<Key> = Vec.with_capacity<Key>(n)
+    for i in s..e {
+        keys.push(key(v[i], axis, i))
+    }
+    select(mut keys, n / 2)
+    let sorted: Vec<simd<f32, 8>> = Vec.with_capacity<simd<f32, 8>>(n)
+    for k in keys {
+        sorted.push(v[k.at])
+    }
+    for i in 0..n {
+        v[s + i] = sorted[i]
+    }
+    s + n / 2
+}
+
+// ---- One part, on one thread.
+
+/// Puts the boxes from s to e in the order of the two sides of their node: where the second begins, and what is around each.
+@inline(always)
+fn split(mut v: Vec<simd<f32, 8>>, s: u64, e: u64, deep: u64, mids: simd<f32, 8>) -> (u64, Around, Around) {
+    let g = Grid.new(mids)
+    let cut = 0u64
+    if g.any {
+        let bins = Bins.none()
+        for b in v[s..e] {
+            let k = g.bin(b)
+            bins.box[k] = both(bins.box[k], b)
+            bins.num[k] += 1
+        }
+        cut = bins.cut(deep)
+    }
+    if cut == 0 {
+        let mid = halve(mut v, s, e, g.axis)
+        return (mid, Around.of(v[s..mid]), Around.of(v[mid..e]))
+    }
+    let m = s
+    let l = Around.none()
+    let r = Around.none()
+    let none = nothing()
+    let i = s
+    while i < e {
+        // As swapping it with the one at m if it goes to the left, without a jump.
+        let x = v[i]
+        let y = v[m]
+        let left = g.bin(x) < cut
+        let mask = std.simd.boolx8.splat(left)
+        v[i] = std.simd.f32x8.select(mask, y, x)
+        v[m] = std.simd.f32x8.select(mask, x, y)
+        m += if left { 1u64 } else { 0u64 }
+        let mid = middle(x)
+        l = Around { all: both(l.all, std.simd.f32x8.select(mask, x, none)), mids: both(l.mids, std.simd.f32x8.select(mask, mid, none)) }
+        r = Around { all: both(r.all, std.simd.f32x8.select(mask, none, x)), mids: both(r.mids, std.simd.f32x8.select(mask, none, mid)) }
+        i += 1
+    }
+    // The left ones kept their order.
+    if at_zero(r.all) {
+        r = Around.of(v[m..e])
+    }
+    (m, l, r)
+}
+
+/// A node to make: of the boxes from s to e, for the first or second child (`up` is even or odd) of node up / 2.
+@derive(Copy)
+struct Work { s: u64, e: u64, deep: u64, up: u64, mids: simd<f32, 8> }
+
+/// The nodes over some boxes, which end up in the order of the leaves, `first` being the number of the first one
+/// in the whole order. The nodes count from 0. None if the boxes are only a leaf.
+@inline(never)
+fn grow(mut v: Vec<simd<f32, 8>>, first: u64, deep: u64, mids: simd<f32, 8>) -> Vec<Node> {
+    let nodes: Vec<Node> = Vec.with_capacity<Node>(v.len() / 2 + 1)
+    if v.len() <= LEAF {
+        return nodes
+    }
+    let todo: Vec<Work> = Vec.with_capacity<Work>(DEEP + 2)
+    todo.push(Work { s: 0, e: v.len(), deep, up: std.u64.MAX, mids })
+    while todo.try_pop() is .Some(t) {
+        let at = nodes.len()
+        if t.up != std.u64.MAX {
+            nodes[t.up / 2].w[(t.up & 1) * 4 + 3] = at.to_u32()
+        }
+        let (mid, l, r) = split(mut v, t.s, t.e, t.deep, t.mids)
+        let node = pair(l.all, r.all)
+        if t.e - mid <= LEAF {
+            node.w[7] = leaf(first + mid, t.e - mid)
+        } else {
+            todo.push(Work { s: mid, e: t.e, deep: t.deep - 1, up: at * 2 + 1, mids: r.mids })
+        }
+        if mid - t.s <= LEAF {
+            node.w[3] = leaf(first + t.s, mid - t.s)
+        } else {
+            todo.push(Work { s: t.s, e: mid, deep: t.deep - 1, up: at * 2, mids: l.mids })
+        }
+        nodes.push(node)
+    }
+    nodes
+}
+
+// ---- The large nodes near the root, each on all threads.
+
+/// Such a node, or a part that one thread makes a tree of: its boxes in pieces, and what is around them.
+/// `kids` are its sides, 0 if it was not split.
+struct Top { data: Vec<Vec<simd<f32, 8>>>, n: u64, first: u64, deep: u64, at: Around, kids: [u64; 2] }
+
+/// Piece `piece` of a side of the node `of`.
+@derive(Copy)
+struct Job { of: u64, right: bool, piece: u64 }
+
+struct Binned { job: u64, bins: Bins, place: Vec<u8> }
+
+struct Moved { job: u64, data: Vec<simd<f32, 8>>, at: Around }
+
+/// Which boxes of a node go to the left, a bit each, and how many do before each 32 of them.
+struct Sides { of: u64, left: u64, bits: Vec<u32>, before: Vec<u32> }
+
+fn flat(data: Vec<Vec<simd<f32, 8>>>, n: u64) -> Vec<simd<f32, 8>> {
+    let v: Vec<simd<f32, 8>> = Vec.with_capacity<simd<f32, 8>>(n)
+    for d in data {
+        v.append_copy(d)
+    }
+    v
+}
+
+fn pieces(n: u64) -> u64 { (n + PIECE - 1) >> SHIFT }
+
+fn bin_piece(v: Vec<simd<f32, 8>>, g: Grid, job: u64) -> Binned {
+    let bins = Bins.none()
+    let place: Vec<u8> = Vec.with_capacity<u8>(v.len())
+    for b in v {
+        let k = g.bin(b)
+        bins.box[k] = both(bins.box[k], b)
+        bins.num[k] += 1
+        place.push(k.to_u8())
+    }
+    Binned { job, bins, place }
+}
+
+/// A piece of the left side, whose boxes keep their order.
+fn left_piece(t: Top, s: Sides, piece: u64, job: u64) -> Moved {
+    let from = piece << SHIFT
+    let n = std.num.min(s.left - from, PIECE)
+    let data: Vec<simd<f32, 8>> = Vec.with_capacity<simd<f32, 8>>(n)
+    let at = Around.none()
+    // The last 32 that have no more than `from` before them.
+    let lo = 0u64
+    let hi = s.before.len()
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if s.before[m].to_u64() <= from { lo = m } else { hi = m }
+    }
+    let skip = from - s.before[lo].to_u64()
+    let bits = s.bits[lo]
+    while skip > 0 {
+        bits = bits & (bits - 1)
+        skip -= 1
+    }
+    while data.len() < n {
+        while bits == 0 {
+            lo += 1
+            bits = s.bits[lo]
+        }
+        let i = lo * 32 + bits.trailing_zeros().to_u64()
+        bits = bits & (bits - 1)
+        let b = t.data[i >> SHIFT][i & (PIECE - 1)]
+        at = at.with(b)
+        data.push(b)
+    }
+    Moved { job, data: move data, at }
+}
+
+/// A piece of the right side. In place, a box that goes left changes places with the first that does not, which is as far
+/// from the start as there are left ones before it. So what ends up at i was there from the start, or came from that place.
+fn right_piece(t: Top, s: Sides, piece: u64, job: u64) -> Moved {
+    let from = s.left + (piece << SHIFT)
+    let to = std.num.min(from + PIECE, t.n)
+    let data: Vec<simd<f32, 8>> = Vec.with_capacity<simd<f32, 8>>(to - from)
+    let at = Around.none()
+    for place in from..to {
+        let i = place
+        loop {
+            let bits = s.bits[i / 32]
+            let bit = 1u32 << (i % 32).to_u32()
+            if bits & bit == 0 {
+                break
+            }
+            i = s.before[i / 32].to_u64() + (bits & (bit - 1)).popcount().to_u64()
+        }
+        let b = t.data[i >> SHIFT][i & (PIECE - 1)]
+        at = at.with(b)
+        data.push(b)
+    }
+    Moved { job, data: move data, at }
+}
+
+/// Splits these nodes: their sides come after all others in `tops`.
+fn split_large(mut tops: Vec<Top>, some: Vec<u64>, threads: u64) needs { std.tasks.Tasks } {
+    let grids: Vec<Grid> = []
+    let jobs: Vec<Job> = []
+    for of in 0..some.len() {
+        let g = Grid.new(tops[some[of]].at.mids)
+        grids.push(g)
+        if g.any {
+            for piece in 0..tops[some[of]].data.len() {
+                jobs.push(Job { of, right: false, piece })
+            }
+        }
+    }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let done = std.tasks.run_workers(std.num.min(threads, jobs.len())) { r: u64 =>
+        let made: Vec<Binned> = []
+        loop {
+            let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= jobs.len() {
+                break
+            }
+            let job = jobs[j]
+            made.push(bin_piece(tops[some[job.of]].data[job.piece], grids[job.of], j))
+        }
+        made
+    }
+    let order: Vec<(u64, u64)> = pairs(jobs.len())
+    for a in 0..done.len() {
+        for b in 0..done[a].len() {
+            order[done[a][b].job] = (a, b)
+        }
+    }
+    let sides: Vec<Sides> = []
+    let moves: Vec<Job> = []
+    let j = 0u64
+    for of in 0..some.len() {
+        let bins = Bins.none()
+        let from = j
+        while j < jobs.len() && jobs[j].of == of {
+            let (a, b) = order[j]
+            for k in 0..BINS {
+                bins.box[k] = both(bins.box[k], done[a][b].bins.box[k])
+                bins.num[k] += done[a][b].bins.num[k]
+            }
+            j += 1
+        }
+        let cut = if grids[of].any { bins.cut(tops[some[of]].deep) } else { 0u64 }
+        let n = tops[some[of]].n
+        let k = some[of]
+        if cut == 0 {
+            let v = flat(tops[k].data, n)
+            let mid = halve(mut v, 0, n, grids[of].axis)
+            let one = cut_up(v[0..mid])
+            let two = cut_up(v[mid..n])
+            let (l, r) = (Around.of(v[0..mid]), Around.of(v[mid..n]))
+            add_sides(mut tops, k, mid, move one, l, move two, r)
+            continue
+        }
+        let s = Sides { of, left: 0, bits: Vec.with_capacity<u32>(n / 32 + 1), before: Vec.with_capacity<u32>(n / 32 + 1) }
+        for i in from..j {
+            let (a, b) = order[i]
+            mark_left(done[a][b].place, cut.to_u8(), mut s)
+        }
+        for piece in 0..pieces(s.left) {
+            moves.push(Job { of: sides.len(), right: false, piece })
+        }
+        for piece in 0..pieces(n - s.left) {
+            moves.push(Job { of: sides.len(), right: true, piece })
+        }
+        sides.push(move s)
+    }
+    let after = std.sync.Atomic.new<u64>(0u64)
+    let moved = std.tasks.run_workers(std.num.min(threads, moves.len())) { r: u64 =>
+        let made: Vec<Moved> = []
+        loop {
+            let j = after.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= moves.len() {
+                break
+            }
+            let job = moves[j]
+            let k = some[sides[job.of].of]
+            made.push(if job.right { right_piece(tops[k], sides[job.of], job.piece, j) } else { left_piece(tops[k], sides[job.of], job.piece, j) })
+        }
+        made
+    }
+    let sorted: Vec<Moved> = Vec.with_capacity<Moved>(moves.len())
+    for j in 0..moves.len() {
+        sorted.push(Moved { job: j, data: [], at: Around.none() })
+    }
+    for part in move moved {
+        for m in move part {
+            let j = m.job
+            sorted[j] = move m
+        }
+    }
+    let i = 0u64
+    for s in sides {
+        let one: Vec<Vec<simd<f32, 8>>> = []
+        let two: Vec<Vec<simd<f32, 8>>> = []
+        let l = Around.none()
+        let r = Around.none()
+        while i < moves.len() && sides[moves[i].of].of == s.of {
+            let data = std.mem.take(mut sorted[i].data)
+            if moves[i].right {
+                two.push(move data)
+                r = r.join(sorted[i].at)
+            } else {
+                one.push(move data)
+                l = l.join(sorted[i].at)
+            }
+            i += 1
+        }
+        add_sides(mut tops, some[s.of], s.left, move one, l, move two, r)
+    }
+}
+
+fn pairs(n: u64) -> Vec<(u64, u64)> { std.Vec.filled<(u64, u64)>(n, (0u64, 0u64)) }
+
+fn cut_up(v: [simd<f32, 8>]) -> Vec<Vec<simd<f32, 8>>> {
+    let out: Vec<Vec<simd<f32, 8>>> = []
+    let i = 0u64
+    while i < v.len() {
+        let to = std.num.min(i + PIECE, v.len())
+        out.push(v[i..to].to_vec())
+        i = to
+    }
+    out
+}
+
+fn add_sides(mut tops: Vec<Top>, k: u64, mid: u64, move one: Vec<Vec<simd<f32, 8>>>, l: Around, move two: Vec<Vec<simd<f32, 8>>>, r: Around) {
+    let n = tops[k].n
+    let first = tops[k].first
+    let deep = tops[k].deep - 1
+    tops[k].kids = [tops.len(), tops.len() + 1]
+    tops[k].data = []
+    tops.push(Top { data: move one, n: mid, first, deep, at: l, kids: [0u64; 2] })
+    tops.push(Top { data: move two, n: n - mid, first: first + mid, deep, at: r, kids: [0u64; 2] })
+}
+
+/// The bits of the boxes in a piece. All pieces but the last of a node are full, so each begins with a new word.
+fn mark_left(place: Vec<u8>, cut: u8, mut s: Sides) {
+    let i = 0u64
+    let line = std.simd.u8x32.splat(cut)
+    while i < place.len() {
+        let bits = if i + 32 <= place.len() {
+            std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(place, i) < line)
+        } else {
+            let some = 0u32
+            for k in i..place.len() {
+                if place[k] < cut {
+                    some = some | (1u32 << (k - i).to_u32())
+                }
+            }
+            some
+        }
+        s.bits.push(bits)
+        s.before.push(s.left.to_u32())
+        s.left += bits.popcount().to_u64()
+        i += 32
+    }
+}
+
+// ---- The whole tree.
+
+/// Some nodes of a tree and the things in the order of their leaves; `base` is the number of the first node and `first`
+/// that of the first thing.
+struct Part { nodes: Vec<Node>, base: u64, ids: Vec<u32>, first: u64 }
+
+/// The tree over boxes, in full pieces but for the last. The parts are in the order of the nodes, and of the things.
+fn tree(move data: Vec<Vec<simd<f32, 8>>>, n: u64, at: Around, threads: u64) -> Vec<Part> needs { std.tasks.Tasks } {
+    let tops: Vec<Top> = []
+    tops.push(Top { data: move data, n, first: 0, deep: DEEP, at, kids: [0u64; 2] })
+    let large = std.num.max(n / (threads * 4), FEW)
+    let from = 0u64
+    while threads > 1 && from < tops.len() {
+        let some: Vec<u64> = []
+        for k in from..tops.len() {
+            if tops[k].n > large {
+                some.push(k)
+            }
+        }
+        from = tops.len()
+        if some.len() > 0 {
+            split_large(mut tops, some, threads)
+        }
+    }
+    // The largest first, so that no thread is left with one at the end.
+    let rest: Vec<(u64, u64)> = []
+    for k in 0..tops.len() {
+        if tops[k].kids[0] == 0 {
+            rest.push((tops[k].n, k))
+        }
+    }
+    rest.sort_by { a, b => b.0.cmp(a.0) }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let done = std.tasks.run_workers(std.num.min(threads, rest.len())) { r: u64 =>
+        let made: Vec<(u64, Part)> = []
+        loop {
+            let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= rest.len() {
+                break
+            }
+            let k = rest[j].1
+            let v = flat(tops[k].data, tops[k].n)
+            let nodes = grow(mut v, tops[k].first, tops[k].deep, tops[k].at.mids)
+            let ids: Vec<u32> = Vec.with_capacity<u32>(v.len())
+            for b in v {
+                ids.push(b.to_array()[3].to_bits() & 0x3fff_ffff)
+            }
+            made.push((k, Part { nodes: move nodes, base: 0, ids: move ids, first: tops[k].first }))
+        }
+        made
+    }
+    let own: Vec<Part> = Vec.with_capacity<Part>(tops.len())
+    for t in tops {
+        own.push(Part { nodes: [], base: 0, ids: [], first: t.first })
+    }
+    for some in move done {
+        for item in move some {
+            let (k, part) = item
+            own[k] = move part
+        }
+    }
+    // The number of the first node of each: a node, all of its left side, then its right side.
+    let order: Vec<u64> = Vec.with_capacity<u64>(tops.len())
+    let todo: Vec<u64> = [0u64]
+    let count = 0u64
+    while todo.len() > 0 {
+        let k = todo.pop() ?? 0
+        order.push(k)
+        own[k].base = count
+        let kids = tops[k].kids
+        if kids[0] > 0 {
+            count += 1
+            todo.push(kids[1])
+            todo.push(kids[0])
+        } else {
+            count += own[k].nodes.len()
+        }
+    }
+    let out: Vec<Part> = Vec.with_capacity<Part>(tops.len())
+    for k in order {
+        let part = std.mem.replace(mut own[k], Part { nodes: [], base: own[k].base, ids: [], first: 0 })
+        let kids = tops[k].kids
+        if kids[0] > 0 {
+            let node = pair(tops[kids[0]].at.all, tops[kids[1]].at.all)
+            for c in 0..2 {
+                let kid = kids[c]
+                // From the first node of this part, as those of the others are.
+                node.w[c * 4 + 3] = if tops[kid].n <= LEAF { leaf(tops[kid].first, tops[kid].n) } else { (own[kid].base - part.base).to_u32() }
+            }
+            part.nodes.push(node)
+        }
+        out.push(move part)
+    }
+    if n > 0 && count == 0 {
+        // So few that the root is a leaf: the walk starts at a node.
+        let node = pair(at.all, nothing())
+        node.w[3] = leaf(0, n)
+        node.w[7] = leaf(0, n)
+        out[0].nodes.push(node)
+    }
+    out
+}
+
+/// How many of `size` things a thread takes, so that no more threads work than there may be.
+fn share(n: u64, threads: u64) -> u64 { std.num.max((n + threads - 1) / threads, 1024u64) }
+
+fn nodes_of(parts: Vec<Part>, threads: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = 0u64
+    for p in parts {
+        n += p.nodes.len()
+    }
+    let out: Vec<u32> = std.Vec.filled<u32>(n * 16, 0u32)
+    let each = share(n, threads)
+    std.tasks.par_for_chunks_mut(mut out, each * 16) { (c: u64, mut to: [u32]) -> () =>
+        let from = c * each
+        let end = from + to.len() / 16
+        for p in parts {
+            let lo = std.num.max(p.base, from)
+            let hi = std.num.min(p.base + p.nodes.len(), end)
+            let i = lo
+            while i < hi {
+                let w = p.nodes[i - p.base].w
+                if w[3] < LEAVES { w[3] += p.base.to_u32() }
+                if w[7] < LEAVES { w[7] += p.base.to_u32() }
+                let at = (i - from) * 16
+                std.simd.u32x8.store_slice(std.simd.u32x8.from_array([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]), mut to, at)
+                std.simd.u32x8.store_slice(std.simd.u32x8.from_array([w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]]), mut to, at + 8)
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+fn word(w: [u32], i: u64) -> f32 { std.f32.from_bits(w[i]) }
+
+/// The box around the corners of a triangle.
+@inline(always)
+fn triangle_box(w: [u32], i: u64) -> simd<f32, 8> {
+    let b = nothing()
+    for c in 0..3 {
+        let x = word(w, i + c * 4)
+        let y = word(w, i + c * 4 + 1)
+        let z = word(w, i + c * 4 + 2)
+        // The 0 makes 0 of -0 in the high corner, as upstream's does.
+        b = both(b, std.simd.f32x8.from_array([x, y, z, 0.0f32, -(x + 0.0f32), -(y + 0.0f32), -(z + 0.0f32), 0.0f32]))
+    }
+    b
+}
+
+/// The larger, or the one that is a number.
+fn larger(a: f32, b: f32) -> f32 { if a != a || b > a { b } else { a } }
+
+/// The box around a piece of fur, a little wider than it is.
+@inline(always)
+fn hair_box(w: [u32], i: u64) -> simd<f32, 8> {
+    let x = word(w, i)
+    let y = word(w, i + 1)
+    let z = word(w, i + 2)
+    let far = larger(larger(x.abs(), y.abs()), z.abs())
+    let r = larger(word(w, i + 3), word(w, i + 3) + word(w, i + 7)) + far * 5e-7f32
+    let u = x + word(w, i + 4)
+    let v = y + word(w, i + 5)
+    let t = z + word(w, i + 6)
+    let a = std.simd.f32x8.from_array([x - r, y - r, z - r, 0.0f32, -(x + r), -(y + r), -(z + r), 0.0f32])
+    let b = std.simd.f32x8.from_array([u - r, v - r, t - r, 0.0f32, -(u + r), -(v + r), -(t + r), 0.0f32])
+    both(both(nothing(), a), b)
+}
+
+fn numbered(b: simd<f32, 8>, i: u64) -> simd<f32, 8> {
+    let a = b.to_array()
+    std.simd.f32x8.from_array([a[0], a[1], a[2], mark(i), a[4], a[5], a[6], mark(i)])
+}
+
+/// The tree over things of 12 words.
+fn tree_over(w: [u32], hair: bool, threads: u64) -> Vec<Part> needs { std.tasks.Tasks } {
+    let n = w.len() / 12
+    let count = pieces(n)
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let done = std.tasks.run_workers(std.num.min(if n > FEW { threads } else { 1 }, count)) { r: u64 =>
+        let made: Vec<Moved> = []
+        loop {
+            let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= count {
+                break
+            }
+            let from = j << SHIFT
+            let to = std.num.min(from + PIECE, n)
+            let data: Vec<simd<f32, 8>> = Vec.with_capacity<simd<f32, 8>>(to - from)
+            let at = Around.none()
+            for i in from..to {
+                let b = numbered(if hair { hair_box(w, i * 12) } else { triangle_box(w, i * 12) }, i)
+                at = at.with(b)
+                data.push(b)
+            }
+            made.push(Moved { job: j, data: move data, at })
+        }
+        made
+    }
+    let sorted: Vec<Moved> = Vec.with_capacity<Moved>(count)
+    for j in 0..count {
+        sorted.push(Moved { job: j, data: [], at: Around.none() })
+    }
+    for part in move done {
+        for m in move part {
+            let j = m.job
+            sorted[j] = move m
+        }
+    }
+    let at = Around.none()
+    let data: Vec<Vec<simd<f32, 8>>> = Vec.with_capacity<Vec<simd<f32, 8>>>(count)
+    for m in move sorted {
+        at = at.join(m.at)
+        data.push(m.data)
+    }
+    tree(move data, n, at, threads)
+}
+
+/// Words `skip` to `skip + size` of each thing, in the order of the leaves; with `number`, the fourth is its number.
+fn ordered(w: [u32], parts: Vec<Part>, skip: u64, size: u64, number: bool, threads: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = w.len() / 12
+    let out: Vec<u32> = std.Vec.filled<u32>(n * size, 0u32)
+    let each = share(n, threads)
+    std.tasks.par_for_chunks_mut(mut out, each * size) { (c: u64, mut to: [u32]) -> () =>
+        let from = c * each
+        let end = from + to.len() / size
+        for p in parts {
+            let i = std.num.max(p.first, from)
+            let hi = std.num.min(p.first + p.ids.len(), end)
+            while i < hi {
+                let id = p.ids[i - p.first]
+                let src = id.to_u64() * 12 + skip
+                let at = (i - from) * size
+                let k = 0u64
+                while k < size {
+                    std.simd.u32x4.store_slice(std.simd.u32x4.load_slice(w, src + k), mut to, at + k)
+                    k += 4
+                }
+                if number {
+                    to[at + 3] = id
+                }
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+/// The tree over triangles, 12 words each: three corners, each with a word that is not used. There have to be less than
+/// 1 << 29 of them. Words after the last whole one are left out.
+pub fn triangle_tree(corners: [u32], threads: u64) -> Tree needs { std.tasks.Tasks } {
+    let some = std.num.max(threads, 1u64)
+    let parts = tree_over(corners, false, some)
+    Tree { nodes: nodes_of(parts, some), order: ordered(corners, parts, 0, 12, true, some) }
+}
+
+/// The tree over pieces of fur, 12 words each: start and radius, way to the end and change of the radius, look. There have to
+/// be less than 1 << 29 of them.
+pub fn hair_tree(hair: [u32], threads: u64) -> Hair needs { std.tasks.Tasks } {
+    let some = std.num.max(threads, 1u64)
+    let parts = tree_over(hair, true, some)
+    Hair { nodes: nodes_of(parts, some), pieces: ordered(hair, parts, 0, 8, false, some), looks: ordered(hair, parts, 8, 4, false, some) }
+}
+
+/// Which of n tiles this place is in.
+fn tile(v: f32, n: u64) -> u64 { std.num.min((if v > 0.0f32 { v } else { 0.0f32 }).to_u64() / 8, n - 1) }
+
+fn smaller(a: f32, b: f32) -> f32 { if a != a || b < a { b } else { a } }
+
+/// The tiles of the flake whose words begin at i: from and to, across and down.
+fn reach(w: [u32], i: u64, wide: u64, high: u64) -> [u64; 4] {
+    let far = word(w, i + 4) + word(w, i + 5) + 1.0f32
+    let x0 = word(w, i)
+    let y0 = word(w, i + 1)
+    let x1 = word(w, i + 2)
+    let y1 = word(w, i + 3)
+    [tile(smaller(x0, x1) - far, wide), tile(larger(x0, x1) + far, wide), tile(smaller(y0, y1) - far, high), tile(larger(y0, y1) + far, high)]
+}
+
+/// The tiles of a picture of w by h pixels, from flakes of 16 words (`Flake` in fall.h).
+pub fn tiles(flakes: [u32], w: u64, h: u64) -> Tiles {
+    let none = Tiles { first: [], list: [] }
+    if w == 0 || h == 0 || w > 1 << 25 || h > 1 << 25 || ((w + 7) / 8) * ((h + 7) / 8) > 1 << 25 {
+        return none
+    }
+    let wide = (w + 7) / 8
+    let high = (h + 7) / 8
+    let n = flakes.len() / 16
+    let total = 0u64
+    let first: Vec<u32> = std.Vec.filled<u32>(wide * high + 1, 0u32)
+    for i in 0..n {
+        let r = reach(flakes, i * 16, wide, high)
+        if r[0] > r[1] || r[2] > r[3] {
+            continue
+        }
+        total += (r[1] - r[0] + 1) * (r[3] - r[2] + 1)
+        if total >= LONG {
+            return none
+        }
+        for y in r[2]..=r[3] {
+            for x in r[0]..=r[1] {
+                first[y * wide + x + 1] += 1
+            }
+        }
+    }
+    for i in 1..first.len() {
+        first[i] += first[i - 1]
+    }
+    let next = first.clone()
+    let list: Vec<u32> = std.Vec.filled<u32>(total, 0u32)
+    for i in 0..n {
+        let r = reach(flakes, i * 16, wide, high)
+        if r[0] > r[1] || r[2] > r[3] {
+            continue
+        }
+        for y in r[2]..=r[3] {
+            for x in r[0]..=r[1] {
+                let t = y * wide + x
+                list[next[t].to_u64()] = i.to_u32()
+                next[t] += 1
+            }
+        }
+    }
+    Tiles { first: move first, list: move list }
+}
+
+// ---- The tree with up to four children a node, for kernels that let the card's ray hardware test the boxes (BLEEDNER_RAYS in
+// gpu/kernels/gpu/include/metal_raytracing).
+
+/// A child: its reference, the end of the nodes below it, and its low and high corner.
+@derive(Copy)
+struct Kid { c: u32, end: u64, b: [f32; 6] }
+
+@derive(Copy)
+struct Wide { w: [u32; 32] }
+
+/// No child.
+const NONE: u32 = 0xffff_ffff
+/// The most entries that the stack of a walk may need.
+const ENTRIES: u64 = 61
+/// Nodes with more below them than this are made first, the others in parts, for any number of threads.
+const LOT: u64 = 1 << 12
+
+fn Kid.new(nodes: [u32], at: u64, second: bool, end: u64) -> Kid {
+    let n = nodes[at * 16..at * 16 + 16]
+    let i = if second { 8u64 } else { 0u64 }
+    // The nodes below the first child end where the second one is.
+    let stop = if !second && n[7] < LEAVES { n[7].to_u64() } else { end }
+    Kid { c: if second { n[7] } else { n[3] }, end: stop, b: [word(n, i), word(n, i + 1), word(n, i + 2), word(n, i + 4), word(n, i + 5), word(n, i + 6)] }
+}
+
+fn Kid.area(k: Kid) -> f32 {
+    let x = k.b[3] - k.b[0]
+    let y = k.b[4] - k.b[1]
+    let z = k.b[5] - k.b[2]
+    if x < 0.0f32 { -1.0f32 } else { x * y + y * z + z * x }
+}
+
+/// The children of the wide node for node `at`, and how many there are. The inner ones of largest area make place for their own
+/// two; if `plain`, all inner ones do.
+fn kids_of(nodes: [u32], at: u64, end: u64, plain: bool) -> ([Kid; 4], u64) {
+    let k = [Kid.new(nodes, at, false, end); 4]
+    k[1] = Kid.new(nodes, at, true, end)
+    let n = 2u64
+    for turn in 0..2 {
+        let best = 4u64
+        if plain {
+            if k[turn].c < LEAVES { best = turn }
+        } else {
+            let most = -1.0f32
+            for i in 0..n {
+                if k[i].c < LEAVES && k[i].area() > most {
+                    most = k[i].area()
+                    best = i
+                }
+            }
+        }
+        if best < 4 {
+            let old = k[best]
+            k[best] = Kid.new(nodes, old.c.to_u64(), false, old.end)
+            k[n] = Kid.new(nodes, old.c.to_u64(), true, old.end)
+            n += 1
+        }
+    }
+    // Without those around nothing.
+    let some = 0u64
+    for i in 0..n {
+        let b = k[i].b
+        if b[0] <= b[3] && b[1] <= b[4] && b[2] <= b[5] {
+            k[some] = k[i]
+            some += 1
+        }
+    }
+    (k, some)
+}
+
+/// The node with these children, those that are nodes still by their old numbers.
+fn Wide.new(k: [Kid; 4], n: u64) -> Wide {
+    let nan = std.f32.NAN.to_bits()
+    let out = Wide { w: [nan; 32] }
+    for i in 0..4 {
+        out.w[i] = if i < n { k[i].c } else { NONE }
+        out.w[28 + i] = 0
+        if i < n {
+            for a in 0..6 {
+                out.w[4 + i * 6 + a] = k[i].b[a].to_bits()
+            }
+        }
+    }
+    out
+}
+
+/// Adds the wide nodes from node `at` down: how many entries a walk there may need.
+fn widen_from(nodes: [u32], at: u64, end: u64, plain: bool, mut out: Vec<Wide>) -> u64 {
+    let (k, n) = kids_of(nodes, at, end, plain)
+    let me = out.len()
+    out.push(Wide.new(k, n))
+    let deep = 0u64
+    for i in 0..n {
+        if k[i].c < LEAVES {
+            out[me].w[i] = (out.len() * 16 + 5).to_u32()
+            deep = std.num.max(deep, widen_from(nodes, k[i].c.to_u64(), k[i].end, plain, mut out))
+        }
+    }
+    deep + std.num.max(n, 1u64) - 1
+}
+
+struct Widened { job: u64, nodes: Vec<Wide>, need: u64 }
+
+/// A child that is still to be made: child `i` of the wide node `up`, from node `at`, below which they end at `end`.
+@derive(Copy)
+struct Below { up: u64, i: u64, at: u64, end: u64 }
+
+/// The wide tree, or what it needs if that is too much.
+fn widen_all(nodes: [u32], plain: bool, threads: u64) -> Result<Vec<u32>, u64> needs { std.tasks.Tasks } {
+    // The nodes near the root, each before its children.
+    let top: Vec<Wide> = []
+    let ups: Vec<u64> = []
+    let jobs: Vec<Below> = []
+    let todo: Vec<Below> = [Below { up: 0, i: 0, at: 0, end: nodes.len() / 16 }]
+    let from = 0u64
+    while from < todo.len() {
+        let t = todo[from]
+        from += 1
+        if t.end - t.at <= LOT {
+            jobs.push(t)
+            continue
+        }
+        let me = top.len()
+        if me > 0 {
+            top[t.up].w[t.i] = (me * 16 + 5).to_u32()
+        }
+        let (k, n) = kids_of(nodes, t.at, t.end, plain)
+        top.push(Wide.new(k, n))
+        ups.push(t.up)
+        for i in 0..n {
+            if k[i].c < LEAVES {
+                todo.push(Below { up: me, i, at: k[i].c.to_u64(), end: k[i].end })
+            }
+        }
+    }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let done = std.tasks.run_workers(std.num.min(threads, jobs.len())) { r: u64 =>
+        let made: Vec<Widened> = []
+        loop {
+            let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= jobs.len() {
+                break
+            }
+            let own: Vec<Wide> = Vec.with_capacity<Wide>((jobs[j].end - jobs[j].at) * 5 / 8 + 1)
+            let need = widen_from(nodes, jobs[j].at, jobs[j].end, plain, mut own)
+            made.push(Widened { job: j, nodes: move own, need })
+        }
+        made
+    }
+    let place = pairs(jobs.len())
+    for a in 0..done.len() {
+        for b in 0..done[a].len() {
+            place[done[a][b].job] = (a, b)
+        }
+    }
+    // What the children of each need at most, and where each part begins.
+    let deep: Vec<u64> = std.Vec.filled<u64>(top.len() + 1, 0u64)
+    let base: Vec<u64> = Vec.with_capacity<u64>(jobs.len() + 1)
+    let total = top.len()
+    for j in 0..jobs.len() {
+        let (a, b) = place[j]
+        base.push(total)
+        if top.len() > 0 {
+            deep[jobs[j].up] = std.num.max(deep[jobs[j].up], done[a][b].need)
+            top[jobs[j].up].w[jobs[j].i] = (total * 16 + 5).to_u32()
+        } else {
+            deep[0] = done[a][b].need
+        }
+        total += done[a][b].nodes.len()
+    }
+    let k = top.len()
+    while k > 0 {
+        k -= 1
+        let n = 0u64
+        for i in 0..4 {
+            if top[k].w[i] != NONE { n += 1 }
+        }
+        let need = deep[k] + std.num.max(n, 1u64) - 1
+        if k == 0 {
+            deep[0] = need
+        } else {
+            deep[ups[k]] = std.num.max(deep[ups[k]], need)
+        }
+    }
+    if deep[0] > ENTRIES {
+        return .Err(deep[0])
+    }
+    if total >= 1 << 27 {
+        return .Ok([])
+    }
+    base.push(total)
+    let out: Vec<u32> = std.Vec.filled<u32>(total * 32, 0u32)
+    let each = share(total, threads)
+    std.tasks.par_for_chunks_mut(mut out, each * 32) { (c: u64, mut to: [u32]) -> () =>
+        let from = c * each
+        let end = from + to.len() / 32
+        let i = from
+        while i < std.num.min(end, top.len()) {
+            put_wide(top[i], 0, mut to, (i - from) * 32)
+            i += 1
+        }
+        for j in 0..jobs.len() {
+            let (a, b) = place[j]
+            let i = std.num.max(base[j], from)
+            let hi = std.num.min(base[j + 1], end)
+            while i < hi {
+                put_wide(done[a][b].nodes[i - base[j]], (base[j] * 16).to_u32(), mut to, (i - from) * 32)
+                i += 1
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Writes a node whose children among the nodes are `more` further on.
+@inline(always)
+fn put_wide(n: Wide, more: u32, mut to: [u32], at: u64) {
+    for q in 0..4 {
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(n.w, q * 8), mut to, at + q * 8)
+    }
+    for i in 0..4 {
+        if n.w[i] < LEAVES {
+            to[at + i] = n.w[i] + more
+        }
+    }
+}
+
+/// The tree with up to four children a node that has the leaves of this one, 32 words a node, the root first: four references
+/// (16 times the number of a node, plus 5; a leaf as it was; or all bits for no child), the low and high corner of each
+/// child's box, NaN if there is none, and four words of 0. A walk needs no more than 61 entries.
+/// None at all for no nodes, or if they would be too many for a reference (1 << 27).
+pub fn wide_tree(nodes: [u32], threads: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    if nodes.len() < 16 {
+        return []
+    }
+    let some = std.num.max(threads, 1u64)
+    let first = widen_all(nodes, false, some)
+    if first is .Ok(out) {
+        return move out
+    }
+    // Two levels at a time: of at most 32, so 48 entries.
+    let second = widen_all(nodes, true, some)
+    if second is .Ok(out) {
+        return move out
+    }
+    []
+}
+
+/// `wide_tree` on this thread alone, where there are no others to ask. The nodes are the same but in another order.
+pub fn widen(nodes: [u32]) -> Vec<u32> {
+    let n = nodes.len() / 16
+    if n == 0 {
+        return []
+    }
+    let all: Vec<Wide> = Vec.with_capacity<Wide>(n * 5 / 8 + 1)
+    if widen_from(nodes, 0, n, false, mut all) > ENTRIES {
+        all.clear()
+        widen_from(nodes, 0, n, true, mut all)
+    }
+    if all.len() >= 1 << 27 {
+        return []
+    }
+    let out: Vec<u32> = std.Vec.filled<u32>(all.len() * 32, 0u32)
+    for i in 0..all.len() {
+        put_wide(all[i], 0, mut out, i * 32)
+    }
+    out
+}

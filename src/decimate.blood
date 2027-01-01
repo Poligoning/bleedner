@@ -1,0 +1,512 @@
+// Mesh simplification by edge collapse, cheapest first, with the quadric error
+// of Garland and Heckbert (SIGGRAPH 1997).
+
+namespace bleedner.decimate
+
+/// No corner.
+const NONE: u32 = 0xffff_ffff
+
+// Weighted squared distance to planes n.p + d = 0: the sums of xx xy xz yy yz zz of n n',
+// of n d, of d d, and of the weights. `Quadric` is [f64; 11], inlined because Blood has
+// no plain type aliases.
+
+@inline
+fn add(mut q: [f64; 11], r: [f64; 11]) {
+    let i = 0u64
+    while i < 11 {
+        q[i] += r[i]
+        i += 1
+    }
+}
+
+@inline(never)
+fn blank(n: u64) -> Vec<[f64; 11]> {
+    bleedner.math.filled(n, [0.0; 11])
+}
+
+/// Half the gradient at p, and the value there.
+@inline
+fn eval(q: [f64; 11], p: bleedner.math.V3) -> (bleedner.math.V3, f64) {
+    let b = bleedner.math.v3(q[6], q[7], q[8])
+    let g = bleedner.math.v3(
+        q[0] * p.x + q[1] * p.y + q[2] * p.z,
+        q[1] * p.x + q[3] * p.y + q[4] * p.z,
+        q[2] * p.x + q[4] * p.y + q[5] * p.z,
+    ).add(b)
+    (g, bleedner.math.fmax(g.add(b).dot(p) + q[9], 0.0))
+}
+
+struct Work {
+    /// The corners, their quadrics about `lo`, and the triangles at each; some may be gone.
+    ps: Vec<bleedner.math.V3>,
+    /// The first corner each one comes from: of the two it was merged from, the nearer.
+    from: Vec<u32>,
+    qs: Vec<[f64; 11]>,
+    fans: Vec<Vec<u32>>,
+    /// A triangle that is gone has one corner three times.
+    ts: Vec<[u32; 3]>,
+    /// The boxes of the triangles, and the triangles whose box met each of `n` x `n` x `n` cells
+    /// since the last index().
+    boxes: Vec<(bleedner.math.V3, bleedner.math.V3)>,
+    /// For each triangle the last search of the cells that met it, of those counted in `turn`.
+    seen: Vec<u32>,
+    turn: u32,
+    cells: Vec<Vec<u32>>,
+    n: u64,
+    lo: bleedner.math.V3,
+    ext: bleedner.math.V3,
+    /// The cells per length, and the last one.
+    per: bleedner.math.V3,
+    last: f64,
+    size: f64,
+    /// The square of how far the shape may move, whether to leave out what moves it farther,
+    /// and whether anything did.
+    lim: f64,
+    keep: bool,
+    far: bool,
+}
+
+/// Lists that are used over and over: what `near` gave last (the ring in no order), and the
+/// triangles that could cross.
+struct Lists {
+    fan: Vec<u32>,
+    ring: Vec<u32>,
+    near: Vec<u32>,
+    /// For each corner the last ring it was in, of those counted in `turn`.
+    seen: Vec<u32>,
+    turn: u32,
+    /// Where the triangles of the fan go, with their boxes and normals.
+    to: Vec<((bleedner.math.V3, bleedner.math.V3, bleedner.math.V3), (bleedner.math.V3, bleedner.math.V3), bleedner.math.V3)>,
+    /// The normal of each triangle, as in normal(), and twice its area, before the first pass.
+    ns: Vec<(bleedner.math.V3, f64)>,
+    /// The edges of a pass and the keys of their costs.
+    es: Vec<u64>,
+    ks: Vec<u64>,
+}
+
+@inline
+fn has(t: [u32; 3], v: u32) -> bool {
+    t[0] == v || t[1] == v || t[2] == v
+}
+
+@inline
+fn Work.tri(work: Work, i: u32) -> [u32; 3] {
+    work.ts[i.to_u64()]
+}
+
+@inline
+fn Work.p(work: Work, v: u32) -> bleedner.math.V3 {
+    work.ps[v.to_u64()]
+}
+
+/// Lists the triangles at u or v and all their corners, each one once.
+@inline(never)
+fn Work.near(work: Work, u: u32, v: u32, mut s: Lists) {
+    s.fan.clear()
+    s.ring.clear()
+    s.turn = s.turn.wrapping_add(1)
+    let x = u
+    loop {
+        for i in work.fans[x.to_u64()] {
+            let t = work.tri(i)
+            if has(t, x) && (x == u || !has(t, u)) {
+                s.fan.push(i)
+                for w in t {
+                    if s.seen[w.to_u64()] != s.turn {
+                        s.ring.push(w)
+                    }
+                    s.seen[w.to_u64()] = s.turn
+                }
+            }
+        }
+        if x == v { break }
+        x = v
+    }
+}
+
+/// Corner w once u and v are at p.
+fn Work.moved(work: Work, w: u32, u: u32, v: u32, p: bleedner.math.V3) -> bleedner.math.V3 {
+    if w == u || w == v { p } else { work.p(w) }
+}
+
+/// Triangle i once u and v are at p.
+@inline
+fn Work.at(work: Work, i: u32, u: u32, v: u32, p: bleedner.math.V3) -> (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3) {
+    let t = work.tri(i)
+    let (a, b, c) = (t[0], t[1], t[2])
+    (work.moved(a, u, v, p), work.moved(b, u, v, p), work.moved(c, u, v, p))
+}
+
+/// The box of triangle i.
+@inline
+fn Work.span(work: Work, i: u32) -> (bleedner.math.V3, bleedner.math.V3) {
+    let t = work.tri(i)
+    bleedner.csg.tri_box(work.p(t[0]), work.p(t[1]), work.p(t[2]))
+}
+
+@inline
+fn Work.cell(work: Work, p: bleedner.math.V3) -> (u64, u64, u64) {
+    let q = p.sub(work.lo)
+    (cell_axis(q.x, work.per.x, work.last), cell_axis(q.y, work.per.y, work.last), cell_axis(q.z, work.per.z, work.last))
+}
+
+fn cell_axis(x: f64, e: f64, last: f64) -> u64 {
+    (x * e).max(0.0).min(last).to_u64()
+}
+
+/// Lists triangle i in the cells that the box b meets, or puts the triangles there whose boxes
+/// meet b in `out`, each one once, if i is NONE.
+@inline(never)
+fn Work.cells(mut work: Work, b: (bleedner.math.V3, bleedner.math.V3), i: u32, mut out: Vec<u32>) {
+    let (x0, y0, z0) = work.cell(b.0)
+    let (x1, y1, z1) = work.cell(b.1)
+    work.turn = work.turn.wrapping_add(1)
+    let z = z0
+    while z <= z1 {
+        let y = y0
+        while y <= y1 {
+            let x = x0
+            while x <= x1 {
+                let cell = (z * work.n + y) * work.n + x
+                if i != NONE {
+                    work.cells[cell].push(i)
+                } else {
+                    for j in work.cells[cell] {
+                        if work.seen[j.to_u64()] == work.turn { continue }
+                        work.seen[j.to_u64()] = work.turn
+                        let (lo, hi) = work.boxes[j.to_u64()]
+                        if bleedner.csg.boxes_overlap(b.0, b.1, lo, hi, 0.0) { out.push(j) }
+                    }
+                }
+                x += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+}
+
+/// The unit normal of triangle i once u and v are at p, or zero if it is
+/// too thin to keep a direction, also after storing it in 32-bit floats.
+@inline
+fn Work.normal(work: Work, i: u32, u: u32, v: u32, p: bleedner.math.V3) -> bleedner.math.V3 {
+    let (a, b, c) = work.at(i, u, v, p)
+    let (e, f) = (b.sub(a), c.sub(a))
+    let n = e.cross(f)
+    let long = e.len2() + f.len2()
+    if n.len() <= 1e-5 * long + 1e-6 * work.size * long.sqrt() { bleedner.math.V3.zero() } else { n.norm() }
+}
+
+/// Takes p for the point of least cost if it is really better.
+@inline
+fn Work.offer(work: Work, q: [f64; 11], p: bleedner.math.V3, mut out: (f64, bleedner.math.V3)) {
+    let e = eval(q, p.sub(work.lo)).1
+    if e + work.size * work.size * q[10] * 1e-14 < out.0 { out = (e, p) }
+}
+
+/// The cost of merging u and v and the point to merge them at. An end is kept unless
+/// another point is really better, so flat and straight parts stay exact.
+@inline(never)
+fn Work.best(work: Work, u: u32, v: u32) -> (f64, bleedner.math.V3) {
+    let (a, b) = (work.p(u), work.p(v))
+    let q = work.qs[u.to_u64()]
+    add(mut q, work.qs[v.to_u64()])
+    let len2 = b.sub(a).len2()
+    let half = a.lerp(b, 0.5)
+    let g = eval(q, half.sub(work.lo)).0
+    // The point where the gradient is zero, by Cramer's rule.
+    let (x, y, z) = (bleedner.math.v3(q[0], q[1], q[2]), bleedner.math.v3(q[1], q[3], q[4]), bleedner.math.v3(q[2], q[4], q[5]))
+    let yz = y.cross(z)
+    let d = yz.mul(g.x).add(z.cross(x).mul(g.y)).add(x.cross(y).mul(g.z)).mul(1.0 / x.dot(yz))
+    if !(d.len2() <= len2) { d = bleedner.math.V3.zero() }
+    let out: (f64, bleedner.math.V3) = (1e300, a)
+    work.offer(q, a, mut out)
+    work.offer(q, b, mut out)
+    work.offer(q, half.sub(d), mut out)
+    // Where every choice is free, short edges go first.
+    (out.0 + len2 * q[10] * 1e-8, out.1)
+}
+
+/// Whether the triangles at u and v, in `s`, keep facing the same way when both move to p,
+/// and cross no others.
+@inline(never)
+fn Work.fits(mut work: Work, u: u32, v: u32, p: bleedner.math.V3, mut s: Lists) -> bool {
+    let u_still = p == work.p(u)
+    let v_still = p == work.p(v)
+    for i in s.fan {
+        let t = work.tri(i)
+        let hu = has(t, u)
+        let hv = has(t, v)
+        if (hu && hv) || (u_still && !hv) || (v_still && !hu) { continue }
+        let a = work.normal(i, NONE, NONE, p)
+        if a.len2() > 0.0 && a.dot(work.normal(i, u, v, p)) < 0.25 { return false }
+    }
+    let b = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
+    s.to.clear()
+    for i in s.fan {
+        let t = work.tri(i)
+        let hu = has(t, u)
+        let hv = has(t, v)
+        if (hu && hv) || (u_still && !hv) || (v_still && !hu) { continue }
+        let tri = work.at(i, u, v, p)
+        let tb = bleedner.csg.tri_box(tri.0, tri.1, tri.2)
+        b = (b.0.min(tb.0), b.1.max(tb.1))
+        s.to.push((tri, tb, bleedner.csg.unit_normal(tri)))
+    }
+    if s.to.is_empty() { return true }
+    s.near.clear()
+    work.cells(b, NONE, mut s.near)
+    let eps = work.size * 1e-9
+    for j in s.near {
+        let rt = work.tri(j)
+        if rt[0] == rt[1] { continue }
+        let moved = has(rt, u) || has(rt, v)
+        let r = if moved { work.at(j, u, v, p) } else { (work.p(rt[0]), work.p(rt[1]), work.p(rt[2])) }
+        let (l, h) = if moved { bleedner.csg.tri_box(r.0, r.1, r.2) } else { work.boxes[j.to_u64()] }
+        for x in s.to {
+            // Two that cross have corners on both sides of each other's plane.
+            if bleedner.csg.boxes_overlap(l, h, x.1.0, x.1.1, 0.0) && bleedner.csg.parts(r, x.0.0, x.2, eps)
+                && bleedner.csg.parts(x.0, r.0, bleedner.csg.unit_normal(r), eps)
+                && (bleedner.csg.enters(r, x.0, eps) || bleedner.csg.enters(x.0, r, eps)) { return false }
+        }
+    }
+    true
+}
+
+/// The numbers of triangles at u or v and of their corners, which it puts in `s`.
+@inline(never)
+fn Work.count(work: Work, u: u32, v: u32, mut s: Lists) -> (u64, u64) {
+    work.near(u, v, mut s)
+    (s.fan.len(), s.ring.len())
+}
+
+/// Merges v into u if the edge between them still has cost c, and gives the number of
+/// triangles lost: none, with nothing changed, if that would change the topology, turn a
+/// face over or, with `keep`, move the shape too far.
+@inline(never)
+fn Work.collapse(mut work: Work, u: u32, v: u32, c: u64, mut s: Lists) -> u64 {
+    let (cost, p) = work.best(u, v)
+    // The cost is the squared distance to the planes there times their weights.
+    let far = cost > work.lim * (work.qs[u.to_u64()][10] + work.qs[v.to_u64()][10])
+    if bleedner.math.fkey(cost) != c || (far && work.keep) { return 0 }
+    // Link condition: the only corners next to both ends are the far corners of the one
+    // or two triangles on the edge, and more than a flat pair of triangles is left.
+    // A corner on an open edge has more neighbours than triangles.
+    let (fu, lu) = work.count(u, u, mut s)
+    let (fv, lv) = work.count(v, v, mut s)
+    let (f, l) = work.count(u, v, mut s)
+    let n = fu + fv - f
+    if n == 0 || n > 2 || (n == 2 && lu != fu + 1 && lv != fv + 1)
+        || f < n * 3 - 1 || lu + lv != l + n + 2 || !work.fits(u, v, p, mut s) { return 0 }
+    work.far = work.far || far
+    if p.sub(work.p(v)).len2() < p.sub(work.p(u)).len2() { work.from[u.to_u64()] = work.from[v.to_u64()] }
+    work.ps[u.to_u64()] = p
+    let q = work.qs[v.to_u64()]
+    add(mut work.qs[u.to_u64()], q)
+    work.fans[u.to_u64()].clear()
+    for i in s.fan {
+        let t = work.tri(i)
+        let w = if has(t, u) && has(t, v) { [v, v, v] } else {
+            [if t[0] == v { u } else { t[0] }, if t[1] == v { u } else { t[1] }, if t[2] == v { u } else { t[2] }]
+        }
+        work.ts[i.to_u64()] = w
+        work.fans[u.to_u64()].push(i)
+        let b = work.span(i)
+        let o = work.boxes[i.to_u64()]
+        work.boxes[i.to_u64()] = b
+        // Most stay in the cells they are in.
+        if work.cell(b.0) != work.cell(o.0) || work.cell(b.1) != work.cell(o.1) { work.cells(b, i, mut s.near) }
+    }
+    n
+}
+
+/// Each side at corner u of each triangle there gives u the plane of the triangle, weighted
+/// by its area, and, if the side is open or sharp, a plane along it square to the triangle.
+@inline(never)
+fn Work.weigh(mut work: Work, u: u32, mut s: Lists, mut slot: Vec<u32>, mut sums: Vec<(bleedner.math.V3, f64)>) {
+    work.near(u, u, mut s)
+    let wide = s.fan.len() > 16
+    if wide {
+        sums.clear()
+        let ri = 0u64
+        while ri < s.ring.len() {
+            slot[s.ring[ri].to_u64()] = ri.to_u32()
+            sums.push((bleedner.math.V3.zero(), 1e8))
+            ri += 1
+        }
+        for k in s.fan {
+            let t = work.tri(k)
+            let nk = s.ns[k.to_u64()].0
+            let ti = 0u64
+            while ti < 3 {
+                let w = t[ti]
+                ti += 1
+                if w == u { continue }
+                let id = slot[w.to_u64()].to_u64()
+                sums[id] = (sums[id].0.add(nk), sums[id].1 * 1e-4)
+            }
+        }
+    }
+    let j = 0u64
+    while j < s.fan.len() * 3 {
+        let i = s.fan[j / 3]
+        let w = work.tri(i)[j % 3]
+        j += 1
+        if w == u { continue }
+        let d = work.p(w).sub(work.p(u))
+        let n = s.ns[i.to_u64()].0
+        let a = s.ns[i.to_u64()].1
+        work.hold(u, n, a)
+        let sum = bleedner.math.V3.zero()
+        let hard: f64 = 1e8
+        if wide {
+            let id = slot[w.to_u64()].to_u64()
+            sum = sums[id].0
+            hard = sums[id].1
+        } else {
+            for k in s.fan {
+                if has(work.tri(k), w) {
+                    sum = sum.add(s.ns[k.to_u64()].0)
+                    hard = hard * 1e-4
+                }
+            }
+        }
+        if sum.len2() < 3.4 { work.hold(u, d.cross(n), hard) }
+    }
+}
+
+/// Adds the plane through corner v square to n, weighted by the square of n's length too.
+@inline(never)
+fn Work.hold(mut work: Work, v: u32, n: bleedner.math.V3, w: f64) {
+    let d = -n.dot(work.p(v).sub(work.lo))
+    let m = n.mul(w)
+    add(mut work.qs[v.to_u64()], [m.x * n.x, m.x * n.y, m.x * n.z, m.y * n.y, m.y * n.z, m.z * n.z, m.x * d, m.y * d, m.z * d, w * d * d, w * n.len2()])
+}
+
+/// Lists the triangles that are left at their corners and in the grid.
+@inline(never)
+fn Work.index(mut work: Work) {
+    let n = 0u32
+    work.boxes.clear()
+    work.n = 1
+    while work.n < 48 && work.n * work.n * work.n < work.ts.len() { work.n += 1 }
+    let n1 = work.n.to_f64()
+    work.per = bleedner.math.v3(n1 / work.ext.x, n1 / work.ext.y, n1 / work.ext.z)
+    work.last = n1 - 1.0
+    let _ = std.mem.replace(mut work.cells, bleedner.math.lists(work.n * work.n * work.n))
+    let none: Vec<u32> = Vec.new()
+    let _ = std.mem.replace(mut work.fans, bleedner.math.lists(work.ps.len()))
+    let i = 0u64
+    while i < work.ts.len() {
+        let t = work.ts[i]
+        if t[0] != t[1] && t[1] != t[2] && t[2] != t[0] {
+            work.ts[n.to_u64()] = t
+            for v in t { work.fans[v.to_u64()].push(n) }
+            let b = work.span(n)
+            work.boxes.push(b)
+            work.cells(b, n, mut none)
+            n += 1
+        }
+        i += 1
+    }
+    work.ts.truncate(n.to_u64())
+}
+
+/// Goes over the edges from the cheapest until at most `goal` triangles are left. After
+/// the first part of them it sorts them again, as long as that helps. True if it is stuck.
+@inline(never)
+fn Work.run(mut work: Work, goal: u64) -> bool {
+    let s = Lists { fan: Vec.new(), ring: Vec.new(), near: Vec.new(), seen: bleedner.math.filled32(work.ps.len(), 0u32), turn: 0u32, to: Vec.new(), ns: Vec.new(), es: Vec.new(), ks: Vec.new() }
+    work.index()
+    let i = 0u64
+    while i < work.ts.len() {
+        let k = i.to_u32()
+        let tri = work.at(k, NONE, NONE, work.lo)
+        s.ns.push((work.normal(k, NONE, NONE, work.lo), bleedner.math.tri_normal(tri.0, tri.1, tri.2).len()))
+        i += 1
+    }
+    let slot = bleedner.math.filled32(work.ps.len(), 0u32)
+    let sums: Vec<(bleedner.math.V3, f64)> = Vec.new()
+    let i = 0u64
+    while i < work.ps.len() {
+        work.weigh(i.to_u32(), mut s, mut slot, mut sums)
+        i += 1
+    }
+    let start = 0u64
+    let left = work.ts.len()
+    while left > goal && left != start {
+        start = left
+        s.es.clear()
+        s.ks.clear()
+        let u = 0u32
+        while u.to_u64() < work.ps.len() {
+            work.near(u, u, mut s)
+            bleedner.math.sort_dedup_u32(mut s.ring)
+            for w in s.ring {
+                if w > u {
+                    s.es.push(bleedner.math.pkey(u, w))
+                    s.ks.push(bleedner.math.fkey(work.best(u, w).0))
+                }
+            }
+            u += 1
+        }
+        let n = 0u64
+        let order = bleedner.math.sort_order(s.ks)
+        for i in order {
+            if left <= goal || (left < start && n > s.es.len() / 4) { break }
+            let e = s.es[i]
+            let c = s.ks[i]
+            left = left - work.collapse((e >> 32).to_u32(), (e & 0xffff_ffff).to_u32(), c, mut s)
+            n += 1
+        }
+        work.index()
+    }
+    left > goal
+}
+
+/// Simplifies `m` to at most `faces` triangles, or to `ratio` of them if that is NaN; if both
+/// are, to half of them, but only as far as the shape stays (to 0.3% of its size, 5% of its
+/// volume). Leaves `m` as it is when it has no more than that. Gives whether it stopped before
+/// that and whether the shape is not the same any more, and `from` gets, for each corner, the
+/// one of before that it comes from.
+@inline(never)
+pub fn decimate(mut m: bleedner.mesh.Mesh, ratio: f64, faces: f64, mut from: Vec<u32>) -> Result<(bool, bool), str> {
+    let keep = ratio.is_nan() && faces.is_nan()
+    let ratio = if ratio.is_nan() { 0.5 } else { ratio }
+    let (lo, hi) = m.bbox()
+    let size = hi.sub(lo).len()
+    if !(ratio > 0.0 && ratio <= 1.0 && (faces.is_nan() || faces >= 0.0 && faces.is_finite()) && size > 0.0 && size.is_finite()) {
+        return .Err(bleedner.text.st("decimate: needs a part and 0 < ratio <= 1 or faces=N"))
+    }
+    let (ps, ts) = m.tri_mesh()
+    let goal = if faces.is_nan() { (bleedner.math.fmax(ratio, 0.05) * ts.len().to_f64()).round() } else { faces }
+    let goal = bleedner.math.fmax(goal, 4.0).to_u64()
+    let qs = blank(ps.len())
+    let g = Work { from: bleedner.math.iota32(ps.len().to_u32()), ps, qs, fans: Vec.new(), seen: bleedner.math.filled32(ts.len(), 0u32), ts, boxes: Vec.new(), turn: 0u32, cells: Vec.new(), n: 1, lo, ext: hi.sub(lo).max(bleedner.math.V3.splat(1e-9)), per: lo, last: size, size, lim: size * size * if keep { 1e-5 } else { 1e-4 }, keep, far: false }
+    let n = g.ts.len()
+    let stuck = n > goal && g.run(goal)
+    let lost = false
+    if g.ts.len() < n {
+        let old = m.clone()
+        let i = 0u64
+        while i < g.from.len() {
+            if !g.fans[i].is_empty() { from.push(g.from[i]) }
+            i += 1
+        }
+        let _ = std.mem.take(mut m.faces)
+        for t in g.ts { m.tri(t[0], t[1], t[2]) }
+        std.mem.swap(mut m.verts, mut g.ps)
+        bleedner.csg.drop_unused(mut m)
+        lost = g.far || ((m.volume() - old.volume()).abs() > 0.05 * old.volume().abs() && bleedner.mesh.is_watertight(old))
+        if lost && keep {
+            // Thin all over, so that little is much.
+            m = old
+            from = bleedner.math.iota32(m.verts.len().to_u32())
+            stuck = true
+            lost = false
+        }
+    } else {
+        std.mem.swap(mut from, mut g.from)
+    }
+    .Ok((stuck, lost))
+}

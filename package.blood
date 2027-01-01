@@ -1,0 +1,9 @@
+/// Bleedner: 3D modeling and rendering from short scripts.
+Package {
+    name: "bleedner"
+    src: "src"
+    caps: [.Fs, .Env, .Stdio, .Scheduler, .Process]
+    toolchain: "0.0.22"
+    // For src/gpu.blood alone: a graphics card's driver is loaded when a picture asks for it.
+    ffi: Ffi { symbols: ["dlsym", "free", "memcpy", "@indirect"] }
+}

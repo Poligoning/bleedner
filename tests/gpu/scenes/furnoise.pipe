@@ -1,0 +1,6 @@
+# Strands with the denoiser, few samples, bloom and a sky with a sun.
+hill = sphere(0.8, segs=48, at=(0,0.3,-0.4)) | mat("grass", color="#4a6b2a") | fur(length=0.08, thick=0.0015, density=0.6, lift=0.9, jitter=0.7)
+ball = sphere(0.15, segs=48, at=(0.1,-0.3,0.42)) | mat("chrome")
+world(physical=2, sun=(-0.5,-0.4,0.5))
+camera((0.4,-2.8,1.1), (0,0,0.15), fov=36)
+render(size=(480,270), spp=16, denoise=true, bloom=0.2)

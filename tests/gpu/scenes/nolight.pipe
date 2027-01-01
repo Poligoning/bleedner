@@ -1,0 +1,6 @@
+# No lamp and a black sky, but for one glowing part: whatever divides by the number of lights.
+ball = sphere(0.4, segs=48, at=(-0.4,0,0.4)) | mat("clay")
+glow = box(0.3, at=(0.6,0,0.15)) | mat(emissive=(1,0.8,0.6), emission=6)
+world(color=(0,0,0))
+camera((0,-3,1.2), (0,0,0.3), fov=36)
+render(size=(480,270), spp=64)

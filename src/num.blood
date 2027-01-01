@@ -1,0 +1,258 @@
+// Decimal text to number.
+//
+// The shortest digits and the correct rounding come from Blood's `std.text` and `std.num` instead of
+// Rattle's own big integers; what is written here is how upstream lays the digits out.
+
+namespace bleedner.num
+
+/// Decimal text to the nearest number, as `parse::<f64>` reads it.
+@inline(never)
+pub fn parse_f64(s: str) -> Option<f64> {
+    let r: Result<f64, std.Malformed> = try std.num.parse_f64(s)
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// `x` as `{}` writes it: shortest round-trip digits without an exponent, `inf` / `-inf` / `NaN`.
+@inline(never)
+pub fn put_f64(x: f64, mut out: str) {
+    let a = x.abs()
+    if a < 9007199254740992.0 {
+        // A whole number is its own digits.
+        let n = a.to_u64()
+        if n.to_f64() == a {
+            if x.to_bits() >> 63 == 1 {
+                out.push("-")
+            }
+            std.text.push_u64(mut out, n)
+            return
+        }
+    }
+    if !(a < std.f64.INFINITY) {
+        out.push(if x != x { "NaN" } else if x < 0.0 { "-inf" } else { "inf" })
+        return
+    }
+    let t: str = ""
+    std.text.push_f64_shortest_compact(mut t, a)
+    if x < 0.0 {
+        out.push("-")
+    }
+    if a >= 0.001 && a < 1e15 {
+        // How many digits are after the point.
+        let n = t.len()
+        let i = n
+        while i > 0 && t.byte(i - 1) != 46u8 {
+            i -= 1
+        }
+        if between(a, if i > 0 { n - i } else { 0 }, mut out) {
+            return
+        }
+        out.push(t)
+        return
+    }
+    plain(t, a, mut out)
+}
+
+/// Where `a` is just between the two numbers with `places` digits after the point, writes the upper one, as
+/// upstream does; Blood's own digits are those of the even one.
+@inline(never)
+@overflow(wrap)
+fn between(a: f64, places: u64, mut out: str) -> bool {
+    // a is an odd number, `m`, over 2^k. So it has k digits after the point, of which the last is a 5.
+    let bits = a.to_bits()
+    let e = bits >> 52
+    let m = if e == 0 { bits } else { (bits & 0xf_ffff_ffff_ffff) | (1u64 << 52) }
+    let zeros = m.trailing_zeros()
+    let down = (if e == 0 { 1074 } else { 1075 - e }) - zeros
+    if down != places + 1 {
+        return false
+    }
+    // Twice the upper number less 1, without a point: it has 18 digits at most.
+    let v = m >> zeros.to_u32()
+    let i = 0u64
+    while i < places {
+        v *= 5
+        i += 1
+    }
+    let d = (v + 1) / 2
+    let one = 1u64
+    let k = 0u64
+    while k < places && one <= d {
+        one *= 10
+        k += 1
+    }
+    if k < places || one > d {
+        // Below 1: zeros up to its first digit.
+        out.push("0.")
+        while k < places {
+            out.push("0")
+            k += 1
+        }
+        std.text.push_u64(mut out, d)
+    } else {
+        std.text.push_u64(mut out, d / one)
+        if places > 0 {
+            out.push(".")
+            bleedner.text.put_digits(d % one, places, mut out)
+        }
+    }
+    true
+}
+
+/// Adds the number `a`, of which `t` has the digits and perhaps an exponent, written out without it.
+@inline(never)
+fn plain(t: str, a: f64, mut out: str) {
+    let digits: str = ""
+    // How many digits are before the point.
+    let point = 0i64
+    let dot = false
+    let i = 0u64
+    while i < t.len() && t.byte(i) != 101u8 {
+        let c = t.byte(i)
+        if c == 46u8 {
+            dot = true
+        } else {
+            digits.push_byte(c)
+            if !dot {
+                point += 1
+            }
+        }
+        i += 1
+    }
+    if i < t.len() {
+        point += bleedner.text.parse_i64(t[i + 1..]) ?? 0
+    }
+    // Zeros in front, as of 0.001.
+    let from = 0u64
+    while from + 1 < digits.len() && digits.byte(from) == 48u8 {
+        from += 1
+        point -= 1
+    }
+    let n = (digits.len() - from).to_i64()
+    if point < n && between(a, (n - point).to_u64(), mut out) {
+        return
+    }
+    if point > n {
+        let all: str = ""
+        put_whole(a, mut all)
+        if halfway(all, n.to_u64()) {
+            digits = all[0..n.to_u64()].clone()
+            from = 0
+            // The upper one: its last digit is no 9, or fewer would do.
+            let last = digits.byte(digits.len() - 1) + 1
+            digits = digits[0..digits.len() - 1].clone()
+            digits.push_byte(last)
+        }
+    }
+    if point <= 0 {
+        out.push("0.")
+        while point < 0 {
+            out.push("0")
+            point += 1
+        }
+        out.push(digits[from..])
+    } else if point >= n {
+        out.push(digits[from..])
+        while point > n {
+            out.push("0")
+            point -= 1
+        }
+    } else {
+        let k = from + point.to_u64()
+        out.push(digits[from..k])
+        out.push(".")
+        out.push(digits[k..])
+    }
+}
+
+/// Whether what comes after the first `n` digits of `all` is a 5 and zeros.
+fn halfway(all: str, n: u64) -> bool {
+    if n >= all.len() || all.byte(n) != 53u8 {
+        return false
+    }
+    let i = n + 1
+    while i < all.len() {
+        if all.byte(i) != 48u8 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// `x` as `{:.prec}` writes it: rounded from its exact value, halves to even.
+@inline(never)
+pub fn put_fixed(x: f64, prec: u64, mut out: str) {
+    let p = if prec > 18 { 18u64 } else { prec }
+    let a = x.abs()
+    if a >= 9007199254740992.0 && a < std.f64.INFINITY {
+        // A whole number, of which each digit counts.
+        if x < 0.0 {
+            out.push("-")
+        }
+        put_whole(a, mut out)
+        if p > 0 {
+            out.push(".")
+            let i = 0u64
+            while i < p {
+                out.push("0")
+                i += 1
+            }
+        }
+        return
+    }
+    std.text.push_f64_ties_even(mut out, x, p.to_u8())
+}
+
+/// All digits of the whole number `a` from 2^53 up.
+@inline(never)
+fn put_whole(a: f64, mut out: str) {
+    let bits = a.to_bits()
+    let e = (bits >> 52) - 1075
+    // In parts of nine digits, the lowest first.
+    let parts: Vec<u64> = Vec.new()
+    let m = (bits & 0xf_ffff_ffff_ffff) | (1u64 << 52)
+    while m > 0 {
+        parts.push(m % 1000000000)
+        m /= 1000000000
+    }
+    while e > 0 {
+        let k = std.num.min(e, 32)
+        let carry = 0u64
+        let i = 0u64
+        while i < parts.len() {
+            let v = (parts[i] << k) + carry
+            parts[i] = v % 1000000000
+            carry = v / 1000000000
+            i += 1
+        }
+        while carry > 0 {
+            parts.push(carry % 1000000000)
+            carry /= 1000000000
+        }
+        e -= k
+    }
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        bleedner.text.put_digits(parts[i], if i + 1 == parts.len() { 1 } else { 9 }, mut out)
+    }
+}
+
+test "numbers without an exponent" {
+    let out: str = ""
+    for x in [1e21f64, 1e-7, 0.000001234, -1.5e-10, 123456789012345680.0, 0.5, -0.0, 0.0, 152.754791259765625] {
+        put_f64(x, mut out)
+        out.push(" ")
+    }
+    put_fixed(1e23, 1, mut out)
+    assert out == "1000000000000000000000 0.0000001 0.000001234 -0.00000000015 123456789012345680 0.5 -0 0 152.75479125976563 99999999999999991611392.0"
+}
+
+test "parse_f64 basics" {
+    assert parse_f64("1.5") == .Some(1.5)
+    assert parse_f64("-2e3") == .Some(-2000.0)
+    assert parse_f64("nope") is .None
+}

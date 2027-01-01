@@ -1,0 +1,407 @@
+// Many pictures in a row on a graphics card: the frames of a film, and the scripts of a batch.
+//
+// Several lanes do all of a frame each: they run the script, pack the scene, build its trees, wait for the card, and turn the picture into
+// the bytes of a file. The lock of the card (gpu.blood) is the queue in front of it, and every lane holds one
+// frame, so there is never more in memory than there are lanes. Frames are written in their order, and what is in
+// one does not depend on which lane made it: the box round the film and the exposure come from the first.
+// Films made on the CPU go the same way, with the threads shared among the lanes.
+namespace bleedner.gpu_film
+
+/// The tree over the triangles of the last picture that a lane made. A film whose camera alone moves builds it once.
+pub struct Kept { corners: Vec<u32>, tree: bleedner.gpu_tree.Tree }
+
+pub fn Kept.new() -> Kept {
+    Kept { corners: Vec.new<u32>(), tree: bleedner.gpu_tree.Tree { nodes: Vec.new<u32>(), order: Vec.new<u32>() } }
+}
+
+/// What else the card needs of a packed scene. Empty lists if it has no fur, or nothing falls.
+pub struct Extra { hair: bleedner.gpu_tree.Hair, tiles: bleedner.gpu_tree.Tiles }
+
+/// Builds the trees of a packed scene, before its lane waits for the card.
+@inline(never)
+pub fn ready(p: bleedner.render.Packed, threads: u64, mut kept: Kept) -> Result<Extra, str> needs { std.tasks.Tasks } {
+    let config = p.blobs[bleedner.render.PACK_CONFIG]
+    if config.len() != 68 {
+        return .Err(bleedner.text.st("invalid picture configuration"))
+    }
+    let corners = p.blobs[bleedner.render.PACK_CORNERS]
+    if kept.corners != corners || kept.tree.nodes.is_empty() {
+        kept.tree = bleedner.gpu_tree.triangle_tree(corners, threads)
+        kept.corners = corners.clone()
+    }
+    let hair = p.blobs[bleedner.render.PACK_HAIR]
+    let fall = p.blobs[bleedner.render.PACK_FALL]
+    .Ok(Extra {
+        hair: if hair.is_empty() {
+            bleedner.gpu_tree.Hair { nodes: Vec.new<u32>(), pieces: Vec.new<u32>(), looks: Vec.new<u32>() }
+        } else {
+            bleedner.gpu_tree.hair_tree(hair, threads)
+        },
+        tiles: if fall.is_empty() {
+            bleedner.gpu_tree.Tiles { first: Vec.new<u32>(), list: Vec.new<u32>() }
+        } else {
+            // Width and height follow five vectors of the camera and the picture.
+            bleedner.gpu_tree.tiles(fall, config[20].to_u64(), config[21].to_u64())
+        },
+    })
+}
+
+/// A frame that is ready to be written: what it adds to each file, and its statistics.
+struct Done { files: Vec<Vec<u8>>, stats: str }
+
+/// One of those that make frames at the same time: its interpreter, and what its last picture was made from.
+struct Lane { it: bleedner.lang.Interp, sum: bleedner.render.Past }
+
+/// How many lanes there are at most. More hardly help: one waits for the card, one has it, the others run scripts.
+const LANES: u64 = 6
+
+/// The most lanes for pictures of `pixels`, if the one that made the first frame took as much memory as this program
+/// has had, less the `extra` that it had for the box round the film. All of them together get a quarter of what is free.
+@inline(never)
+fn lanes(pixels: u64, shutter: bool, extra: u64) -> u64 needs { std.tasks.Tasks, std.sys.Fs } {
+    let width = bleedner.cli.cores()
+    // On so few threads the tasks would wait for each other in turn.
+    if width < 4 {
+        return 1
+    }
+    let free = bleedner.cli.memory("/proc/meminfo", "MemAvailable:") / 4
+    let each = std.num.max(std.u64.saturating_sub(bleedner.cli.memory("/proc/self/status", "VmHWM:"), extra), 1)
+    let most = std.num.min(std.num.min(LANES, width / 2), free / each + 1)
+    if shutter {
+        // The sums of a frame's moments stay on the card, up to 80 bytes for a pixel: 1 GB in all.
+        most = std.num.min(most, std.num.max((1u64 << 30) / (std.num.max(pixels, 64) * 80), 1))
+    }
+    most
+}
+
+/// The same for a film made on the CPU, whose lanes share its threads. Those beside the first get 600 MB at most.
+@inline(never)
+fn lanes_cpu(threads: u64, extra: u64) -> u64 needs { std.tasks.Tasks, std.sys.Fs } {
+    let width = bleedner.cli.cores()
+    if width < 4 {
+        return 1
+    }
+    let free = std.num.min(bleedner.cli.memory("/proc/meminfo", "MemAvailable:") / 4, 600000)
+    let each = std.num.max(std.u64.saturating_sub(bleedner.cli.memory("/proc/self/status", "VmHWM:"), extra), 1)
+    std.num.min(std.num.min(std.num.min(LANES, width / 2), threads), free / each + 1)
+}
+
+/// Makes one frame, and the bytes of its files. If the card fails in it and nobody asked for one (`Gpu.give_up`), the
+/// frame starts again from its first moment, on the CPU, as if there had been no card.
+@inline(never)
+fn made(mut a: Lane, src: str, o: bleedner.cli.Opts, k: u64, n: u64, fps: u64) -> Result<Done, str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs } {
+    let card = bleedner.gpu.Gpu.wanted()
+    let held = a.it.held.clone()
+    let img = bleedner.cli.picture(mut a.it, src, o, k, n, fps, mut a.sum)
+    if img.is_err() && card && !bleedner.gpu.Gpu.wanted() {
+        a.it.held = held
+        a.sum = bleedner.render.Past.new()
+        if n == 1 {
+            // `picture` runs the script for the frames of a film only. The scene of a still has its pictures by now, and
+            // with motion blur it is that of a later moment: a new one, made as `eval_with` in cli.blood did.
+            match bleedner.cli.eval_loaded(mut a.it, src, o, 0.0, std.num.max(o.frames, 1), if o.fps > 0 { o.fps } else { 30 }) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(e),
+            }
+        }
+        img = bleedner.cli.picture(mut a.it, src, o, k, n, fps, mut a.sum)
+    }
+    let img = img?
+    let files: Vec<Vec<u8>> = Vec.new()
+    for ri in 0..o.renders.len() {
+        files.push(bleedner.cli.encoded(img, o, ri, k, n, fps))
+    }
+    .Ok(Done { files, stats: img.stats.clone() })
+}
+
+/// Writes a frame; gives its statistics.
+fn put(d: Done, o: bleedner.cli.Opts, k: u64, n: u64, mut written: Vec<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
+    for ri in 0..o.renders.len() {
+        bleedner.cli.put_picture(o, ri, d.files[ri], k, n, mut written)?
+    }
+    bleedner.cli.told(o, k, n)
+    .Ok(d.stats.clone())
+}
+
+/// The error `e` of frame `k`, and that a film in one file ends there, if the error does not name the frame itself.
+@inline(never)
+fn cut_off(e: str, o: bleedner.cli.Opts, k: u64) -> str {
+    let one = false
+    for f in o.renders {
+        one = one || f.ends_with(".gif") || f.ends_with(".y4m")
+    }
+    if !one || k == 0 || e.starts_with("frame ") {
+        return e.clone()
+    }
+    bleedner.text.cat3(e.clone(), "\nThe film is cut off after frame ", k)
+}
+
+/// Writes the frames from `from` on as the lanes hand them over, each when it is its turn. The first that failed, or
+/// could not be written, ends the film: those before it are there, and none after it.
+@inline(never)
+fn write_all(from: u64, n: u64, o: bleedner.cli.Opts, card: bool, lines: Vec<std.sync.Channel<Result<Done, str>>>) -> (Result<str, str>, Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let written: Vec<str> = Vec.new()
+    let r: Result<str, str> = .Ok("")
+    let many = lines.len() - 1
+    let k = from
+    while k < n && r.is_ok() {
+        // The last frame has a lane of its own.
+        let i = if k + 1 == n { many } else { (k - from) % many }
+        let got: Result<Done, str> = lines[i].recv() catch { _ => .Err(bleedner.text.st("a frame was lost")) }
+        r = match got {
+            .Ok(d) => put(d, o, k, n, mut written),
+            .Err(e) => .Err(if card { cut_off(e, o, k) } else { e }),
+        }
+        k += 1
+    }
+    // Whoever still makes one can stop.
+    for i in 0..lines.len() {
+        lines[i].close()
+    }
+    (r, written)
+}
+
+/// Renders and writes the `n` frames of a film, on the `card` or the CPU; gives the statistics of the last, whose scene is in `it` afterwards.
+@inline(never)
+pub fn frames(mut it: bleedner.lang.Interp, src: str, o: bleedner.cli.Opts, n: u64, fps: u64, card: bool, extra: u64, mut written: Vec<str>) -> Result<str, str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    // The first sets the box, the exposure and the studio for all of them.
+    let first = Lane { it: std.mem.replace(mut it, bleedner.lang.Interp.new()), sum: bleedner.render.Past.new() }
+    let d = made(mut first, src, o, 0, n, fps)
+    let stats: Result<str, str> = match d {
+        .Ok(d) => put(d, o, 0, n, mut written),
+        .Err(e) => .Err(e),
+    }
+    let next = 1u64
+    if !card && n > 3 && stats.is_ok() && !first.it.scene.render.fast {
+        // The second frame tells whether lanes help: the first has more to do.
+        let d = made(mut first, src, o, 1, n, fps)
+        stats = match d {
+            .Ok(d) => put(d, o, 1, n, mut written),
+            .Err(e) => .Err(if card { cut_off(e, o, 1) } else { e }),
+        }
+        next = 2
+    }
+    let many = if n > next + 1 && o.lane == 0 && stats.is_ok() {
+        let rs = first.it.scene.render
+        let most = if card {
+            lanes(rs.width * rs.height, rs.shutter > 0.0, extra)
+        } else if rs.fast || first.it.held.alone > first.it.held.shared * 0.1 {
+            lanes_cpu(rs.threads, extra)
+        } else {
+            1
+        }
+        std.num.min(most, n - next - 1)
+    } else {
+        1
+    }
+    if many < 2 {
+        let k = next
+        while k < n && stats.is_ok() {
+            let d = made(mut first, src, o, k, n, fps)
+            stats = match d {
+                .Ok(d) => put(d, o, k, n, mut written),
+                .Err(e) => .Err(if card { cut_off(e, o, k) } else { e }),
+            }
+            k += 1
+        }
+        std.mem.swap(mut it, mut first.it)
+        return stats
+    }
+    // The others start with what the first has: files, parsed scripts, and what its picture was made from.
+    let team: Vec<Lane> = Vec.new()
+    let all = first.it.scene.render.threads
+    // Every lane makes a scene of its own.
+    bleedner.cli.give_back(mut first.it)
+    first.it.scene = bleedner.lang.Scene.new()
+    for r in 0..many {
+        let a = Lane { it: first.it.clone(), sum: bleedner.render.Past.new() }
+        a.it.held.lane = r + 1
+        a.it.held.threads = std.num.max(all * 2 / (many + 1), 1)
+        team.push(a)
+    }
+    first.it.held.lane = many + 1
+    first.it.held.threads = std.num.max(all * 2 / (many + 1), 1)
+    team.push(move first)
+    let lines: Vec<std.sync.Channel<Result<Done, str>>> = Vec.new_linear()
+    for _ in 0..many + 1 {
+        lines.push_linear(std.sync.Channel.new(1))
+    }
+    let (r, more) = scope {
+        let writer = fork { write_all(next, n, o, card, lines) }
+        std.tasks.par_for_chunks_mut(mut team, 1) { r, mut a =>
+            let k = if r == many { n - 1 } else { r + next }
+            while k < n && (r == many || k + 1 < n) {
+                let d = made(mut a[0], src, o, k, n, fps)
+                let bad = d.is_err()
+                // Closed: a frame before this one has ended the film.
+                if lines[r].send(move d).is_err() || bad {
+                    break
+                }
+                k += if r == many { 1 } else { many }
+            }
+        }
+        std.tasks.Task.join_ok(move writer)
+    }
+    Vec.drain_with(move lines) { move c => std.sync.Channel.release(move c) }
+    for f in more {
+        written.push(f.clone())
+    }
+    std.mem.swap(mut it, mut team[many].it)
+    it.held.lane = o.lane
+    it.held.threads = 0
+    r
+}
+
+/// A file's name for comparing: small letters as capitals, and all beyond ASCII alike, as some disks do not tell
+/// those apart. Too careful only costs time.
+fn plain(name: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(name.len())
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        out.push(if c >= 97u8 && c <= 122u8 { c - 32u8 } else if c >= 128u8 { 63u8 } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The number that `name` ends in after its last _, and what is before that.
+fn numbered(name: str) -> Option<(str, str)> {
+    let tail = bleedner.text.after(name, 95u8)
+    if tail.is_empty() || tail.len() >= name.len() {
+        return .None
+    }
+    for i in 0..tail.len() {
+        if tail.byte(i) < 48u8 || tail.byte(i) > 57u8 {
+            return .None
+        }
+    }
+    .Some((name[0..name.len() - tail.len() - 1].clone(), tail))
+}
+
+/// Whether no two scripts of a batch can write the same file, as far as their names tell. If they might, they run one
+/// after the other, and `allowed` in cli.blood finds it. 
+@inline(never)
+pub fn apart(scripts: Vec<str>, variants: u64, exts: Vec<str>, out_dir: str) -> bool needs { std.sys.Fs } {
+    if scripts.len() * std.num.max(variants, 1) < 2 {
+        return false
+    }
+    for e in exts {
+        // cup with alt.glb and cup.alt with glb are one file.
+        if e.contains(".") {
+            return false
+        }
+    }
+    let stems: Set<str> = Set.new<str>()
+    for s in scripts {
+        if s == "-" {
+            return false
+        }
+        let b = bleedner.cli.base(s)
+        let stem = plain(b[0..if bleedner.cli.dot(b) > 0 { bleedner.cli.dot(b) } else { b.len() }].clone())
+        if !stems.insert(stem) {
+            return false
+        }
+    }
+    // A script may be called as a frame or a variant of another.
+    for s in stems.items_view() {
+        let rest = s.clone()
+        for _ in 0..2 {
+            let .Some((head, _)) = numbered(rest) else { break }
+            if stems.contains(head) {
+                return false
+            }
+            rest = head
+        }
+    }
+    // Files that are there may be links to each other.
+    let there: Vec<std.sys.DirEntry> = std.sys.Fs.list(if out_dir.is_empty() { "." } else { out_dir }) catch { _ => return false }
+    let ends: Vec<str> = Vec.new()
+    for e in exts {
+        ends.push(plain(e))
+    }
+    let known: Set<u64> = Set.new<u64>()
+    for f in there {
+        let at = bleedner.cli.dot(f.name)
+        if at + 1 >= f.name.len() || !ends.contains(plain(f.name[at + 1..f.name.len()].clone())) {
+            continue
+        }
+        let name = plain(f.name[0..at].clone())
+        for _ in 0..2 {
+            if stems.contains(name) {
+                break
+            }
+            let .Some((head, _)) = numbered(name) else { break }
+            name = head
+        }
+        if stems.contains(name) {
+            let path = if out_dir.is_empty() { f.name.clone() } else { bleedner.text.cat3(out_dir.clone(), "/", f.name.clone()) }
+            if f.kind is .Symlink || !known.insert(bleedner.cli.path_key(path, false)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// What came of a script: the line about it, and whether it failed.
+struct Said { line: str, bad: bool }
+
+/// Prints the lines of a batch in the order of its scripts, each as soon as those before it are there.
+@inline(never)
+fn tell_all(lines: Vec<std.sync.Channel<Said>>) -> bool needs { std.sys.Stdio } {
+    let bad = false
+    for i in 0..lines.len() {
+        let one: Said = lines[i].recv() catch { _ => Said { line: "", bad: true } }
+        if !one.line.is_empty() {
+            bleedner.cli.say_s(one.line)
+        }
+        bad = bad || one.bad
+    }
+    bad
+}
+
+/// Runs the scripts of a batch, and every variant of each, several at a time. One that fails does not stop the rest.
+@inline(never)
+pub fn batch(o: bleedner.cli.Opts, scripts: Vec<str>, vs: Vec<str>, exts: Vec<str>) -> Result<(), str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let each = std.num.max(vs.len(), 1)
+    let jobs = scripts.len() * each
+    let nset = o.sets.len()
+    let many = std.num.min(lanes(0, false, 0), jobs)
+    let lines: Vec<std.sync.Channel<Said>> = Vec.new_linear()
+    for _ in 0..jobs {
+        lines.push_linear(std.sync.Channel.new(1))
+    }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let team: Vec<(bleedner.cli.Opts, bleedner.lang.Interp)> = Vec.new()
+    for r in 0..many {
+        let own = o.clone()
+        own.lane = r + 1
+        team.push((own, bleedner.lang.Interp.new()))
+    }
+    let bad = scope {
+        let teller = fork { tell_all(lines) }
+        std.tasks.par_for_chunks_mut(mut team, 1) { r, mut a =>
+            loop {
+                let i = next.fetch_add(1u64, .Relaxed)
+                if i >= jobs {
+                    break
+                }
+                let s = scripts[i / each]
+                let tag = bleedner.cli.job(mut a[0].0, nset, s, i % each, vs, exts)
+                a[0].0.script = s.clone()
+                let line = ""
+                // The files of other scripts are not those of this one (see `apart`).
+                let done = bleedner.cli.cmd_eval(a[0].0, bleedner.cli.read_script(s, o.units), tag, mut Vec.new(), mut a[0].1, mut line)
+                let bad = done.is_err()
+                if done is .Err(e) {
+                    if !e.is_empty() {
+                        line.push(bleedner.text.cat5("{", tag.clone(), "\"ok\":false,\"error\":", bleedner.text.quoted(e, true), "}\n"))
+                    }
+                }
+                let _ = lines[i].send(Said { line, bad })
+            }
+        }
+        std.tasks.Task.join_ok(move teller)
+    }
+    Vec.drain_with(move lines) { move c => std.sync.Channel.release(move c) }
+    if bad { .Err("") } else { .Ok(()) }
+}

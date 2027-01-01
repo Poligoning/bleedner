@@ -1,0 +1,310 @@
+// `bleedner devices --check`: is this graphics card right? Renders a few small scenes on the card and on the CPU, compares
+// them, and prints a short text that can go into an issue. This is how cards get tested that nobody here has.
+//
+// The text has nothing in it that names the user, their machine or their folders.
+
+namespace bleedner.gpu_check
+
+struct Scene {
+    name: str,
+    what: str,
+    /// The least that an RX 7900 GRE has here, less some 6 dB. Less than that is worth a look, but no fault.
+    least: f64,
+    script: str,
+}
+
+/// At this size, with the samples that each of them asks for.
+priv const SIZE: str = "320x180"
+
+fn scenes() -> Vec<Scene> { [
+    Scene { name: "glass", what: "glass, water and a sky", least: 66.0, script: r####"pool = box(1.6,1.2,0.2,at=(-0.7,0,0.1)) | mat("water")
+block = box(0.6,0.6,0.6,at=(0.8,0.3,0.3)) | mat("glass")
+cup = cyl(0.25,0.5,at=(0.3,-0.9,0.25),segs=24) | mat("glass", roughness=0.2, color=(0.6,0.9,0.7))
+world(physical=1, sun=(-0.7,0.4,0.5))
+camera((0,-4.2,1.6), (0,0,0), fov=36)
+render(denoise=false, size=(640,360), spp=64)"#### },
+    Scene { name: "image", what: "an HDRI sky and pictures", least: 44.0, script: r####"wall = box(1.6,0.2,1.2,at=(-0.5,0.5,0.6)) | mat(texture="tile12.hdr", bump_tex="tile12.hdr", tscale=0.8, bump=2)
+ball = sphere(0.45, segs=12, rings=6, at=(0.75,0,0.45)) | mat("chrome")
+world(hdri="sky24.hdr", rotation=40)
+camera((0.6,-3.6,1.3), (0,0.1,0.5), fov=36)
+render(denoise=false, size=(640,360), spp=64)"#### },
+    Scene { name: "better", what: "a room with --better", least: 34.0, script: r####"walls = box(4,4,2.6,at=(0,0,1.3)) | cut(box(3.8,3.8,2.4,at=(0,0,1.3))) | cut(box(0.6,3.2,1.9,at=(1.9,0,1.4))) | mat(color=(0.75,0.72,0.68))
+ball = sphere(0.4, segs=48, at=(-0.4,0.6,0.5)) | mat("red_plastic")
+block = box(0.6,0.6,0.8,at=(0.6,0.9,0.5)) | rot(0,0,25) | mat("oak")
+world(hdri="sky24.hdr", rotation=130, strength=3)
+camera((-0.9,-1.7,1.4), (0.2,0.8,0.7), fov=70)
+render(denoise=false, size=(640,360), spp=128, bounces=3, better=true)"#### },
+    Scene { name: "denoise", what: "the denoiser", least: 40.0, script: r####"wall = box(3,0.1,2, at=(0,0.9,1)) | mat(shader="brick", color=(0.55,0.2,0.12), color2=(0.7,0.68,0.62), scale=6)
+orb = sphere(0.4, segs=64, at=(-0.6,0,0.4)) | mat("glass")
+ball = sphere(0.4, segs=64, at=(0.5,0,0.4)) | mat("chrome")
+light("area", at=(-1.5,-2.5,2.5), look=(0,0,0.4), size=0.5, power=150)
+camera((0,-3.6,1.2), (0,0,0.5), fov=36)
+render(size=(480,270), spp=16, denoise=true)"#### },
+    Scene { name: "clear", what: "a transparent backdrop", least: 66.0, script: r####"orb = sphere(0.45, segs=48, at=(-0.9,0,0.5)) | mat("glass")
+veil = box(0.7,0.03,0.9, at=(0,-0.2,0.5)) | mat(color=(0.2,0.7,0.4), alpha=0.35)
+pool = box(0.6,0.6,0.5, at=(0.9,0,0.3)) | mat("water")
+bar = box(2.4,0.06,0.06, at=(0,0.6,1.15)) | mat(emissive=(1,0.7,0.3), emission=5)
+rod = cyl(0.015,1.4, at=(0.45,0.3,0.6)) | mat("steel")
+light("area", at=(-1.5,-2.5,2.5), look=(0,0,0.4), size=1, power=150)
+camera((0.3,-3.6,1.3), (0,0,0.55), fov=38)
+render(denoise=false, size=(480,270), spp=64, transparent=true)"#### },
+    Scene { name: "fur", what: "fur in motion", least: 41.0, script: r####"ball = sphere(0.3, segs=32, at=(-0.4+1.5*t,0,0.4)) | mat("coat", color="#8a5a30") | fur(length=0.09, clump=0.4)
+orb = sphere(0.25, segs=48, at=(0.5,-0.4,0.35)) | mat("glass")
+light("area", at=(1,-2,2.5), look=(0,0,0.3), size=1, power=120)
+camera((0,-3,1), (0,0,0.4), fov=34, aperture=0.03, focus=3)
+render(denoise=false, size=(480,270), spp=64, transparent=true, fps=10, shutter=0.5)"#### },
+    Scene { name: "rain", what: "rain", least: 58.0, script: r####"street = box(14,14,0.1,at=(0,4,-0.05)) | mat("concrete", color=(0.2,0.2,0.21))
+crate = box(0.6,0.6,0.6,at=(-0.5,0.3,0.3)) | rot(0,0,20) | mat("oak")
+ball = sphere(0.3,at=(0.5,0.2,0.3),segs=24,rings=12) | mat("red_plastic")
+light("point", at=(1.2,1.4,1.8), power=90, color=(1,0.75,0.45), size=0.1)
+light("point", at=(-1.6,2.2,2), power=60, color=(0.5,0.7,1), size=0.1)
+world(color=(0.03,0.035,0.05))
+rain(1.5, wind=(2,0,0))
+camera((0,-3.2,1), (0,0.3,0.5), fov=40)
+render(denoise=false, size=(640,360), spp=64, fps=24)"#### },
+    Scene { name: "draw", what: "a drawing with --fast", least: 66.0, script: r####"a = cyl(0.3,0.8,at=(0,0,0.4),segs=48) | cut(box(0.3,1,0.3,at=(0,0,0.8))) | mat("steel")
+b = box(0.5,0.5,0.5,at=(0.7,0.2,0.25)) | rot(0,0,20) | mat("wood")
+c = sphere(0.25, segs=48, at=(-0.6,-0.3,0.25)) | mat("glass")
+light("area", at=(2,-2,3), look=(0,0,0), size=1, power=200)
+camera((2,-3,1.8), (0.1,0,0.3), fov=30)
+render(denoise=false, size=(480,270))"#### },
+] }
+
+// sky24.hdr and tile12.hdr, in hexadecimal digits.
+priv const SKY: str = "233f52414449414e43450a464f524d41543d33322d6269745f726c655f726762650a0a2d59203132202b582032340a40598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c81f0c88c8640598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c8140598c81e1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7ee1ccae7e"
+priv const TILE: str = "233f52414449414e43450a464f524d41543d33322d6269745f726c655f726762650a0a2d59203132202b582031320a807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380c245267fcd49297fab3d227fcd48297fdd4e2c7f807a7380d44b2a7fcf49297fa53a217fd54b2a7fca47287f807a7380a33a207fdd4e2c7fc144267fd24b2a7fde4e2c7f807a7380e04f2c7fbc43257fd84d2b7fc044267fe1502d7f807a7380a83b217faa3c227fb03e237fe4512d7fbf44267f807a7380b640247fc445277fbb42257fb941257fc947287f807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380af3e237fda4d2b7fc847287fb440247fa53a217f807a7380e5512d7fa73b217fd84d2b7fbd43257fab3d227f807a7380d64c2a7fdd4e2c7fa43a207fcb48287fa43a207f807a7380b841247fde4e2c7fe5512d7fc445277fe6512e7f807a7380a63b217fca48287fa33a207fae3e227fbd43257f807a7380ac3d227fa43a207fdd4e2c7fb641247fe3502d7f807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380807a7380b640247fe4512d7fc546277fc746277fa239207f807a7380c947287fa239207fcb48287fcc48287fa53a217f807a7380c144267fd04a297fb942257fd24a2a7fd44b2a7f807a7380a53a217fd049297fe3512d7fb23f237fc044267f807a7380b741247fba42257fb641247fba42257fca47287f807a7380bb42257fd64c2a7fa33a207fc847287fd44b2a7f"
+
+priv fn bytes_of(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(hex.len() / 2)
+    let digit = 0u64
+    while digit + 1 < hex.len() {
+        out.push(value(hex.byte(digit)) * 16 + value(hex.byte(digit + 1)))
+        digit += 2
+    }
+    out
+}
+
+priv fn value(c: u8) -> u8 { if c >= 97u8 { c - 87u8 } else { c - 48u8 } }
+
+/// The text without folders: of every path only the last name is left, as those before it may name the user.
+fn without_folders(s: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        // A path begins with a / that is no part of a word, as in "and/or".
+        let word = i > 0 && plain(s.byte(i - 1))
+        if c == 47u8 && !word {
+            let end = i
+            let last = i
+            while end < s.len() && s.byte(end) > 32u8 && s.byte(end) != 34u8 && s.byte(end) != 39u8 && s.byte(end) != 44u8 && s.byte(end) != 58u8 {
+                if s.byte(end) == 47u8 {
+                    last = end
+                }
+                end += 1
+            }
+            out.push_str(s[last + 1..end])
+            i = end
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn plain(c: u8) -> bool { c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8 || c == 46u8 || c == 95u8 || c == 126u8 || c >= 128u8 }
+
+/// The first line of a file that starts with `key`, without that, or nothing.
+priv fn line_of(path: str, key: str) -> str needs { std.sys.Fs } {
+    let t = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    for l in t.lines() {
+        if l.starts_with(key) {
+            let v = l[key.len()..l.len()].clone()
+            return v.replace("\"", "").replace(":", "").replace("=", "").trim().clone()
+        }
+    }
+    ""
+}
+
+/// Renders a scene, on the card that is chosen or on the CPU. The picture and how many seconds it took.
+priv fn made(script: str, draw: bool) -> Result<(bleedner.render.Image, f64), str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs } {
+    let t = std.perf.now_ns()
+    let o = bleedner.cli.parse_opts([bleedner.text.st("--size"), bleedner.text.st(SIZE)], 0)?
+    o.fast = draw
+    let it = bleedner.lang.Interp.new()
+    bleedner.cli.eval_loaded(mut it, script, o, 0.0, 1, 30)?
+    let fps = it.scene.render.fps.to_u64()
+    let img = bleedner.cli.picture(mut it, script, o, 0, 1, fps, mut bleedner.render.Past.new())?
+    .Ok((img, (std.perf.now_ns() - t).to_f64() / 1e9))
+}
+
+/// How far two pictures are apart: the root of the mean square, the same of the mean colours of squares of 15 pixels,
+/// in which noise is gone and a wrong light is not, and how much brighter the second is.
+fn apart(a: bleedner.render.Image, b: bleedner.render.Image) -> (f64, f64, f64) {
+    let sum = 0.0
+    let light = 0.0
+    let other = 0.0
+    for i in 0..a.rgb.len() {
+        let x = a.rgb[i].to_f64()
+        let y = b.rgb[i].to_f64()
+        sum += (x - y) * (x - y)
+        light += x
+        other += y
+    }
+    let squares = 0.0
+    let n = 0u64
+    let y = 0u64
+    while y + 15 <= a.h {
+        let x = 0u64
+        while x + 15 <= a.w {
+            for c in 0u64..3 {
+                let d = 0.0
+                for j in 0u64..15 {
+                    for i in 0u64..15 {
+                        let k = ((y + j) * a.w + x + i) * 3 + c
+                        d += b.rgb[k].to_f64() - a.rgb[k].to_f64()
+                    }
+                }
+                squares += d / 225.0 * (d / 225.0)
+                n += 1
+            }
+            x += 15
+        }
+        y += 15
+    }
+    ((sum / std.num.max(a.rgb.len(), 1).to_f64()).sqrt(), (squares / std.num.max(n, 1).to_f64()).sqrt(), bleedner.math.fmax(other, 1.0) / bleedner.math.fmax(light, 1.0))
+}
+
+/// What is wrong with the card's picture, if anything, and what is said of it.
+priv fn judged(cpu: bleedner.render.Image, card: bleedner.render.Image, least: f64, draw: bool) -> (bool, str) {
+    if card.w != cpu.w || card.h != cpu.h || card.rgb.len() != cpu.rgb.len() || card.a.len() != cpu.a.len() {
+        return (false, "a picture of another size")
+    }
+    let (off, wide, ratio) = apart(cpu, card)
+    let db = bleedner.math.fmin(20.0 * std.f64.log10(255.0 / bleedner.math.fmax(off, 1e-3)), 99.9)
+    let alpha = 0.0
+    for i in 0..cpu.a.len() {
+        alpha = bleedner.math.fmax(alpha, (cpu.a[i].to_f64() - card.a[i].to_f64()).abs())
+    }
+    let good = off < 13.0 && wide < 1.5 && (ratio - 1.0).abs() < 0.02 && (!draw || db >= 45.0) // a drawing has no noise
+    let say = bleedner.text.cat6(bleedner.text.fixed(db, 1), " dB, light x", bleedner.text.fixed(ratio, 4), ", areas ", bleedner.text.fixed(wide, 2), " of 255")
+    if !cpu.a.is_empty() {
+        say = bleedner.text.cat3(say, ", alpha at most ", bleedner.text.fixed(alpha, 0))
+    }
+    if good && db < least {
+        say = bleedner.text.cat4(say, " (lower than the ", bleedner.text.fixed(least, 0), " dB that were expected)")
+    }
+    (good, say)
+}
+
+/// `bleedner devices --check [N]`: the fastest card, or that of this number.
+pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let system = line_of("/proc/sys/kernel/osrelease", "")
+    let name = line_of("/etc/os-release", "PRETTY_NAME")
+    let cpu = line_of("/proc/cpuinfo", "model name")
+    bleedner.cli.say_s("bleedner $version, check of a graphics card\nsystem: linux $system, $name, $cpu, ${bleedner.cli.cores()} threads\n")
+    bleedner.cli.say_s(without_folders(bleedner.gpu.Gpu.devices()))
+    // What is missing on this machine is no fault of the card, and nothing for an issue.
+    if bleedner.gpu.Gpu.choose(card) is .Err(e) {
+        bleedner.cli.say_s(if e.contains("there is no device") { "${e.lines()[0]}\n" } else { "Nothing to check: no card that Bleedner can use, see above. AMD cards need the HIP runtime of ROCm (on Arch the package hip-runtime-amd), NVIDIA cards NVIDIA's driver.\n" })
+        return .Err("")
+    }
+    if bleedner.gpu.Gpu.ready() is .Err(e) {
+        let what = if e.contains("has no kernels") {
+            "`python3 gpu/build.py` in Bleedner's source makes a file with all kinds that Bleedner knows."
+        } else {
+            "Take that file from the same release of Bleedner as the program, and try again."
+        }
+        bleedner.cli.say_s(without_folders("Nothing checked yet: ${e.lines()[0]}. $what\n"))
+        return .Err("")
+    }
+    // The pictures of two scenes need files. Nobody else can read or change this folder.
+    let folder = "/tmp/bleedner-check-${std.perf.now_ns()}"
+    let there = try {
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+        std.sys.Fs.write("$folder/sky24.hdr", bytes_of(SKY))?
+        std.sys.Fs.write("$folder/tile12.hdr", bytes_of(TILE))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let wrong = 0u64
+    let left = 0u64
+    let lost = false
+    // Errors of the card without a picture between them: after two there is nothing more to learn.
+    let errors = 0u64
+    for s in scenes() {
+        if lost {
+            break
+        }
+        if (s.name == "image" || s.name == "better") && !there {
+            bleedner.cli.say_s("skip ${s.name}: no folder for its pictures\n")
+            left += 1
+            continue
+        }
+        let script = s.script.replace("sky24.hdr", "$folder/sky24.hdr").replace("tile12.hdr", "$folder/tile12.hdr")
+        let _ = bleedner.gpu.Gpu.choose("cpu")
+        let draw = s.name == "draw"
+        let truth = made(script, draw)
+        let _ = bleedner.gpu.Gpu.choose(card)
+        // The picture is too small for the queues that scenes with fur have otherwise, so those get a turn of their own.
+        for queues in [false, true] {
+            if lost || queues && s.name != "fur" {
+                continue
+            }
+            bleedner.gpu.Gpu.queues(.Some(queues))
+            let what = if queues { "${s.what}, with queues" } else { s.what.clone() }
+            let r = made(script, draw)
+            let (good, say) = match truth {
+                .Err(e) => (false, "the CPU: $e"),
+                .Ok(t) => match r {
+                    .Err(e) => {
+                        errors += 1
+                        (false, e.lines()[0].clone())
+                    },
+                    .Ok(c) => {
+                        errors = 0
+                        // Else the CPU's own picture would pass as a perfect one of the card.
+                        if !c.0.stats.contains("backend=gpu") {
+                            (false, "was left to the CPU")
+                        } else {
+                            let (good, say) = judged(t.0, c.0, s.least, draw)
+                            (good, bleedner.text.cat6(say, "; card ", bleedner.text.fixed(c.1, 2), " s, cpu ", bleedner.text.fixed(t.1, 2), " s"))
+                        }
+                    },
+                },
+            }
+            if say.contains("has no room for") {
+                // Somebody else has the memory, or there is little: no fault of the card either.
+                bleedner.gpu.Gpu.queues(.None)
+                if there {
+                    try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => () }
+                }
+                bleedner.cli.say_s(without_folders("Not checked to the end: $say. Close what else uses the card, and try again.\n"))
+                return .Err("")
+            }
+            if !good {
+                wrong += 1
+                lost = errors > 1 || say.contains("has not answered")
+            }
+            let mark = if good { "ok   " } else { "WRONG" }
+            bleedner.cli.say_s(without_folders("$mark $what: $say\n"))
+        }
+    }
+    bleedner.gpu.Gpu.queues(.None)
+    if there {
+        try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => () }
+    }
+    bleedner.cli.say_s("kernels: ${without_folders(bleedner.gpu.Gpu.kernels())}\n")
+    if lost {
+        bleedner.cli.say_s("The rest was not tried, as the card does not answer or cannot start.\n")
+    }
+    if wrong == 0 && left == 0 {
+        bleedner.cli.say_s("PASSED\n")
+        return .Ok(())
+    }
+    bleedner.cli.say_s(if wrong == 0 { "PASSED, but for what was skipped\n" } else { "$wrong WRONG\n" })
+    if wrong == 0 { .Ok(()) } else { .Err("the card's pictures are not right: please put the lines above into an issue") }
+}

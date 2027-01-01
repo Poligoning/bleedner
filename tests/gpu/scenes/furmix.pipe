@@ -1,0 +1,10 @@
+# Strands coloured by a picture and by a pattern, among many lamps and a glowing part, wax and a veil.
+rug = box(1.8,1.8,0.02, at=(0,0.2,0.01)) | mat(texture="big.png", tscale=1.5) | fur(length=0.05, lift=1, curl=0.5, density=0.5)
+ball = sphere(0.3, segs=32, at=(-0.5,0.2,0.36)) | mat(shader="checker", color=(0.8,0.3,0.1), color2=(0.1,0.3,0.6), scale=6) | fur(length=0.06)
+wax = sphere(0.25, segs=32, at=(0.3,-0.2,0.3)) | mat("wax")
+veil = box(0.6,0.02,0.7, at=(0.6,-0.6,0.4)) | mat(color=(0.3,0.7,0.4), alpha=0.4)
+glow = sphere(0.08, segs=16, at=(0.75,0.4,0.2)) | mat(emissive=(1,0.5,0.2), emission=20)
+light("point", at=[(-1.5+0.3*(i%10),-1+0.5*floor(i/10),1.5) for i in range(40)], power=3, size=0.03)
+world(color=(0.05,0.06,0.09))
+camera((0.4,-3,1.5), (0,0,0.25), fov=36)
+render(size=(480,270), spp=64)

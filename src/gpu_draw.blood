@@ -1,0 +1,1045 @@
+// `--fast --gpu`: plain drawing on a graphics card. The kernels are in gpu/kernels/draw; what they have to do is what
+// draw.blood does. The small decisions stay here and are made by the functions of
+// draw.blood themselves: which lamps there are, the tables of the sky, and where the maps of the lamps look.
+
+namespace bleedner.gpu
+
+/// Kernels to run one after the other, what they need, and what is to come back. The places are those in `Job` of
+/// gpu/kernels/draw/draw.cpp, in its order.
+pub struct Plan {
+    /// The camera and the world, 68 words.
+    pub config: Vec<u32>,
+    /// Lists for places. One that is there already is not sent again.
+    pub puts: Vec<(u64, Vec<u32>)>,
+    /// Places and a number, above 0, for what belongs there. If the place has that already, nothing is compared or sent; if
+    /// it has not and there is nothing for it in `puts`, the plan is not done: the error is `LOST`.
+    pub known: Vec<(u64, u64)>,
+    /// What the maps have from now on, for a later picture to ask. Any words will do.
+    pub maps: Option<Vec<u32>>,
+    /// Places that kernels write to, and their bytes.
+    pub rooms: Vec<(u64, u64)>,
+    pub runs: Vec<Launch>,
+    /// Places to read back, and how many bytes.
+    pub gets: Vec<(u64, u64)>,
+    /// Whether it begins a picture, and whether it ends it. In between, what the lane has on the card stays there.
+    pub first: bool,
+    pub last: bool,
+}
+
+@derive(Copy)
+pub struct Launch {
+    pub kernel: u64,
+    /// Groups of 64.
+    pub x: u64,
+    pub y: u64,
+    pub knob: [u32; 12],
+    /// By how many bytes the maps begin later for this one.
+    pub skip: u64,
+}
+
+pub struct Drawn {
+    pub got: Vec<Vec<u8>>,
+    /// The maps of this lane as the plan left them: what `Plan.maps` last said of them, if they have been there ever since,
+    /// and how many bytes there is room for.
+    pub maps: Vec<u32>,
+    pub room: u64,
+    /// Of the corners and the normals, when they last became others. No two contents have the same number as long as the
+    /// maps stay.
+    pub turns: [u64; 2],
+    pub device: str,
+}
+
+pub const D_CLEAR: u64 = 0
+pub const D_SORT: u64 = 1
+pub const D_PIXELS: u64 = 2
+pub const D_MAPS: u64 = 3
+pub const D_SMALL: u64 = 4
+pub const D_NOTE: u64 = 5
+pub const D_BOX: u64 = 6
+pub const D_NET: u64 = 7
+pub const D_PAINT: u64 = 8
+pub const D_KEEP: u64 = 9
+pub const D_COUNT: u64 = 10
+pub const D_METER: u64 = 11
+pub const D_BRIGHT: u64 = 12
+pub const D_BLUR: u64 = 13
+pub const D_FINISH: u64 = 14
+const DRAWS: [str; 15] = ["draw_1_clear", "draw_2_sort", "draw_3_pixels", "draw_4_maps", "draw_5_small", "draw_6_note", "draw_7_box", "draw_8_net", "draw_9_paint", "draw_keep_", "draw_count_", "draw_meter_", "draw_bright_", "draw_blur_", "draw_finish_"]
+
+/// The places of a job of the drawing, and its words.
+const SHEETS: u64 = 24
+const DRAW_JOB: u64 = 128
+const MAPS: u64 = 13
+
+/// What a lane has in a place.
+struct Sheet {
+    p: u64,
+    bytes: u64,
+    /// What was sent there, or for the maps what is known of them. Both end with the memory.
+    words: Vec<u32>,
+    /// The number of that from `Plan.known`, or 0.
+    number: u64,
+    turn: u64,
+}
+
+/// The kernels of the drawing on a card, and for each lane its places.
+struct Easel {
+    kernels: [u64; 15],
+    job: u64,
+    sheets: Vec<Vec<Sheet>>,
+    /// Which lanes are in the middle of a picture.
+    open: Vec<bool>,
+    /// How often something else was sent to a place.
+    turns: u64,
+}
+
+fn Easel.new() -> Easel { Easel { kernels: [0u64; 15], job: 0, sheets: Vec.new(), open: Vec.new(), turns: 0 } }
+
+/// The error of a card that is full only as long as other pictures are being drawn: after a `Gpu.rest` it may have room.
+pub const BUSY: str = "the card is full of other pictures"
+
+/// The error of a plan that counts on what the card no longer has.
+pub const LOST: str = "the card no longer has the scene"
+
+/// The kernels of the drawing.
+priv fn Driver.load_draws(d: Driver, id: i32, e: Settings) -> Result<[u64; 15], str> needs { C, Card, std.sys.Fs } {
+    let (module, _) = d.module(id, "draw", e)?
+    let found: [u64; 15] = [0u64; 15]
+    for i in 0..DRAWS.len() {
+        let f = 0u64
+        let code = provide { std.mem.Arena } {
+            try { Card.function(d.function, mut f, module, std.ffi.CStr.from_str(DRAWS[i])?) } catch { std.Malformed { .. } => 1i32 }
+        }
+        d.ok(code, DRAWS[i])?
+        found[i] = f
+    }
+    .Ok(found)
+}
+
+/// Frees what no picture in work has: the lists of the path tracer that are not marked, and those of the lanes that are not
+/// in the middle of a drawing, but for `lane`. Whether there was any.
+fn Loaded.spare(mut g: Loaded, lane: u64) -> bool needs { Card } {
+    let more = false
+    for k in 0..SLOTS {
+        if !g.slots[k].used && g.slots[k].p != 0 {
+            g.free(k)
+            more = true
+        }
+    }
+    for l in 0..g.easel.sheets.len() {
+        if l != lane && !g.easel.open[l] && !g.easel.sheets[l].is_empty() {
+            g.wipe(l)
+            more = true
+        }
+    }
+    more
+}
+
+/// Frees all lists of a lane.
+fn Loaded.wipe(mut g: Loaded, lane: u64) needs { Card } {
+    for i in 0..g.easel.sheets[lane].len() {
+        if g.easel.sheets[lane][i].p != 0 && !g.dead {
+            let _ = Card.one(g.card.driver.free, g.easel.sheets[lane][i].p)
+        }
+    }
+    g.easel.sheets[lane] = Vec.new()
+}
+
+/// Has place `i` of a lane hold at least so many bytes.
+priv fn Loaded.sheet(mut g: Loaded, lane: u64, i: u64, bytes: u64) -> Result<(), str> needs { C, Card } {
+    if g.easel.sheets[lane][i].p != 0 && g.easel.sheets[lane][i].bytes >= bytes {
+        return .Ok(())
+    }
+    if g.easel.sheets[lane][i].p != 0 {
+        let _ = Card.one(g.card.driver.free, g.easel.sheets[lane][i].p)
+        g.easel.sheets[lane][i].p = 0
+        g.easel.sheets[lane][i].bytes = 0
+        g.easel.sheets[lane][i].words = Vec.new()
+        g.easel.sheets[lane][i].number = 0
+    }
+    let p = 0u64
+    match g.card.driver.room(bytes, "the drawing") {
+        .Ok(q) => { p = q },
+        .Err(e) => {
+            let again: Result<u64, str> = if g.spare(lane) { g.card.driver.room(bytes, "the drawing") } else { .Err(e) }
+            match again {
+                .Ok(q) => { p = q },
+                .Err(e) => {
+                    for l in 0..g.easel.open.len() {
+                        if l != lane && g.easel.open[l] {
+                            return .Err(BUSY)
+                        }
+                    }
+                    return .Err(e)
+                },
+            }
+        },
+    }
+    g.easel.sheets[lane][i].p = p
+    g.easel.sheets[lane][i].bytes = std.num.max(bytes, 256)
+    .Ok(())
+}
+
+/// Does what a plan says.
+fn plan(mut s: State, move p: Plan, lane: u64) -> Result<Drawn, str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    let e = s.known()
+    if p.config.len() != 68 || lane >= LANES {
+        return .Err("invalid picture configuration")
+    }
+    if s.gpu.is_none() {
+        let why: Vec<str> = Vec.new()
+        for card in pick(s.number, e)? {
+            let g = Loaded.new(card, e)
+            let r: Result<(), str> = if s.refused is .Some(w) && w.0 == card.number { .Err(w.1.clone()) } else { g.set_up(e) }
+            match r {
+                .Ok(_) => {
+                    s.gpu = .Some(move g)
+                    break
+                },
+                .Err(w) => why.push("${card.name}: $w"),
+            }
+        }
+        if s.gpu.is_none() {
+            return .Err(std.text.join(why, "\n"))
+        }
+    }
+    let .Some(g) = std.mem.replace(mut s.gpu, .None) else { return .Err("no usable GPU") }
+    let gpu = move g
+    let r = if gpu.dead { .Err("the card does not answer") } else { gpu.draw(move p, lane, e) }
+    if r.is_err() && lane < gpu.easel.sheets.len() {
+        gpu.wipe(lane)
+        gpu.easel.open[lane] = false
+    }
+    s.gpu = .Some(move gpu)
+    r
+}
+
+/// Makes the card current and has it take the kernels of the drawing.
+fn Loaded.set_up(mut g: Loaded, e: Settings) -> Result<(), str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    let start = std.perf.now_ns()
+    let d = g.card.driver
+    d.select(g.card.id)?
+    if g.easel.job == 0 {
+        g.easel.job = room(16, DRAW_JOB * 4)
+        if g.easel.job == 0 {
+            return .Err("no memory for the card's work")
+        }
+    }
+    if g.easel.kernels[0] == 0 {
+        g.easel.kernels = d.load_draws(g.card.id, e)?
+        if e.told {
+            tell("kernels draw ready", start)
+        }
+    }
+    .Ok(())
+}
+
+/// Waits until the card is done. It is asked again and again, as a wait in the driver could not end if the card hangs.
+fn Loaded.finished(mut g: Loaded, what: str) -> Result<(), str> needs { C, Card } {
+    let d = g.card.driver
+    let t = std.perf.now_ns()
+    // 600 is "not ready".
+    while d.query != 0 && Card.one(d.query, 0) == 600 {
+        let took = ms(t)
+        if took > g.patience * 1000.0 {
+            g.dead = true
+            return .Err(bleedner.text.cat4(what.clone(), ": the card has not answered for ", bleedner.text.fixed(took / 1000.0, 0), " s"))
+        }
+        if took > 0.1 {
+            let _ = Card.pause(own(c"usleep"), 50)
+        }
+    }
+    d.ok(Card.plain(d.wait), what)
+}
+
+priv fn Loaded.draw(mut g: Loaded, move p: Plan, lane: u64, e: Settings) -> Result<Drawn, str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    g.set_up(e)?
+    let start = std.perf.now_ns()
+    let d = g.card.driver
+    while g.easel.sheets.len() <= lane {
+        g.easel.sheets.push(Vec.new())
+        g.easel.open.push(false)
+    }
+    if !p.first && !g.easel.open[lane] {
+        return .Err("the drawing has lost its beginning")
+    }
+    g.easel.open[lane] = true
+    // No picture of the path tracer is in work: all are under one lock.
+    for i in 0..SLOTS {
+        g.slots[i].used = false
+    }
+    while g.easel.sheets[lane].len() < SHEETS {
+        g.easel.sheets[lane].push(Sheet { p: 0, bytes: 0, words: Vec.new(), number: 0, turn: 0 })
+    }
+    let numbers: [u64; 24] = [0u64; 24]
+    for q in p.known {
+        if q.0 >= SHEETS {
+            return .Err("a place that is not there")
+        }
+        numbers[q.0] = q.1
+        let there = g.easel.sheets[lane][q.0].p != 0 && g.easel.sheets[lane][q.0].number == q.1
+        let comes = false
+        for item in p.puts {
+            comes = comes || item.0 == q.0
+        }
+        if !there && !comes {
+            return .Err(LOST)
+        }
+    }
+    for item in move p.puts {
+        let (i, words) = move item
+        if i >= SHEETS {
+            return .Err("a place that is not there")
+        }
+        let number = numbers[i]
+        if g.easel.sheets[lane][i].p != 0 && ((number != 0 && g.easel.sheets[lane][i].number == number) || (!words.is_empty() && g.easel.sheets[lane][i].words == words)) {
+            g.easel.sheets[lane][i].number = number
+            continue
+        }
+        g.easel.turns += 1
+        g.easel.sheets[lane][i].turn = g.easel.turns
+        g.sheet(lane, i, words.len() * 4)?
+        if !words.is_empty() {
+            let to = g.easel.sheets[lane][i].p
+            g.send(to, words, "the scene")?
+        }
+        g.easel.sheets[lane][i].words = move words
+        g.easel.sheets[lane][i].number = number
+    }
+    for r in p.rooms {
+        if r.0 >= SHEETS {
+            return .Err("a place that is not there")
+        }
+        g.sheet(lane, r.0, r.1)?
+    }
+    if move p.maps is .Some(w) {
+        g.easel.sheets[lane][MAPS].words = move w
+    }
+    let j: [u32; 128] = [0u32; 128]
+    for i in 0..68 {
+        j[i] = p.config[i]
+    }
+    for i in 0..SHEETS {
+        // None is without an address, whatever a kernel looks at.
+        g.sheet(lane, i, 256)?
+        let q = g.easel.sheets[lane][i].p
+        j[68 + i * 2] = (q & 0xffff_ffff).to_u32()
+        j[69 + i * 2] = (q >> 32).to_u32()
+    }
+    for r in p.runs {
+        if r.kernel >= DRAWS.len() || r.x == 0 || r.y == 0 || r.x > 0x3f_ffff || r.y > 65535 {
+            return .Err("a launch of the wrong size")
+        }
+        for k in 0..12 {
+            j[116 + k] = r.knob[k]
+        }
+        if r.skip >= g.easel.sheets[lane][MAPS].bytes {
+            return .Err("a launch past the end of the maps")
+        }
+        let q = g.easel.sheets[lane][MAPS].p + r.skip
+        j[68 + MAPS * 2] = (q & 0xffff_ffff).to_u32()
+        j[69 + MAPS * 2] = (q >> 32).to_u32()
+        let _ = C.fill_words(g.easel.job, j, size(DRAW_JOB * 4))
+        let args: [u64; 1] = [g.easel.job]
+        let t = std.perf.now_ns()
+        d.ok(Card.launch(d.launch, g.easel.kernels[r.kernel], r.x.to_u32(), r.y.to_u32(), 1, 64, 1, 1, 0, 0, args, 0), DRAWS[r.kernel])?
+        if e.told {
+            g.finished(DRAWS[r.kernel])?
+            std.sys.Stdio.eprintln(bleedner.text.cat8("gpu: ", DRAWS[r.kernel].clone(), " ", r.x, " x ", r.y, " groups: ", bleedner.text.cat2(bleedner.text.fixed(ms(t), 3), " ms")))
+        }
+    }
+    if !p.runs.is_empty() {
+        g.finished("the drawing")?
+    }
+    let out = Drawn { got: Vec.new(), maps: g.easel.sheets[lane][MAPS].words.clone(), room: g.easel.sheets[lane][MAPS].bytes, turns: [g.easel.sheets[lane][0].turn, g.easel.sheets[lane][1].turn], device: g.card.name.clone() }
+    for r in p.gets {
+        if r.0 >= SHEETS || r.1 > g.easel.sheets[lane][r.0].bytes {
+            return .Err("more to read than there is")
+        }
+        let b: Vec<u8> = bleedner.math.filled(r.1, 0u8)
+        let from = g.easel.sheets[lane][r.0].p
+        g.bring(mut b, from, "the picture did not come back")?
+        out.got.push(move b)
+    }
+    if e.told {
+        std.sys.Stdio.eprintln(bleedner.text.cat3("gpu: a plan took ", bleedner.text.fixed(ms(start), 3), " ms"))
+    }
+    if p.last {
+        g.easel.open[lane] = false
+    }
+    .Ok(out)
+}
+
+namespace bleedner.render
+
+const G_CORNERS: u64 = 0
+const G_LAMPS: u64 = 4
+const G_VIEWS: u64 = 7
+const G_STAGE: u64 = 8
+const G_HEADS: u64 = 9
+const G_NODES: u64 = 10
+const G_SETUPS: u64 = 11
+const G_COUNT: u64 = 12
+const G_MAPS: u64 = 13
+const G_IDS: u64 = 14
+const G_DEEP: u64 = 15
+const G_NET: u64 = 16
+const G_PIC: u64 = 17
+const G_UNDER: u64 = 18
+const G_OTHER: u64 = 19
+const G_OUT: u64 = 20
+const G_SEEN: u64 = 21
+const G_BOX: u64 = 22
+const G_LIGHT: u64 = 23
+const NOWHERE: u32 = 0xffff_ffff
+
+/// What the drawing on a card keeps from frame to frame: how much room the lists of triangles in tiles need, and the number
+/// of the scene that was sent last (see `Made.number`).
+pub struct Easel { setups: u64, nodes: u64, sent: u64 }
+
+pub fn Easel.new() -> Easel { Easel { setups: 1 << 18, nodes: 1 << 20, sent: 0 } }
+
+/// A map on the card: where its points begin, with those of its smaller copies behind them, and the words of its view that
+/// say what is in it. Which picture needs it and which one drew it does not matter.
+struct Spot { at: u64, key: [u32; 19], used: bool }
+
+const PLACE_WORDS: u64 = 20
+
+/// The words of a view but for its places in the lists.
+fn key_of(v: View) -> [u32; 19] {
+    let to: Vec<u32> = Vec.new()
+    put_view(v, 2u32, false, mut 0u64, mut 0u64, mut 0u64, mut to)
+    let out: [u32; 19] = [0u32; 19]
+    for i in 0..18 {
+        out[i] = to[i]
+    }
+    out[18] = to[19]
+    out
+}
+
+/// The points of a map of n by n and of its smaller copies.
+fn points_of(n: u64) -> u64 { n * n + (if n / 4 >= 32 { (n / 4) * (n / 4) } else { 0 }) + (if n / 16 >= 32 { (n / 16) * (n / 16) } else { 0 }) }
+
+/// Where the maps of a picture go, and which of them are to be drawn. The first points are those of the sides.
+struct Laid { spots: Vec<Spot>, of: Vec<u64>, fresh: Vec<bool>, end: u64 }
+
+/// Finds a place for the map of each view: the one where it already is, else that of a map of its size that this picture does
+/// not need, else the end. `known` is what the card has: `head`, all that the maps depend on beside their views, and the spots.
+fn lay(views: Vec<View>, known: Vec<u32>, head: Vec<u32>) -> Laid {
+    let l = Laid { spots: Vec.new(), of: bleedner.math.filled(views.len(), 0u64), fresh: Vec.new(), end: 6 * SIDE * SIDE }
+    let same = known.len() >= head.len() && (known.len() - head.len()) % PLACE_WORDS == 0
+    for i in 0..head.len() {
+        same = same && known[i] == head[i]
+    }
+    if same {
+        for k in 0..(known.len() - head.len()) / PLACE_WORDS {
+            let from = head.len() + k * PLACE_WORDS
+            let s = Spot { at: known[from].to_u64(), key: [0u32; 19], used: false }
+            for i in 0..19 {
+                s.key[i] = known[from + 1 + i]
+            }
+            l.end = std.num.max(l.end, s.at + points_of(s.key[16].to_u64()))
+            l.spots.push(s)
+        }
+    }
+    let keys: Vec<[u32; 19]> = Vec.new()
+    for i in 0..views.len() {
+        let key = key_of(views[i])
+        keys.push(key)
+        let fresh = true
+        for k in 0..l.spots.len() {
+            if fresh && !l.spots[k].used && l.spots[k].key == key {
+                l.spots[k].used = true
+                l.of[i] = k
+                fresh = false
+            }
+        }
+        l.fresh.push(fresh)
+    }
+    for i in 0..views.len() {
+        if !l.fresh[i] {
+            continue
+        }
+        let at = l.spots.len()
+        for k in 0..l.spots.len() {
+            if at == l.spots.len() && !l.spots[k].used && l.spots[k].key[16] == keys[i][16] {
+                at = k
+            }
+        }
+        if at == l.spots.len() {
+            l.spots.push(Spot { at: l.end, key: keys[i], used: true })
+            l.end += points_of(views[i].w)
+        } else {
+            l.spots[at].key = keys[i]
+            l.spots[at].used = true
+        }
+        l.of[i] = at
+    }
+    l
+}
+
+/// What `lay` is to know the next time.
+fn Laid.told(l: Laid, head: Vec<u32>) -> Vec<u32> {
+    let out = head.clone()
+    for s in l.spots {
+        out.push(s.at.to_u32())
+        for w in s.key {
+            out.push(w)
+        }
+    }
+    out
+}
+
+/// A drawing that is on the card but for its exposure, and how light it is on average.
+struct Sketch { config: Vec<u32>, level: f64, device: str, clear: bool }
+
+/// Why `--fast` cannot draw this scene on a card, if so.
+fn gpu_draw_why(sc: bleedner.lang.Scene) -> Option<str> {
+    if sc.furry() {
+        return .Some("--fast draws fur on the CPU only")
+    }
+    if sc.air.wet > 0.0 {
+        return .Some("--fast draws wet things on the CPU only")
+    }
+    .None
+}
+
+fn run_of(kernel: u64, x: u64, y: u64) -> bleedner.gpu.Launch {
+    bleedner.gpu.Launch { kernel, x: std.num.max(x, 1), y: std.num.max(y, 1), knob: [0u32; 12], skip: 0 }
+}
+
+/// So many things, 64 to a group.
+fn run_list(kernel: u64, n: u64) -> bleedner.gpu.Launch {
+    let r = run_of(kernel, (n + 63) / 64, 1)
+    r.knob[6] = n.to_u32()
+    r
+}
+
+fn floats_of(b: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = bleedner.math.room<f32>(b.len() / 4)
+    for i in 0..b.len() / 4 {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4)))
+    }
+    out
+}
+
+/// A view for the kernels, whose tiles and points begin at these numbers, which then go on past it.
+fn put_view(v: View, what: u32, points: bool, mut tiles: u64, mut row: u64, mut at: u64, mut to: Vec<u32>) {
+    push_v(mut to, v.o, word(v.far))
+    push_v(mut to, v.f, word(v.reach))
+    push_v(mut to, v.r, word(v.size))
+    push_v(mut to, v.u, 0u32)
+    to.push(v.w.to_u32())
+    to.push(v.h.to_u32())
+    to.push(tiles.to_u32())
+    to.push(what)
+    let maps: [u32; 3] = [NOWHERE; 3]
+    let first = row
+    if points {
+        let n = v.w
+        for k in 0..3 {
+            if k > 0 && n < 32 {
+                break
+            }
+            maps[k] = at.to_u32()
+            at += n * n
+            if k == 1 {
+                row += ((n + 7) / 8) * ((n + 7) / 8)
+            }
+            n = n / 4
+        }
+    }
+    for k in 0..3 {
+        to.push(maps[k])
+    }
+    to.push(first.to_u32())
+    // One more for what is in many of them.
+    tiles += ((v.w + 7) / 8) * ((v.h + 7) / 8) + 1
+}
+
+/// The numbers and lists of a stage for the kernels: `Stage` in draw.cpp.
+fn put_stage(st: Stage, first: u64, kinds: Vec<u8>) -> Vec<u32> {
+    let c = st.c
+    let of = 16 + (st.dirs.len() + st.table.len()) * 4
+    let kind = of + st.of.len() * 2
+    let bulk = kind + kinds.len()
+    let to: Vec<u32> = bleedner.math.room<u32>(bulk + kinds.len() * 2)
+    let flags = (if c.clear { 1u32 } else { 0u32 }) | (if c.air.lit { 2u32 } else { 0u32 })
+    for v in [st.lamps.len(), of, 16, 16 + st.dirs.len() * 4, st.table.len(), kind, bulk] {
+        to.push(v.to_u32())
+    }
+    to.push(flags)
+    to.push(word(st.dim))
+    to.push(word(c.air.unit))
+    to.push(word(st.ball))
+    to.push(0u32)
+    push_v(mut to, st.mid, 0u32)
+    for q in st.dirs {
+        for x in q.to_array() {
+            to.push(x.to_bits())
+        }
+    }
+    for q in st.table {
+        for x in q.to_array() {
+            to.push(x.to_bits())
+        }
+    }
+    for q in st.of {
+        to.push((q.0 + first).to_u32())
+        to.push(q.1.to_u32())
+    }
+    for k in kinds {
+        to.push(k.to_u32())
+    }
+    for i in 0..kinds.len() {
+        let b = st.bulk[i * 2]
+        to.push(word(b.x))
+        to.push(word(b.y))
+    }
+    to
+}
+
+/// The launches that put the triangles into the tiles of views `a` to `a + n`, for which `kept` says how much room there is.
+fn sorting(kept: Easel, a: u64, n: u64, tiles: u64, points: u64, ntris: u64, mut p: bleedner.gpu.Plan) {
+    p.rooms.push((G_HEADS, tiles * 4))
+    p.rooms.push((G_NODES, kept.nodes * 8))
+    p.rooms.push((G_SETUPS, kept.setups * 80))
+    p.rooms.push((G_COUNT, 16))
+    let r = run_list(bleedner.gpu.D_CLEAR, std.num.max(tiles, points))
+    r.knob[6] = tiles.to_u32()
+    r.knob[7] = points.to_u32()
+    p.runs.push(r)
+    if ntris > 0 {
+        let r = run_of(bleedner.gpu.D_SORT, (ntris + 63) / 64, n)
+        r.knob[0] = a.to_u32()
+        r.knob[1] = n.to_u32()
+        p.runs.push(limited(r, kept))
+    }
+}
+
+fn limited(r0: bleedner.gpu.Launch, kept: Easel) -> bleedner.gpu.Launch {
+    let r = r0
+    r.knob[3] = kept.setups.to_u32()
+    r.knob[4] = kept.nodes.to_u32()
+    r
+}
+
+/// Whether all had room in the lists. If not, there will be the next time.
+fn Easel.enough(mut kept: Easel, b: [u8]) -> Result<bool, str> {
+    let setups = std.bytes.load_u32_le(b, 0).to_u64()
+    let nodes = std.bytes.load_u32_le(b, 4).to_u64()
+    if std.bytes.load_u32_le(b, 8) > 0u32 {
+        return .Err("too many triangles in one place of the picture for the card")
+    }
+    if setups <= kept.setups && nodes <= kept.nodes {
+        return .Ok(true)
+    }
+    if setups > 1 << 26 || nodes > 1 << 28 {
+        return .Err("too many triangles for a drawing on the card")
+    }
+    kept.setups = std.num.max(kept.setups, setups * 5 / 4)
+    kept.nodes = std.num.max(kept.nodes, nodes * 5 / 4)
+    .Ok(false)
+}
+
+fn new_plan(config: Vec<u32>) -> bleedner.gpu.Plan {
+    bleedner.gpu.Plan { config: config.clone(), puts: Vec.new(), known: Vec.new(), maps: .None, rooms: Vec.new(), runs: Vec.new(), gets: Vec.new(), first: false, last: false }
+}
+
+/// From how many pixels on a single picture is drawn sooner with a card, its start included. Measured with a Radeon RX 7900
+/// GRE and 16 threads: 960x540 took 1.2 times as long as on the CPU, 1280x720 a seventh less. A fixed number, so that a
+/// scene always gives the same bytes. Films gain at any size.
+const DRAWN_FROM: u64 = 1280 * 720
+
+/// Draws the picture on the card, as `draw` does, up to its colours. If the card is full of what other lanes draw, it starts
+/// again when they are done.
+@inline(never)
+fn gpu_sketch(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, lo: bleedner.math.V3, hi: bleedner.math.V3, threads: u64, mut kept: Easel, lane: u64, metered: bool, number: u64) -> Result<Sketch, str> needs { bleedner.gpu.Gpu, std.tasks.Tasks } {
+    let tries = 0u64
+    loop {
+        match gpu_sketch_once(c, cam, rs, w, h, lo, hi, threads, mut kept, lane, metered, number) {
+            .Ok(s) => return .Ok(move s),
+            .Err(e) => {
+                tries += 1
+                let lost = e == bleedner.gpu.LOST && kept.sent != 0
+                // Nothing of the lane is left after an error.
+                kept.sent = 0
+                if lost {
+                    continue
+                }
+                if e != bleedner.gpu.BUSY || tries > 2000 {
+                    return .Err(e)
+                }
+            },
+        }
+        bleedner.gpu.Gpu.rest()
+    }
+}
+
+@inline(never)
+fn gpu_sketch_once(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, lo: bleedner.math.V3, hi: bleedner.math.V3, threads: u64, mut kept: Easel, lane: u64, metered: bool, number: u64) -> Result<Sketch, str> needs { bleedner.gpu.Gpu, std.tasks.Tasks } {
+    // What is on the card by this number is not even packed.
+    let bare = number != 0 && kept.sent == number
+    let packed = gpu_pack(c, cam, rs, w, h, 8, 1.0, 0.0, bare)?
+    let ntris = c.bvh.tris.len()
+    kept.setups = std.num.max(kept.setups, ntris * 2)
+    kept.nodes = std.num.max(kept.nodes, ntris * 8)
+    let pixels = w * h
+    // The stage of the drawing, as `draw` sets it.
+    let k = h.f() * 0.5 / if cam.ortho { cam.ortho_h } else { cam.tan_half }
+    let mid = lo.add(hi).mul(0.5)
+    let ball = hi.to(lo) * 0.5 + 1e-3
+    let far = if cam.ortho { 0.25 / (mid.to(cam.pos) + ball) } else { 0.0 }
+    let v = View.new(cam.pos, cam.fwd, cam.right.mul(k), cam.up.mul(k), far, w, h)
+    let kind: Vec<u8> = Vec.new()
+    let clear = false
+    let glows = false
+    for mi in 0..c.mats.len() {
+        let m = c.mats[mi]
+        let thin = (if m.cut > 0.0 { m.cut > 1.0 } else { m.alpha < 1.0 }) || (m.transmission > 0.0 && m.metallic < 1.0)
+        let light = m.emissive.max_comp() * m.emission_strength > 0.0
+        clear = clear || thin
+        glows = glows || light
+        kind.push(if thin { CLEAR } else if light { GLOWS } else { SOLID })
+    }
+    let bulk = bleedner.math.filled(kind.len() * 2, bleedner.math.V3.zero())
+    if clear || glows {
+        for i in 0..ntris {
+            let m = c.bvh.attrs[i].mat.to_u64()
+            if kind[m] != SOLID || c.mats[m].emission_strength > 0.0 {
+                let t = c.bvh.tris[i]
+                let x = t.e1.cross(t.e2)
+                let much = x.len()
+                bulk[m * 2] = bulk[m * 2].add(bleedner.math.v3(t.p0.sub(v.o).dot(x), much, 0.0))
+                bulk[m * 2 + 1] = bulk[m * 2 + 1].add(t.p0.mul(3.0).add(t.e1).add(t.e2).mul(much))
+            }
+        }
+    }
+    let kinds = kind.clone()
+    let st = Stage { c: c, v, kind, bulk, solid: Vec.new(), balls: Vec.new(), packs: Vec.new(), mid, ball, views: Vec.new(), maps: Vec.new(), of: Vec.new(), lamps: Vec.new(), dirs: Vec.new(), ways: [[std.simd.f32x8.splat(0.0f32); 3]; 4], table: Vec.new(), net: Vec.new(), step: 1, dim: 0.0 }
+    st.lights()
+    st.skies(threads)
+    let config = packed.blobs[PACK_CONFIG].clone()
+    // How much of a pixel is covered is counted in eighths.
+    config[22] = 8
+
+    // What is seen of what, and where some of it is.
+    let ground = if c.ground.is_some() { 1u32 } else { 0u32 }
+    let head: Vec<u32> = Vec.new()
+    let tiles = 0u64
+    let row = 0u64
+    let at = 0u64
+    put_view(v, 32u32 | 2u32 | 16u32 | (if clear { 4u32 } else { 0u32 }) | ground, false, mut tiles, mut row, mut at, mut head)
+    let some = pixels / 256
+    let layers = if clear { 3u64 } else { 1u64 }
+    let seen: Vec<simd<f32, 4>> = Vec.new()
+    let near = 1e30
+    let turn = 0u64
+    let sent = false
+    loop {
+        let p = new_plan(config)
+        p.first = true
+        if !sent {
+            for q in [(0u64, PACK_CORNERS), (1u64, PACK_NORMALS), (2u64, PACK_EDGES), (3u64, PACK_MATERIALS), (5u64, PACK_IMAGES), (6u64, PACK_PIXELS)] {
+                if q.0 < 3 && number != 0 {
+                    p.known.push((q.0, number))
+                }
+                if q.0 >= 3 || !bare {
+                    p.puts.push((q.0, std.mem.take(mut packed.blobs[q.1])))
+                }
+            }
+            let lamps: Vec<u32> = Vec.new()
+            for l in st.lamps {
+                pack_light(l, mut lamps)
+            }
+            p.puts.push((G_LAMPS, move lamps))
+            p.puts.push((G_VIEWS, head.clone()))
+            p.puts.push((G_STAGE, put_stage(st, 0, kinds)))
+            sent = true
+        }
+        // All that is large at once: later there is no way back to the start.
+        for i in [G_PIC, G_UNDER, G_OTHER] {
+            p.rooms.push((i, pixels * 16))
+        }
+        p.rooms.push((G_NET, (w / 4 + 5) * (h / 4 + 5) * 256))
+        p.rooms.push((G_LIGHT, (pixels + 63) / 64 * 8))
+        p.rooms.push((G_OUT, pixels * 4))
+        p.rooms.push((G_IDS, pixels * 32 * layers))
+        p.rooms.push((G_DEEP, pixels * 4))
+        p.rooms.push((G_SEEN, std.num.max(some, 6 * SIDE * SIDE) * 16))
+        sorting(kept, 0, 1, tiles, 0, ntris, mut p)
+        p.runs.push(limited(run_of(bleedner.gpu.D_PIXELS, (w + 7) / 8, (h + 7) / 8), kept))
+        p.runs.push(run_list(bleedner.gpu.D_NOTE, some))
+        p.gets.push((G_COUNT, 16))
+        p.gets.push((G_SEEN, some * 16))
+        let done = bleedner.gpu.Gpu.draw(move p, lane)?
+        kept.sent = number
+        if kept.enough(done.got[0])? {
+            near = noted(done.got[1], mut seen)
+            break
+        }
+        turn += 1
+        if turn > 2 {
+            return .Err("the lists of triangles do not fit")
+        }
+    }
+
+    // What stands about a place before the camera, on the sides of a box around it.
+    let from = v.o.on(v.f, if seen.is_empty() { 0.0 } else { near * 0.8 })
+    tiles = 0
+    let first = head.clone()
+    for k in 0..6 {
+        put_view(View.map(from, axis(k), 1.0, SIDE, 0.0), 2u32 | 8u32 | ground, true, mut tiles, mut row, mut at, mut first)
+    }
+    turn = 0
+    // All that is in the maps comes from their views and from this.
+    let base: Vec<u32> = Vec.new()
+    let known: Vec<u32> = Vec.new()
+    let room = 0u64
+    loop {
+        let p = new_plan(config)
+        p.puts.push((G_VIEWS, first.clone()))
+        p.rooms.push((G_MAPS, at * 4))
+        sorting(kept, 1, 6, tiles, at, ntris, mut p)
+        let r = run_of(bleedner.gpu.D_MAPS, tiles, 1)
+        r.knob[0] = 1
+        r.knob[1] = 6
+        r.knob[6] = tiles.to_u32()
+        p.runs.push(limited(r, kept))
+        let n = run_list(bleedner.gpu.D_NOTE, 6 * SIDE * SIDE)
+        n.knob[0] = 1
+        n.knob[1] = 6
+        p.runs.push(n)
+        p.gets.push((G_COUNT, 16))
+        p.gets.push((G_SEEN, 6 * SIDE * SIDE * 16))
+        let done = bleedner.gpu.Gpu.draw(move p, lane)?
+        if kept.enough(done.got[0])? {
+            let _ = noted(done.got[1], mut seen)
+            for t in done.turns {
+                base.push((t & 0xffff_ffff).to_u32())
+                base.push((t >> 32).to_u32())
+            }
+            base.push(kinds.len().to_u32())
+            for k in kinds {
+                base.push(k.to_u32())
+            }
+            known = done.maps.clone()
+            room = done.room
+            break
+        }
+        turn += 1
+        if turn > 2 {
+            return .Err("the lists of triangles do not fit")
+        }
+    }
+    st.aim(seen)
+
+    // The maps of the lamps and of the ways all round, and how light it is about the camera. Most maps are as they were in the
+    // picture before, and stay. If there is no room for the others, all are laid anew, and the sides are drawn again too.
+    let laid = lay(st.views, known, base)
+    let anew = laid.end * 4 > room
+    if anew {
+        laid = lay(st.views, Vec.new(), base)
+        room = laid.end * 4
+    }
+    for i in 0..st.views.len() {
+        let to = laid.spots[laid.of[i]].at
+        put_view(st.views[i], 2u32, true, mut 0u64, mut 0u64, mut to, mut first)
+    }
+    // Behind them come those to be drawn once more, with tiles of their own.
+    let fresh = first.len() / 24
+    let many = 0u64
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    tiles = 0
+    row = 0
+    if anew {
+        at = 0
+        for k in 0..6 {
+            put_view(View.map(from, axis(k), 1.0, SIDE, 0.0), 2u32 | 8u32 | ground, true, mut tiles, mut row, mut at, mut first)
+        }
+        many = 6
+        ranges.push((0u64, at))
+    }
+    let sides = many
+    for i in 0..st.views.len() {
+        if laid.fresh[i] {
+            let to = laid.spots[laid.of[i]].at
+            let n = points_of(st.views[i].w)
+            let last = ranges.len()
+            if last > 0 && ranges[last - 1].0 + ranges[last - 1].1 == to {
+                ranges[last - 1].1 += n
+            } else {
+                ranges.push((to, n))
+            }
+            put_view(st.views[i], 2u32, true, mut tiles, mut row, mut to, mut first)
+            many += 1
+        }
+    }
+    turn = 0
+    loop {
+        let p = new_plan(config)
+        // Not before all are drawn is it known what the maps have.
+        p.maps = .Some(Vec.new())
+        p.puts.push((G_VIEWS, first.clone()))
+        p.puts.push((G_STAGE, put_stage(st, 7, kinds)))
+        p.rooms.push((G_MAPS, room))
+        p.rooms.push((G_BOX, TABLE * 48))
+        if many > 0 {
+            for k in 1..ranges.len() {
+                let r = run_list(bleedner.gpu.D_CLEAR, ranges[k].1)
+                r.knob[6] = 0
+                r.knob[7] = ranges[k].1.to_u32()
+                r.skip = ranges[k].0 * 4
+                p.runs.push(r)
+            }
+            sorting(kept, fresh, many, tiles, ranges[0].1, ntris, mut p)
+            for r in mut p.runs {
+                if r.kernel == bleedner.gpu.D_CLEAR && r.knob[6] > 0 {
+                    r.skip = ranges[0].0 * 4
+                }
+            }
+            let r = run_of(bleedner.gpu.D_MAPS, tiles, 1)
+            r.knob[0] = fresh.to_u32()
+            r.knob[1] = many.to_u32()
+            r.knob[6] = tiles.to_u32()
+            p.runs.push(limited(r, kept))
+            for k in 0..(if row > 0 { 2u64 } else { 0u64 }) {
+                let q = run_of(bleedner.gpu.D_SMALL, row, 1)
+                q.knob[0] = (fresh + sides).to_u32()
+                q.knob[1] = (many - sides).to_u32()
+                q.knob[5] = k.to_u32()
+                q.knob[6] = row.to_u32()
+                p.runs.push(q)
+            }
+        }
+        let b = run_list(bleedner.gpu.D_BOX, TABLE)
+        b.knob[7] = 1
+        p.runs.push(b)
+        p.gets.push((G_COUNT, 16))
+        p.gets.push((G_BOX, TABLE * 48))
+        let done = bleedner.gpu.Gpu.draw(move p, lane)?
+        if kept.enough(done.got[0])? {
+            st.surround(floats_of(done.got[1]))
+            break
+        }
+        turn += 1
+        if turn > 2 {
+            return .Err("the lists of triangles do not fit")
+        }
+    }
+
+    // The picture: what is solid, and then the two nearest layers of what is seen through, the farther first.
+    let p = new_plan(config)
+    p.maps = .Some(laid.told(base))
+    p.puts.push((G_STAGE, put_stage(st, 7, kinds)))
+    let across = w / 4 + 5
+    let down = h / 4 + 5
+    for layer in 0..layers {
+        if layer > 0 {
+            p.runs.push(run_list(bleedner.gpu.D_KEEP, pixels))
+        }
+        let n = run_of(bleedner.gpu.D_NET, (across + 7) / 8, (down + 7) / 8)
+        n.knob[2] = layer.to_u32()
+        p.runs.push(n)
+        let q = run_of(bleedner.gpu.D_PAINT, (w + 7) / 8, (h + 7) / 8)
+        q.knob[2] = layer.to_u32()
+        p.runs.push(q)
+    }
+    if metered {
+        let groups = (pixels + 63) / 64
+        p.runs.push(run_list(bleedner.gpu.D_METER, groups))
+        p.gets.push((G_LIGHT, groups * 8))
+    }
+    if c.clear {
+        p.runs.push(run_list(bleedner.gpu.D_COUNT, pixels))
+    }
+    let done = bleedner.gpu.Gpu.draw(move p, lane)?
+    let sum = 0.0
+    let count = 1e-9
+    if metered {
+        let l = floats_of(done.got[0])
+        for i in 0..l.len() / 2 {
+            sum += l[i * 2].to_f64()
+            count += l[i * 2 + 1].to_f64()
+        }
+    }
+    .Ok(Sketch { config, level: sum / count, device: done.device.clone(), clear: c.clear })
+}
+
+/// Reads the places that a kernel has noted into `seen`; how far off the nearest is.
+fn noted(b: [u8], mut seen: Vec<simd<f32, 4>>) -> f64 {
+    let near = 1e30
+    let l = floats_of(b)
+    for i in 0..l.len() / 4 {
+        let t = l[i * 4 + 3]
+        if t < 1e29f32 {
+            seen.push(std.simd.f32x4.from_array([l[i * 4], l[i * 4 + 1], l[i * 4 + 2], t]))
+            near = bleedner.math.fmin(near, t.to_f64())
+        }
+    }
+    near
+}
+
+/// Adds what stands about the camera to the tables and to the light from all round: the end of `Stage.light`. `rows` has 12
+/// numbers for each way of the table.
+fn Stage.surround(mut st: Stage, rows: Vec<f32>) {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let sum = zero
+    let much = zero
+    let nn = all(1e-9)
+    for i in 0..TABLE {
+        let ok = all(num(rows, i * 12 + 7) * last(st.dirs[3 * WAYS + i]))
+        sum = sum + get4(rows, i * 12) * ok
+        much = much + get4(rows, i * 12 + 8) * ok
+        nn = nn + ok
+    }
+    let mean = sum / (nn - much * all(0.8))
+    for i in 0..TABLE {
+        let c = if num(rows, i * 12 + 7) > 0.0 { get4(rows, i * 12) + get4(rows, i * 12 + 8) * mean } else { mean }
+        st.table.push(c)
+        st.gather(st.dirs[3 * WAYS + i], c, 2)
+    }
+}
+
+/// Bloom, lens and tone curve of a drawing, and the picture back from the card.
+@inline(never)
+fn gpu_print(s: Sketch, rs: bleedner.lang.RenderSettings, w: u64, h: u64, exposure: f64, bloom: f64, lane: u64) -> Result<(Vec<u8>, Vec<u8>), str> needs { bleedner.gpu.Gpu } {
+    let glow = if s.clear || !(bloom > 0.0) { 0.0 } else { bleedner.math.fmin(bloom, 1.0) }
+    let lens = if s.clear { 0.0 } else { rs.lens }
+    let set: [u32; 4] = [word(exposure), word(rs.tonemap.to_f64()), word(glow), word(lens)]
+    let p = new_plan(s.config)
+    let x = (w + 7) / 8
+    let y = (h + 7) / 8
+    let runs: Vec<(u64, u64)> = Vec.new()
+    if glow > 0.0 {
+        runs.push((bleedner.gpu.D_BRIGHT, 0u64))
+        for k in 0..12 {
+            runs.push((bleedner.gpu.D_BLUR, k))
+        }
+    }
+    runs.push((bleedner.gpu.D_FINISH, 0u64))
+    for q in runs {
+        let r = run_of(q.0, x, y)
+        r.knob[5] = q.1.to_u32()
+        for i in 0..4 {
+            r.knob[8 + i] = set[i]
+        }
+        p.runs.push(r)
+    }
+    p.last = true
+    p.gets.push((G_OUT, w * h * (if s.clear { 4 } else { 3 })))
+    let done = bleedner.gpu.Gpu.draw(move p, lane)?
+    if !s.clear {
+        return .Ok((std.mem.take(mut done.got[0]), Vec.new<u8>()))
+    }
+    let rgba = done.got[0]
+    let rgb: Vec<u8> = bleedner.math.room<u8>(w * h * 3)
+    let a: Vec<u8> = bleedner.math.room<u8>(w * h)
+    for k in 0..w * h {
+        rgb.push(rgba[k * 4])
+        rgb.push(rgba[k * 4 + 1])
+        rgb.push(rgba[k * 4 + 2])
+        a.push(rgba[k * 4 + 3])
+    }
+    .Ok((rgb, a))
+}

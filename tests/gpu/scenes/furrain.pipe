@@ -1,0 +1,9 @@
+# Strands in rain at night, over wet ground, with water beside them.
+street = box(10,10,0.1, at=(0,3,-0.05)) | mat("concrete", color=(0.2,0.2,0.21))
+dog = sphere(0.3, segs=32, at=(-0.4,0.2,0.34)) | mat("coat", color="#6b5a48") | fur(length=0.07, clump=0.7, tip="#d8cdbb")
+pool = box(0.8,0.8,0.1, at=(0.7,0.1,0.05)) | mat("water", shader="ripple", scale=3, bump=8)
+light("point", at=(1.2,1.4,1.8), power=90, color=(1,0.75,0.45), size=0.1)
+world(color=(0.03,0.035,0.05))
+rain(1.5, wind=(2,0,0))
+camera((0,-3,1), (0,0.2,0.4), fov=36)
+render(size=(480,270), spp=64, fps=24)

@@ -1,0 +1,8 @@
+# Rays that run along faces and through shared edges and corners: a camera without perspective straight onto a grid of boxes.
+tiles = [box(0.2,0.2,0.1, at=(-1.4+0.2*(i%15),-0.8+0.2*floor(i/15),0.05)) for i in range(135)] | mat("ceramic", color=(0.8,0.8,0.75), round=0)
+post = box(0.2,0.2,0.8, at=(0,0,0.5)) | mat("oak", round=0)
+mirror = box(1,0.02,1, at=(0,0.9,0.6)) | mat("chrome", roughness=0)
+sun((0,0,-1), strength=3)
+light("area", at=(-1.5,-2.5,3), look=(0,0,0.4), size=1, power=60)
+camera((0,-4,4), (0,0,0), fov=30, ortho=true)
+render(size=(480,270), spp=64)

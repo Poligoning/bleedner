@@ -1,0 +1,6 @@
+.blood/
+/bleedner
+/bleedner-gpu.kernels
+
+.DS_Store
+__pycache__/

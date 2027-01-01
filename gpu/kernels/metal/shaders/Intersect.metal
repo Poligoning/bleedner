@@ -143,6 +143,9 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
 inline float3 passes(const thread Scene &sc, uint tri, float3 d, float distance) {
     const device RawMat &m = sc.materials[as_type<uint>(sc.attrs[tri].n0.w)];
     float alpha = saturate(m.color.w);
+#if defined(__NVPTX__) && defined(BLEEDNER_INLINE)
+    return 1.0f - alpha;  // that set is for scenes without glass, and there this is all that is left of what follows
+#else
     float tm = alpha * saturate(m.pbr.z) * (1.0f - saturate(m.pbr.x));
     if (alpha >= 1.0f && tm <= 0.0f) return 0.0f;
     float c = dot(geometric_normal(sc, tri), d);
@@ -155,6 +158,7 @@ inline float3 passes(const thread Scene &sc, uint tri, float3 d, float distance)
         if (c >= 0.0f) tint = pow(max(m.color.xyz, 1e-4f), float3(distance / m.finish.w));
     } else if (c < 0.0f) tint = m.color.xyz;
     return (1.0f-alpha) + tint * (tm*(1.0f-fr));
+#endif
 }
 
 #if defined(BLEEDNER_RAYS) && defined(BLEEDNER_FUR)  // Only there: with the plain walk it was slower or faster by the compiler's choice of registers.

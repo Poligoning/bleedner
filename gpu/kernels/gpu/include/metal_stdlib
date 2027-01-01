@@ -153,7 +153,8 @@ template <class T, class F> FN T as_type(F v) { return __builtin_bit_cast(T, v);
 FN uint reverse_bits(uint v) { return __builtin_bitreverse32(v); }
 
 // ---- Scalar functions. The curves are written out here, because neither maker's library is
-// linked, and so that every device and the check on the CPU evaluate the same polynomials.
+// linked, and so that AMD's cards and the check on the CPU evaluate the same polynomials. NVIDIA's have instructions for some, which
+// NVIDIA documents to 2 units in the last place for 2^x, 2^-22 for log2 and 2^-20.4 for sin and cos up to a turn.
 FN float abs(float v) { return __builtin_fabsf(v); }
 FN float floor(float v) { return __builtin_floorf(v); }
 FN float copysign(float v, float s) { return __builtin_copysignf(v, s); }
@@ -201,6 +202,20 @@ FN float bleedner_wave(float v, int quarter) {
     float w = (q & 1) ? b : a;
     return (q & 2) ? -w : w;
 }
+#if defined(__NVPTX__)
+// Within a turn first: far beyond it the instructions promise nothing.
+FN float bleedner_turn(float v) { return v - __builtin_floorf(v * 0.159154943f) * 6.28318531f; }
+FN float sin(float v) { return __nvvm_sin_approx_ftz_f(bleedner_turn(v)); }
+FN float cos(float v) { return __nvvm_cos_approx_ftz_f(bleedner_turn(v)); }
+
+// The same limits as below, so that nothing becomes infinite here that does not there.
+FN float bleedner_exp2(float v) { float r; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(clamp(v, -149.0f, 127.99999f))); return r; }
+FN float bleedner_log2(float v) { float r; asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(v)); return r; }
+FN float exp(float v) { return bleedner_exp2(v * 1.44269504f); }
+FN float log(float v) { return v <= 0.0f ? -__builtin_huge_valf() : bleedner_log2(v) * 0.693147181f; }
+// For v >= 0, which is all the shaders ask for.
+FN float pow(float v, float p) { return v <= 0.0f ? (p == 0.0f ? 1.0f : 0.0f) : bleedner_exp2(p * bleedner_log2(v)); }
+#else
 FN float sin(float v) { return bleedner_wave(v, 0); }
 FN float cos(float v) { return bleedner_wave(v, 1); }
 
@@ -227,6 +242,7 @@ FN float log(float v) {
 }
 // For v >= 0, which is all the shaders ask for.
 FN float pow(float v, float p) { return v <= 0.0f ? (p == 0.0f ? 1.0f : 0.0f) : exp(p * log(v)); }
+#endif
 FN float atan2(float y, float x) {
     float ax = abs(x), ay = abs(y);
     float a = min(ax, ay) / max(max(ax, ay), 1e-37f);

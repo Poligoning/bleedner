@@ -93,7 +93,7 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
   | large scene | 2,228,167 | 4885 | 4006 | 3118 |
   | grid of 60 by 60 | 3,456,972 | 1348 | 1316 | 969 |
 
-  So Bleedner takes OptiX from 400,000 triangles on, somewhere between the second grid and the third. In small trees a walk costs next to
+  So for a path tracer in one piece Bleedner takes OptiX from 400,000 triangles on, somewhere between the second grid and the third. In small trees a walk costs next to
   nothing (to walk every near ray twice took 2 % longer), and the time goes to lanes that wait for each other.
 
   The card says which triangle a ray meets; how far off it is `tree_true` counts as the other cards do, as for Apple's: on a plain of 20 km
@@ -115,6 +115,25 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
 
   Tried and left out: the step of a path copied into the loop (1.6 to 2 times as long: the lanes never meet again), more functions that
   are called (the same within 7 %), rays sorted before they are shaded (`optixReorder`; 2.5 times as long in the house, 1.2 in the large scene).
+
+- **In pieces without strands** (`-DBLEEDNER_SPLIT`, sets `split` and `around`, for NVIDIA only): the queues below for scenes without fur. OptiX only walks
+  (`__raygen__near`, `__raygen__dark`) and CUDA shades, whose lanes then wait neither for walks nor for each other's materials. Materials with
+  light below their surface or with dirt look around them while they are shaded, for which CUDA has no tree then: for those OptiX shades as well
+  (`__raygen__shade`, the set `around`). In the second pass of `gpu/uneven.h` each place takes the next portion of samples when it is done with
+  one. On the stand-in every pixel is the same as in one piece. At 1920x1080 and 64 samples, in ms, the middle of two runs:
+
+  | Scene | Triangles | CUDA | OptiX | OptiX walks, in pieces |
+  |---|---|---|---|---|
+  | house | 1,320 | 368 | 726 | 469 |
+  | grid of 10 by 10 | 96,972 | 339 | 557 | 458 |
+  | grid of 14 by 14 | 189,132 | 483 | 641 | 496 |
+  | grid of 20 by 20 | 384,972 | 775 | 783 | 558 |
+  | grid of 30 by 30 | 864,972 | 1095 | 904 | 623 |
+  | grid of 60 by 60 | 3,456,972 | 1320 | 971 | 663 |
+  | large scene, with the denoiser | 2,228,167 | 4012 | 3125 | 1395 |
+
+  So it is used from 200,000 triangles on, if the picture has 900,000 pixels. With walks by CUDA the pieces were 18 to 39 % slower than one piece in
+  small scenes and the same in the grids, so there they have to be asked for with `BLEEDNER_GPU_QUEUES=1`.
 
 - **NVIDIA's instructions for curves** (`gpu/include/metal_stdlib`): 2^x, log2, sin and cos are instructions there, and the series that the other
   cards evaluate took longer: with the instructions the three small scenes take 5 to 13 % less. NVIDIA documents them to 2 units in the last place for

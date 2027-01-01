@@ -105,7 +105,11 @@ NVIDIA = ["-fgpu-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0"]
 # What traces on NVIDIA's ray hardware: programs for OptiX (kernels/gpu/optix.h), which the driver compiles. All such cards are sm_75 or
 # later. `last` is what is left for CUDA then, in one set for all, so that no kernel is compiled that is not used.
 OPTIX = ["-DBLEEDNER_OPTIX"]
-OPTIXSETS = ["kernels", "better", "fur", "air"]
+OPTIXSETS = ["kernels", "better", "fur", "air", "split", "around"]
+# The path tracer in pieces for scenes without strands, for NVIDIA only: CUDA shades, and OptiX only walks, or CUDA does that too.
+SPLIT = {"split": ["-DBLEEDNER_SPLIT", "-DBLEEDNER_STREAM"]}
+# The same for OptiX, which shades too: for materials that look around them while they are shaded. The driver takes longer to compile it.
+AROUND = {"around": ["-DBLEEDNER_SPLIT", "-DBLEEDNER_STREAM", "-DBLEEDNER_AROUND"]}
 LAST = {"last": ["-DBLEEDNER_LAST", "-DBLEEDNER_FUR", "-DBLEEDNER_AIR"]}
 # Apple's chips: macOS compiles the text of the kernels itself. Weather and --fast are for the CPU there.
 APPLE = "apple"
@@ -126,12 +130,16 @@ def names(which):
         return set(PENS)
     if which == "last":
         return {*NAMES[1:], *AIR[1:], *UNEVEN}
+    if which == "split":
+        return {*NAMES[1:], *QUEUES, *UNEVEN}
     trace = {"fur": "bleedner_trace_fur", "air": "bleedner_trace_air"}.get(which, "bleedner_trace")
     return {trace, *NAMES[1:], *(AIR if which == "air" else []), *(UNEVEN if which not in ("fur", "air") else [])}
 
 
 def programs(which):
     """What a set has for OptiX."""
+    if which in ("split", "around"):
+        return {"__raygen__near", "__raygen__dark", "__anyhit__light", *(["__raygen__shade"] if which == "around" else [])}
     return {"__raygen__trace", "__anyhit__light", *(["__intersection__strand", "__intersection__shade"] if which in ("fur", "air") else []),
             *(["__raygen__flakes"] if which == "air" else [])}
 
@@ -185,7 +193,7 @@ def compiled(folder, which, kind, out, form, extra=()):
         how = ["-x", "hip", *FLAGS, *CARD, f"--offload-arch={kind}", "-mcode-object-version=4",
                "-fno-hip-fp32-correctly-rounded-divide-sqrt", "--no-gpu-bundle-output"]
     clang = rays(which, kind, form) and os.environ.get("CLANG_RAYS") or os.environ.get("CLANG") or "clang++"
-    r = subprocess.run([clang, *how, *{**SETS, **INLINE, **DRAW, **BETTER, **LAST}[which], *(RAYFLAGS if rays(which, kind, form) else []), *(RAYAIR if rays(which, kind, form) and which == "air" else []),
+    r = subprocess.run([clang, *how, *{**SETS, **INLINE, **DRAW, **BETTER, **LAST, **SPLIT, **AROUND}[which], *(RAYFLAGS if rays(which, kind, form) else []), *(RAYAIR if rays(which, kind, form) and which == "air" else []),
            *(STREAM if queues(which, kind, form) else []), *extra, "draw.cpp" if which == "draw" else "kernels.cpp", "-o", out],
                        cwd=folder / ("draw" if which == "draw" else "gpu"), capture_output=True, text=True)
     if r.stderr:
@@ -445,7 +453,7 @@ def codes(file):
 def wanted(kinds, form):
     """Every set and kind that a file for these kinds has to have."""
     sets = [*SETS, *({**DRAW, **BETTER} if form > 1 else [])]
-    more = [*INLINE, *(LAST if form > 1 else [])]
+    more = [*INLINE, *([*LAST, *SPLIT] if form > 1 else [])]
     return [(s, k) for k in kinds for s in (MAC if k == APPLE else [*sets, *more] if k == "ptx" else sets)] + [(s, "optix") for s in OPTIXSETS if form > 1 and "ptx" in kinds]
 
 

@@ -4304,7 +4304,7 @@ fn card_failed(e: str) -> Result<Image, str> needs { bleedner.gpu.Gpu } {
 @inline(never)
 fn on_card(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, spp: u64, exp: f64, bloom: f64, threads: u64, mut kept: bleedner.gpu_film.Kept, lane: u64, moment: u64, last: bool) -> Result<bleedner.gpu.Picture, str> needs { bleedner.gpu.Gpu, std.tasks.Tasks } {
     let packed = gpu_pack(c, cam, rs, w, h, spp, exp, bloom, false)?
-    let grown = bleedner.gpu.Gpu.grows(!packed.blobs[PACK_AIR].is_empty(), !packed.blobs[PACK_HAIR].is_empty(), packed.better, packed.blobs[0][27].to_u64())
+    let grown = bleedner.gpu.Gpu.grows(packed)
     let extra = bleedner.gpu_film.ready(packed, grown, threads, mut kept)?
     bleedner.gpu.Gpu.picture(move packed, kept.tree, extra, lane, moment, last)
 }

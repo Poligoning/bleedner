@@ -44,6 +44,8 @@ extern "C" const Kernel standin_kernels[], standin_fur[], standin_air[];
 // The same with BLEEDNER_RAYS, for AMD code that walks trees with 4 children, and their count of walks given up.
 // The plain set for --better, if these kernels have it.
 extern "C" __attribute__((weak)) const Kernel standin_better[], standin_better_rays[];
+// The path tracer in pieces for scenes without strands, if they have it. For NVIDIA's cards only.
+extern "C" __attribute__((weak)) const Kernel standin_split[];
 extern "C" const Kernel standin_kernels_rays[], standin_fur_rays[], standin_air_rays[];
 extern "C" __attribute__((weak, visibility("default"))) unsigned bleedner_stopped;
 static const char *const STOPPED = "bleedner_stopped";
@@ -478,12 +480,15 @@ static int function(Ptr *f, Ptr module, const char *name) {
     const bool better = modules[module - 1]->set == "better";
     if (better && !&standin_better[0]) return note("the code is for --better, which is not in the stand-in"), 500;
     if (better) sets = {rays ? standin_better_rays : standin_better};
+    const bool split = modules[module - 1]->set == "split";
+    if (split && !&standin_split[0]) return note("the code is the path tracer in pieces, which is not in the stand-in"), 500;
+    if (split) sets = {standin_split};
     for (const Kernel *set : sets)
         for (; set->name; ++set)
             if (bare == set->name) {
                 entries.push_back(new Entry{bare, set->job, set->group});
                 *f = entries.size();
-                note("function %s%s%s", name, rays ? " with ray instructions" : "", better ? " for --better" : "");
+                note("function %s%s%s", name, rays ? " with ray instructions" : "", better ? " for --better" : split ? " in pieces" : "");
                 return 0;
             }
     return note("function %s is not in the stand-in", name), 500;

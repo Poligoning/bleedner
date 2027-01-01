@@ -297,19 +297,18 @@ pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu,
         let truth = made(script, draw)
         let _ = bleedner.gpu.Gpu.choose(card)
         // The scenes are too small for the queues that fur has otherwise, and for the ray hardware of an NVIDIA card, so both
-        // get a turn of their own. There is none for a card that cannot do it.
-        for other in [false, true] {
-            let queues = other && s.name == "fur" && !bleedner.gpu.MAC
-            let rays = other && s.name == "glass"
-            if lost || other && !queues && !rays {
+        // get a turn of their own, and one for the two together. There is none for a card that cannot do it.
+        for turn in 0..3 {
+            let rays = turn > 0 && s.name == "glass"
+            let queues = turn == 1 && s.name == "fur" && !bleedner.gpu.MAC || turn == 2 && rays
+            if lost || turn > 0 && !queues && !rays {
                 continue
             }
             bleedner.gpu.Gpu.queues(.Some(queues))
-            bleedner.gpu.Gpu.rays(.Some(rays))
-            if rays && !bleedner.gpu.Gpu.grows(false, false, false, 0) {
+            if !bleedner.gpu.Gpu.rays(.Some(rays)) && rays {
                 continue
             }
-            let what = if queues { "${s.what}, with queues" } else if rays { "${s.what}, by OptiX" } else { s.what.clone() }
+            let what = if rays && queues { "${s.what}, by OptiX with queues" } else if queues { "${s.what}, with queues" } else if rays { "${s.what}, by OptiX" } else { s.what.clone() }
             let r = made(script, draw)
             let (good, say) = match truth {
                 .Err(e) => (false, "the CPU: $e"),
@@ -334,7 +333,7 @@ pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu,
             if say.contains("has no room for") {
                 // Somebody else has the memory, or there is little: no fault of the card either.
                 bleedner.gpu.Gpu.queues(.None)
-                bleedner.gpu.Gpu.rays(.None)
+                let _ = bleedner.gpu.Gpu.rays(.None)
                 if there {
                     try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => () }
                 }
@@ -350,7 +349,7 @@ pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu,
         }
     }
     bleedner.gpu.Gpu.queues(.None)
-    bleedner.gpu.Gpu.rays(.None)
+    let _ = bleedner.gpu.Gpu.rays(.None)
     if there {
         try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => () }
     }

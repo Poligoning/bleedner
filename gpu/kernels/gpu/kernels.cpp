@@ -148,7 +148,8 @@ static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 2
 __attribute__((amdgpu_num_vgpr(TRACE_VGPRS)))
 #pragma clang diagnostic pop
 #endif
-#if !defined(BLEEDNER_OPTIX) && !defined(BLEEDNER_LAST)  // OptiX has programs in place of it, and the set `last` has all but what traces
+// OptiX has programs in place of it, the set `last` has all but what traces, and `split` has the pieces of ../stream.
+#if !defined(BLEEDNER_OPTIX) && !defined(BLEEDNER_LAST) && !defined(BLEEDNER_SPLIT)
 #ifdef BLEEDNER_FUR
 ENTRY(bleedner_trace) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
                                                j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, WEATHER p))

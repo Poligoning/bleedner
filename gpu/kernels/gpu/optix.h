@@ -8,6 +8,7 @@ __attribute__((__constant__)) Job bleedner_job;
 
 #define PROGRAM(name) extern "C" __attribute__((global)) void name()
 
+#ifndef BLEEDNER_SPLIT  // there the programs that start are in ../stream/stream.cpp
 PROGRAM(__raygen__trace) {
     const Job &j = bleedner_job;
     uint2 p = uint2(optix_x(), optix_y());
@@ -27,6 +28,7 @@ PROGRAM(__raygen__trace) {
                  (uint *)j.out, p);
 #endif
 }
+#endif
 
 #ifdef BLEEDNER_AIR
 PROGRAM(__raygen__flakes) {

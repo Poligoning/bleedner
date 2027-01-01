@@ -37,9 +37,8 @@ pub shareable service Gpu {
     fn wide_steps()
     /// Whether the command line asks for a card.
     fn asked() -> bool
-    /// Whether the card builds its own trees for a scene with so many triangles, with weather, with fur or for `--better`: then it
-    /// needs none of ours.
-    fn grows(air: bool, fur: bool, better: bool, triangles: u64) -> bool
+    /// Whether the card builds its own trees for this scene: then it needs none of ours.
+    fn grows(p: bleedner.render.Packed) -> bool
     /// One line per card, then why a maker has none.
     fn devices() -> str
     /// Renders a moment of a frame, and after the last one finishes the picture. `tree` is that of the triangles, `extra`
@@ -55,8 +54,9 @@ pub shareable service Gpu {
     fn give_up(why: str)
     /// Whether scenes with strands go through queues, or none for what the driver would choose: for the check of a card.
     fn queues(on: Option<bool>)
-    /// Whether NVIDIA's cards trace by OptiX, or none for what the size of the scene says: for the check too.
-    fn rays(on: Option<bool>)
+    /// Whether NVIDIA's cards find the way of rays by OptiX, or none for what the size of the scene says: for the check too. It says
+    /// whether the card in use can do so.
+    fn rays(on: Option<bool>) -> bool
     /// Whether there are a card and kernels for it, without giving it any work: what is missing if not.
     fn ready() -> Result<(), str>
     /// What is known of the kernels in use, for a report.
@@ -383,14 +383,18 @@ const DEAL: u64 = 14
 const GATHER: u64 = 15
 
 /// The plain set, that with the strands of fur, one for NVIDIA cards and simple scenes with the step of a path
-/// inlined into its loop, that with fur and weather, the plain one for `--better`, and all that OptiX leaves to CUDA.
-const SETS: [str; 6] = ["kernels", "fur", "inline", "air", "better", "last"]
+/// inlined into its loop, that with fur and weather, the plain one for `--better`, all that OptiX leaves to CUDA, and the
+/// plain path tracer in pieces, for NVIDIA cards too: with queues, in which OptiX walks or CUDA.
+const SETS: [str; 8] = ["kernels", "fur", "inline", "air", "better", "last", "split", "around"]
 const PLAIN: u64 = 0
 const FUR: u64 = 1
 const INLINE: u64 = 2
 const AIR: u64 = 3
 const BETTER: u64 = 4
 const LAST: u64 = 5
+const SPLIT: u64 = 6
+/// The same with OptiX for shading too. It has no kernels for CUDA: those of `SPLIT` do the rest.
+const AROUND: u64 = 7
 
 /// How long a launch may take, in ms. Upstream gives cards that do not draw the screen 400, but AMD's driver on Linux
 /// does not say of a card that it does.
@@ -853,7 +857,8 @@ fn Driver.load(d: Driver, id: i32, set: u64, e: Settings) -> Result<Kernels, str
     let found: [u64; 16] = [0u64; 16]
     for i in 0u64..16 {
         let weather = i >= FLAKES && i < NEED
-        if i >= NEED && (set == FUR || set == AIR || d.apple()) || weather && set != AIR && set != LAST || set == LAST && (i == TRACE || i == FLAKES) {
+        let traces = i == TRACE || i == FLAKES
+        if i >= NEED && (set == FUR || set == AIR || d.apple()) || weather && set != AIR && set != LAST || traces && (set == LAST || set == SPLIT) {
             continue
         }
         let name = if i > 0 { KERNELS[i] } else if set == FUR { "bleedner_trace_fur" } else if set == AIR { "bleedner_trace_air" } else { KERNELS[0] }
@@ -880,10 +885,10 @@ fn Driver.load(d: Driver, id: i32, set: u64, e: Settings) -> Result<Kernels, str
         return .Err("the kernels for this card are not for the tree that their file names: bleedner-gpu.kernels is of another version of Bleedner")
     }
     let queues: [u64; 4] = [0u64; 4]
-    if (set == FUR || set == AIR) && !d.apple() {
+    if (set == FUR || set == AIR || set == SPLIT) && !d.apple() {
         for i in 0..4 {
             let f = 0u64
-            let name = bleedner.text.cat2(QUEUES[i].clone(), if set == FUR { "_fur" } else { "_air" })
+            let name = bleedner.text.cat2(QUEUES[i].clone(), if set == FUR { "_fur" } else if set == AIR { "_air" } else { "" })
             let code = provide { std.mem.Arena } {
                 try { Card.function(d.function, mut f, module, std.ffi.CStr.from_str(name)?) } catch { std.Malformed { .. } => 1i32 }
             }
@@ -1090,7 +1095,7 @@ fn State.known(mut s: State) -> Settings needs { C, Card } {
 struct Loaded {
     card: Found,
     /// Of the sets of `SETS`; 0 for those not loaded yet.
-    kernels: [Kernels; 5],
+    kernels: [Kernels; 8],
     /// C's memory for what a launch hands over.
     job: u64,
     /// How many seconds to wait for the card before it counts as lost.
@@ -1113,7 +1118,7 @@ struct Loaded {
 }
 
 fn Loaded.new(card: Found, e: Settings) -> Loaded {
-    let g = Loaded { card: card.clone(), patience: e.patience, wide: false, grown: false, rays: Rays.new(), kernels: [NONE; 5], job: 0, host: .None, slots: Vec.new(), lanes: Vec.new(), dead: false, easel: Easel.new() }
+    let g = Loaded { card: card.clone(), patience: e.patience, wide: false, grown: false, rays: Rays.new(), kernels: [NONE; 8], job: 0, host: .None, slots: Vec.new(), lanes: Vec.new(), dead: false, easel: Easel.new() }
         for _ in 0..SLOTS {
             g.slots.push(Slot { p: 0, bytes: 0, words: Vec.new(), used: false })
         }
@@ -1192,14 +1197,14 @@ fn about(mut s: State) -> str needs { C, Card, std.sys.Fs } {
     let d = g.card.driver
     let kind = if d.cuda { "ptx" } else { d.kind(g.card.id) }
     let sets = ""
-    for i in 0u64..5 {
-        if g.kernels[i].each[0] != 0 {
+    for i in 0u64..8 {
+        if g.kernels[i].each[FINISH] != 0 {
             let tree = if g.kernels[i].wide { "ray hardware" } else { "plain" }
             let more = if g.kernels[i].queues[0] != 0 { " with queues" } else { "" }
             sets.push(", ${SETS[i]} $tree$more")
         }
     }
-    for i in 0u64..5 {
+    for i in 0u64..8 {
         if g.rays.sets[i].pipeline != 0 {
             sets.push(", ${SETS[i]} by OptiX")
         }
@@ -1256,7 +1261,7 @@ fn Loaded.ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> needs {
     let start = std.perf.now_ns()
     g.begin()?
     let d = g.card.driver
-    if g.kernels[set].each[0] == 0 {
+    if g.kernels[set].each[FINISH] == 0 {
         match d.load(g.card.id, set, e) {
             .Ok(k) => { g.kernels[set] = k },
             .Err(e) => return .Err("${g.card.name}: $e"),
@@ -1472,7 +1477,7 @@ priv const OUT: u64 = 104
 priv const SIZE: u64 = 106
 priv const SETTINGS: u64 = 108
 priv const BATCH: u64 = 112
-priv const KNOBS: u64 = 116
+const KNOBS: u64 = 116
 priv const WEATHER: u64 = 118
 priv const DEPTH: u64 = 120
 
@@ -1494,6 +1499,8 @@ struct Work {
     kernels: [u64; 16],
     stopped: u64,
     queues: [u64; 4],
+    /// Whether the kernels are those in pieces for a scene without strands, which have no whole path tracer beside them.
+    apart: bool,
     /// C's memory for the job.
     at: u64,
     busy: f64,
@@ -1505,6 +1512,12 @@ struct Work {
     card: f64,
     /// Of each kernel how often it ran, how long in all and at most, in ms.
     spent: [(u64, f64, f64); 16],
+    /// Of the queues: how many places there is room for, with how many ways to lights, the longest launch, and how long the walks of paths, the shading and the ways
+    /// to lights took in all, in ms. Only known if somebody asks.
+    places: u64,
+    each: u64,
+    longest: f64,
+    pieces: (f64, f64, f64),
     /// What OptiX has of this set, if it traces in place of the kernels.
     optix: Optix,
     programs: Programs,
@@ -1615,23 +1628,31 @@ priv fn Work.piece(mut r: Work, mut j: [u32; 124], w: u64, first: u64, batch: u6
 fn queues_pay(pixels: u64, set: u64, wide: bool) -> bool { pixels >= QUEUE_FROM && !(set == AIR && wide) }
 
 /// From this many pixels on, a little less than 1280 x 720.
-priv const QUEUE_FROM: u64 = 900000
+const QUEUE_FROM: u64 = 900000
 /// The most pixels that go through the queues at once, and the least that are worth it.
 priv const QUEUE_MOST: u64 = 0x20_0000
 priv const QUEUE_LEAST: u64 = 0x8_0000
 
+/// The most rounds that are launched without a stop.
+const ROUNDS: u64 = 64
+
+/// Where among the counters the words of a deal lie, and how many portions of it are taken: as in kernels/stream/stream.h.
+priv const FLOW_DEAL: u64 = 200
+priv const FLOW_NEXT: u64 = 240
+/// How many portions are dealt out to the queues at once, 64 bytes each.
+priv const DEALT: u64 = 0x40_0000
+
 /// The bytes of the four blocks for `n` pixels with `each` ways to lights: see gpu/kernels/README.md.
-priv fn queue_bytes(n: u64, each: u64) -> [u64; 4] { [284 * n, 1024 + 64 * n, 16 * n, 64 * n * each] }
+priv fn queue_bytes(n: u64, each: u64, split: bool) -> [u64; 4] { [(if split { 300 } else { 284 }) * n, 1024 + 64 * n, 16 * n, 64 * n * each] }
 
 /// Traces all samples with queues: a kernel walks the rays of a round, one shades what they met and one walks the ways
 /// to lights. False if the card has no room for it or it does not come to an end: `bleedner_trace` has to do it then, which
-/// begins anew.
-fn Work.queued(mut r: Work, mut g: Loaded, job: [u32; 124]) -> Result<bool, str> needs { C, Card, std.sys.Stdio } {
+/// begins anew. It traces `samples` samples, from `begin` on.
+fn Work.queued(mut r: Work, mut g: Loaded, job: [u32; 124], begin: u64, samples: u64) -> Result<bool, str> needs { C, Card, std.sys.Stdio } {
     let j = job
     let d = r.driver
     let w = j[20].to_u64()
     let h = j[21].to_u64()
-    let samples = j[22].to_u64()
     let lights = j[25].to_u64()
     let each = std.num.max((if lights > 4 { 2 } else { lights }) + (if j[64] != 0 { 1 } else { 0 }) + (if j[26] != 0 { 1 } else { 0 }), 1)
     // As much of the picture at once as takes no more than half of the memory that is free.
@@ -1639,7 +1660,7 @@ fn Work.queued(mut r: Work, mut g: Loaded, job: [u32; 124]) -> Result<bool, str>
     let rows = 0u64
     while rows == 0 {
         let some = if w * h <= pixels { h } else { std.num.min(std.num.max(pixels / w / 8 * 8, 8), h) }
-        let bytes = queue_bytes(w * some, each)
+        let bytes = queue_bytes(w * some, each, r.split())
         let more = 0u64
         for i in 0..4 {
             if g.slots[S_QUEUES + i].bytes < bytes[i] {
@@ -1668,87 +1689,114 @@ fn Work.queued(mut r: Work, mut g: Loaded, job: [u32; 124]) -> Result<bool, str>
             }
         }
     }
+    r.places = w * rows
+    r.each = each
     for i in 0..4 {
         put64(mut j, IMAGES + i * 2, g.slots[S_QUEUES + i].p)
     }
     let counts = g.slots[S_QUEUES + 1].p
     let start = std.perf.now_ns()
-    // Paths in fur have no fixed end, only a chance to end at each step.
-    let limit = samples * 256 + 4096
     let rounds = 0u64
     let parts = 0u64
-    let longest = 0.0
+    r.longest = 0.0
+    r.pieces = (0.0, 0.0, 0.0)
     let y = 0u64
     while y < h {
         let some = std.num.min(rows, h - y)
         let n = w * some
         j[SIZE] = w.to_u32()
         j[SIZE + 1] = some.to_u32()
-        set4(mut j, BATCH, each, samples, 0, y)
+        set4(mut j, BATCH, each, samples, begin, y)
         j[KNOBS] = 0
         j[KNOBS + 1] = 0
-        r.count(counts, 0)?
-        longest = bleedner.math.fmax(longest, r.groups(0, j, (w + 7) / 8 * ((some + 7) / 8))?)
+        r.count(counts, 0, [0u32; 12], 0)?
+        r.longest = bleedner.math.fmax(r.longest, r.groups(0, j, (w + 7) / 8 * ((some + 7) / 8))?)
         r.wait(QUEUES[0])?
-        r.count(counts, n)?
-        // So many rounds without a stop as stay well inside the time that a launch may take.
-        let most = 1u64
-        let side = 0u32
-        let done = 0u64
-        while n > 0 {
-            if done > limit {
-                if r.told {
-                    std.sys.Stdio.eprintln("gpu: the queues have not come to an end after $done rounds")
-                }
-                return .Ok(false)
-            }
-            let t = std.perf.now_ns()
-            for k in 0..most {
-                j[KNOBS] = k.to_u32()
-                j[KNOBS + 1] = side
-                longest = bleedner.math.fmax(longest, r.groups(1, j, (n + 63) / 64)?)
-                longest = bleedner.math.fmax(longest, r.groups(2, j, (n + 63) / 64)?)
-                longest = bleedner.math.fmax(longest, r.groups(3, j, (n * each + 63) / 64)?)
-                side = 1 - side
-            }
-            r.wait("the queues")?
-            let took = ms(t) / 1000.0
-            // What the card has counted is the size of the next launches, so it is not taken on trust.
-            let b: Vec<u8> = bleedner.math.filled(1024, 0u8)
-            d.ok(Card.download(d.download, mut b, counts, size(1024)), "the counts of the queues")?
-            let left = n
-            for k in 0..most + 1 {
-                let now = le(b, k * 4)
-                if now > left || le(b, (128 + k) * 4) > now * each {
-                    return .Err("the card has miscounted the rays of the picture")
-                }
-                left = now
-            }
-            n = left
-            done += most
-            if took * 2.0 < r.busy * 0.4 && most < 64 {
-                most *= 2
-            } else if took > r.busy * 0.5 && most > 1 {
-                most /= 2
-            }
-            if n > 0 {
-                r.count(counts, n)?
-            }
-        }
+        let .Some(done) = r.rounds(j, n, each, [0u32; 12])? else { return .Ok(false) }
         rounds += done
         parts += 1
         y += some
     }
     if r.told {
-        std.sys.Stdio.eprintln(bleedner.text.cat9("gpu: queues ran ", rounds, " rounds in ", parts, " parts, ", bleedner.text.fixed(ms(start), 1), " ms, the longest launch ", bleedner.text.fixed(longest, 1), " ms"))
+        std.sys.Stdio.eprintln(bleedner.text.cat9("gpu: queues ran ", rounds, " rounds in ", parts, " parts, ", bleedner.text.fixed(ms(start), 1), " ms, the longest launch ", bleedner.text.fixed(r.longest, 1), " ms"))
     }
     .Ok(true)
 }
 
+/// Has the card go round until all paths that `start` began have ended, `n` places with up to `each` ways to lights. `deal` is what
+/// kernels/stream/stream.h has as Deal. Gives the number of rounds, or none if they do not come to an end.
+priv fn Work.rounds(mut r: Work, job: [u32; 124], places: u64, each: u64, deal: [u32; 12]) -> Result<Option<u64>, str> needs { C, Card, std.sys.Stdio } {
+    let j = job
+    let n = places
+    let d = r.driver
+    let counts = j[IMAGES + 2].to_u64() | (j[IMAGES + 3].to_u64() << 32)
+    // Paths in fur have no fixed end, only a chance to end at each step. Places that take other portions go on for longer.
+    let limit = j[BATCH + 1].to_u64() * 256 + 4096 + deal[7].to_u64() / std.num.max(n, 1) * 2048
+    // As many as there are places have been dealt out.
+    let next = n.to_u32()
+    r.count(counts, n, deal, next)?
+    let optix = r.programs.pipeline != 0
+    if optix {
+        r.hand_over(j)?
+    }
+    // So many rounds without a stop as stay well inside the time that a launch may take.
+    let most = 1u64
+    let side = 0u32
+    let done = 0u64
+    while n > 0 {
+        if done > limit {
+            if r.told {
+                std.sys.Stdio.eprintln("gpu: the queues have not come to an end after $done rounds")
+            }
+            return .Ok(.None)
+        }
+        let t = std.perf.now_ns()
+        for k in 0..most {
+            j[KNOBS] = k.to_u32()
+            j[KNOBS + 1] = side
+            let near = if optix { r.walk(r.programs.trace, k, side.to_u64(), n)? } else { r.groups(1, j, (n + 63) / 64)? }
+            let shade = if r.programs.shade != 0 { r.walk(r.programs.shade, k, side.to_u64(), n)? } else { r.groups(2, j, (n + 63) / 64)? }
+            let dark = if optix { r.walk(r.programs.flakes, k, side.to_u64(), n * each)? } else { r.groups(3, j, (n * each + 63) / 64)? }
+            r.longest = bleedner.math.fmax(r.longest, bleedner.math.fmax(near, bleedner.math.fmax(shade, dark)))
+            r.pieces = (r.pieces.0 + near, r.pieces.1 + shade, r.pieces.2 + dark)
+            side = 1 - side
+        }
+        r.wait("the queues")?
+        let took = ms(t) / 1000.0
+        // What the card has counted is the size of the next launches, so it is not taken on trust.
+        let b: Vec<u8> = bleedner.math.filled(1024, 0u8)
+        d.ok(Card.download(d.download, mut b, counts, size(1024)), "the counts of the queues")?
+        let left = n
+        for k in 0..most + 1 {
+            let now = le(b, k * 4)
+            if now > left || le(b, (128 + k) * 4) > now * each {
+                return .Err("the card has miscounted the rays of the picture")
+            }
+            left = now
+        }
+        n = left
+        done += most
+        if took * 2.0 < r.busy * 0.4 && most < ROUNDS {
+            most *= 2
+        } else if took > r.busy * 0.5 && most > 1 {
+            most /= 2
+        }
+        if n > 0 {
+            next = le(b, FLOW_NEXT * 4).to_u32()
+            r.count(counts, n, deal, next)?
+        }
+    }
+    .Ok(.Some(done))
+}
+
 /// Sets the counters of the queues to 0, but for the first, which is the number of pixels at work.
-priv fn Work.count(mut r: Work, at: u64, n: u64) -> Result<(), str> needs { C, Card } {
+priv fn Work.count(mut r: Work, at: u64, n: u64, deal: [u32; 12], next: u32) -> Result<(), str> needs { C, Card } {
     let c: [u32; 256] = [0u32; 256]
     c[0] = n.to_u32()
+    for i in 0u64..12 {
+        c[FLOW_DEAL + i] = deal[i]
+    }
+    c[FLOW_NEXT] = if deal[7] > 0 { next } else { 0u32 }
     r.driver.ok(Card.upload(r.driver.upload, at, c, size(1024)), "the counts of the queues")
 }
 
@@ -1766,7 +1814,7 @@ priv fn Work.groups(mut r: Work, i: u64, j: [u32; 124], n: u64) -> Result<f64, s
 }
 
 /// Waits until the card is done. It is asked again and again, as a wait in the driver could not end if the card hangs.
-priv fn Work.wait(mut r: Work, what: str) -> Result<(), str> needs { C, Card } {
+fn Work.wait(mut r: Work, what: str) -> Result<(), str> needs { C, Card } {
     let d = r.driver
     let t = std.perf.now_ns()
     while d.busy() {
@@ -1918,16 +1966,19 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
     let set = usual
     let programs = NO_PROGRAMS
     if extra.grown {
-        set = rays_set(!p.blobs[10].is_empty(), !p.blobs[9].is_empty(), p.better)
+        set = rays_set(p, e.queues)
         g.rays_ready(set, e)?
         g.begin()?
         programs = g.rays.sets[set]
     } else {
+        if g.card.driver.cuda && splits(p, false, e.queues) && !around(p) {
+            set = SPLIT
+        }
         g.ready(set, e)?
     }
     let d = g.card.driver
-    let k = if extra.grown { g.rays.last } else { g.kernels[set] }
-    let r = Work { driver: d, optix: g.rays.optix, programs, kernels: k.each, stopped: k.stopped, queues: k.queues, at: g.job, busy: g.card.busy, told: e.told, patience: e.patience * 1000.0, dead: false, card: 0.0, spent: [(0u64, 0.0, 0.0); 16] }
+    let k = if set == SPLIT || set == AROUND { g.kernels[SPLIT] } else if extra.grown { g.rays.last } else { g.kernels[set] }
+    let r = Work { driver: d, optix: g.rays.optix, programs, kernels: k.each, stopped: k.stopped, queues: k.queues, apart: set == SPLIT || set == AROUND, at: g.job, busy: g.card.busy, told: e.told, patience: e.patience * 1000.0, dead: false, card: 0.0, places: 0, each: 1, longest: 0.0, pieces: (0.0, 0.0, 0.0), spent: [(0u64, 0.0, 0.0); 16] }
     // A previous moment may have had weather even if this one has none.
     if !extra.grown {
         r.kernels[FALL] = g.kernels[AIR].each[FALL]
@@ -2024,11 +2075,11 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
         }
     }
     let strands = p.blobs[9].len() / 12
-    if !(e.queues ?? queues_pay(count, set, wide)) || strands == 0 {
+    if set != SPLIT && set != AROUND && (!(e.queues ?? queues_pay(count, set, wide)) || strands == 0) {
         r.queues = [0u64; 4]
     }
     // From here on only the card is at work. If it hangs, nothing more is asked of it.
-    let done = r.work(mut g, mut j, falls, previous, flakes, p.settings, p.denoise, lane, moment, last, ms(start), teach, p.sky, p.spread && !MAC && moment == 0 && last && p.blobs[0][22] > (if p.adaptive { 4u32 } else { 47 }))
+    let done = r.work(mut g, mut j, falls, previous, flakes, p.settings, p.denoise, lane, moment, last, ms(start), teach, p.sky, p.spread && !MAC && moment == 0 && last && p.blobs[0][22] > (if p.adaptive { 4u32 } else { 47 }), usual, e)
     g.dead = g.dead || r.dead
     done
 }
@@ -2083,6 +2134,41 @@ fn Work.passes(mut r: Work, job: [u32; 124], first: u64, samples: u64, move befo
     .Ok(move pieces)
 }
 
+/// Whether the path tracer is in pieces for a scene without strands.
+priv fn Work.split(r: Work) -> bool { r.apart && r.queues[0] != 0 }
+
+/// Has the queues trace `many` portions of the second pass from number `first` on.
+priv fn Work.dealt(mut r: Work, mut g: Loaded, job: [u32; 124], lists: u64, within: u64, sums: u64, some: u64, first: u64, many: u64) -> Result<bool, str> needs { C, Card, std.sys.Stdio } {
+    if many == 0 {
+        return .Ok(true)
+    }
+    let j = job
+    let n = std.num.min(many, r.places)
+    let each = r.each
+    for i in 0..4 {
+        put64(mut j, IMAGES + i * 2, g.slots[S_QUEUES + i].p)
+    }
+    j[SIZE] = n.to_u32()
+    j[SIZE + 1] = 1
+    set4(mut j, BATCH, each, PORTION, some, 0)
+    j[KNOBS] = 0
+    j[KNOBS + 1] = 0
+    let deal: [u32; 12] = [0u32; 12]
+    for i in 0u64..3 {
+        let p = [lists, within, sums][i]
+        deal[i * 2] = (p & 0xffff_ffff).to_u32()
+        deal[i * 2 + 1] = (p >> 32).to_u32()
+    }
+    deal[6] = first.to_u32()
+    deal[7] = many.to_u32()
+    deal[8] = some.to_u32()
+    r.count(g.slots[S_QUEUES + 1].p, 0, deal, 0)?
+    let _ = r.groups(0, j, (n + 63) / 64)?
+    r.wait(QUEUES[0])?
+    let done = r.rounds(j, n, each, deal)?
+    .Ok(done.is_some())
+}
+
 /// How many portions are traced before their sums are added up, 64 bytes each: more than the 64 pixels of a tile can have.
 priv const PORTIONS: u64 = 0x10_0000
 priv const PORTION: u64 = 4
@@ -2095,6 +2181,7 @@ fn Work.spread(mut r: Work, mut g: Loaded, job: [u32; 124], some: u64, took: f64
     let j = job
     let start = std.perf.now_ns()
     let d = r.driver
+    let split = r.split()
     let w = j[20].to_u64()
     let h = j[21].to_u64()
     let spp = j[22].to_u64()
@@ -2107,7 +2194,10 @@ fn Work.spread(mut r: Work, mut g: Loaded, job: [u32; 124], some: u64, took: f64
     let without = g.room(S_IMAGES, count * 16, what)?
     let need = g.room(S_IMAGES + 1, std.num.max(count * 16, count * 8 + tiles * 256), what)?
     let lists = g.room(S_IMAGES + 3, std.num.max(count * 16, 65536 + tiles * 4), what)?
-    let sums = g.room(S_IMAGES + 4, std.num.max(count * 16, PORTIONS * 64), what)?
+    // More at once for the queues, where every deal ends with rounds of few paths, if that takes no more than a quarter of what is free.
+    let (free, _) = d.memory_left()
+    let room = if split && free / 4 > DEALT * 64 { DEALT } else { PORTIONS }
+    let sums = g.room(S_IMAGES + 4, std.num.max(count * 16, room * 64), what)?
     let soft = need + count * 4
     let within = need + count * 8
     g.send(lists, bleedner.math.filled32(NEEDS * 2, 0u32), what)?
@@ -2155,13 +2245,19 @@ fn Work.spread(mut r: Work, mut g: Loaded, job: [u32; 124], some: u64, took: f64
     while t0 < tiles {
         // As many whole tiles as there is room for their sums.
         let t1 = t0 + 1
-        while t1 < tiles && first[t1 + 1].to_u64() - first[t0].to_u64() <= PORTIONS {
+        while t1 < tiles && first[t1 + 1].to_u64() - first[t0].to_u64() <= room {
             t1 += 1
         }
         let from = first[t0].to_u64()
         let end = first[t1].to_u64()
         j[KNOBS] = from.to_u32()
         let at = from
+        if split {
+            if !r.dealt(mut g, j, lists, within, sums, some, from, end - from)? {
+                return .Err("the samples of the second pass have not come to an end")
+            }
+            at = end
+        }
         while at < end {
             let n = std.num.min(groups, (end - at + 63) / 64)
             set4(mut j, BATCH, at, PORTION, some, end)
@@ -2195,7 +2291,7 @@ priv fn fitting(pieces: Vec<Piece>, aim: f64) -> u64 {
     std.num.max(bleedner.math.fmin(aim / bleedner.math.fmax(all, 1e-9), 64.0).to_u64(), 1)
 }
 
-fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], previous: u64, flakes: u64, settings: [f32; 4], denoised: bool, lane: u64, moment: u64, last: bool, build: f64, teach: u64, sky: Vec<f64>, two: bool) -> Result<Picture, str> needs { C, Card, std.sys.Stdio } {
+fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], previous: u64, flakes: u64, settings: [f32; 4], denoised: bool, lane: u64, moment: u64, last: bool, build: f64, teach: u64, sky: Vec<f64>, two: bool, usual: u64, e: Settings) -> Result<Picture, str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
     let d = r.driver
     let told = r.told
     let w = j[20].to_u64()
@@ -2205,7 +2301,35 @@ fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], pre
     let count = w * h
     let spread = two
     let start = std.perf.now_ns()
-    if r.queues[0] == 0 || !r.queued(mut g, j)? {
+    let traced = false
+    if r.split() {
+        // In pieces, both passes.
+        let some = if spread { bleedner.render.gpu_first(samples) } else { samples }
+        traced = r.queued(mut g, j, 0, some)?
+        if traced && spread && !r.spread(mut g, j, some, ms(start))? {
+            traced = r.queued(mut g, j, some, samples - some)?
+        }
+        if told && traced {
+            let (near, shade, dark) = r.pieces
+            let spent = bleedner.text.cat7("paths ", bleedner.text.fixed(near, 1), ", shading ", bleedner.text.fixed(shade, 1), ", lights ", bleedner.text.fixed(dark, 1), " ms")
+            std.sys.Stdio.eprintln("gpu: of the queues, $spent")
+        }
+    } else if r.queues[0] != 0 {
+        traced = r.queued(mut g, j, 0, samples)?
+    }
+    if !traced {
+        if r.apart && r.programs.flakes != 0 {
+            // The pieces had no room, or the file lacks one: the whole path tracer, with the same trees.
+            g.rays_ready(PLAIN, e)?
+            g.begin()?
+            r.programs = g.rays.sets[PLAIN]
+        } else if r.apart {
+            g.ready(usual, e)?
+            r.kernels[TRACE] = g.kernels[usual].each[TRACE]
+            r.stopped = g.kernels[usual].stopped
+        }
+        r.apart = false
+        r.queues = [0u64; 4]
         let pieces: Vec<Piece> = Vec.new()
         let some = 0u64
         if teach > 0 {
@@ -2343,25 +2467,24 @@ pub layer Gpu.Live: Gpu needs { C, Card, std.sys.Fs, std.sys.Stdio } {
     let state: std.sync.Mutex<State> = State.new()
     let early: std.sync.Mutex<Early> = Early.new()
     // What `grows` has said of each set, so that nobody waits for the picture of another thread to hear it again.
-    let grown: std.sync.Mutex<[Option<bool>; 5]> = std.sync.Mutex.new([.None, .None, .None, .None, .None])
-    // And whether BLEEDNER_GPU_RAYS has it that every scene is for OptiX.
-    let always: std.sync.Mutex<Option<bool>> = std.sync.Mutex.new(.None)
+    let grown: std.sync.Mutex<[Option<bool>; 8]> = std.sync.Mutex.new([.None, .None, .None, .None, .None, .None, .None, .None])
+    // And what BLEEDNER_GPU_RAYS and BLEEDNER_GPU_QUEUES have it that every scene is for.
+    let wished: std.sync.Mutex<Option<(Option<bool>, Option<bool>)>> = std.sync.Mutex.new(.None)
 
-    fn grows(air: bool, fur: bool, better: bool, triangles: u64) -> bool {
-        let set = rays_set(air, fur, better)
-        if triangles < GROWN_FROM || air || fur {
-            let said = always.with { mut a => a }
-            let all = match said {
-                .Some(b) => b,
-                .None => {
-                    let b = state.with { mut s => s.known().rays ?? false }
-                    always.with { mut a => a = .Some(b) }
-                    b
-                },
-            }
-            if !all {
-                return false
-            }
+    fn grows(p: bleedner.render.Packed) -> bool {
+        let said = wished.with { mut a => a }
+        let (rays, queues) = match said {
+            .Some(b) => b,
+            .None => {
+                let b = state.with { mut s => (s.known().rays, s.known().queues) }
+                wished.with { mut a => a = .Some(b) }
+                b
+            },
+        }
+        let set = rays_set(p, queues)
+        let from = if set == SPLIT || set == AROUND { SPLIT_FROM } else { GROWN_FROM }
+        if !(rays ?? (p.blobs[0][27].to_u64() >= from && set != AIR && set != FUR)) {
+            return false
         }
         let known = grown.with { mut k => k[set] }
         if known is .Some(b) {
@@ -2473,24 +2596,29 @@ pub layer Gpu.Live: Gpu needs { C, Card, std.sys.Fs, std.sys.Stdio } {
             e.queues = on
             s.settings = .Some(e)
         }
+        wished.with { mut a => a = .None }
         grown.with { mut k =>
-            for i in 0..5 {
+            for i in 0..8 {
                 k[i] = .None
             }
         }
     }
 
-    fn rays(on: Option<bool>) {
+    fn rays(on: Option<bool>) -> bool {
         state.with { mut s =>
             let e = s.known()
             e.rays = on
             s.settings = .Some(e)
         }
-        always.with { mut a => a = .None }
+        wished.with { mut a => a = .None }
         grown.with { mut k =>
-            for i in 0..5 {
+            for i in 0..8 {
                 k[i] = .None
             }
+        }
+        state.with { mut s =>
+            s.settle(early)
+            (on ?? false) && rays_for(mut s, SPLIT)
         }
     }
 

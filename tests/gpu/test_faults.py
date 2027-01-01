@@ -45,6 +45,7 @@ SCENES = {
     "sky": f'b = box(1) | mat("clay")\nworld(hdri="{WORK}/tile.hdr")\n',
     "round": 'a = box(1) | mat("clay")\nb = sphere(0.4, at=(1,0,0)) | mat("glass")\nlight("point", at=(1,-2,2), power=100)\nlight("sun", dir=(-0.5,0.4,-1), power=2)\n'
              'camera((4*sin(t*2), -4*cos(t*2), 2), (0,0,0), fov=40)\nrender(frames=8, fps=10)\n',
+    "wax": 'b = box(0.8, at=(0,0,0.4)) | mat(color=(0.9,0.8,0.6), subsurface=0.8)\nc = sphere(0.3, at=(0.8,0,0.3)) | mat("clay")\n',
     "film": 'b = box(1) | mat("clay") | move(t,0,0)\nrender(frames=3, fps=10)\n',
 }
 for name, text in SCENES.items():
@@ -450,9 +451,9 @@ class Faults(unittest.TestCase):
         self.fell_back(r, files=True)
         self.assertEqual(len(r.files), 3)
 
-    def queues(self, scene, api="hip"):
+    def queues(self, scene, api="hip", **more):
         """A good picture made with the queues for scenes with strands. Skips the test if the program does not know them."""
-        r = self.render(api, "--gpu", scene=scene, BLEEDNER_GPU_QUEUES=1, BLEEDNER_STANDIN_GUARD=1)
+        r = self.render(api, "--gpu", scene=scene, BLEEDNER_GPU_QUEUES=1, BLEEDNER_STANDIN_GUARD=1, **more)
         self.sane(r)
         self.assertEqual(r.code, 0, r.text)
         if not any("bleedner_stream_" in s for s in r.log):
@@ -553,6 +554,72 @@ class Faults(unittest.TestCase):
             self.assertEqual((r.code, r.count("launch .* bleedner_stream_")), (0, 0), r.text)
         self.assertEqual(plain[0].out.read_bytes(), plain[1].out.read_bytes())
 
+    # ---- The path tracer in pieces for scenes without strands, which only NVIDIA's cards have.
+    def test_pieces_make_the_same_picture(self):
+        """Glass, motion, a transparent ground, and with the denoiser two passes, the second in portions."""
+        for scene, spp, size in (("plain", 4, "96x54"), ("clear", 9, "65x33"), ("blur", 4, "96x54"), ("texture", 4, "96x54"), ("sky", 4, "96x54"), ("open", 4, "96x54"),
+                                 ("closed", 48, "96x64"), ("product", 64, "97x61"), ("clearproduct", 48, "96x64"), ("plain", 1, "1x1")):
+            with self.subTest(scene=scene, spp=spp):
+                plain = self.render("cuda", "--gpu", scene=scene, spp=spp, size=size, BLEEDNER_GPU_TIMES=1)
+                self.assertEqual((plain.code, plain.count("launch .* bleedner_stream_")), (0, 0), plain.text)
+                for more in ({}, {"BLEEDNER_GPU_SLICE": 1}, {"BLEEDNER_STANDIN_THREADS": 1}):
+                    r = self.render("cuda", "--gpu", scene=scene, spp=spp, size=size, BLEEDNER_GPU_QUEUES=1, BLEEDNER_GPU_TIMES=1, BLEEDNER_STANDIN_GUARD=1, **more)
+                    self.sane(r)
+                    self.assertEqual(r.code, 0, r.text)
+                    self.assertGreater(r.count("launch .* bleedner_stream_"), 0, r.text)
+                    self.assertEqual(r.count("launch .* bleedner_trace"), 0, "both ways for one picture")
+                    self.assertEqual("spread by noise" in r.text, "spread by noise" in plain.text)
+                    self.assertEqual(r.out.read_bytes(), plain.out.read_bytes())
+
+    def test_no_pieces_by_cuda_for_what_looks_around(self):
+        r = self.render("cuda", "--gpu", scene="wax", BLEEDNER_GPU_QUEUES=1, BLEEDNER_STANDIN_GUARD=1)
+        self.by_trace(r, self.render("cuda", "--gpu", scene="wax"))
+
+    def test_pieces_without_their_kernels_or_room(self):
+        # The second pass wants 67 MB for its portions, with the pieces or without.
+        for scene, spp, sizes in (("clear", 4, (1, 3, 5, 7, 9, 12, 24)), ("closed", 48, (5, 40, 66, 72, 80, 100, 200, 400))):
+            plain = self.render("cuda", "--gpu", scene=scene, spp=spp)
+            good = self.queues(scene, "cuda", spp=spp)
+            found = [s for s in good.log if " function " in s]
+            at = next(i for i, s in enumerate(found) if "bleedner_stream_" in s) + 1
+            r = self.render("cuda", "--gpu", scene=scene, spp=spp, BLEEDNER_GPU_QUEUES=1, BLEEDNER_STANDIN_FAULT=f"function@{at}+=500")
+            self.sane(r)
+            self.assertEqual(r.count("launch .* bleedner_stream_"), 0)
+            self.by_trace(r, plain)
+            seen = set()
+            for mb in sizes:
+                with self.subTest(scene=scene, mb=mb):
+                    r = self.render("cuda", "--gpu", scene=scene, spp=spp, BLEEDNER_GPU_QUEUES=1, BLEEDNER_STANDIN_MB=mb, BLEEDNER_STANDIN_GUARD=1)
+                    self.sane(r)
+                    self.assertIn((r.code, r.files), ((0, ["a.png"]), (1, [])), r.text)
+                    if r.code == 0:
+                        seen.add(r.count("launch .* bleedner_stream_") > 0)
+                        self.assertEqual(r.out.read_bytes(), plain.out.read_bytes())
+            self.assertEqual(seen, {True} if spp > 4 else {False, True})
+
+    def test_pieces_that_go_wrong(self):
+        """Counts that cannot be, in the first pass and the second, launches that hang, and rounds without an end."""
+        for scene, spp, pixels in (("clear", 4, 96 * 54), ("closed", 48, 96 * 54)):
+            good = self.queues(scene, "cuda", spp=spp)
+            last = good.count("counts \\d+ read")
+            self.assertGreater(last, 1)
+            for fault in (f"counts@1={pixels + 1}", "counts@1=4294967295", "ways@1=4294967295"):
+                with self.subTest(scene=scene, fault=fault):
+                    self.refused(self.render("cuda", "--gpu", scene=scene, spp=spp, BLEEDNER_GPU_QUEUES=1, BLEEDNER_STANDIN_FAULT=fault), "miscounted the rays")
+            for k in (1, 3, good.count("launch") // 2):
+                with self.subTest(scene=scene, hang=k):
+                    self.refused(self.render("cuda", "--gpu", scene=scene, spp=spp, BLEEDNER_GPU_QUEUES=1, BLEEDNER_GPU_PATIENCE=0.3, BLEEDNER_STANDIN_FAULT=f"launch@{k}=hang"), "has not answered for")
+        plain = self.render("cuda", "--gpu", scene="clear")
+        r = self.render("cuda", "--gpu", scene="clear", BLEEDNER_GPU_QUEUES=1, BLEEDNER_STANDIN_FAULT="counts@1+=1")
+        self.assertGreater(r.count("launch .* bleedner_stream_"), 1000)
+        self.by_trace(r, plain)
+
+    def test_each_call_memory_pieces(self):
+        self.each_call("clear", "alloc", "upload", BLEEDNER_GPU_QUEUES=1)
+
+    def test_each_call_work_pieces(self):
+        self.each_call("clear", "launch", "wait", "load", "function", "select", BLEEDNER_GPU_QUEUES=1)
+
     def each_call(self, scene, *calls, **env):
         """Wherever it stops: an error or the CPU's picture, no file, no free of what is free, and all memory back."""
         good = self.render("hip", "--gpu", scene=scene, **env)
@@ -564,7 +631,12 @@ class Faults(unittest.TestCase):
         apis = ["cuda", "hip"]
         if env.get("BLEEDNER_GPU_QUEUES"):  # only those that have them
             apis = [a for a in apis if self.render(a, "--gpu", scene=scene, **env).count("launch .* bleedner_stream_")]
-            self.assertIn("hip", apis)
+            self.assertTrue(apis)
+            if "hip" not in apis:  # the path tracer in pieces
+                good = self.render(apis[0], "--gpu", scene=scene, **env)
+                self.assertEqual(good.code, 0, good.text)
+                many |= {"alloc": good.count("alloc"), "launch": good.count("launch"), "function": max(good.count("function"), 9)}
+                many |= {"upload": many["alloc"], "wait": many["launch"]}
         for call in calls:
             # With queues there are hundreds of launches: then the first 20, the last 20 and some between.
             n = many[call]

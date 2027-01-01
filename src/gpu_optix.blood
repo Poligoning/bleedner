@@ -36,20 +36,23 @@ struct Optix {
 struct Programs {
     /// 0 if it is not loaded.
     pipeline: u64,
-    /// C's memory with the tables of programs: that which starts with a path for each pixel, and that for flakes, or 0.
+    /// C's memory with the tables of programs: that which starts with a path for each pixel, and that for flakes, or 0. Of the
+    /// path tracer in pieces that which walks the paths, and that which walks the ways to lights.
     trace: u64,
     flakes: u64,
-    /// Memory on the card for what a launch hands over.
+    /// That which shades in pieces, or 0 if CUDA does it.
+    shade: u64,
+    /// Memory on the card for what a launch hands over. The pieces have one for each round that is launched without a stop.
     job: u64,
 }
 
-const NO_PROGRAMS: Programs = Programs { pipeline: 0, trace: 0, flakes: 0, job: 0 }
+const NO_PROGRAMS: Programs = Programs { pipeline: 0, trace: 0, flakes: 0, shade: 0, job: 0 }
 
 /// The ray hardware of the card in use.
 struct Rays {
     optix: Optix,
     /// By the places of `SETS`.
-    sets: [Programs; 5],
+    sets: [Programs; 8],
     /// The kernels for all that does not trace.
     last: Kernels,
     /// Why it is not used, once that is known.
@@ -58,7 +61,7 @@ struct Rays {
     trees: [u64; 2],
 }
 
-fn Rays.new() -> Rays { Rays { optix: Optix { calls: [0u64; 48], context: 0 }, sets: [NO_PROGRAMS; 5], last: NONE, why: .None, trees: [0u64; 2] } }
+fn Rays.new() -> Rays { Rays { optix: Optix { calls: [0u64; 48], context: 0 }, sets: [NO_PROGRAMS; 8], last: NONE, why: .None, trees: [0u64; 2] } }
 
 // ---- Memory of C's for what OptiX reads and writes.
 
@@ -186,6 +189,7 @@ priv fn Loaded.programs(mut g: Loaded, set: u64, code: Vec<u8>, mut k: Desk) -> 
     let o = g.rays.optix
     let d = g.card.driver
     let fur = set == FUR || set == AIR
+    let split = set == SPLIT || set == AROUND
     let log = k.blank(1024)
     let long = k.blank(2)
     let fresh: [u32; 2] = [4096u32, 0u32]
@@ -212,7 +216,7 @@ priv fn Loaded.programs(mut g: Loaded, set: u64, code: Vec<u8>, mut k: Desk) -> 
     let of_light: Vec<u32> = with64(bleedner.math.filled32(14, 0u32), [(6u64, module), (8u64, light)])
     of_light[0] = 0x2424u32
     let list: Vec<u32> = Vec.new()
-    let start = with64(bleedner.math.filled32(14, 0u32), [(2u64, module), (4u64, k.text("__raygen__trace"))])
+    let start = with64(bleedner.math.filled32(14, 0u32), [(2u64, module), (4u64, k.text(if split { "__raygen__near" } else { "__raygen__trace" }))])
     start[0] = 0x2421u32
     add(mut list, start)
     let miss: Vec<u32> = bleedner.math.filled32(14, 0u32)
@@ -227,8 +231,13 @@ priv fn Loaded.programs(mut g: Loaded, set: u64, code: Vec<u8>, mut k: Desk) -> 
             add(mut list, strand)
         }
     }
-    if set == AIR {
-        let flakes = with64(bleedner.math.filled32(14, 0u32), [(2u64, module), (4u64, k.text("__raygen__flakes"))])
+    if set == AROUND {
+        let shade = with64(bleedner.math.filled32(14, 0u32), [(2u64, module), (4u64, k.text("__raygen__shade"))])
+        shade[0] = 0x2421u32
+        add(mut list, shade)
+    }
+    if set == AIR || split {
+        let flakes = with64(bleedner.math.filled32(14, 0u32), [(2u64, module), (4u64, k.text(if split { "__raygen__dark" } else { "__raygen__flakes" }))])
         flakes[0] = 0x2421u32
         add(mut list, flakes)
     }
@@ -256,7 +265,7 @@ priv fn Loaded.programs(mut g: Loaded, set: u64, code: Vec<u8>, mut k: Desk) -> 
     table[7] = 1u32
     table[10] = 32u32
     table[11] = hits
-    let tables = room(64, 128)
+    let tables = room(64, 192)
     if tables == 0 {
         return .Err("no memory for the programs")
     }
@@ -264,7 +273,11 @@ priv fn Loaded.programs(mut g: Loaded, set: u64, code: Vec<u8>, mut k: Desk) -> 
     let _ = C.fill_words(tables, trace, size(64))
     let flakes = with64(move trace, [(0u64, there + (n - 1) * 32)])
     let _ = C.fill_words(tables + 64, flakes, size(64))
-    .Ok(Programs { pipeline: number_at(line_up), trace: tables, flakes: if set == AIR { tables + 64 } else { 0u64 }, job: d.room(JOB * 4, "the programs")? })
+    if set == AROUND {
+        let shade = with64(move flakes, [(0u64, there + (n - 2) * 32)])
+        let _ = C.fill_words(tables + 128, shade, size(64))
+    }
+    .Ok(Programs { pipeline: number_at(line_up), trace: tables, shade: if set == AROUND { tables + 128 } else { 0u64 }, flakes: if set == AIR || split { tables + 64 } else { 0u64 }, job: d.room(JOB * 4 * (if split { ROUNDS * 2 } else { 1u64 }), "the programs")? })
 }
 
 /// Gets the ray hardware ready for a set. An error is no fault of the picture: the kernels for CUDA can trace it too.
@@ -297,7 +310,9 @@ fn Loaded.rays_ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> ne
     let made = g.programs(set, code, mut k)
     give_back(k.at)
     g.rays.sets[set] = made?
-    if g.rays.last.each[FINISH] == 0 {
+    if set == SPLIT || set == AROUND {
+        g.ready(SPLIT, e)?
+    } else if g.rays.last.each[FINISH] == 0 {
         g.rays.last = d.load(g.card.id, LAST, e)?
     }
     if e.told {
@@ -349,9 +364,61 @@ fn rays_for(mut s: State, set: u64) -> bool needs { C, Card, std.sys.Fs, std.sys
 /// From so many triangles on OptiX is quicker than the kernels for CUDA. In smaller trees a walk is so short that these gain more by
 /// keeping their lanes together: see docs/GPU.md. So do scenes with fur or weather of any size, with their queues.
 const GROWN_FROM: u64 = 400000
+/// The same where the path tracer goes in pieces, as it does in large pictures.
+const SPLIT_FROM: u64 = 200000
 
 /// The set that a picture needs, as OptiX has it: it has no other for simple scenes.
-fn rays_set(air: bool, fur: bool, better: bool) -> u64 { if air { AIR } else if fur { FUR } else if better { BETTER } else { PLAIN } }
+fn rays_set(p: bleedner.render.Packed, queues: Option<bool>) -> u64 {
+    if !p.blobs[10].is_empty() { AIR } else if !p.blobs[9].is_empty() { FUR } else if p.better { BETTER } else if splits(p, true, queues) { if around(p) { AROUND } else { SPLIT } } else { PLAIN }
+}
+
+/// Whether the path tracer goes in pieces for a scene without strands on an NVIDIA card. By OptiX that is quicker for every scene, if
+/// the picture is large enough for the launches of the rounds not to count. By CUDA alone it is not, so there it has to be asked for.
+fn splits(p: bleedner.render.Packed, rays: bool, queues: Option<bool>) -> bool {
+    if p.better || !p.blobs[9].is_empty() || !p.blobs[10].is_empty() {
+        return false
+    }
+    queues ?? (rays && p.blobs[0][20].to_u64() * p.blobs[0][21].to_u64() >= QUEUE_FROM)
+}
+
+/// Whether a material scatters light below its surface or gathers dirt. Both look around them while they are shaded, for which there
+/// is no tree of ours if OptiX has the trees.
+fn around(p: bleedner.render.Packed) -> bool {
+    let m = 0u64
+    while m + 56 <= p.blobs[4].len() {
+        if std.f32.from_bits(p.blobs[4][m + 26]) > 0.0f32 || std.f32.from_bits(p.blobs[4][m + 27]) > 0.0f32 {
+            return true
+        }
+        m += 56
+    }
+    false
+}
+
+/// Hands over the jobs of all rounds that may be launched without a stop, those that read the first list and then the others.
+fn Work.hand_over(r: Work, job: [u32; 124]) -> Result<(), str> needs { C, Card } {
+    let j = job
+    let all: Vec<u32> = Vec.with_capacity<u32>(JOB * ROUNDS * 2)
+    for side in 0u64..2 {
+        for k in 0..ROUNDS {
+            j[KNOBS] = k.to_u32()
+            j[KNOBS + 1] = side.to_u32()
+            add(mut all, j)
+        }
+    }
+    r.driver.ok(Card.upload(r.driver.upload, r.programs.job, all, size(JOB * 4 * ROUNDS * 2)), "the rounds of the queues")
+}
+
+/// Has OptiX start one of the programs in pieces for up to n rays of a list.
+fn Work.walk(mut r: Work, program: u64, round: u64, side: u64, n: u64) -> Result<f64, str> needs { C, Card } {
+    let t = std.perf.now_ns()
+    let what = if program == r.programs.trace { "the ways of paths" } else if program == r.programs.flakes { "the ways to lights" } else { "what rays met" }
+    r.optix.call(O_LAUNCH, [r.programs.pipeline, 0, r.programs.job + (side * ROUNDS + round) * JOB * 4, JOB * 4, program, n, 1, 1, 0, 0, 0, 0], what)?
+    if !r.told {
+        return .Ok(0.0)
+    }
+    r.wait(what)?
+    .Ok(ms(t))
+}
 
 // ---- Trees.
 

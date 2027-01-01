@@ -31,6 +31,9 @@ def build(out, kernels=KERNELS, windows=False):
             waits += [pool.submit(one, "better" + rays, "set.cpp", f"-I{kernels}", f"-I{kernels}/include", f"-DSET=standin_better{rays}", "-DCALLED=inline",
                                   "-Wno-unknown-attributes", "-fno-strict-aliasing", "-fno-math-errno", "-DBLEEDNER_BETTER", *(["-DBLEEDNER_RAYS"] if rays else []))
                       for rays in ("", "_rays")]
+        if queues and "BLEEDNER_SPLIT" in (Path(kernels) / "../stream/stream.cpp").read_text() + (Path(kernels) / "../stream/stream.h").read_text():
+            waits += [pool.submit(one, "split", "set.cpp", f"-I{kernels}", f"-I{kernels}/include", "-DSET=standin_split", "-DCALLED=inline",
+                                  "-Wno-unknown-attributes", "-fno-strict-aliasing", "-fno-math-errno", "-DBLEEDNER_SPLIT", *queues)]
         if (Path(kernels) / "../draw/draw.cpp").exists():
             waits += [pool.submit(one, "draw", "draw.cpp", f"-I{kernels}", f"-I{kernels}/include", "-DCALLED=inline", "-Wno-unknown-attributes",
                                   "-fno-strict-aliasing", "-fno-math-errno")]

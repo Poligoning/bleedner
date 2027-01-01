@@ -97,11 +97,13 @@ A known gap: on gfx1100 the queues became 1.7 times as slow when a kernel used a
 
 ## NVIDIA's cards
 
-Scenes of 400,000 triangles and more are traced with the card's ray hardware, through OptiX. In smaller ones, and with fur or weather, the
-kernels for CUDA were quicker, so they are used there (`gpu/kernels/README.md` has the times). The pictures are the same within the noise, and
-`BLEEDNER_GPU_RAYS=0` or `1` decides it for all scenes.
+Scenes of 200,000 triangles and more are traced with the card's ray hardware, through OptiX, and in pieces: OptiX walks all rays of a round, CUDA
+shades what they met, and between the two the paths lie in the card's memory, up to 1 GB at 1920x1080 as with fur. Pictures of fewer than 900,000
+pixels are traced by OptiX in one go, from 400,000 triangles on. In smaller scenes, and with fur or weather, the kernels for CUDA were quicker, so
+they are used there (`gpu/kernels/README.md` has the times). The pictures are the same within the noise. `BLEEDNER_GPU_RAYS=0` or `1` decides about
+OptiX for all scenes, and `BLEEDNER_GPU_QUEUES=0` or `1` about the pieces.
 
-- **The first large scene takes 6 to 9 seconds longer**, as the driver compiles the programs for OptiX. It keeps them, and from then on that takes
+- **The first large scene takes 2 to 6 seconds longer**, as the driver compiles the programs for OptiX. It keeps them, and from then on that takes
   about 0.1 s.
 - **If no screen and no other program uses the card, every start takes about 1.5 s longer**, as the driver wakes the card each time. On such a machine let
   `nvidia-persistenced` run, or `sudo nvidia-smi -pm 1` until the next restart: a small picture then took 0.26 in place of 1.73 s.
@@ -112,13 +114,14 @@ seconds, from the finished scene to the picture, the middle of three runs; Blend
 
 | Scene | Triangles | Bleedner 1.1.0 | now | Blender |
 |---|---|---|---|---|
-| `examples/roblox/house` | 1,320 | 1.59 | 1.44 | 3.1 |
+| `examples/roblox/house` | 1,320 | 1.58 | 1.44 | 3.1 |
 | `examples/roblox/crate` | 988 | 1.66 | 1.45 | 3.0 |
-| `examples/roblox/stair_tower` | 1,112 | 1.51 | 1.30 | 3.1 |
-| 900 clay balls and one of glass | 864,972 | 4.47 | 3.64 | 3.6 |
-| 3,600 of them | 3,456,972 | 5.46 | 3.96 | 3.9 |
+| `examples/roblox/stair_tower` | 1,112 | 1.50 | 1.30 | 3.1 |
+| 900 clay balls and one of glass | 864,972 | 4.47 | 2.59 | 3.6 |
+| 3,600 of them | 3,456,972 | 5.46 | 2.84 | 3.9 |
+| a scene with pictures, 1800x1200 | 2,228,167 | 26.3 | 8.8 | 17.0 |
 
-So Bleedner is about twice as quick in small scenes and as quick in large ones.
+So Bleedner is about twice as quick in small scenes and in that with pictures, and 1.4 times as quick in the balls.
 
 With the denoiser the samples go where the noise is from 48 on ([SAMPLING.md](SAMPLING.md)), which works on this card too. At 1920x1080, the
 middle of three runs, and how far each picture is from one of 2,048 samples:
@@ -225,7 +228,8 @@ fur the queues are still used from 900,000 pixels on, though they are a little s
 
 Without the card's ray hardware it gained as much as with it, before the usual way became quicker: with the plain kernels on the same
 card, fur at 1920x1080 and 16 samples took 1.6 in place of 3.3 seconds. They take up to 1 GB more of the card's memory at 1920x1080 with one or two lights, and works in smaller parts, or goes back
-to the usual way, if there is less. `BLEEDNER_GPU_QUEUES=0` turns it off, `1` turns it on for every size.
+to the usual way, if there is less. `BLEEDNER_GPU_QUEUES=0` turns it off, `1` turns it on for every size. On NVIDIA's cards large scenes without
+fur go through such queues too, see [above](#nvidias-cards).
 
 For looking closer: `BLEEDNER_GPU_TIMES=1` says how long each kernel ran,
 `BLEEDNER_GPU_RAYS=0` leaves an NVIDIA card's ray hardware alone and `1` uses it for every scene, `BLEEDNER_GPU_PATIENCE=10` gives up on a card after 10 seconds. `BLEEDNER_GPU_LIB=FILE` with `BLEEDNER_GPU_API=hip` or `cuda` loads

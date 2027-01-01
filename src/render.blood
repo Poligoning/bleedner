@@ -552,10 +552,10 @@ fn Ctx.note(c: Ctx, at: u64, v: f64, by: f64, mark: u64) {
     poke(c.spots[at], mark + n)
 }
 
-/// The (u, v) where a ray `fp` metres wide met a surface, with how much of the picture that
-/// covers, and the directions of u and v on the surface; zeros where it has no UVs.
+/// The (u, v) where a ray `fp` metres wide met a surface, with a number above 0, the directions of u and v on
+/// the surface, and how much of the picture's width and of its height the ray covers; zeros where it has no UVs.
 @inline(never)
-fn Ctx.uv(c: Ctx, mat: u64, on: (u64, f64, f64), fp: f64) -> [bleedner.math.V3; 3] {
+fn Ctx.uv(c: Ctx, mat: u64, on: (u64, f64, f64), fp: f64) -> [bleedner.math.V3; 4] {
     let n = c.mats[mat].tscale
     if n < 0.0 {
         let k = c.bvh.attrs[on.0].edge.to_u64() * 3 + (-n).to_u64()
@@ -572,12 +572,14 @@ fn Ctx.uv(c: Ctx, mat: u64, on: (u64, f64, f64), fp: f64) -> [bleedner.math.V3; 
             let v = t.e2.mul(p.x).sub(t.e1.mul(q.x))
             let o = a.add(p.mul(on.1)).add(q.mul(on.2))
             // Where all of a triangle has one colour, `d` is 0.
-            o.z = bleedner.math.fmax(fp * d.abs() / bleedner.math.fmax(bleedner.math.fmin(u.len(), v.len()), 1e-30), 1e-9)
+            let wide = fp * d.abs() / bleedner.math.fmax(u.len(), 1e-30)
+            let high = fp * d.abs() / bleedner.math.fmax(v.len(), 1e-30)
+            o.z = 1.0
             let dsg = d.signum()
-            return [o, u.mul(dsg).norm(), v.mul(dsg).norm()]
+            return [o, u.mul(dsg).norm(), v.mul(dsg).norm(), bleedner.math.v3(wide, high, 0.0)]
         }
     }
-    [bleedner.math.V3.zero(), bleedner.math.V3.zero(), bleedner.math.V3.zero()]
+    [bleedner.math.V3.zero(), bleedner.math.V3.zero(), bleedner.math.V3.zero(), bleedner.math.V3.zero()]
 }
 
 /// The point `on` of a triangle and its two sides, where they were before the part was bent.

@@ -50,7 +50,7 @@ MAGIC = b"BLEEDNR\0"
 # Which kernels belong to which program: the same number as ABI in src/gpu.blood, which takes no file with another. Raise it in both
 # with every change of what they agree on (`Job`, the blobs, the names of the kernels), and also whenever the kernels' pictures
 # change, so that card and CPU never differ without a message because of an old file.
-ABI = 5
+ABI = 6
 JOB = 496
 NONE = 0xffffffff
 TARGET = b"amdgcn-amd-amdhsa--"

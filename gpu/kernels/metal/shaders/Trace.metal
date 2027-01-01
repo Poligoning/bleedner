@@ -13,6 +13,7 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
     const bool laid = raw.pattern.w < 0.0f, bent = rest != 0u;
     Sheet sheet;
     sheet.at = sheet.u = sheet.v = 0.0f;
+    sheet.covers = 0.0f;
     // The two frames of a bent triangle, now and before.
     float3x3 from = float3x3(0.0f, 0.0f, 0.0f), to = from;
     if (bent || laid) {
@@ -30,7 +31,8 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
                 float turn = s1.x*s2.y - s2.x*s1.y;
                 float3 u = e1*s2.y - e2*s1.y, v = e2*s1.x - e1*s2.x;
                 sheet.at = at + s1*uv.x + s2*uv.y;
-                sheet.at.z = max(pix * abs(turn) / max(min(length(u), length(v)), 1e-30f), 1e-9f);
+                sheet.at.z = 1.0f;
+                sheet.covers = pix * abs(turn) / max(float2(length(u), length(v)), 1e-30f);
                 // Where all of a triangle has one colour, turn is 0; match CPU V3::norm().
                 sheet.u = unit_or_z(turn < 0.0f ? -u : u);
                 sheet.v = unit_or_z(turn < 0.0f ? -v : v);

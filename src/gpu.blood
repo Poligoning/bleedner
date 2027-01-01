@@ -321,7 +321,7 @@ priv fn part(file: [u8], at: u64) -> Option<Vec<u8>> {
 /// changes, and also whenever the kernels' pictures do, so that card and CPU never differ without a message because of an old file.
 /// 2: lists of rounded edges, and the tables of `--better`. 3: light through clear glass. 4: a shadow by one walk, and a denoiser
 /// that keeps textures.
-priv const ABI: u64 = 5
+priv const ABI: u64 = 6
 
 /// The code of a set for one kind of card, as gfx1036 or gfx90a:sramecc+:xnack-, or ptx: see gpu/build.py for the file.
 /// With it, whether it walks trees with four children a node.

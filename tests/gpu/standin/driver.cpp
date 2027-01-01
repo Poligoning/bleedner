@@ -16,10 +16,12 @@ static ssize_t own_path(char *to, size_t room) { return readlink("/proc/self/exe
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <time.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -34,6 +36,7 @@ static ssize_t own_path(char *to, size_t room) { return readlink("/proc/self/exe
 #endif
 #define API extern "C" SHOWN int
 typedef uint64_t Ptr;
+#include "optix_state.h"
 
 struct Kernel {
     const char *name;
@@ -44,9 +47,14 @@ extern "C" const Kernel standin_kernels[], standin_fur[], standin_air[];
 // The same with BLEEDNER_RAYS, for AMD code that walks trees with 4 children, and their count of walks given up.
 // The plain set for --better, if these kernels have it.
 extern "C" __attribute__((weak)) const Kernel standin_better[], standin_better_rays[];
+// Those that know frosted glass.
+extern "C" __attribute__((weak)) const Kernel standin_frost[], standin_frost_rays[], standin_frostair[], standin_frostair_rays[];
+// The path tracer in pieces for scenes without strands, if they have it. For NVIDIA's cards only.
+extern "C" __attribute__((weak)) const Kernel standin_split[];
 extern "C" const Kernel standin_kernels_rays[], standin_fur_rays[], standin_air_rays[];
 extern "C" __attribute__((weak, visibility("default"))) unsigned bleedner_stopped;
 static const char *const STOPPED = "bleedner_stopped";
+extern "C" __attribute__((weak)) const Kernel standin_looks[], standin_looks_rays[], standin_looksair[], standin_looksair_rays[], standin_drawlook[];
 extern "C" __attribute__((weak)) const Kernel standin_draw[];  // draw.cpp, if these kernels have it
 static const size_t JOB = 512;  // the largest
 
@@ -64,9 +72,9 @@ static size_t number(const char *name, size_t otherwise) {
     _exit(99);
 }
 
-enum Call { INIT, COUNT, NAME, MEMORY, ATTRIBUTE, VERSION, KIND, SELECT, LOAD, FUNCTION, GLOBAL, HOST, ALLOC, FREE, UPLOAD, DOWNLOAD, LAUNCH, WAIT, QUERY, EXIT, CALLS };
+enum Call { INIT, COUNT, NAME, MEMORY, ATTRIBUTE, VERSION, KIND, SELECT, LOAD, FUNCTION, GLOBAL, HOST, ALLOC, FREE, UPLOAD, DOWNLOAD, LAUNCH, WAIT, QUERY, EXIT, OPTIX, CALLS };
 static const char *const CALL[] = {"init", "count", "name", "memory", "attribute", "version", "kind", "select", "load", "function", "global", "host",
-                                   "alloc", "free", "upload", "download", "launch", "wait", "query", "exit"};
+                                   "alloc", "free", "upload", "download", "launch", "wait", "query", "exit", "optix"};
 struct Fault {
     int call;       // CALLS for "lost", CALLS + 1 for "stopped", CALLS + 2 for "counts", CALLS + 3 for "ways"
     size_t at;      // the call it is for, from 1; 0 for every one
@@ -272,7 +280,8 @@ static int alloc(Ptr *p, size_t n) {
     if (n > told_memory || used > told_memory - n) return note("alloc %zu bytes = 2, %zu of %zu in use", n, used, told_memory), 2;
     Block b = {n, nullptr, 0};
     if (told_guard) {
-        size_t room = (n + 15) & ~(size_t)15, pages = (room + 4095) & ~(size_t)4095;
+        const size_t step = *word("BLEEDNER_STANDIN_OPTIX", "") ? 127 : 15;  // OptiX wants its memory at multiples of 128
+        size_t room = (n + step) & ~step, pages = (room + 4095) & ~(size_t)4095;
         b.mapped = pages + 4096;
         b.map = mmap(nullptr, b.mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (b.map == MAP_FAILED || mprotect((char *)b.map + pages, 4096, PROT_NONE)) misused("no memory of its own left");
@@ -478,12 +487,24 @@ static int function(Ptr *f, Ptr module, const char *name) {
     const bool better = modules[module - 1]->set == "better";
     if (better && !&standin_better[0]) return note("the code is for --better, which is not in the stand-in"), 500;
     if (better) sets = {rays ? standin_better_rays : standin_better};
+    const std::string &own = modules[module - 1]->set;
+    if (own == "looks" || own == "looksair" || own == "drawlook") {
+        if (!&standin_looks[0]) return note("the code is for patterns with a relief, which are not in the stand-in"), 500;
+        sets = {own == "drawlook" ? standin_drawlook : own == "looks" ? rays ? standin_looks_rays : standin_looks : rays ? standin_looksair_rays : standin_looksair};
+    }
+    if (own == "frost" || own == "frostair") {
+        if (!&standin_frost[0]) return note("the code is for frosted glass, which is not in the stand-in"), 500;
+        sets = {own == "frost" ? rays ? standin_frost_rays : standin_frost : rays ? standin_frostair_rays : standin_frostair};
+    }
+    const bool split = modules[module - 1]->set == "split";
+    if (split && !&standin_split[0]) return note("the code is the path tracer in pieces, which is not in the stand-in"), 500;
+    if (split) sets = {standin_split};
     for (const Kernel *set : sets)
         for (; set->name; ++set)
             if (bare == set->name) {
                 entries.push_back(new Entry{bare, set->job, set->group});
                 *f = entries.size();
-                note("function %s%s%s", name, rays ? " with ray instructions" : "", better ? " for --better" : "");
+                note("function %s%s%s", name, rays ? " with ray instructions" : "", better ? " for --better" : split ? " in pieces" : "");
                 return 0;
             }
     return note("function %s is not in the stand-in", name), 500;
@@ -734,3 +755,6 @@ __attribute__((destructor)) static void finish() { enter(EXIT); }
 
 // Last in the file: the lists above are made in order, and would empty what was read before.
 static const bool started = (start(), true);
+
+// ---- OptiX.
+#include "optix_driver.h"

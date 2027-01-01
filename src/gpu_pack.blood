@@ -8,15 +8,19 @@ namespace bleedner.render
 /// A scene for the kernels.
 pub struct Packed {
     /// In the order of `bleedner_render`: the configuration (68 words), the corners of the triangles (12 a triangle), their
-    /// normals (12), the rounded edges (4), materials (56), lights (28), emitters (4), textures (4) and their
+    /// normals (12), the rounded edges (4), materials (56, or 68 with `looks`), lights (28), emitters (4), textures (4) and their
     /// pixels (4), the pieces of fur (12), the weather (12 or none), and what falls (16 a flake).
     pub blobs: Vec<Vec<u32>>,
     /// Exposure, tone map, bloom and lens.
     pub settings: [f32; 4],
     pub denoise: bool,
+    /// For Intel's denoiser in place of the card's: which of `oidn.NAMES` was asked for, and its threads.
+    pub cleaner: Option<(u64, u64)>,
     /// Whether it is for the kernels of `--better`: the pixels of the sky's picture have other fourth numbers then, and tables
     /// behind them (see gpu/kernels/README.md).
     pub better: bool,
+    /// Whether it is for the kernels that know the patterns and layers of rich.blood: a material has 68 words then.
+    pub looks: bool,
     /// Whether `--better` was asked for, but this scene has what those kernels do not know.
     pub plain: bool,
     /// Whether a card can sample this picture in two passes, the second where the noise is, and whether `--adaptive` asks for it.
@@ -162,6 +166,24 @@ fn pack_material(m: bleedner.mesh.Material, tex: (bleedner.math.V3, f64, bleedne
     to.push(m.ti[2].to_u32())
     to.push(m.brush.to_u32())
 }
+
+/// Whether the kernels for the patterns and layers of rich.blood are wanted, and for normal maps that are boxed on.
+fn looks_in(mats: Vec<bleedner.mesh.Material>) -> bool {
+    for m in mats {
+        if m.rich > 0u8 || m.ti[4] > 0u8 && m.tscale >= 0.0 {
+            return true
+        }
+    }
+    false
+}
+
+/// What `RawMat` has more in those kernels: how the part lies, and of a layer `o` where it lies.
+fn pack_lay(l: bleedner.mesh.Lay, kind: f64, much: f64, size: f64, mut to: Vec<u32>) {
+    push_4(mut to, l.kind.to_f64(), l.axis.to_f64(), l.a, l.b)
+    push_4(mut to, l.low, kind, much, size)
+    push_v(mut to, l.mid, 0u32)
+}
+
 
 /// `Light`: seven vectors.
 @inline(never)
@@ -346,9 +368,36 @@ fn gpu_pack(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, 
         }
     }
 
-    let materials: Vec<u32> = bleedner.math.room<u32>(count * 56)
+    let looks = looks_in(c.mats)
+    let materials: Vec<u32> = bleedner.math.room<u32>(count * if looks { 68 } else { 56 })
+    // The layers come after all materials.
+    let next = count
     for i in 0..count {
         pack_material(c.mats[i], c.tex[i], mut materials)
+        if looks {
+            let m = c.mats[i]
+            if m.more is .Some(x) && !x.over.is_empty() {
+                let at = materials.len() - 1
+                if x.over.len() > 15 || next - i >= 0x10_0000 {
+                    return .Err("The GPU supports fewer materials that lie over others; use --cpu")
+                }
+                materials[at] = materials[at] | (x.over.len().to_u32() << 8) | ((next - i).to_u32() << 12)
+                next += x.over.len()
+            }
+            pack_lay(m.lay(), if m.has_edges() { 1.0 } else { 0.0 }, m.grooves, 0.0, mut materials)
+        }
+    }
+    if looks {
+        for i in 0..count {
+            let m = c.mats[i]
+            if m.more is .Some(x) {
+                for o in x.over {
+                    pack_material(o.mat, c.tex[i], mut materials)
+                    // Behind the point, half of how much its grooves show.
+                    pack_lay(x.lay, o.kind.to_f64() + 0.5 * bleedner.math.clamp(o.mat.grooves, 0.0, 1.0) * 0.999, o.much, o.size, mut materials)
+                }
+            }
+        }
     }
     let lights: Vec<u32> = bleedner.math.room<u32>(c.lights.len() * 28)
     for i in 0..c.lights.len() {
@@ -365,10 +414,12 @@ fn gpu_pack(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, 
     }
 
     let a = c.air
-    let weather = a.lit || a.much > 0.0 || a.low > 0.0 || a.wet > 0.0
-    // The kernels for `--better` know neither strands nor weather. The usual ones find the right light too, with more noise.
+    // Of the kernels for frosted glass those with strands know weather too, and ask how it is.
+    let frost = c.frost.1 > 0.0
+    let weather = a.lit || a.much > 0.0 || a.low > 0.0 || a.wet > 0.0 || frost && !c.hair.tris.is_empty() && !bleedner.gpu.MAC
+    // The kernels for `--better` know neither strands nor weather nor frosted glass. The usual ones find the right light too, with more noise.
     let asked = c.better && !rs.fast
-    let better = asked && c.hair.tris.is_empty() && !weather
+    let better = asked && c.hair.tris.is_empty() && !weather && !frost && !looks
     // The same goes for two passes. How the second is spread is for the denoiser.
     let spread = !rs.fast && c.hair.tris.is_empty() && !weather && rs.denoise
     let taught = better && !c.env.strips.is_empty()
@@ -411,7 +462,7 @@ fn gpu_pack(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, 
         std.tasks.par_for_chunks_mut(mut pixels[from * 4..(from + some) * 4], PACK_EACH * 4) { (part: u64, mut to: [u32]) -> () =>
             for k in 0..to.len() / 4 {
                 let j = part * PACK_EACH + k
-                put_v(mut to, k * 4, img.at(j), if !env { 0u32 } else if better { word(c.env.in_row(j)) } else { word(c.env.cdf[j]) })
+                put_v(mut to, k * 4, if env { c.env.colour(j) } else { img.at(j) }, if !env { 0u32 } else if better { word(c.env.in_row(j)) } else { word(c.env.cdf[j]) })
             }
         }
     }
@@ -493,7 +544,12 @@ fn gpu_pack(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, 
     for v in [w, h, spp, c.bounces, ground.1, c.lights.len(), c.emit_tri.len(), n, rs.seed & 0xffff_ffff, rs.seed >> 32] {
         cfg.push(v.to_u32())
     }
-    cfg.push(if clear { 1u32 } else { 0u32 })
+    // Of frosted glass the least and the largest roughness, see `frosted` in Intersect.metal.
+    cfg.push(if clear { 1u32 } else if c.frost.1 > 0.0 {
+        2u32 | (std.num.max((c.frost.0.sqrt() * 4095.0).to_u64(), 1u64).to_u32() << 8) | (std.num.min((c.frost.1.sqrt() * 4095.0).to_u64() + 1, 4095u64).to_u32() << 20)
+    } else {
+        0u32
+    })
     cfg.push(if c.clear { 1u32 } else { 0u32 })
     push_v(mut cfg, world.top, word(world.strength))
     push_v(mut cfg, world.horizon, word(world.physical))
@@ -511,7 +567,9 @@ fn gpu_pack(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, 
         blobs: [move cfg, move corners, move normals, move edges, move materials, move lights, move emitters, move images, move pixels, move hair, move air, move fall],
         settings: [exposure.to_f32(), rs.tonemap.to_f64().to_f32(), glow, lens.to_f32()],
         denoise: rs.denoise && spp < 4096,
+        cleaner: .None,
         better,
+        looks,
         plain: asked && !better,
         spread,
         adaptive: c.adaptive && !rs.fast,

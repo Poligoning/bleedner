@@ -1760,7 +1760,8 @@ pub enum Job {
         }
         // A level or a steep way off takes in more of it.
         let wide = t * c.pix / bleedner.math.fmax(surf.ng.by(d).abs(), 0.1)
-        let (m, n0) = c.material(surf.mat, surf.p, surf.n, surf.on, d, wide * 2.5, t * c.pix)
+        // The grooves of brushed metal fade by themselves before they are too fine.
+        let (m, n0) = c.material(surf.mat, surf.p, surf.n, surf.on, d, wide * if c.mats[surf.mat].aniso > 0.0 { 1.2 } else { 2.5 }, t * c.pix)
         let n = if c.air.wet > 0.0 { wet(c.air, mut m, surf.p, n0) } else { n0 }
         // Bumps finer than a pixel would only be noise.
         let raw = c.mats[surf.mat]

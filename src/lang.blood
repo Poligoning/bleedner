@@ -934,6 +934,8 @@ pub struct RenderSettings {
     /// No `bounces=` was given, so a scene with glass or water gets more of them.
     pub deep: bool,
     pub denoise: bool,
+    /// Which denoiser, by its place in `oidn.NAMES`.
+    pub denoiser: u64,
     pub exposure: f64,
     /// No exposure= given: a picture lit far too brightly is exposed for its light.
     pub meter: bool,
@@ -961,6 +963,8 @@ pub struct RenderSettings {
     /// Animation length in frames, and frames a second.
     pub frames: f64,
     pub fps: f64,
+    /// The line that set one of the two, 0 if none did.
+    pub line: u64,
     /// RGBA output: alpha is camera-ray coverage; no ground or backdrop, the sky still lights.
     pub transparent: bool,
     /// Drawn as games do it, without rays (see draw.rt).
@@ -969,6 +973,8 @@ pub struct RenderSettings {
     pub better: bool,
     /// On the CPU, samples go where noise is left to see: see `uneven` and `want` in render.blood.
     pub adaptive: bool,
+    /// Lamps and the sun larger than they are, 0..1: see `soften` in render.blood.
+    pub soft: f64,
 }
 
 /// Only collected for scene GLBs. Each placement follows the same slot in parts,
@@ -1112,6 +1118,7 @@ pub fn Scene.new() -> Scene  {
             bounces: 6,
             deep: true,
             denoise: true,
+            denoiser: bleedner.oidn.AUTO,
             exposure: (0.0),
             meter: true,
             shutter: (0.0),
@@ -1129,10 +1136,12 @@ pub fn Scene.new() -> Scene  {
             photo: false,
             frames: (1.0),
             fps: (30.0),
+            line: 0,
             transparent: false,
             fast: false,
             better: false,
             adaptive: false,
+            soft: (0.0),
         },
         units: bleedner.text.st("m"),
         log: Vec.new(),
@@ -1342,6 +1351,9 @@ pub struct Interp {
     pub time: [f64; 3],
     /// Weights that bind() worked out, by what they were for: kept from frame to frame.
     pub binds: Vec<bleedner.rig.Bind>,
+    /// What body() made, by what it goes by, with its weights.
+    mold: bleedner.people.Mold,
+    people: Vec<(u64, bleedner.mesh.Mesh, Vec<bleedner.rig.Rest>, u64)>,
     pub held: Held,
     /// The functions of anim.txt, once cycle() has read them, and whether one is running.
     moves: Vec<Func>,
@@ -1349,6 +1361,8 @@ pub struct Interp {
     moves_prog: Vec<Stmt>,
     /// A number for what `funcs` is now and one for `moves`, never given twice.
     defs: [u64; 2],
+    /// Skeletons made before, each with the arguments of its skeleton(): a script makes the same one in every frame.
+    bones: Vec<Bones>,
     /// Scripts and texts that were parsed before: the next frame needs them again.
     texts: Vec<(str, Vec<Stmt>)>,
     moving: bool,
@@ -1361,7 +1375,13 @@ pub struct Interp {
     /// Set while only the poses of bound parts count, for the clips of a GLB: then the statement for a part
     /// that need not be bent for it (see `unread`) sets `still`.
     pub posing: bool,
+    /// What `rest_of` gives for the parts that a skeleton bends in the first frame.
+    pub steady: Vec<u64>,
     still: bool,
+    /// What `unread` gave for each statement: 0 not asked yet, 1 no, 2 yes.
+    pub quiet: Vec<u8>,
+    /// Set with an empty part as the first argument of bind(), in place of one that is found to rest as before.
+    rested: bool,
     /// The number of the clip that runs.
     clip: u64,
     /// What jiggle() worked out, kept from frame to frame.
@@ -1369,6 +1389,9 @@ pub struct Interp {
     /// The parts that drop() named, for the end of the script, each with four vectors (see `bleedner.fall.Tumble.new`), and the world
     /// that came of it, kept from frame to frame.
     drops: Vec<str>,
+    /// The line of each drop(), and that of the first person().
+    fell: Vec<u64>,
+    person: u64,
     ways: Vec<[simd<f32, 4>; 4]>,
     world: Option<bleedner.fall.Tumble>,
     /// For each part of the scene that a variable holds: a number that this value has too, see `Value.Mesh`. And the last one given.
@@ -1389,7 +1412,8 @@ pub struct Interp {
     pub set: u64,
     /// Parts that come out the same in every frame, each with the variables that hold a part and were
     /// read for it, and where the script makes them.
-    kept: Vec<(str, bleedner.mesh.Mesh)>,
+    /// The number is that of `rig.mark`, or 0 until `rests` asks.
+    kept: Vec<(str, bleedner.mesh.Mesh, u64)>,
     kept_at: Vec<u64>,
     /// The cuts and adds not yet done to the part that the first argument of a call gave, or that a
     /// variable holds, and the name of that one; whether the next call can leave its own there.
@@ -1413,6 +1437,45 @@ pub struct Interp {
     frame: (u64, u64),
     /// Set in the copies that `side_by_side` makes, which start no threads of their own.
     inner: bool,
+    /// Whether to look for more errors after the first, and all that were found, that one first; no more than one if it is empty.
+    pub every: bool,
+    pub errors: Vec<str>,
+    /// The files that what comes after the first error asks for, as in `missing_assets`.
+    pub sought: Vec<(str, u64)>,
+}
+
+/// What a call of skeleton() gave.
+struct Bones { pos: Vec<Value>, kw: Vec<(str, str, Value)>, rig: bleedner.rig.Rig }
+
+/// Whether two values are the same plain ones to the bit: numbers, words and lists of them.
+fn same_value(a: Value, b: Value) -> bool {
+    match a {
+        Value.Num(x) => b is Value.Num(u) && x.to_bits() == u.to_bits(),
+        Value.V2(x, y) => b is Value.V2(u, v) && x.to_bits() == u.to_bits() && y.to_bits() == v.to_bits(),
+        Value.V3(x, y, z) => b is Value.V3(u, v, w) && x.to_bits() == u.to_bits() && y.to_bits() == v.to_bits() && z.to_bits() == w.to_bits(),
+        Value.Str(s) => b is Value.Str(t) && s == t,
+        Value.Sym(s) => b is Value.Sym(t) && s == t,
+        Value.List(xs) => b is Value.List(ys) && same_values(xs, ys),
+        _ => false,
+    }
+}
+
+fn same_values(xs: Vec<Value>, ys: Vec<Value>) -> bool {
+    if xs.len() != ys.len() { return false; }
+    for i in 0..xs.len() {
+        if !same_value(xs[i], ys[i]) { return false; }
+    }
+    true
+}
+
+/// Whether skeleton() with `a` is the call that gave `b`.
+@inline(never)
+fn Bones.of(b: Bones, a: Args) -> bool {
+    if a.kw.len() != b.kw.len() || !same_values(a.pos, b.pos) { return false; }
+    for i in 0..a.kw.len() {
+        if a.kw[i].0 != b.kw[i].0 || !same_value(a.kw[i].2, b.kw[i].2) { return false; }
+    }
+    true
 }
 
 struct Args {
@@ -1437,6 +1500,18 @@ struct Args {
 
 /// Bare words that are values when no variable has the name, as in Sculta: selectors, axes,
 /// alignments and booleans.
+/// The colour (sRGB) and roughness that person() gives each of its parts, in the order of people.PARTS.
+const CLOTHES: [[f64; 4]; 19] = [
+    [0.0, 0.0, 0.0, 0.5], [0.93, 0.92, 0.90, 0.15], [0.0, 0.0, 0.0, 0.1], [0.02, 0.02, 0.02, 0.05], [0.0, 0.0, 0.0, 0.7], [0.0, 0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 0.6],
+    [0.36, 0.50, 0.52, 0.9], [0.17, 0.21, 0.31, 0.9], [0.33, 0.20, 0.13, 0.5], [0.80, 0.77, 0.70, 0.8], [0.25, 0.16, 0.11, 0.6], [0.45, 0.20, 0.25, 0.9], [0.62, 0.22, 0.26, 0.9], [0.32, 0.27, 0.22, 0.9], [0.20, 0.22, 0.45, 0.9],
+    [0.0, 0.0, 0.0, 0.35], [0.25, 0.07, 0.07, 0.4], [0.90, 0.88, 0.82, 0.25],
+];
+
+/// What skeleton("person") goes by, as far as it has bounds.
+const PERSON: str = "sex build muscle heads eyes";
+
+const NO_PERSON: str = "body: needs the skeleton of a person: body(skeleton(\"person\", 1.75), \"skin\")";
+
 const WORDS: str = " vertical horizontal top_rim bottom_rim outer_rim rim rims convex sharp seam cut_rim boundary all top bottom front back left right sides side x y z min center mid max true True false False ";
 
 /// Whether `e` has to do with the variable `n`.
@@ -1594,40 +1669,183 @@ fn only_first(e: Expr, n: str) -> bool {
 /// that bind() bent, with at most a new look after that.
 @inline(never)
 fn unread(prog: Vec<Stmt>, n: str, e: Expr) -> bool {
-    if !bent(e) {
-        return false;
-    }
     for st in prog {
-        match st {
-            Stmt.Def(name, params, body) => {
-                if bleedner.text.among(name, "bind mat smooth") {
-                    return false;
-                }
-                for q in params {
-                    if q.1 is .Some(d) && reads(d, n) { return false; }
-                }
-                if reads(body, n) { return false; }
-            }
-            Stmt.Assign(_, ex, _) | Stmt.Expr(ex, _) => { if reads(ex, n) { return false; } }
+        if st is Stmt.Def(name, _, _) && bleedner.text.among(name, "bind mat smooth") {
+            return false;
         }
     }
-    true
+    bent(prog, e, 0) && !reads_else(prog, n, std.u64.MAX)
 }
 
-/// Whether `e` is bind(), or mat() or smooth() of that.
-fn bent(e: Expr) -> bool {
+/// Calls whose texts after the first argument are names of bones, looks and motions, never of parts.
+const NO_PARTS: str = "bind bone pose reach skeleton jiggle cycle mat person body";
+
+/// Whether anything in `prog` but statement `but` reads the variable `n`, or has its name in a text that may mean the part.
+@inline(never)
+fn reads_else(prog: Vec<Stmt>, n: str, but: u64) -> bool {
+    let sure = true;
+    for st in prog {
+        if st is Stmt.Def(f, _, _) && bleedner.text.among(f, NO_PARTS) { sure = false; }
+    }
+    for i in 0..prog.len() {
+        match prog[i] {
+            Stmt.Def(_, params, body) => {
+                for q in params {
+                    if q.1 is .Some(d) && means(d, n, sure, false) { return true; }
+                }
+                if means(body, n, sure, false) { return true; }
+            }
+            Stmt.Assign(_, ex, _) | Stmt.Expr(ex, _) => { if i != but && means(ex, n, sure, false) { return true; } }
+        }
+    }
+    false
+}
+
+/// `reads`, but with `sure` a text in one of NO_PARTS does not count; `quoted` in such a one.
+fn means(e: Expr, n: str, sure: bool, quoted: bool) -> bool {
+    match e {
+        Expr.Num(_) => false,
+        Expr.Str(s) => !quoted && bleedner.text.has(s, n),
+        Expr.Name(s) => bleedner.text.same(s, n),
+        Expr.List(xs) => {
+            for x in xs { if means(x, n, sure, quoted) { return true; } }
+            false
+        }
+        Expr.Comp(a, _, b, c) => means(a.view(), n, sure, quoted) || means(b.view(), n, sure, quoted) || match c { .Some(x) => means(x.view(), n, sure, quoted), .None => false },
+        Expr.Flat(a) | Expr.Neg(a) | Expr.Not(a) => means(a.view(), n, sure, quoted),
+        Expr.Bin(_, a, b, _) | Expr.Index(a, b) => means(a.view(), n, sure, quoted) || means(b.view(), n, sure, quoted),
+        Expr.Call(name, args, kwargs, _) => {
+            let own = sure && bleedner.text.among(name, NO_PARTS);
+            for i in 0..args.len() {
+                if means(args[i], n, sure, own && i > 0) { return true; }
+            }
+            for w in kwargs {
+                if means(w.2, n, sure, own) { return true; }
+            }
+            false
+        }
+        Expr.Cond(a, b, c) => means(a.view(), n, sure, quoted) || means(b.view(), n, sure, quoted) || means(c.view(), n, sure, quoted),
+    }
+}
+
+/// `unread` of statement `at`, which is found out once.
+@inline(never)
+fn Interp.is_quiet(mut interp: Interp, prog: Vec<Stmt>, at: u64, n: str, e: Expr) -> bool {
+    while interp.quiet.len() <= at {
+        interp.quiet.push(0u8);
+    }
+    if interp.quiet[at] == 0u8 {
+        interp.quiet[at] = if unread(prog, n, e) { 2u8 } else { 1u8 };
+    }
+    interp.quiet[at] == 2u8
+}
+
+/// Whether `e` is bind() or body(), mat() or smooth() of that, or a function of the script that is such. What goes into it
+/// must not be bound itself.
+fn bent(prog: Vec<Stmt>, e: Expr, deep: u64) -> bool {
     match e {
         Expr.Call(name, args, kwargs, _) => {
-            if args.is_empty() { return false; }
-            let k = bleedner.text.which(name, "bind mat smooth");
+            if args.is_empty() || deep > 8 { return false; }
             // A look with UVs wants them in the part.
-            if k > 2 { return false; }
             for w in kwargs {
                 if bleedner.text.among(w.0, "uv normal_tex") { return false; }
             }
-            k == 0 || bent(args[0])
+            let own = false;
+            for st in prog {
+                if st is Stmt.Def(f, _, body) && bleedner.text.same(f, name) {
+                    if !bent(prog, body, deep + 1) { return false; }
+                    own = true;
+                }
+            }
+            if own { return !binds(prog, args[0], 0); }
+            match bleedner.text.which(name, "bind mat smooth body") {
+                0 => !binds(prog, args[0], 0),
+                1 | 2 => bent(prog, args[0], deep),
+                3 => true,
+                _ => false,
+            }
         }
         _ => false,
+    }
+}
+
+fn any_binds(prog: Vec<Stmt>, xs: Vec<Expr>, deep: u64) -> bool {
+    for x in xs {
+        if binds(prog, x, deep) { return true; }
+    }
+    false
+}
+
+/// Whether something in `e` makes a part that is bound.
+fn binds(prog: Vec<Stmt>, e: Expr, deep: u64) -> bool {
+    match e {
+        Expr.Num(_) | Expr.Str(_) | Expr.Name(_) => false,
+        Expr.List(xs) => any_binds(prog, xs, deep),
+        Expr.Comp(a, _, b, c) => binds(prog, a.view(), deep) || binds(prog, b.view(), deep) || match c { .Some(x) => binds(prog, x.view(), deep), .None => false },
+        Expr.Flat(a) | Expr.Neg(a) | Expr.Not(a) => binds(prog, a.view(), deep),
+        Expr.Bin(_, a, b, _) | Expr.Index(a, b) => binds(prog, a.view(), deep) || binds(prog, b.view(), deep),
+        Expr.Call(name, args, kwargs, _) => {
+            if deep > 8 || bleedner.text.among(name, "bind body") || any_binds(prog, args, deep) { return true; }
+            for w in kwargs {
+                if binds(prog, w.2, deep) { return true; }
+            }
+            for st in prog {
+                if st is Stmt.Def(f, _, body) && bleedner.text.same(f, name) && binds(prog, body, deep + 1) { return true; }
+            }
+            false
+        }
+        Expr.Cond(a, b, c) => binds(prog, a.view(), deep) || binds(prog, b.view(), deep) || binds(prog, c.view(), deep),
+    }
+}
+
+/// Whether function `f` of the script gives its first parameter straight to bind().
+fn hands_on(prog: Vec<Stmt>, f: Func) -> bool {
+    let Stmt.Def(_, params, body) = prog[f.at] else { return false };
+    if params.is_empty() { return false; }
+    for i in 1..params.len() {
+        if params[i].1 is .Some(d) && (reads(d, params[0].0) || binds(prog, d, 0)) { return false; }
+    }
+    match body {
+        Expr.Call(name, args, kwargs, _) => bleedner.text.same(name, "bind") && args.len() > 0 && only_first(body, params[0].0) && args[0] is Expr.Name(_),
+        _ => false,
+    }
+}
+
+/// Whether the part `e`, the first argument of bind(), is at hand and rests as in the first frame: then nobody needs a copy of it.
+@inline(never)
+fn Interp.rests(mut interp: Interp, e: Expr) -> bool {
+    match e {
+        Expr.Name(n) => {
+            let i = interp.var_at(n);
+            if i == std.u64.MAX { return false; }
+            let Value.Mesh(m, _) = interp.vars[i].1 else { return false };
+            if m.view().faces.is_empty() || !interp.as_before(m.view()) { return false; }
+            interp.note_read(n);
+            true
+        }
+        Expr.Call(_, _, _, at) | Expr.Bin(_, _, _, at) if interp.keep && at.line > interp.set => {
+            let at = bleedner.math.pkey(at.line.to_u32(), at.col.to_u32());
+            let i = 0u64;
+            while i < interp.kept.len() && interp.kept_at[i] != at { i += 1; }
+            if i == interp.kept.len() || interp.kept[i].1.faces.is_empty() { return false; }
+            if interp.kept[i].2 == 0 {
+                interp.kept[i].2 = bleedner.rig.mark(interp.kept[i].1.verts, interp.kept[i].1.faces.len());
+            }
+            if !interp.was_steady(interp.kept[i].2) || interp.kept[i].1.form().is_some() { return false; }
+            interp.read_again(i);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Notes the parts that were read for `kept[i]`.
+fn Interp.read_again(mut interp: Interp, i: u64) {
+    let read = bleedner.text.st(interp.kept[i].0);
+    let from = 0;
+    while (bleedner.text.find(read, " ", from)) is .Some(to) {
+        interp.note_read(read[from..to].clone());
+        from = (to + 1);
     }
 }
 
@@ -2765,7 +2983,7 @@ pub fn once(mut warn: Vec<str>, w: str) {
 }
 @inline(never)
 pub fn Interp.new() -> Interp  {
-    Interp { scene: Scene.new(), vars: Vec.new(), funcs: Vec.new(), depth: 0, eval_depth: 0, line: 0, loose: .None, err_at: .None, strict: true, assets: Vec.new(), missing_assets: Vec.new(), time: [(0.0), (1.0), (30.0)], binds: Vec.new(), held: Held.new(), moves: Vec.new(), moves_prog: Vec.new(), defs: [1, 1], texts: Vec.new(), moving: false, done: Vec.new(), give: "", swings: Vec.new(), drops: Vec.new(), ways: Vec.new(), world: .None, marks: Map.new(), tops: Map.new(), scan: false, mark: 0, pick: 0, posing: false, still: false, clip: 0, again: 0, asked: .None, push: bleedner.math.V3.zero(), inst: false, keep: false, set: 0, kept: Vec.new(), kept_at: Vec.new(), owed: Vec.new(), named: "", more: false, timed: false, moved: Set.new(), read: "", uses: Map.new(), stmt: 0, all: false, shifts: false, frame: (std.u64.MAX, 0), inner: false }
+    Interp { scene: Scene.new(), vars: Vec.new(), funcs: Vec.new(), depth: 0, eval_depth: 0, line: 0, loose: .None, err_at: .None, strict: true, assets: Vec.new(), missing_assets: Vec.new(), time: [(0.0), (1.0), (30.0)], binds: Vec.new(), mold: bleedner.people.Mold.new(), people: Vec.new(), held: Held.new(), moves: Vec.new(), moves_prog: Vec.new(), defs: [1, 1], bones: Vec.new(), texts: Vec.new(), moving: false, done: Vec.new(), give: "", swings: Vec.new(), drops: Vec.new(), fell: Vec.new(), person: 0, ways: Vec.new(), world: .None, marks: Map.new(), tops: Map.new(), scan: false, mark: 0, pick: 0, posing: false, steady: Vec.new(), still: false, quiet: Vec.new(), rested: false, clip: 0, again: 0, asked: .None, push: bleedner.math.V3.zero(), inst: false, keep: false, set: 0, kept: Vec.new(), kept_at: Vec.new(), owed: Vec.new(), named: "", more: false, timed: false, moved: Set.new(), read: "", uses: Map.new(), stmt: 0, all: false, shifts: false, frame: (std.u64.MAX, 0), inner: false, every: false, errors: Vec.new(), sought: Vec.new() }
 }
 
 /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -2775,6 +2993,7 @@ pub fn Interp.reset(mut interp: Interp)  {
     std.mem.swap(mut interp, mut old);
     std.mem.swap(mut interp.assets, mut old.assets);
     std.mem.swap(mut interp.binds, mut old.binds);
+    std.mem.swap(mut interp.people, mut old.people);
     std.mem.swap(mut interp.swings, mut old.swings);
     std.mem.swap(mut interp.world, mut old.world);
     std.mem.swap(mut interp.moves, mut old.moves);
@@ -2782,11 +3001,15 @@ pub fn Interp.reset(mut interp: Interp)  {
     std.mem.swap(mut interp.kept, mut old.kept);
     std.mem.swap(mut interp.kept_at, mut old.kept_at);
     std.mem.swap(mut interp.texts, mut old.texts);
+    std.mem.swap(mut interp.bones, mut old.bones);
     interp.defs = old.defs;
     interp.renew();
     interp.pick = old.pick;
     interp.posing = old.posing;
+    std.mem.swap(mut interp.steady, mut old.steady);
+    std.mem.swap(mut interp.quiet, mut old.quiet);
     interp.held = old.held;
+    interp.every = old.every;
 }
 
 /// Forgets the variables, which hold a copy of each part, once the script has run.
@@ -2813,7 +3036,7 @@ pub fn Interp.parsed(mut interp: Interp, s: str, k: u64, sets: Vec<str>) -> Resu
         }
         ti += 1;
     }
-    let p = if k < 7 { parse(unpacked(k, 0, std.u64.MAX))? } else { parse(s)? };
+    let p = if k == 4 { parse(bleedner.moves.TEXT)? } else if k < 7 { parse(unpacked(k, 0, std.u64.MAX))? } else { parse(s)? };
     let si: u64 = 0;
     while si < sets.len() {
         bleedner.cli.set_var(mut p, sets[si])?;
@@ -3040,14 +3263,8 @@ fn Interp.eval_kept(mut interp: Interp, prog: Vec<Stmt>, e: Expr, at: Pos) -> Re
     let (i, size) = (0u64, 0u64);
     while i < n {
         if interp.kept_at[i] == at {
-            let (read, m) = interp.kept[i];
-            let (read, v) = (bleedner.text.st(read), mesh_val(m.clone()));
-            let from = 0;
-            while (bleedner.text.find(read, " ", from)) is .Some(to) {
-                interp.note_read(read[from..to].clone());
-                from = (to + 1);
-            }
-            return .Ok(v);
+            interp.read_again(i);
+            return .Ok(mesh_val(interp.kept[i].1.clone()));
         }
         size = (size + interp.kept[i].1.verts.len());
         i = (i + 1);
@@ -3064,7 +3281,7 @@ fn Interp.eval_kept(mut interp: Interp, prog: Vec<Stmt>, e: Expr, at: Pos) -> Re
                 let _ = interp.kept.try_pop();
                 interp.kept_at.try_pop();
             }
-            interp.kept.push((bleedner.text.st(interp.read), m.get()));
+            interp.kept.push((bleedner.text.st(interp.read), m.get(), 0));
             interp.kept_at.push((at).clone());
         }
     }
@@ -3081,7 +3298,14 @@ fn Interp.eval_kept(mut interp: Interp, prog: Vec<Stmt>, e: Expr, at: Pos) -> Re
 
 /// Runs a parsed script (see `parse`).
 pub fn Interp.run(mut interp: Interp, move prog: Vec<Stmt>) -> Result<(), str> needs { std.tasks.Tasks } {
-    interp.run_in(prog)?;
+    if interp.run_in(prog) is .Err(e) {
+        if interp.every && interp.missing_assets.is_empty() {
+            let slips = Slips.new(e);
+            interp.go_on(prog, interp.stmt, mut slips);
+            interp.errors = slips.told();
+        }
+        return .Err(e);
+    }
     if !interp.moving && !interp.drops.is_empty() && interp.missing_assets.is_empty() { interp.fall() } else { .Ok(()) }
 }
 
@@ -3132,10 +3356,24 @@ fn Interp.run_in(mut interp: Interp, prog: Vec<Stmt>) -> Result<(), str> needs {
                 } else {
                     false
                 };
-                interp.still = interp.posing && unread(prog, name, e);
+                interp.rested = false;
+                interp.still = interp.posing && !interp.moving && interp.is_quiet(prog, at, name, e);
                 let prev_i = interp.var_at(name);
                 interp.give = if prev_i != std.u64.MAX && value_is_mesh(interp.vars[prev_i].1) && only_first(e, name) && !interp.funcs_read(prog, name) { name.clone() } else { "" };
-                let v = interp.stmt_value(prog, e, line, true)?;
+                let v = match move interp.stmt_value(prog, e, line, true) {
+                    .Ok(v) => v,
+                    .Err(m) => {
+                        if interp.every && !late_steps.is_empty() {
+                            interp.owed = std.mem.take(mut late_steps);
+                            let i = interp.var_at(late_name);
+                            if i != std.u64.MAX && value_is_mesh(interp.vars[i].1) {
+                                let was = into_mesh(std.mem.replace(mut interp.vars[i].1, Value.None)).unwrap_or(bleedner.mesh.Mesh.new());
+                                interp.vars[i].1 = mesh_val(interp.settle(was));
+                            }
+                        }
+                        return .Err(m);
+                    }
+                };
                 interp.give = "";
                 if is_meshes(v) {
                     let _ = interp.done.try_pop();
@@ -3196,6 +3434,524 @@ fn Interp.run_in(mut interp: Interp, prog: Vec<Stmt>) -> Result<(), str> needs {
         }
     }
     .Ok(())
+}
+
+// ------------------------------------------------------------------ all errors at once
+
+/// The most errors that are told at once, and how long a script runs on to find them, in nanoseconds.
+const MOST_SLIPS: u64 = 20;
+const SLIP_TIME: u64 = 10_000_000_000;
+
+/// One thing that is wrong: where, as it is written, what, and in which other places the same.
+struct Slip { line: u64, at: str, what: str, also: str }
+
+/// The errors of a script, and what cannot be judged because of them.
+struct Slips {
+    all: Vec<Slip>,
+    /// Variables and functions that an error left without a value, and parts that it kept from being made.
+    bad: Set<str>,
+    /// When to stop, and whether that was so.
+    until: u64,
+    late: u64,
+}
+
+fn Slips.new(e: str) -> Slips {
+    let s = Slips { all: Vec.new(), bad: Set.new(), until: std.perf.now_ns() + SLIP_TIME, late: 0 };
+    s.add(e);
+    s
+}
+
+/// Takes the error `e`, `line N col C: WHAT` or `line N: WHAT`. One that is there is not taken again.
+fn Slips.add(mut s: Slips, e: str) {
+    if s.bad.contains_str("") && bleedner.text.has(e, "unknown name '") { return; }
+    let k = if bleedner.text.starts(e, "line ") { bleedner.text.find(e, ": ", 0) ?? std.u64.MAX } else { std.u64.MAX };
+    let (at, what, line) = if k == std.u64.MAX { ("", e.clone(), 0u64) } else { (e[0..k].clone(), e[k + 2..e.len()].clone(), warn_line(e)) };
+    for i in 0..s.all.len() {
+        // In a function that was called twice, or the same once more in that line.
+        if s.all[i].at == at && !at.is_empty() || s.all[i].what == what && s.all[i].line == line {
+            return;
+        }
+    }
+    for i in 0..s.all.len() {
+        if s.all[i].what == what {
+            if !bleedner.text.has(bleedner.text.cat2(s.all[i].also.clone(), ","), bleedner.text.cat2(at.clone(), ",")) {
+                bleedner.text.put2(mut s.all[i].also, ", ", at.clone());
+            }
+            return;
+        }
+    }
+    s.all.push(Slip { line, at, what, also: "" });
+}
+
+/// Whether to look for more.
+fn Slips.goes_on(s: Slips) -> bool {
+    s.all.len() <= MOST_SLIPS && s.late == 0
+}
+
+/// Notes that time is up, if so, in the line `line`.
+fn Slips.look_at_the_clock(mut s: Slips, line: u64) {
+    if s.late == 0 && std.perf.now_ns() > s.until {
+        s.late = line;
+    }
+}
+
+/// All of them as they are told: the one that a run stops at first, then the others by line.
+fn Slips.told(s: Slips) -> Vec<str> {
+    let out: Vec<str> = Vec.new();
+    let order: Vec<u64> = Vec.new();
+    for i in 0..s.all.len() {
+        order.push(i);
+        let k = i;
+        while k > 1 && s.all[order[k - 1]].line > s.all[order[k]].line {
+            order.swap(k - 1, k);
+            k -= 1;
+        }
+    }
+    for i in order {
+        if out.len() == MOST_SLIPS {
+            out.push("there are more: mend these first");
+            break;
+        }
+        let x: view Slip = s.all[i];
+        out.push(if x.at.is_empty() { x.what.clone() } else { bleedner.text.cat3(x.at.clone(), ": ", x.what.clone()) });
+        if !x.also.is_empty() {
+            let also = x.also[2..x.also.len()].clone();
+            out.push(bleedner.text.cat3(also, ": the same as in ", x.at.clone()));
+        }
+    }
+    if s.late > 0 {
+        out.push(bleedner.text.cat3(Line { n: s.late }, ": not looked at from here on, as that takes long", ""));
+    }
+    out
+}
+
+/// Whether `e` has to do with a name in `bad`, also by way of the functions that it calls.
+fn Interp.spoilt(interp: Interp, prog: Vec<Stmt>, e: Expr, bad: Set<str>, deep: u64) -> bool {
+    match e {
+        Expr.Num(_) => false,
+        // The name of a part, as in group().
+        Expr.Str(s) | Expr.Name(s) => bad.contains_str(s),
+        Expr.List(xs) => interp.any_spoilt(prog, xs, bad, deep),
+        Expr.Comp(a, _, b, c) => interp.spoilt(prog, a.view(), bad, deep) || interp.spoilt(prog, b.view(), bad, deep) || match c { .Some(x) => interp.spoilt(prog, x.view(), bad, deep), .None => false },
+        Expr.Flat(a) | Expr.Neg(a) | Expr.Not(a) => interp.spoilt(prog, a.view(), bad, deep),
+        Expr.Bin(_, a, b, _) | Expr.Index(a, b) => interp.spoilt(prog, a.view(), bad, deep) || interp.spoilt(prog, b.view(), bad, deep),
+        Expr.Cond(a, b, c) => interp.spoilt(prog, a.view(), bad, deep) || interp.spoilt(prog, b.view(), bad, deep) || interp.spoilt(prog, c.view(), bad, deep),
+        Expr.Call(name, args, kwargs, _) => {
+            if bad.contains_str(name) || interp.any_spoilt(prog, args, bad, deep) { return true; }
+            for x in kwargs {
+                if interp.spoilt(prog, x.2, bad, deep) { return true; }
+            }
+            let f = interp.func(name);
+            if f == std.u64.MAX { return false; }
+            // Functions that call each other without end are not followed for ever.
+            if deep == 0 { return true; }
+            match prog[interp.funcs[f].at] {
+                Stmt.Def(_, _, body) => interp.spoilt(prog, body, bad, deep - 1),
+                _ => false,
+            }
+        }
+    }
+}
+
+fn Interp.any_spoilt(interp: Interp, prog: Vec<Stmt>, xs: Vec<Expr>, bad: Set<str>, deep: u64) -> bool {
+    for x in xs {
+        if interp.spoilt(prog, x, bad, deep) { return true; }
+    }
+    false
+}
+
+/// What can be tried on a box in place of a part that is not there: what goes wrong then is in what they are given. The first ones
+/// leave the shape as it is, so that a part without them will do for what follows.
+const ON_A_BOX: str = "mat material color shader smooth flat fur hair pivot move translate rot rotate scale mirror array radial bevel chamfer fillet shell solidify hollow offset subsurf subdivide align align_z0 deform flip cut add union subtract difference";
+const KEEP_SHAPE: u64 = 9;
+
+/// What is wrong inside `e`, which fails or has to do with something that failed: each of its calls is tried by itself. Gives its
+/// value, if it has one that what follows can go by.
+fn Interp.judge(mut interp: Interp, prog: Vec<Stmt>, e: Expr, line: u64, mut s: Slips, deep: u64) -> Option<Value> needs { std.tasks.Tasks } {
+    s.look_at_the_clock(line);
+    if !s.goes_on() || deep > 200 { return .None; }
+    let good = true;
+    match e {
+        Expr.Num(_) => {}
+        Expr.Str(w) | Expr.Name(w) => { good = !s.bad.contains_str(w); }
+        // What stands in it has no value outside of it.
+        Expr.Comp(_, _, _, _) | Expr.Flat(_) | Expr.Cond(_, _, _) => { good = !interp.spoilt(prog, e, s.bad, 9); }
+        Expr.List(xs) => { for x in xs { good = interp.judge(prog, x, line, mut s, deep + 1).is_some() && good; } }
+        Expr.Neg(a) | Expr.Not(a) => { good = interp.judge(prog, a.view(), line, mut s, deep + 1).is_some(); }
+        Expr.Index(a, b) => {
+            good = interp.judge(prog, a.view(), line, mut s, deep + 1).is_some();
+            good = interp.judge(prog, b.view(), line, mut s, deep + 1).is_some() && good;
+        }
+        Expr.Bin(op, a, b, _) => {
+            let x = interp.judge(prog, a.view(), line, mut s, deep + 1);
+            let y = interp.judge(prog, b.view(), line, mut s, deep + 1);
+            let (.Some(x), .Some(y)) = (x, y) else { return .None };
+            if op != OP_AND && op != OP_OR {
+                let meshes = (value_is_list(x) && value_is_mesh(y) || value_is_mesh(x) && value_is_list(y)) && is_meshes(x) && is_meshes(y);
+                let r = if meshes { binop(op, mesh_val(into_mesh(x).unwrap_or(bleedner.mesh.Mesh.new())), mesh_val(into_mesh(y).unwrap_or(bleedner.mesh.Mesh.new()))) } else { binop(op, x, y) };
+                return interp.verdict(r, line, mut s);
+            }
+        }
+        Expr.Call(name, args, kwargs, at) => {
+            let pos: Vec<Value> = Vec.new();
+            let first = true;
+            for i in 0..args.len() {
+                match interp.judge(prog, args[i], line, mut s, deep + 1) {
+                    .Some(v) => pos.push(v),
+                    .None if i == 0 => { first = false; pos.push(Value.None); }
+                    .None => { good = false; }
+                }
+            }
+            let kw: Vec<(str, str, Value)> = Vec.new();
+            for x in kwargs {
+                match interp.judge(prog, x.2, line, mut s, deep + 1) {
+                    .Some(v) => kw.push((x.0.clone(), x.1.clone(), v)),
+                    .None => { good = false; }
+                }
+            }
+            if s.bad.contains_str(name) { return .None; }
+            let f = interp.func(name);
+            let own = f != std.u64.MAX;
+            if own && prog[interp.funcs[f].at] is Stmt.Def(_, _, body) && interp.spoilt(prog, body, s.bad, 8) { return .None; }
+            let k = if own { std.u64.MAX } else { pick(name, ON_A_BOX) };
+            if (!good || !first) && !own && !bleedner.text.among(name, spec_names()) {
+                // Only whether there is such a thing: some are not in the spec.
+                let r = interp.finish_call(prog, name, Vec.new(), at, Vec.new(), Vec.new(), Vec.new());
+                if r is .Err(m) && bleedner.text.starts(m, "unknown function '") {
+                    let _ = interp.verdict(r, line, mut s);
+                }
+                interp.calm();
+                return .None;
+            }
+            if !good || !first && k == std.u64.MAX { return .None; }
+            if !first {
+                pos[0] = mesh_val(bleedner.mesh.make_box(1.0, 1.0, 1.0));
+            }
+            if bleedner.text.among(name, "inst instance") && args.len() > 0 && args[0] is Expr.Name(n) {
+                kw.push(("_n", "", Value.Str(bleedner.text.st(trim_underscore(n)))));
+            }
+            let was: Option<Value> = if first && k < KEEP_SHAPE && pos.len() > 0 && is_meshes(pos[0]) { .Some(pos[0].clone()) } else { .None };
+            let r = interp.verdict(interp.finish_call(prog, name, args, at, pos, kw, Vec.new()), line, mut s);
+            return if !first { .None } else if r.is_some() { r } else { was };
+        }
+    }
+    if !good { return .None; }
+    interp.verdict(interp.eval(prog, e), line, mut s)
+}
+
+/// The value in `r`, or the error, which goes into `s`.
+fn Interp.verdict(mut interp: Interp, move r: Result<Value, str>, line: u64, mut s: Slips) -> Option<Value> {
+    match move r {
+        .Ok(v) => .Some(v),
+        .Err(m) => {
+            s.add(match interp.err_at.take() {
+                .Some(p) => bleedner.text.cat3((p).clone(), ": ", m),
+                .None => bleedner.text.cat3(Line { n: line }, ": ", m),
+            });
+            interp.calm();
+            .None
+        }
+    }
+}
+
+/// Leaves nothing of a statement that failed halfway.
+fn Interp.calm(mut interp: Interp) {
+    interp.err_at = .None;
+    interp.owed = Vec.new();
+    interp.named = "";
+    interp.more = false;
+    interp.give = "";
+    interp.depth = 0;
+    interp.eval_depth = 0;
+    interp.moving = false;
+    interp.again = 0;
+    interp.asked = .None;
+    interp.inst = false;
+    interp.loose = .None;
+    interp.frame = (std.u64.MAX, 0);
+    interp.sought.append_move(std.mem.take(mut interp.missing_assets));
+    interp.vars.truncate(interp.tops.len());
+}
+
+/// What the failed statement `e`, which was to set `name`, leaves undone: what that is called.
+fn undone(e: Expr, name: str, mut bad: Set<str>) {
+    if !name.is_empty() { bad.insert(name.clone()); }
+    match e {
+        Expr.Call(f, args, kwargs, _) => {
+            if bleedner.text.is(f, "clips") { bad.insert("clip"); }
+            if bleedner.text.is(f, "person") {
+                for w in bleedner.people.PARTS.split(" ") { bad.insert(w.clone()); }
+            }
+            if bleedner.text.among(f, "inst instance") {
+                for x in kwargs {
+                    if bleedner.text.is(x.0, "name") && x.2 is Expr.Str(w) { bad.insert(w.clone()); }
+                }
+                if args.len() > 0 && args[0] is Expr.Name(w) { bad.insert(w.clone()); bad.insert(trim_underscore(w)); }
+            }
+            for x in args { undone(x, "", mut bad); }
+        }
+        Expr.Comp(a, _, _, _) | Expr.Flat(a) => undone(a.view(), "", mut bad),
+        _ => {}
+    }
+}
+
+/// Runs the script from the statement `from` on to its end and takes the errors into `s`. A statement that has to do with what one
+/// before it should have made is not run, but for what stands in it by itself. What the scene is after that is of no use.
+fn Interp.go_on(mut interp: Interp, prog: Vec<Stmt>, from: u64, mut s: Slips) needs { std.tasks.Tasks } {
+    interp.keep = false;
+    interp.all = true;
+    interp.shifts = true;
+    interp.posing = false;
+    let i = from;
+    while i < prog.len() && !interp.scan {
+        interp.calm();
+        interp.stmt = i;
+        i += 1;
+        let (name, e, line): (str, Expr, u64) = match prog[i - 1] {
+            Stmt.Def(name, _, _) => {
+                interp.renew();
+                interp.funcs.push(Func { name: name.clone(), once: 0, at: i - 1 });
+                continue;
+            }
+            Stmt.Assign(name, e, line) => (name.clone(), e.clone(), line),
+            Stmt.Expr(e, line) => ("", e.clone(), line),
+        };
+        s.look_at_the_clock(line);
+        if !s.goes_on() { break; }
+        if e is Expr.Call(f, _, kwargs, _) && bleedner.text.among(f, "load import") {
+            // Its parts=true makes parts under names that only the file knows: then no name can be called unknown.
+            for x in kwargs {
+                if bleedner.text.is(x.0, "parts") { s.bad.insert(""); }
+            }
+        }
+        interp.line = line;
+        let time = interp.time;
+        let assign = !name.is_empty();
+        let v: Option<Value> = .None;
+        if !interp.spoilt(prog, e, s.bad, 9) {
+            match interp.stmt_value(prog, e, line, assign) {
+                .Ok(x) => { v = .Some(x); }
+                .Err(m) => {
+                    s.add(m);
+                    interp.calm();
+                    // A name that means nothing is no value for those after it.
+                    if !(e is Expr.Name(_)) { v = interp.judge(prog, e, line, mut s, 0); }
+                }
+            }
+        } else {
+            v = interp.judge(prog, e, line, mut s, 0);
+        }
+        let .Some(v) = v else {
+            interp.time = time;
+            undone(e, name, mut s.bad);
+            continue;
+        };
+        let part = is_meshes(v);
+        if !assign && !(part && interp.scene.parts.is_empty()) { continue; }
+        let name: str = if assign { name } else { "result" };
+        if part && (value_is_mesh(v) || !bleedner.text.starts(name, "_")) {
+            let m = into_mesh(v).unwrap_or(bleedner.mesh.Mesh.new());
+            if !bleedner.text.starts(name, "_") {
+                interp.scene.set_part(name, m.clone(), .None, false);
+            }
+            v = mesh_val(m);
+        }
+        interp.vars.truncate(interp.tops.len());
+        interp.set_var(name, v);
+        let _ = s.bad.remove(name);
+    }
+    interp.calm();
+}
+
+/// What is wrong with a script that cannot be read, of which `e` is the first error: each statement that cannot be read is left
+/// out, and what is left runs. Gives all errors.
+pub fn Interp.look_through(mut interp: Interp, src: str, e: str, sets: Vec<str>) -> Vec<str> needs { std.tasks.Tasks } {
+    let s = Slips.new(e);
+    let text = src.clone();
+    if bleedner.text.has(e, ": unterminated string") {
+        let all = rows(bytes(text));
+        for i in 0..all.len() {
+            if all[i].quote {
+                if i + 1 != warn_line(e) {
+                    bleedner.text.put3(mut s.all[0].what, "; the quote that is not closed may be the one in ", Line { n: i + 1 }, "");
+                }
+                break;
+            }
+        }
+    }
+    let e = e.clone();
+    loop {
+        let from_script = bleedner.text.starts(e, "line ");
+        if !from_script || !s.goes_on() || !leave_out(mut text, e, mut s.bad) { return s.told(); }
+        match parse(text) {
+            .Ok(prog) => {
+                for x in sets {
+                    // It may be for a line that was left out.
+                    if bleedner.cli.set_var(mut prog, x).is_err() { return s.told(); }
+                }
+                interp.uses = Map.new();
+                interp.stmt = 0;
+                interp.go_on(prog, 0, mut s);
+                return s.told();
+            }
+            .Err(more) => {
+                s.add(more);
+                e = more;
+            }
+        }
+    }
+}
+
+/// The errors `all`, of which the first stays first, with those in `more` at the places of their lines.
+pub fn with_more(all: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let out = all.clone();
+    for x in more {
+        let n = warn_line(x);
+        let i = std.num.min(out.len(), 1);
+        while i < out.len() && bleedner.text.starts(out[i], "line ") && warn_line(out[i]) <= n { i += 1; }
+        if out.contains(x) || out.len() > MOST_SLIPS { continue; }
+        let was = std.mem.take(mut out);
+        for k in 0..was.len() {
+            if k == i { out.push(x.clone()); }
+            out.push(was[k].clone());
+        }
+        if i == was.len() { out.push(x.clone()); }
+    }
+    out
+}
+
+/// How a line of a script stands to those round it.
+@derive(Copy)
+struct Row {
+    /// Its first byte, its end, and the first byte that is no space, or its end.
+    from: u64, to: u64, at: u64,
+    /// Whether a statement begins in it, and whether one that began before is still in brackets or quotes where it ends.
+    new: bool, open: bool,
+    /// Whether a text begins in it and does not end.
+    quote: bool,
+}
+
+/// The lines of `b`.
+fn rows(b: [u8]) -> Vec<Row> {
+    let out: Vec<Row> = Vec.new();
+    let (i, deep, quote, over) = (0u64, 0u64, 0u8, false);
+    while i < b.len() {
+        let r = Row { from: i, to: i, at: 0, new: deep == 0 && quote == 0 && !over, open: false, quote: false };
+        while r.to < b.len() && b[r.to] != 10u8 { r.to += 1; }
+        r.at = i;
+        while r.at < r.to && b[r.at] <= 32u8 { r.at += 1; }
+        // The last thing in it, which tells whether it goes on, unless the next one begins with |.
+        let last = 0u8;
+        while i < r.to {
+            let c = b[i];
+            if quote != 0 {
+                if c == quote { quote = 0; r.quote = false; }
+            } else if c == 35u8 {
+                break;
+            } else if c == 34u8 || c == 39u8 {
+                quote = c;
+                r.quote = true;
+            } else if c == 40u8 || c == 91u8 || c == 123u8 {
+                deep += 1;
+            } else if (c == 41u8 || c == 93u8 || c == 125u8) && deep > 0 {
+                deep -= 1;
+            }
+            if c > 32u8 { last = c; }
+            i += 1;
+        }
+        if r.at < r.to && b[r.at] == 124u8 { r.new = false; }
+        if r.at == r.to || b[r.at] == 35u8 {
+            // Nothing in it: it goes on as the one before.
+            r.new = false;
+        } else {
+            over = last == 124u8 || last == 43u8 || last == 45u8 || last == 42u8 || last == 47u8 || last == 61u8;
+        }
+        r.open = deep > 0 || quote != 0;
+        i = r.to + 1;
+        out.push(r);
+    }
+    out
+}
+
+/// The word that the line `r` begins with.
+fn first_word(text: str, r: Row) -> str {
+    let b = bytes(text);
+    let i = r.at;
+    while i < r.to && (is_id_start(b[i]) || is_digit(b[i])) { i += 1; }
+    text[r.at..i].clone()
+}
+
+/// Whether the line `r` looks like the start of a statement that gives a name to something, whatever stands before it.
+fn gives_a_name(text: str, r: Row) -> bool {
+    let w = first_word(text, r);
+    if w.is_empty() { return false; }
+    if w == "def" { return true; }
+    let b = bytes(text);
+    let i = r.at + w.len();
+    while i < r.to && b[i] == 32u8 { i += 1; }
+    i + 1 < r.to && b[i] == 61u8 && b[i + 1] != 61u8
+}
+
+/// Takes the statement with the error `e` out of `text`; its lines stay, empty. The names that it would have set go into `bad`.
+/// Gives false if there is nothing to take.
+fn leave_out(mut text: str, e: str, mut bad: Set<str>) -> bool {
+    let all = rows(bytes(text));
+    if all.is_empty() { return false; }
+    let at = std.num.min(std.num.max(warn_line(e), 1), all.len()) - 1;
+    let torn = bleedner.text.has(e, ": unterminated string") || bleedner.text.has(e, ": missing '");
+    if torn {
+        // It begins where the brackets or quotes that stay open do.
+        at = all.len() - 1;
+        for i in 0..all.len() {
+            if all[i].quote { at = i; break; }
+        }
+        if !all[at].quote {
+            while at > 0 && !all[at].new { at -= 1; }
+        }
+    }
+    while at > 0 && !all[at].new { at -= 1; }
+    let end = at + 1;
+    if torn {
+        while end < all.len() && !(all[end].at - all[end].from <= all[at].at - all[at].from && gives_a_name(text, all[end])) { end += 1; }
+    } else {
+        let word = first_word(text, all[at]);
+        let block = bleedner.text.among(word, "for if while def elif else with try class");
+        while end < all.len() && (!all[end].new || block && (all[end].at - all[end].from > all[at].at - all[at].from || bleedner.text.among(first_word(text, all[end]), "elif else except finally"))) { end += 1; }
+    }
+    let out = text[0..all[at].from].clone();
+    let some = false;
+    for i in at..end {
+        let r = all[i];
+        some = some || r.at < r.to;
+        let w = first_word(text, r);
+        if w == "def" && r.at + 4 <= r.to {
+            r.at += 4;
+            w = first_word(text, r);
+        }
+        if !w.is_empty() {
+            if w == "clips" { bad.insert("clip"); }
+            bad.insert(w);
+        }
+        if r.to < text.len() { out.push("\n"); }
+    }
+    let next = all[end - 1].to + 1;
+    if next < text.len() { out.push(text[next..text.len()]); }
+    text = out;
+    some
+}
+
+test "what is left of a script without the statement that cannot be read" {
+    let bad: Set<str> = Set.new();
+    let t = "a = 1\nb = box(1,\n  2\nc = 3\n";
+    assert leave_out(mut t, "line 4 col 6: missing ')' for the '(' at line 2 col 8", mut bad);
+    assert t == "a = 1\n\n\nc = 3\n" && bad.contains_str("b") && !bad.contains_str("c");
+    t = "for i in x:\n  y = 1\nz = 2";
+    assert leave_out(mut t, "line 1 col 5: unexpected 'i'", mut bad);
+    assert t == "\n\nz = 2" && bad.contains_str("y");
+    t = "a = \"x\nb = \"y\"\n";
+    assert leave_out(mut t, "line 2 col 7: unterminated string", mut bad);
+    assert t == "\nb = \"y\"\n";
+    assert !leave_out(mut t, "line 1 col 1: x", mut bad);
 }
 
 /// Whether a function of the script reads the variable `name`.
@@ -3282,6 +4038,7 @@ fn Interp.drop_one(mut interp: Interp, x: Value, way: [simd<f32, 4>; 4]) {
         _ => word(x),
     };
     interp.drops.push(name);
+    interp.fell.push(interp.line);
     interp.ways.push(way);
 }
 
@@ -3319,13 +4076,14 @@ fn Interp.fall(mut interp: Interp) -> Result<(), str> needs { std.tasks.Tasks } 
                     w.add(name, m, line);
                 }
             }
-            for x in interp.drops {
+            for i in 0..interp.drops.len() {
+                let x = interp.drops[i].clone();
                 let any = false;
                 for (name, _) in interp.scene.parts {
                     any = any || (named(name, x) && interp.scene.shown(name));
                 }
                 if !any || w.who.len() > 1000 {
-                    return .Err(bleedner.text.cat3("drop: no part, as it is at the end and shown, is '", x.clone(), "', or more than 1000 fall"));
+                    return .Err(bleedner.text.cat5(Line { n: interp.fell[i] }, ": drop: no part, as it is at the end and shown, is '", x.clone(), "', or more than 1000 fall", ""));
                 }
             }
             w.run(end);
@@ -3890,12 +4648,20 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
                     }
                 }
             }
+            if fidx == std.u64.MAX && args.len() == 2 && kwargs.is_empty() && bleedner.text.same(name, "bone") && interp.place_of_bone(args) is .Some(p) {
+                return .Ok(v3val(p));
+            }
             let mark = interp.scene.used.len();
             let more = std.mem.replace(mut interp.more, false);
             interp.more = !interp.keep && args.len() > 1 && args[0] is Expr.Call(_, _, _, _) && is_step(interp, e) && is_step(interp, args[0]);
             let pos = bleedner.math.room(args.len());
             let owed: Vec<(bleedner.csg.Op, Vec<bleedner.mesh.Mesh>, u64)> = Vec.new();
             let ai: u64 = 0;
+            if interp.still && fidx == std.u64.MAX && args.len() > 0 && bleedner.text.same(name, "bind") && (interp.rested || interp.rests(args[0])) {
+                interp.rested = true;
+                pos.push(mesh_val(bleedner.mesh.Mesh.new()));
+                ai = 1;
+            }
             while ai < args.len() {
                 let v = match args[ai] { Expr.Num(x) => Value.Num(x), _ => interp.eval(prog, args[ai])? };
                 pos.push(v);
@@ -3925,6 +4691,25 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
             interp.finish_call(prog, name, args, at, pos, kw, owed)
         }
     }
+}
+
+/// What bone(NAME, "...") gives where the variable NAME has a skeleton, found there without a copy of it; or nothing where
+/// that takes more, such as an error.
+@inline(never)
+fn Interp.place_of_bone(mut interp: Interp, args: Vec<Expr>) -> Option<bleedner.math.V3> {
+    let Expr.Name(n) = args[0] else { return .None };
+    let Expr.Str(w) = args[1] else { return .None };
+    let i = interp.var_at(n);
+    if i == std.u64.MAX { return .None; }
+    let Value.Rig(b) = interp.vars[i].1 else { return .None };
+    let r = b.view();
+    let .Some(k) = r.find(w, false) else { return .None };
+    let p = r.posed(k, 0.0);
+    if !interp.timed && !interp.moved.is_empty() && interp.moved.contains_str(n) {
+        interp.timed = true;
+    }
+    interp.more = false;
+    .Some(p)
 }
 
 /// Completes a call after arguments are evaluated.
@@ -4047,6 +4832,11 @@ fn Interp.call_user_fast(mut interp: Interp, prog: Vec<Stmt>, idx: u64, name: st
     let pos_vals: [Value; 8] = [Value.None, Value.None, Value.None, Value.None, Value.None, Value.None, Value.None, Value.None];
     let owed: Vec<(bleedner.csg.Op, Vec<bleedner.mesh.Mesh>, u64)> = Vec.new();
     let ai: u64 = 0;
+    if interp.still && !interp.rested && args.len() > 0 && hands_on(prog, interp.funcs[idx]) && interp.rests(args[0]) {
+        interp.rested = true;
+        pos_vals[0] = mesh_val(bleedner.mesh.Mesh.new());
+        ai = 1;
+    }
     while ai < args.len() {
         pos_vals[ai] = match args[ai] { Expr.Num(x) => Value.Num(x), _ => interp.eval(prog, args[ai])? };
         if ai == 0 && !interp.owed.is_empty() {
@@ -4688,7 +5478,7 @@ fn Interp.call_in(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -
 /// Skeletons: skeleton, pose, reach, bone and bind. An unknown name gives None.
 @inline(never)
 fn Interp.rig_op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Result<Option<Value>, str> needs { std.tasks.Tasks } {
-    let k = match pick(name, "skeleton pose reach bone bind cycle follow clips jiggle") {
+    let k = match pick(name, "skeleton pose reach bone bind cycle follow clips jiggle motion layer look morph body person") {
          0 => 0,
          1 => 1,
          2 => 2,
@@ -4698,11 +5488,164 @@ fn Interp.rig_op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) ->
          6 => return ok_some(follow(mut a)),
          7 => return ok_some(interp.clips(mut a)),
          8 => return ok_some(interp.jiggle(prog, mut a)),
+         9 => return ok_some(interp.motion(mut a)),
+         10 => return ok_some(layer(mut a)),
+         11 => return ok_some(look(mut a)),
+         12 => return ok_some(interp.morph(mut a)),
+         13 => return ok_some(interp.body(mut a)),
+         14 => return ok_some(interp.person(prog, mut a)),
         _ => return .Ok(.None),
     };
-    let v = if k == 0 { new_rig() } else { a.get(0, "rig").unwrap_or(Value.None).clone() };
+    // Moved out of the call: a skeleton is some kilobytes, and the motions of cycle() do this all the time.
+    let v = if k == 0 { new_rig() } else {
+        match a.find_arg(0, "rig") {
+            (1u8, i) => std.mem.replace(mut a.pos[i], Value.None),
+            (2u8, i) => std.mem.replace(mut a.kw[i].2, Value.None),
+            _ => Value.None,
+        }
+    };
     let nv = interp.rig_do(prog, k, v, mut a)?;
     .Ok(.Some(nv))
+}
+
+/// The bit of `missing_assets` that asks for the movement in a file, beside the line.
+pub const MOVES_OF: u64 = 1099511627776;
+
+/// The movement in the file `path`, by its place in `assets`, or None if it is still to be read.
+@inline(never)
+fn Interp.film(mut interp: Interp, path: str) -> Option<u64> {
+    for i in 0..interp.assets.len() {
+        if interp.assets[i].how == 8 && interp.assets[i].path == path {
+            return .Some(i);
+        }
+    }
+    for (p, _) in interp.missing_assets {
+        if p == path {
+            return .None;
+        }
+    }
+    interp.missing_assets.push((path.clone(), interp.line | MOVES_OF));
+    .None
+}
+
+/// Which clip of a film `v` is, by its name or number.
+@inline(never)
+fn clip_at(f: bleedner.motion.Film, v: Option<Value>) -> Result<u64, str> {
+    match v {
+        .None => return .Ok(0),
+        .Some(x) => {
+            if x is .Num(n) {
+                if n >= 0.0 && n < f.clips.len().to_f64() {
+                    return .Ok(n.to_u64());
+                }
+            }
+            let w = word(x);
+            for i in 0..f.clips.len() {
+                if f.clips[i].name == w {
+                    return .Ok(i);
+                }
+            }
+        }
+    }
+    let e = "motion: the file has no such clip, only";
+    for i in 0..std.num.min(f.clips.len(), 30) {
+        bleedner.text.put2(mut e, " ", f.clips[i].name.clone());
+    }
+    .Err(e)
+}
+
+/// motion(rig, file, t, clip=, travel=, loop=, map=): the pose that the movement in a file has at t.
+@inline(never)
+fn Interp.motion(mut interp: Interp, mut a: Args) -> Result<Value, str> {
+    interp.timed = true;
+    let r = match a.get(0, "rig") {
+        .Some(Value.Rig(b)) => b.get(),
+        _ => return .Err(bad_arg(a.fname, "rig", "a skeleton: p = motion(rig, \"walk.bvh\"), then part | bind(p)", "")),
+    };
+    for b in mut r.bones {
+        b.q = bleedner.rig.Quat.one();
+        b.mv = bleedner.math.V3.zero();
+    }
+    let _ = r.settle(0);
+    let path = a.word(1, "file", "");
+    if path.is_empty() {
+        return .Err(bad_arg(a.fname, "file", "a .bvh, .glb or .gltf file with movement", ""));
+    }
+    let t = a.num(2, "t", interp.time[0] / interp.time[2]);
+    let travel = a.boolean(99, "travel", false);
+    let round = a.boolean(99, "loop", false);
+    let which: Option<Value> = match a.get(99, "clip") { .Some(v) => .Some(v.clone()), .None => .None };
+    let map = items(a.get(99, "map").unwrap_or(Value.None));
+    let .Some(i) = interp.film(path) else { return .Ok(Value.Rig(Box.new(r))) };
+    let .Some(f) = interp.assets[i].film else { return .Ok(Value.Rig(Box.new(r))) };
+    let k = clip_at(f, which)?;
+    let by = f.match(r);
+    for m in map {
+        let m = items(m);
+        let j = if m.len() == 2 { f.named(word(m[1])) } else { bleedner.rig.ROOT };
+        if j == bleedner.rig.ROOT {
+            return .Err(bleedner.text.st("motion: map= takes [(\"arm_l\", \"the joint's name in the file\"), ...]"));
+        }
+        by[bone_at(r, a.fname, word(m[0]))?] = j;
+    }
+    let secs = f.clips[k].secs();
+    let t = if round && secs > 0.0 { t - (t / secs).floor() * secs } else { bleedner.math.clamp(t, 0.0, secs) };
+    f.pose(k, t, travel, round, mut r, by);
+    let lost = "";
+    for i in 0..r.bones.len() {
+        if by[i] == bleedner.rig.ROOT && bleedner.text.among(r.name(i), "hips head arm_l arm_r forearm_l forearm_r thigh_l thigh_r shin_l shin_r foot_l foot_r") {
+            bleedner.text.put2(mut lost, " ", r.name(i));
+        }
+    }
+    if !lost.is_empty() {
+        let w = bleedner.text.cat3("motion: no joint found for", lost, "; map=[(\"arm_l\", \"its name\"), ...] says which. The file has");
+        for i in 0..std.num.min(f.joints.len(), 40) {
+            bleedner.text.put2(mut w, " ", f.joints[i].name.clone());
+        }
+        interp.note(w);
+    }
+    .Ok(Value.Rig(Box.new(r)))
+}
+
+/// layer(pose, other, bones, by=1): the pose, but those bones and all after them as in the other one.
+@inline(never)
+fn layer(mut a: Args) -> Result<Value, str> {
+    let (r, o) = match (a.get(0, "rig"), a.get(1, "other")) {
+        (.Some(Value.Rig(r)), .Some(Value.Rig(o))) if r.view().names == o.view().names => (r.get(), o.get()),
+        _ => return .Err(bleedner.text.st("layer: takes two poses of one skeleton and bones: layer(cycle(rig, \"walk\"), cycle(rig, \"wave\"), [\"arm_r\"])")),
+    };
+    let on: Vec<bool> = bleedner.math.filled(r.bones.len(), false);
+    for w in items_or(match a.get(2, "bones") { .Some(v) => .Some(v.clone()), .None => .None }) {
+        on[bone_at(r, a.fname, word(w))?] = true;
+    }
+    let k = bleedner.math.clamp(a.num(3, "by", 1.0), 0.0, 1.0);
+    for i in 0..r.bones.len() {
+        let up = r.bones[i].up;
+        if on[i] || (up < i && on[up]) {
+            on[i] = true;
+            r.bones[i].q = r.bones[i].q.toward(o.bones[i].q, k);
+            r.bones[i].mv = r.bones[i].mv.lerp(o.bones[i].mv, k);
+        }
+    }
+    let _ = r.settle(0);
+    .Ok(Value.Rig(Box.new(r)))
+}
+
+/// look(pose, at, most=70, by=1): neck, head and eyes turned to the point.
+@inline(never)
+fn look(mut a: Args) -> Result<Value, str> {
+    let r = match a.get(0, "rig") {
+        .Some(Value.Rig(b)) => b.get(),
+        _ => return .Err(bad_arg(a.fname, "rig", "a pose: look(pose, (x, y, z))", "")),
+    };
+    let far = bleedner.math.V3.splat(std.f64.INFINITY);
+    let to = a.vec3(1, "at", far);
+    if !to.x.is_finite() {
+        return .Err(bad_arg(a.fname, "at", "the point to look at: look(pose, (x, y, z))", ""));
+    }
+    let most = bleedner.math.clamp(a.num(2, "most", 70.0), 0.0, 180.0);
+    r.look(to, most, bleedner.math.clamp(a.num(3, "by", 1.0), 0.0, 1.0));
+    .Ok(Value.Rig(Box.new(r)))
 }
 
 /// clips("walk", ..., NAME=seconds, once=[...]): motions that a GLB has under their names, and that
@@ -4728,6 +5671,11 @@ fn Interp.clips(mut interp: Interp, mut a: Args) -> Result<Value, str>  {
         };
         let kind = bleedner.anim.kind_of(w);
         let secs = match (v, kind) {
+            // As long as the movement in a file.
+            (.Some(Value.Str(p)), _) => match interp.film(p) {
+                .Some(i) => if interp.assets[i].film is .Some(f) { f.clips[clip_at(f, .None)?].secs() } else { 1.0 },
+                .None => 1.0,
+            },
             (.Some(v), _) => number(v),
             (.None, .Some(k)) => bleedner.anim.MOVES[k].0,
             _ => (0.0),
@@ -4736,7 +5684,7 @@ fn Interp.clips(mut interp: Interp, mut a: Args) -> Result<Value, str>  {
             bad = w;
             break;
         }
-        interp.scene.clips.push(Clip.new(w, secs, kind.unwrap_or(0) < bleedner.anim.ONCE && !value_list_has_word(once, w)));
+        interp.scene.clips.push(Clip.new(w, secs, bleedner.anim.MOVES[kind.unwrap_or(0)].2 && !value_list_has_word(once, w)));
     }
     if !bad.is_empty() || interp.scene.clips.is_empty() {
         return .Err(bleedner.text.cat3("clips: takes the names of all clips, each once, in one call before what moves, with the seconds of those that cycle() does not know: clips(\"idle\", \"walk\", spin=1.5), not '", (bad).clone(), "'"));
@@ -4770,16 +5718,18 @@ fn Interp.cycle(mut interp: Interp, prog: Vec<Stmt>, mut r: bleedner.rig.Rig, mu
     let kind = bleedner.anim.kind_of(a.word(1, "kind", ""));
     let k = kind.unwrap_or(0);
     let name = bleedner.text.nth(bleedner.anim.NAMES, k);
-    let (life, far) = bleedner.anim.MOVES[k];
-    let bird = k == 3 || k == 4;
+    let (life, far, again, needs) = bleedner.anim.MOVES[k];
+    let bird = needs == 2;
     let size = match r.find(if bird { "wingtip_l" } else { "foot_l" }, false) {
-        .Some(i) if kind.is_some() && (k < bleedner.anim.ONCE || r.find("hips", false).is_some()) => if bird { r.get(i).tail.x * 2.0 } else { r.limb(i) },
-        _ => return .Err(bleedner.text.st("cycle: takes a skeleton and \"walk\", \"run\" or \"idle\" (biped, quadruped), \"jump\", \"turn\", \"wave\" or \"attack\" (biped), or \"flap\" or \"glide\" (bird)")),
+        .Some(i) if kind.is_some() && (needs != 1 || upright(r)) => if bird { r.get(i).tail.x * 2.0 } else { r.limb(i) },
+        _ => return .Err(bleedner.text.st("cycle: takes a skeleton and \"walk\", \"run\" or \"idle\" (biped, quadruped), \"jump\", \"turn\", \"wave\", \"attack\", \"crouch\", \"climb\", \"swim\", \"sitdown\", \"sit\", \"fall\", \"dance\", \"hit\", \"die\" or \"pickup\" (biped), or \"flap\" or \"glide\" (bird)")),
     };
     let f = interp.time[0]; let len = interp.time[1]; let fps = interp.time[2];
     let secs = len / fps;
     let rate = if interp.scene.clips.is_empty() { (1.0) / life } else { bleedner.math.fmax((secs / life).round(), (1.0)) / secs };
     let n = a.num(2, "n", f / fps * rate);
+    // What happens once has an end.
+    let n = if again { n } else { bleedner.math.clamp(n, 0.0, 1.0) };
     let own = size * far;
     let stride = a.num(99, "stride", (0.0));
     let stride = if stride > (0.0) { stride } else { own };
@@ -4816,25 +5766,31 @@ fn Interp.cycle(mut interp: Interp, prog: Vec<Stmt>, mut r: bleedner.rig.Rig, mu
     // Standing on the spot, the ground moves.
     let here = stride * n;
     let there = if path.len > (0.0) || a.boolean(99, "travel", false) { here } else { (0.0) };
-    let vs = items(v);
+    let k0 = k;
+    let vs = into_items(v);
     let four = vs.len() > 4;
     let k: u64 = 0;
     while k < vs.len() {
-        let x = vs[k].clone();
-        if x is Value.Rig(pb) {
-            r = pb.get();
+        let x = std.mem.replace(mut vs[k], Value.None);
+        if x is Value.Rig(_) {
+            if move x is Value.Rig(pb) { r = pb.take(); }
+            if k0 == bleedner.anim.CLIMB && path.len == 0.0 {
+                r.shift(bleedner.math.v3(0.0, 0.0, std.mem.replace(mut there, 0.0)));
+                let _ = r.settle(0);
+            }
         } else if k == 1 {
             let f = path.place(there, bank, !bird);
             bleedner.anim.moved(mut r, (f.0.mul(bleedner.rig.Quat.euler(bleedner.math.v3(0.0, 0.0, number(x)))), f.1));
         } else {
             let gait = items(x);
-            if gait.len() == 4 {
+            if gait.len() > 3 {
                 let up = gait[0].clone();
                 let tip = gait[1].clone();
                 let yaw = gait[2].clone();
                 let on = gait[3].clone();
                 let on = number(on) * if own > 0.0 { stride / far } else { size };
-                bleedner.anim.stand(mut r, k - 2, four, [number(up), number(tip), number(yaw)], size, path.place(there + on, bank, true));
+                let side = if gait.len() > 4 { number(gait[4]) } else { 0.0 };
+                bleedner.anim.stand(mut r, k - 2, four, [number(up), number(tip), number(yaw), side], size, path.place(there + on, bank, true));
             }
         }
         k += 1;
@@ -5029,21 +5985,36 @@ fn Interp.pose_then(mut interp: Interp, prog: Vec<Stmt>) -> Result<Value, str> n
 
 /// Makes `v`, a skeleton, what call `k` gives.
 @inline(never)
-fn Interp.rig_do(mut interp: Interp, prog: Vec<Stmt>, k: u64, v: Value, mut a: Args) -> Result<Value, str> needs { std.tasks.Tasks } {
+fn Interp.rig_do(mut interp: Interp, prog: Vec<Stmt>, k: u64, move v: Value, mut a: Args) -> Result<Value, str> needs { std.tasks.Tasks } {
     let name = a.fname.clone();
-    let r = match v {
-        Value.Rig(b) => b.get(),
+    let r = match move v {
+        Value.Rig(b) => b.take(),
         _ => return .Err(bad_arg(name, "rig", "a skeleton: p = pose(rig, ...), then part | bind(p)", "")),
     };
     if k == 0 {
+        for b in interp.bones {
+            if b.of(a) {
+                a.used = std.u64.MAX;
+                a.npos = a.pos.len();
+                return .Ok(Value.Rig(Box.new(b.rig.clone())));
+            }
+        }
         interp.skeleton(prog, mut r, mut a)?;
+        // One that is wrong is made, and told of, again.
+        if r.settle(0).is_none() && a.bad.is_empty() && a.twice.is_empty() && a.pos.len() < 4 {
+            interp.bones.truncate(7);
+            interp.bones.push(Bones { pos: a.pos.clone(), kw: a.kw.clone(), rig: r.clone() });
+        }
     } else if k == 1 {
         let j: u64 = 0;
         while j < a.kw.len() {
             let w = a.kw[j].0.clone();
             let vv = a.kw[j].2.clone();
-            if !bleedner.text.among(w, " rig turns ") && !(interp.moving && !bleedner.text.is("move", w) && r.find(w, false).is_none()) {
-                set_bone(mut r, name, w, vv)?;
+            if !bleedner.text.among(w, " rig turns ") {
+                let at = r.find(w, false);
+                if at.is_some() || !interp.moving || bleedner.text.is("move", w) {
+                    set_bone(mut r, name, w, at, vv)?;
+                }
             }
             j += 1;
         }
@@ -5052,8 +6023,9 @@ fn Interp.rig_do(mut interp: Interp, prog: Vec<Stmt>, k: u64, v: Value, mut a: A
         while j < turns.len() {
             let x = items(turns[j]);
             let w = if x.len() > 0 { word(x[0]) } else { "" };
-            if !(interp.moving && r.find(w, false).is_none()) {
-                set_bone(mut r, name, w, if x.len() > 1 { x[1].clone() } else { Value.None })?;
+            let at = r.find(w, false);
+            if at.is_some() || !interp.moving {
+                set_bone(mut r, name, w, at, if x.len() > 1 { x[1].clone() } else { Value.None })?;
             }
             j += 1;
         }
@@ -5101,7 +6073,25 @@ fn Interp.skeleton(mut interp: Interp, prog: Vec<Stmt>, mut r: bleedner.rig.Rig,
     let ok = true;
     for i in [0u64, 2u64] {
         let v = a.get(i, if i == 0 { "bones" } else { "add" }).unwrap_or(Value.None).clone();
-        let k = bleedner.text.which(word(v), "biped bird quadruped");
+        let k = bleedner.text.which(word(v), "biped bird quadruped person");
+        if k == 3 && i == 0 {
+            let w = bleedner.people.NOBODY;
+            w.height = if size > 0.0 && size < 1e6 { a.num(1, "size", 1.75) } else { 1.75 };
+            w.sex = a.num(99, "sex", 0.0);
+            w.build = a.num(99, "build", 0.0);
+            w.muscle = a.num(99, "muscle", 0.3);
+            w.heads = a.num(99, "heads", 7.5);
+            w.eyes = a.num(99, "eyes", 1.0);
+            let t = [w.sex, w.build, w.muscle, w.heads, w.eyes];
+            for j in 0..5 {
+                let (lo, hi) = [(0.0f64, 1.0f64), (-1.0f64, 1.0f64), (0.0f64, 1.0f64), (3.0f64, 9.0f64), (0.7f64, 1.6f64)][j];
+                if !(t[j] >= lo && t[j] <= hi) {
+                    return .Err(bleedner.text.cat6("skeleton: ", bleedner.text.nth(PERSON, j), " of a person is from ", lo, " to ", hi));
+                }
+            }
+            bleedner.people.bones(bleedner.people.plan(w), mut r);
+            continue;
+        }
         if k < 3 {
             v = interp.eval_text(prog, word(v), k)?;
         }
@@ -5114,8 +6104,8 @@ fn Interp.skeleton(mut interp: Interp, prog: Vec<Stmt>, mut r: bleedner.rig.Rig,
         }
     }
     for (w, _, v) in a.kw {
-        if !bleedner.text.among(w, " bones size add names root ") {
-            set_bone(mut r, a.fname, w, v)?;
+        if !bleedner.text.among(w, " bones size add names root sex build muscle heads eyes ") {
+            set_bone(mut r, a.fname, w, .None, v)?;
         }
     }
     if root {
@@ -5131,9 +6121,165 @@ fn Interp.skeleton(mut interp: Interp, prog: Vec<Stmt>, mut r: bleedner.rig.Rig,
     r.like = a.choice(99, "names", 0, "bleedner humanoid mixamo unreal");
     a.used = std.u64.MAX;
     if !ok || r.bones.is_empty() || r.bones.len() > bleedner.rig.MOST {
-        return .Err(bleedner.text.cat3("skeleton: takes biped, bird, quadruped or 1 to ", (bleedner.rig.MOST).clone(), " bones [(name, head, tail, parent), ...]"));
+        return .Err(bleedner.text.cat3("skeleton: takes biped, bird, quadruped, person or 1 to ", (bleedner.rig.MOST).clone(), " bones [(name, head, tail, parent), ...]"));
     }
     .Ok(())
+}
+
+/// body(rig, what="skin"): a part of the person that the skeleton is of, in its pose, with weights made for it.
+@inline(never)
+fn Interp.body(mut interp: Interp, mut a: Args) -> Result<Value, str> needs { std.tasks.Tasks } {
+    let v = a.get(0, "rig").unwrap_or(Value.None).clone();
+    let r = match rig_of(v) { .Some(x) => x, .None => return .Err(bleedner.text.st(NO_PERSON)) };
+    if r.who.height == 0.0 {
+        return .Err(bleedner.text.st(NO_PERSON));
+    }
+    let what = a.choice(1, "what", 0, bleedner.people.PARTS);
+    let w = bleedner.people.Want { detail: whole(mut a, 99, "detail", 1, 0, 3), loose: -1.0, length: -1.0, style: a.choice(99, "style", 0, bleedner.people.STYLES), under: 0, smile: mood(mut a, "smile"), brows: mood(mut a, "brows") };
+    for i in 0..2 {
+        let name = if i == 0 { "loose" } else { "length" };
+        if a.has(name) {
+            let x = a.num(99, name, 0.0);
+            let most = if i == 0 || what != 5 && what != 6 { 1.0 } else { 4.0 };
+            if !(x >= 0.0 && x <= most) {
+                return .Err(bad_arg("body", name, bleedner.text.cat2("0 to ", most), ""));
+            }
+            if i == 0 { w.loose = x; } else { w.length = x; }
+        }
+    }
+    for x in items_or(a.get(99, "under")) {
+        let k = bleedner.text.which(word(x), bleedner.people.PARTS);
+        if k < 7 || k == std.u64.MAX {
+            return .Err(bad_arg("body", "under", "the names of clothes, as [\"shirt\", \"trousers\"]", ""));
+        }
+        w.under = w.under | (1u64 << k.to_u32());
+    }
+    .Ok(mesh_val(interp.limbs(v, what, w, interp.still)))
+}
+
+/// The part `what` of the person that `v` is the skeleton of, in its pose; with `still`, without its points if it rests as before.
+@inline(never)
+fn Interp.limbs(mut interp: Interp, v: Value, what: u64, w: bleedner.people.Want, still: bool) -> bleedner.mesh.Mesh needs { std.tasks.Tasks } {
+    let r = rig_of(v) ?? bleedner.rig.Rig { names: "", who: bleedner.people.NOBODY, like: 0, bones: Vec.new() };
+    let p = bleedner.people.plan(r.who);
+    // What it goes by: the person, the bones and what is wanted of the part.
+    let id = bleedner.rig.key(v, what * 1000 + w.detail * 100 + w.style, false);
+    for q in [bleedner.math.v3(w.smile, w.brows, 0.0), bleedner.math.v3(w.loose, w.length, w.under.to_f64()), bleedner.math.v3(r.who.height, r.who.sex, r.who.build), bleedner.math.v3(r.who.muscle, r.who.heads, r.who.eyes)] {
+        id = bleedner.rig.mix(id, q);
+    }
+    let i: u64 = 0;
+    while i < interp.people.len() && interp.people[i].0 != id {
+        i += 1;
+    }
+    if i == interp.people.len() {
+        let made = bleedner.people.part(mut interp.mold, p, what, w);
+        let of: [u8; 32] = [255u8; 32];
+        for k in 0..32 {
+            of[k] = match r.find(bleedner.people.bone(k), false) { .Some(x) => std.num.min(x, 255).to_u8(), .None => 255u8 };
+        }
+        let rest: Vec<bleedner.rig.Rest> = bleedner.math.room(made.w.len());
+        for k in 0..made.w.len() {
+            rest.push(bleedner.rig.Rest { p: made.m.verts[k], s: bleedner.rig.shared(r, of, made.w[k]) });
+        }
+        // Ready for bend(), which each frame wants: finding the UVs of a face with a smile takes long.
+        made.m.hold();
+        interp.people.truncate(63);
+        let rests = bleedner.rig.mark(made.m.verts, made.m.faces.len());
+        interp.people.push((id, made.m, rest, rests));
+        i = interp.people.len() - 1;
+    }
+    for b in mut r.bones {
+        b.on = true;
+    }
+    let on = Value.Rig(Box.new(r));
+    if still && interp.was_steady(interp.people[i].3) {
+        // Only its pose counts.
+        let m = bleedner.mesh.Mesh.new();
+        bleedner.rig.bend(mut m, 0, Vec.new(), on);
+        return m;
+    }
+    let m = interp.people[i].1.clone();
+    let (key, old) = interp.rest_of(m, on);
+    let rest = interp.people[i].2.clone();
+    bleedner.rig.bend(mut m, key, move rest, on);
+    if old == std.u64.MAX && m.mat.view().bind() is .Some(bind) {
+        // So bind() after it has these weights too.
+        interp.binds.truncate(63);
+        interp.binds.push(bind);
+    }
+    m
+}
+
+/// smile= or brows= of a face, -1 to 1.
+fn mood(mut a: Args, name: str) -> f64 {
+    let x = a.num(99, name, 0.0);
+    if x >= -1.0 && x <= 1.0 { x } else { a.fail(bad_arg(a.fname, name, "-1 to 1", ""), 0.0) }
+}
+
+/// person(pose, wear=[...], hair="short"): all parts of a person by their names, each with a look.
+@inline(never)
+fn Interp.person(mut interp: Interp, prog: Vec<Stmt>, mut a: Args) -> Result<Value, str> needs { std.tasks.Tasks } {
+    let v = a.get(0, "rig").unwrap_or(Value.None).clone();
+    let r = match rig_of(v) { .Some(x) => x, .None => return .Err(bleedner.text.st(NO_PERSON)) };
+    // Parts go by their names, so the second of two people takes those of the first.
+    if interp.person == 0 { interp.person = interp.line; }
+    if interp.line > interp.person {
+        interp.note(bleedner.text.cat3("person: this one takes the place of the person of line ", interp.person, ", as its parts have the same names. What got another name before it stays: give each part one, as in skin_1 = skin | move(0,0,0)"));
+    }
+    if r.who.height == 0.0 {
+        return .Err(bleedner.text.st(NO_PERSON));
+    }
+    let all = bleedner.people.PARTS;
+    let detail = whole(mut a, 99, "detail", 1, 0, 3);
+    let style = a.choice(99, "hair", 0, bleedner.people.STYLES);
+    let beard = a.num(99, "beard", 0.0);
+    let (smile, brows) = (mood(mut a, "smile"), mood(mut a, "brows"));
+    let skin = a.col(99, "skin", lin(bleedner.math.v3(0.84, 0.65, 0.55)));
+    let locks = a.col(99, "hair_color", lin(bleedner.math.v3(0.20, 0.12, 0.07)));
+    let iris = a.col(99, "eye_color", lin(bleedner.math.v3(0.30, 0.20, 0.11)));
+    if !(beard >= 0.0 && beard <= 4.0) {
+        return .Err(bad_arg("person", "beard", "0 (none) to 4", ""));
+    }
+    let under = 0u64;
+    // The body, then what it wears.
+    let list: Vec<u64> = [0u64, 1, 2, 3, 4, 16, 17, 18, 5].to_vec();
+    if beard > 0.0 {
+        list.push(6);
+    }
+    let wear = match a.get(1, "wear") {
+        .Some(v) => items_or(.Some(v.clone())),
+        .None => [Value.Str("shirt"), Value.Str("trousers"), Value.Str("shoes")].to_vec(),
+    };
+    for x in wear {
+        let k = bleedner.text.which(word(x), all);
+        if k < 7 || k > 15 {
+            return .Err(bad_arg("person", "wear", "a list of shirt, trousers, shoes, soles, gloves, skirt, dress, coat, robe", ""));
+        }
+        list.push(k);
+        under = under | (1u64 << k.to_u32());
+        if k == 9 {
+            list.push(10);
+        }
+    }
+    for k in list {
+        let w = bleedner.people.Want { detail, loose: -1.0, length: if k == 6 { beard } else { -1.0 }, style, under: if k == 0 { under } else { 0 }, smile, brows };
+        let name = bleedner.text.nth(all, k);
+        let still = interp.posing && interp.depth == 0 && !interp.moving && !reads_else(prog, name, interp.stmt);
+        let m = interp.limbs(v, k, w, still);
+        let look = m.mat.view_of_mut();
+        let lips = skin.hadamard(bleedner.math.v3(0.80, 0.48, 0.45));
+        let c: [f64; 4] = CLOTHES[k];
+        let _ = preset(mut look[0], if k == 0 || k == 16 { "skin" } else { "plain" }, LOOKS);
+        look[0].name = bleedner.text.st(name);
+        look[0].color = if k == 0 { skin } else if k == 2 { iris } else if k == 4 { locks.mul(0.7) } else if k == 5 || k == 6 { locks } else if k == 16 { lips } else { lin(bleedner.math.v3(c[0], c[1], c[2])) };
+        look[0].roughness = c[3];
+        interp.unmark(name);
+        interp.set_var(name, mesh_val(m.clone()));
+        // Or a new look of it would be kept from the first frame on, and stand still.
+        interp.note_moved(name);
+        interp.scene.set_part(name, m, .None, false);
+    }
+    .Ok(Value.None)
 }
 
 /// The value of an expression that comes with Bleedner.
@@ -5155,6 +6301,62 @@ fn Interp.eval_text(mut interp: Interp, prog: Vec<Stmt>, s: str, k: u64) -> Resu
 }
 
 /// A part bound to a skeleton loses faces at rest, the same ones in every pose, and is bent again.
+/// Gives `m` a normal map with the shape of `high`, which is kept among the files that were read.
+@inline(never)
+@overflow(wrap)
+fn Interp.detail(mut interp: Interp, mut m: bleedner.mesh.Mesh, high: bleedner.mesh.Mesh, size: f64, reach: f64) -> Result<(), str> needs { std.tasks.Tasks } {
+    if m.faces.is_empty() || high.faces.is_empty() {
+        // Parts of a file come with the next run.
+        return if interp.missing_assets.is_empty() { .Err(bleedner.text.st("detail: needs a part and a finer one of the same form and place")) } else { .Ok(()) };
+    }
+    if !(size >= (16.0) && size <= (4096.0)) || !(reach >= (0.0) && reach.is_finite()) {
+        return .Err(bleedner.text.st("detail: size= is 16 to 4096 pixels, and reach= how far apart the two are at most, in the script's unit"));
+    }
+    if m.uvs().is_empty() {
+        let uv = bleedner.unwrap.unwrap(m, (45.0), (0.01));
+        let mat = m.mat.view_of_mut();
+        mat[0].set(.None, uv);
+    }
+    let (lo, hi) = m.bbox();
+    let reach = if reach > (0.0) { reach } else { hi.sub(lo).len() * 0.04 };
+    let h = bleedner.rig.mix(7, bleedner.math.v3(size, reach, high.verts.len().to_f64()));
+    for v in high.verts { h = bleedner.rig.mix(h, v); }
+    for v in m.verts { h = bleedner.rig.mix(h, v); }
+    for v in m.uvs() { h = bleedner.rig.mix(h, v); }
+    let name = bleedner.text.cat2("detail:", h);
+    let there = false;
+    let mine = 0u64;
+    for f in interp.assets {
+        there = there || bleedner.text.is(f.path, name);
+        if f.how == 0 && bleedner.text.starts(f.path, "detail:") { mine += 1; }
+    }
+    if !there {
+        // A film in which the shapes change makes new ones for each picture: those that this one does not name go.
+        if mine >= 16 {
+            let old = std.mem.take(mut interp.assets);
+            for f in move old {
+                if !bleedner.text.starts(f.path, "detail:") || interp.scene.tex.contains(f.path) { interp.assets.push(f); }
+            }
+        }
+        let f = bleedner.read.Loaded.new(name);
+        let plain = false;
+        let im = bleedner.render.detail(m, high, size.to_u64(), reach, mut plain);
+        if im.w == 0 {
+            return .Err(bleedner.text.st("detail: too many faces of the part have the same place in the picture: give it UVs of its own with unwrap() before"));
+        }
+        f.im = .Some(im);
+        interp.assets.push(f);
+        if plain {
+            interp.note(bleedner.text.st("detail: changed nothing: within reach= of the part there is nothing of the finer one, or that is as plain. Both have to be in one place"));
+        }
+    }
+    let ti = picture(name, mut interp.scene.tex);
+    let mat = m.mat.view_of_mut();
+    mat[0].ti[4] = ti;
+    mat[0].bump = 1.0;
+    .Ok(())
+}
+
 @inline(never)
 fn Interp.decimate(mut interp: Interp, mut m: bleedner.mesh.Mesh, mut a: Args) -> Result<(), str>  {
     let n = a.num(99, "target_faces", std.f64.NAN);
@@ -5183,12 +6385,112 @@ fn Interp.decimate(mut interp: Interp, mut m: bleedner.mesh.Mesh, mut a: Args) -
     .Ok(())
 }
 
+/// part | morph(name, to, by=1): the part a part `by` of the way to a shape of its own, which a GLB then has by its name.
+/// `to` is the same part with its points elsewhere, or a list of pulls [(at, way, radius), ...].
+@inline(never)
+fn Interp.morph(mut interp: Interp, mut a: Args) -> Result<Value, str> {
+    interp.timed = true;
+    let m = a.base("part")?;
+    let name = a.word(1, "name", "");
+    let to = a.get(2, "to").unwrap_or(Value.None).clone();
+    let by = a.num(3, "by", 1.0);
+    if name.is_empty() {
+        return .Err(bad_arg(a.fname, "name", "a name: head | morph(\"smile\", [(at, way, radius), ...], 0.5)", ""));
+    }
+    if m.faces.is_empty() {
+        return .Ok(mesh_val(m));
+    }
+    let form = match m.form() {
+        .Some(f) => f,
+        .None => {
+            pointed(mut m);
+            bleedner.mesh.Form { base: m.verts.clone(), shapes: Vec.new(), mark: 0 }
+        }
+    };
+    let moves: Vec<(u32, bleedner.math.V3)> = Vec.new();
+    match to {
+        Value.Mesh(b, _) => {
+            let o = b.get();
+            if o.verts.len() != form.base.len() {
+                pointed(mut o);
+            }
+            if o.verts.len() != form.base.len() {
+                return .Err(bleedner.text.cat7("morph: '", name.clone(), "' has ", o.verts.len(), " points and the part ", form.base.len(), ": make it from the same part with what only moves points (scale, deform), or give pulls [(at, way, radius), ...]"));
+            }
+            for i in 0..o.verts.len() {
+                let d = o.verts[i].sub(form.base[i]);
+                if d.len() > 1e-9 {
+                    moves.push((i.to_u32(), d));
+                }
+            }
+        }
+        _ => {
+            let pulls: Vec<(bleedner.math.V3, bleedner.math.V3, f64)> = Vec.new();
+            // A number, say, is no list of pulls.
+            let given = match to { Value.List(_) => items(to), v => [v.clone()].to_vec() };
+            for x in given {
+                let x = items(x);
+                let (at, way) = if x.len() == 3 { (to_v3(x[0]), to_v3(x[1])) } else { (Option<bleedner.math.V3>.None, Option<bleedner.math.V3>.None) };
+                let r = if x.len() == 3 { number(x[2]) } else { 0.0 };
+                if at.is_none() || way.is_none() || !(r > 0.0) {
+                    return .Err(bleedner.text.st("morph: pulls are [(at, way, radius), ...], each at and way an (x, y, z): morph(\"smile\", [((0.03,-0.1,1.5), (0.01,0,0.01), 0.03)], 0.5)"));
+                }
+                pulls.push((at ?? bleedner.math.V3.zero(), way ?? bleedner.math.V3.zero(), r));
+            }
+            for i in 0..form.base.len() {
+                let d = bleedner.math.V3.zero();
+                for (at, way, r) in pulls {
+                    let x = form.base[i].sub(at).len2() / (r * r);
+                    if x < 1.0 {
+                        d = d.add(way.mul((1.0 - x) * (1.0 - x)));
+                    }
+                }
+                if d.len() > 1e-9 {
+                    moves.push((i.to_u32(), d));
+                }
+            }
+        }
+    }
+    if moves.is_empty() {
+        interp.note(bleedner.text.cat3("morph: '", name.clone(), "' moves no point of the part"));
+    }
+    for s in form.shapes {
+        if s.name == name {
+            return .Err(bleedner.text.cat3("morph: the part has two shapes '", name.clone(), "'"));
+        }
+    }
+    m.hold();
+    for (i, d) in moves {
+        m.verts[i.to_u64()] = m.verts[i.to_u64()].add(d.mul(by));
+    }
+    m.drape(.None);
+    form.shapes.push(bleedner.mesh.Shape { name, moves, part: by });
+    form.mark = bleedner.rig.mark(m.verts, 0);
+    let mb = m.mat.view_of_mut();
+    mb[0].set_form(.Some(form));
+    .Ok(mesh_val(m))
+}
+
+/// A face that needs a point in its middle to be cut into triangles gets it here.
+fn pointed(mut m: bleedner.mesh.Mesh) {
+    let (vs, ts) = m.tri_mesh();
+    if vs.len() > m.verts.len() {
+        m.verts = vs;
+        m.faces.clear();
+        for t in ts {
+            m.tri(t[0], t[1], t[2]);
+        }
+    }
+}
+
 /// part | bind(pose, bones=): the part bent with the skeleton, or with those bones only.
 @inline(never)
 fn Interp.bind(mut interp: Interp, mut a: Args) -> Result<Value, str>  {
     interp.timed = true;
-    if interp.still && a.pos.len() > 0 && value_is_mesh(a.pos[0]) {
-        interp.still = match a.pos[0] { Value.Mesh(mm, _) => !mm.view().faces.is_empty(), _ => false };
+    if std.mem.replace(mut interp.rested, false) {
+        interp.still = true;
+    } else if interp.still && a.pos.len() > 0 && value_is_mesh(a.pos[0]) {
+        interp.still = match a.pos[0] { Value.Mesh(mm, _) => !mm.view().faces.is_empty() && interp.as_before(mm.view()), _ => false };
         if interp.still {
             let old = std.mem.replace(mut a.pos[0], Value.Mesh(Box.new(bleedner.mesh.Mesh.new()), 0));
             let _ = old;
@@ -5199,6 +6501,20 @@ fn Interp.bind(mut interp: Interp, mut a: Args) -> Result<Value, str>  {
     let mm = m;
     interp.bend(mut mm, rigv, mut a)?;
     .Ok(mesh_val(mm))
+}
+
+/// Whether a part rests as one of those that a skeleton bends in the first frame.
+fn Interp.as_before(interp: Interp, m: bleedner.mesh.Mesh) -> bool {
+    if m.mat.view().more is .Some(x) && x.form.is_some() { return false; }
+    interp.was_steady(bleedner.rig.mark(m.verts, m.faces.len()))
+}
+
+/// Whether a part with this `rig.mark` is one of those.
+fn Interp.was_steady(interp: Interp, k: u64) -> bool {
+    for x in interp.steady {
+        if x == k { return true; }
+    }
+    false
 }
 
 /// A key for the rest shape `m` with the skeleton `v`, and which of `binds` has its weights, or u64.MAX.
@@ -5232,6 +6548,15 @@ fn Interp.bend(mut interp: Interp, mut m: bleedner.mesh.Mesh, move v: Value, mut
         _ => return .Err(bleedner.text.st("bind: needs a part that is not empty and a skeleton: part | bind(pose(rig, ...))")),
     };
     let rr = r;
+    // What is bent already, such as body(p, ...) or a part of person(), would be bent by this as well.
+    if m.mat.view().bind() is .Some(old) && rig_of(old.rig) is .Some(o) {
+        for b in o.bones {
+            if b.q.v.len() > 1e-9 || b.mv.len() > 1e-9 {
+                interp.note(bleedner.text.st("bind: the part was bent by a pose before, and now is bent twice: leave this bind() out, or make the part at rest, as in body(rig, \"shirt\") | ... | bind(p)"));
+                break;
+            }
+        }
+    }
     if a.get(2, "bones") is .Some(only) {
         let bi: u64 = 0;
         while bi < rr.bones.len() {
@@ -5247,6 +6572,14 @@ fn Interp.bend(mut interp: Interp, mut m: bleedner.mesh.Mesh, move v: Value, mut
         }
     }
     v = Value.Rig(Box.new(rr.clone()));
+    // Shapes that morph() gave move the points, but not what they hang on.
+    let form = m.form();
+    let now: Vec<bleedner.math.V3> = Vec.new();
+    if form is .Some(f) {
+        now = std.mem.replace(mut m.verts, f.base.clone());
+    }
+    let mb = m.mat.view_of_mut();
+    mb[0].set_form(form.clone());
     // Weights depend on the rest shape alone: the next frame takes them from here.
     let (key0, old0) = interp.rest_of(m, v);
     let key = key0;
@@ -5274,8 +6607,15 @@ fn Interp.bend(mut interp: Interp, mut m: bleedner.mesh.Mesh, move v: Value, mut
     } else {
         match rig_of(v) { .Some(rr2) => bleedner.rig.weights(m, rr2), .None => Vec.new() }
     };
+    let fresh: Option<bleedner.rig.Bind> = if now.is_empty() || old < std.u64.MAX { .None } else { .Some(bleedner.rig.Bind { key, rest: rest.clone(), rig: Value.None, mark: 0 }) };
+    for i in 0..now.len() {
+        rest[i].p = now[i];
+    }
     bleedner.rig.bend(mut m, key, move rest, v);
-    if old == std.u64.MAX && m.mat.view().bind() is .Some(bind) {
+    if fresh is .Some(bind) {
+        interp.binds.truncate(63);
+        interp.binds.push(bind);
+    } else if old == std.u64.MAX && m.mat.view().bind() is .Some(bind) {
         interp.binds.truncate(63);
         interp.binds.push(bind);
     }
@@ -5762,6 +7102,7 @@ fn Interp.op(mut interp: Interp, name: str, mut a: Args) -> Result<Value, str> n
             r.bounces = (a.num(99, "bounces", (r.bounces.to_f64()))).to_u64();
             r.deep = r.deep && !a.has("bounces");
             r.denoise = a.boolean(99, "denoise", r.denoise);
+            r.denoiser = a.choice(99, "denoiser", r.denoiser, bleedner.oidn.NAMES);
             r.exposure = a.num(99, "exposure", r.exposure);
             r.meter = r.meter && !a.has("exposure");
             r.shutter = a.num(99, "shutter", r.shutter);
@@ -5777,10 +7118,13 @@ fn Interp.op(mut interp: Interp, name: str, mut a: Args) -> Result<Value, str> n
             r.lens = a.num(99, "lens", r.lens);
             r.frames = a.num(99, "frames", r.frames);
             r.fps = a.num(99, "fps", r.fps);
+            if a.has("frames") || a.has("fps") { r.line = interp.line; }
             r.transparent = a.boolean(99, "transparent", r.transparent);
             r.fast = a.boolean(99, "fast", r.fast);
             r.better = a.boolean(99, "better", r.better);
             r.adaptive = a.boolean(99, "adaptive", r.adaptive);
+            let soft = a.num(99, "soft", r.soft);
+            r.soft = if soft >= 0.0 && soft <= 1.0 { soft } else { a.fail(bad_arg(a.fname, "soft", "0 (off) to 1", ""), 0.0) };
             interp.scene.render = r;
             .Ok(Value.None)
         }
@@ -5841,7 +7185,7 @@ fn Interp.op(mut interp: Interp, name: str, mut a: Args) -> Result<Value, str> n
 /// An operation on the mesh in the first argument; None if `name` is not one.
 @inline(never)
 fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<bleedner.mesh.Mesh>, str> needs { std.tasks.Tasks } {
-    let k = pick(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair unwrap smooth_add smooth_cut smooth_intersect sadd scut sintersect repair vcolor tangents decal_anchor intent flip");
+    let k = pick(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair unwrap smooth_add smooth_cut smooth_intersect sadd scut sintersect repair vcolor tangents decal_anchor intent flip detail drape over");
     if k == u64.MAX {
         return .Ok(.None);
     }
@@ -5864,11 +7208,16 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
         }
         4 => {
             // One number, by position, is for all three.
-            let s = if a.pos.len() == 2 && a.kw.is_empty() { a.vec3(1, "sx", bleedner.math.V3.zero()) } else { a.xyz(["sx", "sy", "sz"], (1.0)) };
+            let s = if a.pos.len() == 2 && (a.kw.is_empty() || a.kw.len() == 1 && a.has("origin")) { a.vec3(1, "sx", bleedner.math.V3.zero()) } else { a.xyz(["sx", "sy", "sz"], (1.0)) };
             if !(s.x.is_finite() && s.y.is_finite() && s.z.is_finite()) || s.x == (0.0) || s.y == (0.0) || s.z == (0.0) {
                 return .Err(bleedner.text.st("scale: factors must be finite and non-zero"));
             }
-            m.transform(bleedner.math.Mat.scale(s));
+            if (a.kw("origin")) is .Some(c) {
+                let .Some(o) = to_v3(c) else { return .Err(bad_arg(a.fname, "origin", "(x, y, z), the point that stays where it is", "")) };
+                m.transform(bleedner.math.Mat.translate(o).mul(bleedner.math.Mat.scale(s)).mul(bleedner.math.Mat.translate(o.neg())));
+            } else {
+                m.transform(bleedner.math.Mat.scale(s));
+            }
             m
         }
         5 => {
@@ -5983,6 +7332,18 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
             let mat = m.mat.view_of_mut();
             let okm = apply_material(mut mat[0], mut a, 1, mut interp.scene.tex)?;
             let nm = mat[0].name.clone();
+            // Without UVs of its own a round part gets the picture laid round it, where that is new: boxed is as it was.
+            let asked = a.boolean(99, "uv", false);
+            if (mat[0].ti[4] > 0 && a.boolean(99, "uv", true) || asked) && mat[0].uv().is_empty() {
+                let tile = mat[0].tscale;
+                if bleedner.wrap.round(m, tile) is .Some(uv) {
+                    let mat = m.mat.view_of_mut();
+                    mat[0].wrap_uv(uv, tile);
+                } else if asked {
+                    return .Err(bleedner.text.st("mat: uv=true and normal_tex= need a part with UVs: round ones get them by themselves, others by unwrap() before it"));
+                }
+            }
+            let mat = m.mat.view_of_mut();
             if !okm {
                 interp.note(bleedner.text.cat3("mat(\"", nm, "\") is no preset, so it looks plain; give color= etc. (see `bleedner spec materials`)"));
             }
@@ -6009,7 +7370,11 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
         25 => {
             let mat = m.mat.view_of_mut();
             mat[0].bare();
-            mat[0].set_shader(a.word(1, "kind", ""));
+            let kind = a.word(1, "kind", "");
+            mat[0].set_shader(kind);
+            if mat[0].sk > bleedner.mesh.SH_OTHER {
+                rich(mut mat[0], kind);
+            }
             mat[0].color2 = a.col(99, "color2", mat[0].color2);
             mat[0].shader_scale = a.num(99, "scale", mat[0].shader_scale);
             mat[0].bump = a.num(99, "bump", mat[0].bump);
@@ -6025,9 +7390,10 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
             m
         }
         32 => {
-            let (angle, margin) = (a.num(1, "angle", (45.0)), a.num(2, "margin", (0.01)));
+            let few = a.boolean(99, "few", false);
+            let (angle, margin) = (a.num(1, "angle", if few { 75.0 } else { 45.0 }), a.num(2, "margin", (0.01)));
             if angle >= (0.0) && angle <= (180.0) && margin >= (0.0) && !m.faces.is_empty() {
-                let uv = bleedner.unwrap.unwrap(m, angle, margin);
+                let uv = if few { bleedner.unwrap.few(m, angle, margin) } else { bleedner.unwrap.unwrap(m, angle, margin) };
                 if uv.is_empty() {
                     let _ = a.fail("unwrap: the margin leaves the pieces no room", false);
                 } else {
@@ -6037,6 +7403,48 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
             } else {
                 let _ = a.fail("unwrap: needs a part, an angle from 0 to 180 and a margin from 0 on", false);
             }
+            m
+        }
+        45 => {
+            if !a.has("tool") && !(a.pos.len() > 1 && (value_is_mesh(a.pos[1]) || value_is_list(a.pos[1]))) {
+                return .Err(bleedner.text.st("detail: needs the finer part that this one was made from: rock = _rock | decimate(faces=300) | detail(_rock)"));
+            }
+            let size = a.num(2, "size", (1024.0));
+            let reach = a.num(3, "reach", (0.0));
+            a.pos.truncate(2);
+            let tool = interp.tool(mut a)?;
+            interp.detail(mut m, tool, size, reach)?;
+            m
+        }
+        46 => {
+            let sx = a.num(1, "sx", (1.0));
+            let sy = a.num(2, "sy", sx);
+            let t = a.num(99, "t", bleedner.math.fmax(sx, sy) * 0.002);
+            let res = a.num(99, "res", (96.0));
+            let stiff = a.num(99, "stiff", (0.05));
+            let (lo, hi) = m.bbox();
+            let mid = lo.add(hi).mul(0.5);
+            let at = a.vec3(99, "at", bleedner.math.v3(mid.x, mid.y, hi.z));
+            let pins: Vec<bleedner.math.V3> = match a.kw("pins") {
+                .Some(v) => match placements(v) { .Some(x) => x, .None => return .Err(bleedner.text.st("drape: pins= are places on the cloth from its middle, [(x, y, 0), ...]")) },
+                .None => Vec.new(),
+            };
+            if m.faces.is_empty() && !interp.missing_assets.is_empty() {
+                return .Ok(.Some(m));
+            }
+            if m.faces.is_empty() || !(sx > (0.0) && sy > (0.0) && (sx + sy).is_finite() && t >= (0.0) && t.is_finite() && res >= (16.0) && res <= (256.0) && stiff >= (0.0) && stiff <= (1.0) && at.len2().is_finite()) {
+                return .Err(bleedner.text.st("drape: needs a part to fall on, sizes above 0, res= from 16 to 256 and stiff= from 0 to 1"));
+            }
+            bleedner.mesh.woven(bleedner.render.drape(m, sx, sy, at, res.to_u64(), stiff, pins), t)
+        }
+        47 => {
+            let o = over(mut a, mut interp.scene)?;
+            let many = if m.mat.view().more is .Some(x) { x.over.len() } else { 0u64 };
+            if many >= bleedner.mesh.OVER_MOST {
+                return .Err(bleedner.text.st("over: three lie on a part at most"));
+            }
+            let mat = m.mat.view_of_mut();
+            mat[0].put_over(o);
             m
         }
         33 | 34 | 35 | 36 | 37 | 38 => {
@@ -6232,7 +7640,13 @@ pub fn rig_of(v: Value) -> Option<bleedner.rig.Rig> {
 /// A skeleton without bones.
 @inline(never)
 fn new_rig() -> Value {
-    Value.Rig(Box.new(bleedner.rig.Rig { names: "", like: 0, bones: Vec.new() }))
+    Value.Rig(Box.new(bleedner.rig.Rig { names: "", who: bleedner.people.NOBODY, like: 0, bones: Vec.new() }))
+}
+
+/// Whether the skeleton is one that stands on two feet and has hands: those of four have them on the ground.
+fn upright(r: bleedner.rig.Rig) -> bool {
+    let (.Some(f), .Some(h), .Some(_)) = (r.find("foot_l", false), r.find("hand_l", false), r.find("hips", false)) else { return r.find("hips", false).is_some() && r.find("hand_l", false).is_none() };
+    r.get(h).head.z > r.get(f).head.z + r.limb(f) * 0.5
 }
 
 /// The items of an argument, or it alone if it is a word.
@@ -6319,9 +7733,10 @@ fn grow(mut r: bleedner.rig.Rig, x: Vec<Value>, size: f64, other: bool) -> Resul
 }
 
 /// One NAME=VALUE of pose(): a turn, degrees toward the front or about (x, y, z); move= shifts the
-/// skeleton. Of skeleton(): the joint is at VALUE, and on the other side for an `_l` bone.
+/// skeleton. Of skeleton(): the joint is at VALUE, and on the other side for an `_l` bone. `at` is the number of the bone
+/// if it is known.
 @inline(never)
-fn set_bone(mut r: bleedner.rig.Rig, fname: str, w: str, v: Value) -> Result<(), str> {
+fn set_bone(mut r: bleedner.rig.Rig, fname: str, w: str, at: Option<u64>, v: Value) -> Result<(), str> {
     let fit = bleedner.text.is("skeleton", fname);
     let p = to_v3(v).unwrap_or(bleedner.math.V3.splat((std.f64.INFINITY)));
     if !p.len().is_finite() {
@@ -6331,7 +7746,7 @@ fn set_bone(mut r: bleedner.rig.Rig, fname: str, w: str, v: Value) -> Result<(),
         r.shift(p);
         return .Ok(());
     }
-    let i = bone_at(r, fname, w)?;
+    let i = match at { .Some(i) => i, .None => bone_at(r, fname, w)? };
     if fit {
         if (r.find(w, true)) is .Some(j) {
             r.put(j, bleedner.math.v3(-p.x, p.y, p.z));
@@ -6469,13 +7884,16 @@ fn apply_material(mut m: bleedner.mesh.Material, mut a: Args, first: u64, mut te
     if shk == bleedner.mesh.SH_ALPINE || shk == bleedner.mesh.SH_WINDOWS {
         preset(mut m, sh, PRESETS);
     }
+    if shk > bleedner.mesh.SH_OTHER {
+        rich(mut m, sh);
+    }
     let cj = a.kw_at("color");
     if cj < a.kw.len() {
         let c3 = match colour(a.kw[cj].2) { .Some(x) => x, .None => return .Err(bleedner.text.st("mat: color must be (r,g,b) or \"#rrggbb\"; a word goes in the name, as in mat(\"red_paint\")")) };
         // A patterned preset recoloured keeps its contrast: the second colour follows the first
         // (dark walnut grain stays darker than the wood, not the preset's light brown).
         let k = m.sk;
-        if (k == bleedner.mesh.SH_WOOD || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE) && !a.has("color2") {
+        if (k == bleedner.mesh.SH_WOOD || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_TIMBER || k == bleedner.mesh.SH_SHINGLES || k == bleedner.mesh.SH_BARK || k == bleedner.mesh.SH_COBBLES) && !a.has("color2") {
             let o = m.color;
             m.color2 = bleedner.math.v3(m.color2.x * c3.x / bleedner.math.fmax(o.x, (1e-3)), m.color2.y * c3.y / bleedner.math.fmax(o.y, (1e-3)), m.color2.z * c3.z / bleedner.math.fmax(o.z, (1e-3)));
         }
@@ -6536,6 +7954,7 @@ fn apply_material(mut m: bleedner.mesh.Material, mut a: Args, first: u64, mut te
         m.fin = bleedner.mesh.FN_NONE;
     }
     m.aniso = a.num(99, "aniso", m.aniso);
+    m.grooves = a.num(99, "grooves", m.grooves);
     m.rough_var = a.num(99, "rough_var", m.rough_var);
     let b = a.word(99, "brush", "");
     if !b.is_empty() {
@@ -6570,8 +7989,8 @@ fn apply_material(mut m: bleedner.mesh.Material, mut a: Args, first: u64, mut te
     if !uv {
         m.set(.None, Vec.new());
     }
-    if m.uv().is_empty() && (m.ti[4] > 0 || (uv && a.has("uv"))) {
-        return .Err(bleedner.text.st("mat: normal_tex= and uv=true need a part with UVs"));
+    if m.uv().is_empty() && uv && a.has("uv") && first == 0 {
+        return .Err(bleedner.text.st("mat: uv=true and normal_tex= need a part with UVs"));
     }
     .Ok(known || !a.kw.is_empty())
 }
@@ -6614,10 +8033,53 @@ fn dress(mut m: bleedner.mesh.Mesh, f: bleedner.read.Loaded, mut tex: Vec<str>, 
 
 /// The presets of mat(), one a line: the words that name it, then what it sets, each by its letter in `preset`.
 /// A line with + adds to the one above it if its words are there too. ^ is where a word of the name starts, so a cloak is not of oak.
-const PRESETS: str = "steel chrome aluminum aluminium metal : m1 r.2 c.75 .76 .78 e.577 .54 .579\n+chrome : r.05 e.571 .556 .688\n+aluminum aluminium : c.91 .92 .92 e.97 .979 .988\n+brushed : r.35 a.8\ngold brass : m1 r.2 c1 .78 .34 e.998 .981 .751\n+brass : c.89 .72 .42 e.988 .976 .843\ncopper : m1 r.25 c.95 .64 .54 e.996 .957 .823\nglass : t1 r0 i1.5 c.98 .99 1\nwater : t1 r0 i1.33 c.45 .8 .85 l1\nplastic : r.35 v.3\nrubber : r.9 c.05 .05 .05\nceramic porcelain : r.15 v.8 c.92 .91 .88 s1 q.0013 .0013 .0013\nwood ^oak walnut ^pine : kwood r.55 c.5 .31 .16 z-6\n+^pine : c.62 .43 .25\n+walnut : c.15 .075 .038\n+^ : f.5\nmarble : kmarble r.12 v.6 c.93 .92 .9 d.35 .36 .4 s.6 q.0013 .0013 .0013\nconcrete stone : knoise r.85 c.46 .45 .43 d.27 .265 .255 b.3\nfabric velvet cloth : r.95 h1\nalpine : kalpine r.9 c.14 .19 .07 d.34 .31 .28 z-.5 b.4\nwindows : kwindows r.8 c.42 .41 .4 d.1 .13 .17 g1 .85 .62 p2.5 z-.3 n.3\nemit neon lamp : o1 p5";
+const PRESETS: str = "steel chrome aluminum aluminium metal : m1 r.2 c.75 .76 .78 e.577 .54 .579\n+chrome : r.05 e.571 .556 .688\n+aluminum aluminium : c.91 .92 .92 e.97 .979 .988\n+brushed : r.35 a.8\ngold brass : m1 r.2 c1 .78 .34 e.998 .981 .751\n+brass : c.89 .72 .42 e.988 .976 .843\ncopper : m1 r.25 c.95 .64 .54 e.996 .957 .823\nglass : t1 r0 i1.5 c.98 .99 1\nwater : t1 r0 i1.33 c.45 .8 .85 l1\nplastic : r.35 v.3\nrubber : r.9 c.05 .05 .05\nceramic porcelain : r.15 v.8 c.92 .91 .88 s1 q.002 .0013 .0009\nwood ^oak walnut ^pine : kwood r.55 c.5 .31 .16 z-6\n+^pine : c.62 .43 .25\n+walnut : c.15 .075 .038\n+^ : f.5\nmarble : kmarble r.12 v.6 c.93 .92 .9 d.35 .36 .4 s.6 q.0013 .0013 .0013\nconcrete stone : knoise r.85 c.46 .45 .43 d.27 .265 .255 b.3\nfabric velvet cloth : r.95 h1\nalpine : kalpine r.9 c.14 .19 .07 d.34 .31 .28 z-.5 b.4\nwindows : kwindows r.8 c.42 .41 .4 d.1 .13 .17 g1 .85 .62 p2.5 z-.3 n.3\nemit neon lamp : o1 p5";
 
 /// Names that used to say nothing, for a mat() that gives no colour.
 const LOOKS: str = "skin : r.45 c.66 .37 .25 s1 q.0025 .0017 .0014\nleaf leaves : knoise r.5 c.1 .2 .03 d.05 .12 .02\nleather : knoise r.45 c.17 .075 .035 f.6 z-60 b.5\nbrick : kbrick r.85 c.36 .11 .065 d.42 .39 .35 z-9 b.3 n.5\nclay : r.85 c.5 .2 .11";
+
+/// What the patterns of rich.blood bring along, as in `PRESETS`.
+const RICH: str = "cracks : kcracks r.85 c.06 .052 .048 d.004 .003 .003 z-4 b1 g1 .5 .1 p0\nrust : krust r.34 m1 c.36 .1 .028 d.44 .44 .45 z-3 b1\ntimber : ktimber r.45 c.43 .23 .1 d.1 .04 .016 z-3 b1\nveins : kveins r.1 v.5 c.88 .87 .85 d.13 .14 .17 z-3 b1\nbricks : kbricks r.85 c.4 .11 .06 d.44 .41 .36 z-9 b1\ncobbles : kcobbles r.8 c.33 .31 .285 d.05 .042 .034 z-6 b1\ntiles : ktiles r.7 c.47 .135 .06 d.13 .115 .07 z-4 b1\nshingles : kshingles r.85 c.3 .19 .115 d.19 .175 .155 z-5 b1\nbark : kbark r.92 c.24 .17 .115 d.02 .013 .008 z-7 b1";
+
+/// A look by the name of its pattern: nothing of the one before stays but what the pattern does not say.
+@inline(never)
+fn rich(mut m: bleedner.mesh.Material, kind: str) {
+    m.metallic = 0.0;
+    m.clearcoat = 0.0;
+    m.sheen = 0.0;
+    m.snow = 0.0;
+    m.sss = 0.0;
+    m.transmission = 0.0;
+    m.edge = bleedner.math.V3.zero();
+    m.emissive = bleedner.math.V3.zero();
+    m.emission_strength = 1.0;
+    let _ = preset(mut m, kind, RICH);
+}
+
+/// The material of over(), and where it lies.
+@inline(never)
+fn over(mut a: Args, mut scene: Scene) -> Result<bleedner.mesh.Over, str> {
+    let w = a.word(99, "where", "patches");
+    let kind = bleedner.text.which(w, bleedner.mesh.OVERS);
+    if kind >= 6 {
+        return .Err(bleedner.text.cat2("over: where= is one of ", bleedner.text.st(bleedner.mesh.OVERS)));
+    }
+    let much = a.num(99, "much", 0.5);
+    let size = a.num(99, "size", 0.0);
+    if !(much >= 0.0 && much <= 1.0 && size >= 0.0 && size.is_finite()) {
+        return .Err(bleedner.text.st("over: much= is from 0 to 1, and size= from 0 on"));
+    }
+    for p in ["texture", "rough_tex", "bump_tex", "normal_tex", "clearcoat_tex"] {
+        if a.has(p) {
+            return .Err(bleedner.text.st("over: takes no pictures, only mat() does"));
+        }
+    }
+    let m = bleedner.mesh.Material.default_mat();
+    if !apply_material(mut m, mut a, 1, mut scene.tex)? {
+        scene.warn.push(bleedner.text.cat3("over(\"", m.name.clone(), "\") is no preset, so it looks plain; give color= or shader="));
+    }
+    .Ok(bleedner.mesh.Over { mat: move m, kind: kind.to_u8(), much, size })
+}
 
 /// Whether the first occurrence of lowercase ASCII `pat` in `hay` (case-insensitive on `hay`)
 /// exists and, when `anchor` is true, is not preceded by an ASCII letter.
@@ -7661,7 +9123,7 @@ fn fn_of_x(k: u64, name: str, mut a: Args) -> Result<Option<Value>, str> {
 fn shaped(how: str, x: f64) -> Result<f64, str> {
     match bleedner.anim.shape(how, x) {
         .Some(v) => .Ok(v),
-        .None => .Err(bleedner.text.cat3("easing '", how.clone(), "' is not one of smooth, linear, hold, in, out, bounce, spring")),
+        .None => .Err(bleedner.text.cat3("easing '", how.clone(), "' is not one of smooth, linear, hold, in, out, bounce, spring, flow")),
     }
 }
 
@@ -7710,6 +9172,35 @@ fn between(a: Value, b: Value, k: f64) -> Result<Value, str> {
     }
 }
 
+/// `between` the two in the middle at the part `x` of the time, without a stop at keys on the way: `h` is how long
+/// the three stretches take, None a key that is not there. Never past a key (Fritsch and Butland 1984).
+@inline(never)
+fn flow(v: [Value; 4], h: [f64; 3], x: f64) -> Result<Value, str> {
+    match (v[1], v[2]) {
+        (Value.Num(a), Value.Num(b)) => {
+            let p = if v[0] is .Num(p) { p } else { std.f64.NAN };
+            let q = if v[3] is .Num(q) { q } else { std.f64.NAN };
+            .Ok(Value.Num(bleedner.anim.flow([p, a, b, q], h, x)))
+        }
+        (Value.V2(_, _) | Value.V3(_, _, _) | Value.List(_), Value.V2(_, _) | Value.V3(_, _, _) | Value.List(_)) if list_len(v[1]) == list_len(v[2]) => {
+            let (p, a, b, q) = (items(v[0]), items(v[1]), items(v[2]), items(v[3]));
+            let out = bleedner.math.room(a.len());
+            for i in 0..a.len() {
+                out.push(flow([if i < p.len() { p[i].clone() } else { Value.None }, a[i].clone(), b[i].clone(), if i < q.len() { q[i].clone() } else { Value.None }], h, x)?);
+            }
+            .Ok(list_val(out))
+        }
+        (Value.Rig(a), Value.Rig(b)) if bleedner.text.is(a.view().names, b.view().names) => {
+            let r = a.get();
+            let p = if v[0] is .Rig(p) && p.view().bones.len() == r.bones.len() { p.get() } else { r.clone() };
+            let q = if v[3] is .Rig(q) && q.view().bones.len() == r.bones.len() { q.get() } else { b.get() };
+            r.flow(p, b.view(), q, h, x);
+            .Ok(Value.Rig(Box.new(r)))
+        }
+        _ => between(v[1], v[2], shaped("smooth", x)?),
+    }
+}
+
 /// The time of key `i`.
 fn key_time(ks: Vec<Value>, i: u64) -> f64 {
     match ks[i] {
@@ -7755,7 +9246,19 @@ fn keys(mut a: Args) -> Result<Value, str> {
     let how2 = if to.len() > 2 {
         match to[2].clone() { Value.Str(s) => s, _ => how.clone() }
     } else { how.clone() };
-    let k = shaped(how2, (t - key_time(ks, i)) / bleedner.math.fmax(key_time(ks, j) - key_time(ks, i), 1e-12))?;
+    let h = bleedner.math.fmax(key_time(ks, j) - key_time(ks, i), 1e-12);
+    let x = bleedner.math.clamp((t - key_time(ks, i)) / h, 0.0, 1.0);
+    if j > i && bleedner.text.is(how2, "flow") {
+        // The keys beside these two, for how fast to go through them; a loop goes on at its other end.
+        let round = !there_and_back && a.boolean(3, "loop", false) && end > 1;
+        let (p, q) = (if i > 0 { i - 1 } else if round { end - 1 } else { i }, if j < end { j + 1 } else if round { 1 } else { j });
+        let h0 = if i > 0 { key_time(ks, i) - key_time(ks, p) } else { key_time(ks, end) - key_time(ks, p) };
+        let h2 = if j < end { key_time(ks, q) - key_time(ks, j) } else { key_time(ks, q) - key_time(ks, 0) };
+        let before = if p == i { Value.None } else { items(ks[p])[1].clone() };
+        let after = if q == j { Value.None } else { items(ks[q])[1].clone() };
+        return flow([before, from[1].clone(), to[1].clone(), after], [h0, h, h2], x);
+    }
+    let k = shaped(how2, x)?;
     if k == 1.0 { .Ok(to[1].clone()) } else { between(from[1], to[1], k) }
 }
 
@@ -8441,7 +9944,12 @@ fn primitive(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut miss
          11 | 12 => {
             let prof = match opt_pts2(a.give(0, "profile")) { .Some(x) => x, .None => return .Err(bleedner.text.st("revolve: profile must be [(r, z), ...]")) };
             let segs = segs_of(mut a, 1, (32.0))?;
-            bleedner.mesh.revolve(rev_profile(prof, strict, mut warn, line)?, segs, (0.0))
+            let angle = a.num(99, "angle", (360.0));
+            if !(angle > (0.0) && angle <= (360.0)) {
+                return .Err(bad_arg(a.fname, "angle", "above 0 and at most 360 degrees", ""));
+            }
+            let p = rev_profile(prof, strict, mut warn, line)?;
+            if angle < (360.0) { bleedner.mesh.revolve_part(p, segs, angle) } else { bleedner.mesh.revolve(p, segs, (0.0)) }
         }
          13 | 14 => {
             let z0 = a.num(1, "z0", (0.0));
@@ -8540,12 +10048,53 @@ fn primitive(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut miss
                 once(mut warn, bleedner.text.cat3(Line { n: line }, ": ", "text3d: h= is the height of the letters, as size= is, and did nothing here; depth= is how thick they are"));
             }
             let d = a.num(2, "depth", a.num(99, "d", a.num(99, "t", (0.1))));
+            if a.has("font") {
+                let segs = a.num(99, "segs", (4.0));
+                let edge = a.num(99, "bevel", (0.0));
+                let n = 0u64;
+                for _ in t.chars() { n += 1; }
+                if n == 0 || n > 256 || !(h > (1e-5) && d > (1e-5) && h.is_finite() && d.is_finite()) {
+                    return .Err(bleedner.text.st("text3d: needs 1 to 256 characters and size and depth above 0"));
+                }
+                if !(edge >= (0.0) && edge < d) {
+                    return .Err(bleedner.text.st("text3d: bevel= is the width of the slanted edge, from 0 to less than depth="));
+                }
+                let m = match loaded("text3d", mut a, assets, mut missing, line)? {
+                    .Some(i) => match assets[i].font {
+                        .Some(f) => {
+                            let ls = f.write(t, h, bleedner.math.clamp(segs, (1.0), (32.0)))?;
+                            if edge > (0.0) && !ls.is_empty() {
+                                let m = bleedner.flat.raised(ls, 0.0, d, edge);
+                                if m.faces.is_empty() {
+                                    return .Err(bleedner.text.st("text3d: bevel= is wider than half of the strokes of these letters"));
+                                }
+                                m
+                            } else {
+                                bleedner.flat.extrude(ls, 0.0, d)
+                            }
+                        }
+                        .None => bleedner.mesh.Mesh.new(),
+                    },
+                    // It comes with the next run.
+                    .None => {
+                        a.num(99, "wrap", (0.0));
+                        return .Ok(.Some(bleedner.mesh.Mesh.new()));
+                    }
+                };
+                if m.faces.is_empty() {
+                    return .Err(bleedner.text.st("text3d: nothing to see in this text"));
+                }
+                return .Ok(.Some(wrapped(m, mut a)?));
+            }
+            if a.has("bevel") || a.has("segs") {
+                return .Err(bleedner.text.st("text3d: bevel= and segs= are for the letters of a font: add font=\"file.ttf\""));
+            }
             let tr = a.choice(99, "lang", 0, "en tr") == 1;
             let n = bleedner.mesh.text_len(t, tr);
             if n == 0 || n > 64 || !(h > (1e-5) && d > (1e-5)) {
                 return .Err(bleedner.text.st("text3d: needs 1 to 64 characters of A-Z, Turkish letters, 0-9, space and -._:&!?',/+() and size and depth above 0"));
             }
-            bleedner.mesh.text3d(t, h, d, tr)
+            wrapped(bleedner.mesh.text3d(t, h, d, tr), mut a)?
         }
          25 => {
             let sx = a.num(0, "sx", (1.0));
@@ -8608,13 +10157,13 @@ fn primitive(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut miss
 /// The file that load() names, or None if it is still to be read, which `missing` then says.
 @inline(never)
 fn loaded(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut missing: Vec<(str, u64)>, line: u64) -> Result<Option<u64>, str> {
-    let pv: Option<Value> = match a.kw("path") {
+    let pv: Option<Value> = if bleedner.text.is(name, "text3d") { a.kw("font") } else { match a.kw("path") {
         .Some(v) => .Some(v),
         .None => match a.kw("file") {
             .Some(v) => .Some(v),
             .None => a.get(0, "path"),
         },
-    };
+    } };
     let path = match pv {
         .Some(Value.Str(s)) => bleedner.text.st(s),
         .Some(Value.Sym(s)) => bleedner.text.st(s),
@@ -8623,7 +10172,14 @@ fn loaded(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut missing
     let i = 0u64;
     while i < assets.len() {
         if assets[i].how == 0 && bleedner.text.is(assets[i].path, path) {
-            // A file has parts or splats, and each is for one of the two.
+            // It stands for a file that could not be read, when a script is looked through for all of its errors.
+            if !assets[i].why.is_empty() {
+                return .Err(assets[i].why.clone());
+            }
+            // A file has parts, splats or letters, and each is for one of the three.
+            if assets[i].font.is_some() != bleedner.text.is(name, "text3d") {
+                return .Err(bleedner.text.cat3(name.clone(), if assets[i].font.is_some() { ": this file is a font, use text3d(\"TEXT\", font=): " } else { ": font= takes a .ttf file, not " }, path));
+            }
             if assets[i].cloud.is_some() != bleedner.text.is(name, "splats") {
                 return .Err(bleedner.text.cat3(name.clone(), if assets[i].cloud.is_some() { ": this file has splats, use splats(): " } else { ": this file has a mesh, use load(): " }, path));
             }
@@ -8851,6 +10407,24 @@ fn no_crossing(f: str, what: str, l: Vec<(f64, f64)>, strict: bool, mut warn: Ve
     .Ok(())
 }
 
+/// The text `m`, which lies flat, round a cylinder of the radius wrap= about z: upright, with its middle at the front (-y).
+@inline(never)
+fn wrapped(move m: bleedner.mesh.Mesh, mut a: Args) -> Result<bleedner.mesh.Mesh, str> {
+    if !a.has("wrap") { return .Ok(m); }
+    let r = a.num(99, "wrap", (1.0));
+    let (lo, hi) = m.bbox();
+    let w = hi.x - lo.x;
+    if !(r > (0.0)) || !r.is_finite() {
+        return .Err(bad_arg("text3d", "wrap", "the radius of the cylinder, above 0", ""));
+    }
+    if w > r * 2.0 * bleedner.math.PI {
+        return .Err(bleedner.text.cat6("text3d: this text is ", bleedner.text.fixed(w, 3), " long and goes more than once round wrap=", fmt_num(r), ": a smaller size=, or a shorter text", ""));
+    }
+    let round = bleedner.ops.deform(m, 0, 0, w / r * -180.0 / bleedner.math.PI, 0.5, 0, Vec.new());
+    round.transform(bleedner.math.Mat.translate(bleedner.math.v3(0.0, -r, 0.0)).mul(bleedner.math.Mat.euler_deg(bleedner.math.v3(90.0, 0.0, 0.0))));
+    .Ok(round)
+}
+
 /// The same for a revolve profile, cleaned as Sculta does: repeated points go, and a last
 /// point within 1e-7 of the first closes a ring, checked as it is. An open profile is
 /// checked with its ends joined to the axis.
@@ -8948,6 +10522,11 @@ pub fn spec_text(t: str) -> str {
     if bleedner.text.is("sampling", t) {
         return bleedner.text.st(bleedner.render.SAMPLING);
     }
+    // What people call it who do not know the topics.
+    let low = bleedner.text.lower(t);
+    if bleedner.text.among(low, "character avatar avatars npc npcs creature creatures monster monsters") { return bleedner.packed.spec_text("characters"); }
+    if bleedner.text.among(low, "human humans people face faces clothes") { return bleedner.packed.spec_text("people"); }
+    if bleedner.text.among(low, "animation animations animate motions") { return bleedner.text.cat3(bleedner.packed.spec_text("anim"), "\n", bleedner.packed.spec_text("characters")); }
     bleedner.packed.spec_text(t)
 }
 

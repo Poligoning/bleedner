@@ -392,7 +392,10 @@ fn rim_v(e: [f32], i: u64) -> bleedner.math.V3 {
 /// turns, and do not both bend it.
 /// What is finer than a pixel, which is `fine` over the radius, fades.
 @inline(never)
-fn Ctx.rounded(c: Ctx, at: bleedner.math.V3, n: bleedner.math.V3, p: bleedner.math.V3, fine: f64) -> bleedner.math.V3 {
+fn Ctx.rounded(c: Ctx, at: bleedner.math.V3, n: bleedner.math.V3, p: bleedner.math.V3, fine: f64) -> bleedner.math.V3 { c.rims.bend(at, n, p, fine) }
+
+@inline(always)
+fn Rims.bend(r0: Rims, at: bleedner.math.V3, n: bleedner.math.V3, p: bleedner.math.V3, fine: f64) -> bleedner.math.V3 {
     let many = (at.x - LISTED).to_u64()
     let list = at.y.to_u64()
     let chain: f64 = -1.0
@@ -401,8 +404,8 @@ fn Ctx.rounded(c: Ctx, at: bleedner.math.V3, n: bleedner.math.V3, p: bleedner.ma
     let m = 0u64
     let i = 0u64
     while i < many {
-        let at4 = c.rims.lists[list + i].to_u64() * 4
-        let e: [f32] = c.rims.of[at4..at4 + RIM]
+        let at4 = r0.lists[list + i].to_u64() * 4
+        let e: [f32] = r0.of[at4..at4 + RIM]
         i += 1
         let d = rim_v(e, 4)
         let q = p.sub(rim_v(e, 0))

@@ -537,6 +537,94 @@ pub fn offset(ls: Vec<Vec<(f64, f64)>>, d: f64, segs: u64) -> Vec<Vec<(f64, f64)
     r#region(out, holes, AROUND)
 }
 
+/// The loops of `region` set in by `w`: outlines smaller, holes larger.
+@inline(never)
+fn inner(ls: Vec<Vec<(f64, f64)>>, w: f64) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = Vec.new()
+    let holes: Vec<Vec<(f64, f64)>> = Vec.new()
+    for l in ls {
+        if bleedner.csg.area2(l) < 0.0 {
+            let h = l.clone()
+            h.reverse()
+            holes.push(h)
+        } else {
+            out.push(l.clone())
+        }
+    }
+    r#region(offset(out, -w, 0), offset(holes, w, 0), CUT)
+}
+
+/// `extrude` with the upper edge cut off at 45 degrees, `w` wide. Empty if nothing is left of the top.
+@inline(never)
+pub fn raised(ls: Vec<Vec<(f64, f64)>>, z0: f64, z1: f64, w: f64) -> bleedner.mesh.Mesh {
+    let top = inner(ls, w)
+    let m = bleedner.mesh.Mesh.new()
+    if ls.is_empty() || top.is_empty() {
+        return m
+    }
+    // The band from the edge up to the top, as a flat shape whose loops lie at two heights.
+    let band: Vec<Vec<bleedner.math.V3>> = Vec.new()
+    for l in ls {
+        let r: Vec<bleedner.math.V3> = bleedner.math.room(l.len())
+        for p in l { r.push(bleedner.math.v3(p.0, p.1, z1 - w)) }
+        band.push(r)
+    }
+    for l in top {
+        let r: Vec<bleedner.math.V3> = bleedner.math.room(l.len())
+        for p in l { r.push(bleedner.math.v3(p.0, p.1, z1)) }
+        r.reverse()
+        band.push(r)
+    }
+    let up = bleedner.math.vf(0.0, 0.0, 1.0)
+    let fs = match bleedner.csg.triangulate_loops(move band, up, 0.0) {
+        .Some(fs) => fs,
+        .None => return m,
+    }
+    for f in fs {
+        // Its corners are at two heights, so only triangles are flat for sure.
+        let i = 2u64
+        while i < f.len() {
+            bleedner.ops.add_face(mut m, [f[0], f[i - 1], f[i]])
+            i += 1
+        }
+    }
+    sheet(mut m, top, z1, false)
+    sheet(mut m, ls, z0, true)
+    for l in ls {
+        let p = l[l.len() - 1]
+        for q in l {
+            bleedner.ops.add_face(mut m, [
+                bleedner.math.v3(p.0, p.1, z0),
+                bleedner.math.v3(q.0, q.1, z0),
+                bleedner.math.v3(q.0, q.1, z1 - w),
+                bleedner.math.v3(p.0, p.1, z1 - w),
+            ])
+            p = q
+        }
+    }
+    bleedner.mesh.weld(mut m, 1e-12)
+    bleedner.csg.split_nonmanifold(mut m)
+    m
+}
+
+/// Adds the flat shape inside `ls` at height z, seen from above or from `below`.
+@inline(never)
+fn sheet(mut m: bleedner.mesh.Mesh, ls: Vec<Vec<(f64, f64)>>, z: f64, below: bool) {
+    let rings: Vec<Vec<bleedner.math.V3>> = Vec.new()
+    for l in ls {
+        let r: Vec<bleedner.math.V3> = bleedner.math.room(l.len())
+        for p in l { r.push(bleedner.math.v3(p.0, p.1, z)) }
+        rings.push(r)
+    }
+    if bleedner.csg.triangulate_loops(move rings, bleedner.math.vf(0.0, 0.0, 1.0), 0.0) is .Some(fs) {
+        for f in fs {
+            let g: Vec<bleedner.math.V3> = f.clone()
+            if below { g.reverse() }
+            bleedner.ops.add_face(mut m, g)
+        }
+    }
+}
+
 /// The prism between z0 and z1 over loops from `region`.
 pub fn extrude(ls: Vec<Vec<(f64, f64)>>, z0: f64, z1: f64) -> bleedner.mesh.Mesh {
     let m = bleedner.mesh.Mesh.new()

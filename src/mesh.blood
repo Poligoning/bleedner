@@ -128,6 +128,8 @@ pub struct Material {
     pub edge: bleedner.math.V3,
     /// Brushed metal: 0..1 anisotropy of the roughness, grooves along the part's height.
     pub aniso: f64,
+    /// How much its grooves show as lines, 0 to 1; below 0: not said, so all of it in pictures and nothing in files.
+    pub grooves: f64,
     /// Uneven gloss 0..1: patches of higher roughness (smudges, prints) from smooth noise.
     pub rough_var: f64,
     /// How a real surface of the kind differs from a perfect one (see `finish` in render.rt): 0 = not
@@ -143,6 +145,8 @@ pub struct Material {
     pub brush: u8,
     /// Made as one layer or by mesh(), which can be open: seen from both sides in a GLB too, if it is.
     pub thin: bool,
+    /// In a render: 1 if `rich_material` tells its look (see rich.blood), for a pattern from there or what lies over it.
+    pub rich: u8,
     /// Photo textures: colour, roughness, height, clearcoat, normal and glow maps, each 1 + its
     /// index in `Scene::tex` (0 = none), boxed onto the surface in world space in tiles `tscale`
     /// metres wide, or by the part's UVs.
@@ -171,6 +175,255 @@ pub struct More {
     /// Where rot() took the axes since the part was made, so that patterns turn with it.
     pub axes: [bleedner.math.V3; 3],
     pub fur: Option<Fur>,
+    /// The shapes that morph() gave the part.
+    pub form: Option<Form>,
+    /// What over() put on it, the first lowest.
+    pub over: Vec<Over>,
+    /// In a render: how it lies for rows of bricks or tiles.
+    pub lay: Lay,
+    /// How wide the picture is that `wrap` laid round the part by the UVs, or 0: they are its own.
+    pub tile: f64,
+    /// Those UVs, while the part has others for what bake.blood makes.
+    pub under: Vec<bleedner.math.V3>,
+}
+
+/// A material over another one. `kind` says where, `much` how much of it there is, 0 to 1, and `size` how large its patches are or how far
+/// it reaches from an edge.
+pub struct Over {
+    pub mat: Material,
+    pub kind: u8,
+    pub much: f64,
+    pub size: f64,
+}
+
+pub const OVER_PATCHES: u8 = 0
+pub const OVER_EDGES: u8 = 1
+pub const OVER_GAPS: u8 = 2
+pub const OVER_UP: u8 = 3
+pub const OVER_TOP: u8 = 4
+pub const OVER_BOTTOM: u8 = 5
+/// As over(where=) has them, in this order.
+pub const OVERS: str = "patches edges gaps up top bottom"
+/// So many lie on a part at most.
+pub const OVER_MOST: u64 = 3
+
+/// How a part lies, on its own axes, from the middle of the box around it: in a box `a` and `b` are half its width and depth. What is
+/// turned has the radius `a` and for each bit of height `b` as much of its side; a ball has its middle at `b` up the axis, which is z, x or y. `low` is half the
+/// height along that.
+@derive(Copy)
+pub struct Lay {
+    pub kind: u8,
+    pub axis: u8,
+    pub a: f64,
+    pub b: f64,
+    pub low: f64,
+    /// From the middle that its patterns count from to that of this piece: what is brushed round goes round that.
+    pub mid: bleedner.math.V3,
+}
+
+pub const LAY_BOX: u8 = 0
+pub const LAY_TURNED: u8 = 1
+pub const LAY_BALL: u8 = 2
+
+/// All numbers of a look, for telling one from another.
+@inline(never)
+pub fn Material.view_look(m: Material) -> Vec<bleedner.math.V3> {
+    [m.color, m.color2, m.emissive, m.fx, m.edge, m.sss_radius, m.sss_color, bleedner.math.v3(m.alpha, m.metallic, m.roughness), bleedner.math.v3(m.emission_strength, m.transmission, m.ior),
+        bleedner.math.v3(m.depth, m.clearcoat, m.sheen), bleedner.math.v3(m.shader_scale, m.bump, m.snow), bleedner.math.v3(m.lit, m.aniso, m.rough_var), bleedner.math.v3(m.fin_k, m.vary, m.sss), bleedner.math.v3(m.grooves, 0.0, 0.0), bleedner.math.v3(m.sk.to_f64(), m.fin.to_f64(), m.brush.to_f64())].to_vec()
+}
+
+pub fn Lay.none() -> Lay { Lay { kind: LAY_BOX, axis: 0u8, a: 1.0, b: 1.0, low: 1.0, mid: bleedner.math.V3.zero() } }
+
+/// Whether the look needs `rich_material`.
+pub fn Material.is_rich(m: Material) -> bool {
+    m.sk > SH_OTHER || m.has_over()
+}
+
+pub fn Material.has_over(m: Material) -> bool {
+    if m.more is .Some(x) { !x.over.is_empty() } else { false }
+}
+
+/// Whether a layer lies along its edges.
+pub fn Material.has_edges(m: Material) -> bool {
+    if m.more is .Some(x) {
+        for o in x.over {
+            if o.kind == OVER_EDGES {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Material.lay(m: Material) -> Lay {
+    if m.more is .Some(x) { x.lay } else { Lay.none() }
+}
+
+/// Whether pictures lie on the part by UVs of its own, with nothing over them, so that they can go into a file as they are.
+pub fn Material.own_sheet(m: Material) -> bool {
+    m.has_uv() && m.tile() == 0.0 && !m.has_over()
+}
+
+pub fn Material.tile(m: Material) -> f64 {
+    if m.more is .Some(x) { x.tile } else { 0.0 }
+}
+
+/// Has the material a place for what few have.
+fn Material.open(mut m: Material) {
+    if m.more.is_none() {
+        m.more = .Some(More { bind: .None, uv: Vec.new(), axes: bleedner.math.AXES, fur: .None, form: .None, over: Vec.new(), lay: Lay.none(), tile: 0.0, under: Vec.new() })
+    }
+}
+
+/// Puts `o` over all that is there.
+@inline(never)
+pub fn Material.put_over(mut m: Material, move o: Over) {
+    m.open()
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        x.over.push(move o)
+        m.more = .Some(move x)
+    }
+}
+
+/// Has `rich_material` draw the grooves of brushed metal. They take the place of the faint lumps of other things, which look like dirt on it.
+@inline(never)
+pub fn Material.brushed(mut m: Material, l: Lay) {
+    m.open()
+    m.rich = 1
+    m.fin = FN_NONE
+    m.grooves = if m.grooves < 0.0 { 1.0 } else { bleedner.math.fmin(m.grooves, 1.0) }
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        x.lay = l
+        m.more = .Some(move x)
+    }
+}
+
+/// Notes how the part lies, for it and what is over it, and for that the size that `fit` gives it.
+@inline(never)
+pub fn Material.lay_as(mut m: Material, l: Lay, size: f64, unit: f64) {
+    m.open()
+    m.rich = 1
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        x.lay = l
+        for o in mut x.over {
+            o.mat.fit(size, unit)
+            if o.mat.aniso > 0.0 {
+                o.mat.fin = FN_NONE
+                o.mat.grooves = if o.mat.grooves < 0.0 { 1.0 } else { bleedner.math.fmin(o.mat.grooves, 1.0) }
+            }
+            if o.size <= 0.0 {
+                o.size = size * if o.kind == OVER_EDGES { 0.012 } else { 0.14 }
+            }
+        }
+        m.more = .Some(move x)
+    }
+}
+
+/// The UVs of pictures that go round the part, if it has others now.
+pub fn Material.under(m: Material) -> Vec<bleedner.math.V3> {
+    if m.more is .Some(x) { x.under.clone() } else { Vec.new() }
+}
+
+/// Puts the UVs of a picture that goes round the part aside, for others to come.
+@inline(never)
+pub fn Material.put_under(mut m: Material) {
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        if x.tile > 0.0 {
+            x.under = std.mem.take(mut x.uv)
+        }
+        m.more = .Some(move x)
+    }
+}
+
+/// Takes off what lies over the part, and that its UVs are for a picture round it.
+@inline(never)
+pub fn Material.drop_over(mut m: Material) {
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        x.over = Vec.new()
+        x.under = Vec.new()
+        x.tile = 0.0
+        m.more = .Some(move x)
+    }
+}
+
+/// Leaves of what few have only what lies over the part.
+@inline(never)
+pub fn Material.only_over(mut m: Material) {
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        if !x.over.is_empty() {
+            m.more = .Some(More { bind: .None, uv: Vec.new(), axes: bleedner.math.AXES, fur: .None, form: .None, over: std.mem.take(mut x.over), lay: Lay.none(), tile: 0.0, under: Vec.new() })
+        }
+    }
+}
+
+/// The UVs of a picture `tile` wide that goes round the part.
+@inline(never)
+pub fn Material.wrap_uv(mut m: Material, move uv: Vec<bleedner.math.V3>, tile: f64) {
+    m.take_uv(.None, move uv)
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        x.tile = tile
+        m.more = .Some(move x)
+    }
+}
+
+/// A shape that morph() gave a part: its name, which points it moves and how far, and how much of it there is.
+pub struct Shape {
+    pub name: str,
+    pub moves: Vec<(u32, bleedner.math.V3)>,
+    pub part: f64,
+}
+
+/// The points of a part without its shapes, the shapes, and a number that tells the points that come of both.
+pub struct Form {
+    pub base: Vec<bleedner.math.V3>,
+    pub shapes: Vec<Shape>,
+    pub mark: u64,
+}
+
+/// The shapes of the part, or none.
+@inline(never)
+pub fn Material.form(m: Material) -> Option<Form> {
+    if m.more is .Some(x) { x.form.clone() } else { .None }
+}
+
+/// Puts shapes in the place of those that are there.
+@inline(never)
+pub fn Material.set_form(mut m: Material, move f: Option<Form>) {
+    let axes = m.axes()
+    if m.more.is_none() {
+        m.keep(.None, .None, axes, .None)
+    }
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        x.form = move f
+        m.more = .Some(move x)
+    }
+}
+
+/// The shapes of a part whose points are still those that came of them.
+@inline(never)
+pub fn Mesh.form(m: Mesh) -> Option<Form> {
+    if m.mat.view().more is .Some(x) && x.form is .Some(f) && f.base.len() == m.verts.len() && f.mark == bleedner.rig.mark(m.verts, 0) { .Some(f.clone()) } else { .None }
+}
+
+/// Goes with the part, moved by `mat`.
+fn Form.moved(mut f: Form, mat: bleedner.math.Mat, verts: Vec<bleedner.math.V3>) {
+    for p in mut f.base {
+        p = mat.point(p)
+    }
+    for s in mut f.shapes {
+        for e in mut s.moves {
+            e.1 = mat.vector(e.1)
+        }
+    }
+    f.mark = bleedner.rig.mark(verts, 0)
 }
 
 /// A coat of hair, grass or pile, as fur() was told of it. `render` makes the strands.
@@ -207,12 +460,28 @@ pub const SH_ALPINE: u8 = 10;
 pub const SH_WINDOWS: u8 = 11;
 pub const SH_RIPPLE: u8 = 12;
 pub const SH_OTHER: u8 = 13;
+// These are in rich.blood.
+pub const SH_CRACKS: u8 = 14;
+pub const SH_RUST: u8 = 15;
+pub const SH_TIMBER: u8 = 16;
+pub const SH_VEINS: u8 = 17;
+pub const SH_BRICKS: u8 = 18;
+pub const SH_COBBLES: u8 = 19;
+pub const SH_TILES: u8 = 20;
+pub const SH_SHINGLES: u8 = 21;
+pub const SH_BARK: u8 = 22;
+/// Their names, in the order of the constants.
+pub const RICH: str = "cracks rust timber veins bricks cobbles tiles shingles bark";
 
 /// The SH_ kind of shader name `s`: 0 for "", SH_OTHER for a name without a pattern.
 @inline(never)
 pub fn shader_kind(s: str) -> u8 {
     if s.is_empty() {
         return 0u8
+    }
+    let more = bleedner.text.which(s, RICH)
+    if more < 9 {
+        return SH_CRACKS + more.to_u8()
     }
     // In the order of the constants.
     (std.num.min(bleedner.text.which(s, "checker noise marble wood gradient brick voronoi wave stripes alpine windows ripple"), 12) + 1).to_u8()
@@ -334,7 +603,16 @@ fn Material.keep(mut m: Material, bind: Option<bleedner.rig.Bind>, move uv: Opti
         .Some(x) => .Some(x),
         .None => m.fur(),
     }
-    m.more = .Some(More { bind: b, uv: u, axes: axes, fur: f })
+    let form = m.form()
+    let over: Vec<Over> = Vec.new()
+    let under: Vec<bleedner.math.V3> = Vec.new()
+    let (lay, tile) = (m.lay(), if u.is_empty() { 0.0 } else { m.tile() })
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        over = std.mem.take(mut x.over)
+        under = std.mem.take(mut x.under)
+    }
+    m.more = .Some(More { bind: b, uv: u, axes: axes, fur: f, form, over: move over, lay, tile, under: move under })
 }
 
 @inline(never)
@@ -352,7 +630,7 @@ pub fn Material.lighten(mut m: Material) {
     let old: Option<More> = std.mem.replace(mut m.more, .None)
     match move old {
         .Some(x) => {
-            m.more = .Some(More { bind: .None, uv: Vec.new(), axes: x.axes, fur: x.fur })
+            m.more = .Some(More { bind: .None, uv: Vec.new(), axes: x.axes, fur: x.fur, form: .None, over: std.mem.take(mut x.over), lay: x.lay, tile: x.tile, under: Vec.new() })
         }
         .None => {}
     }
@@ -390,7 +668,9 @@ pub fn Material.turn(mut m: Material, mat: bleedner.math.Mat) {
 @inline(never)
 pub fn Material.turns(m: Material) -> bool {
     let ax = m.axes()
-    m.fur().is_some() || m.ti == [0u8; 6] && if m.sk == 0u8 {
+    m.fur().is_some() || m.ti == [0u8; 6] && if m.is_rich() {
+        true
+    } else if m.sk == 0u8 {
         m.fin > FN_NONE || m.brush > 0u8 || m.fx.y > 0.0 || m.rough_var > 0.0
     } else if m.sk == SH_BRICK || m.sk == SH_WINDOWS {
         ax[2].z == 1.0
@@ -418,11 +698,13 @@ pub fn Material.fit(mut m: Material, size: f64, unit: f64) {
     let s = bleedner.math.fmax(size * unit, 1e-9)
     if m.shader_scale < 0.0 {
         let k = m.sk
-        let real = k == SH_NOISE || k == SH_BRICK || k == SH_ALPINE || k == SH_WINDOWS || k == SH_RIPPLE
+        let real = k == SH_NOISE || k == SH_BRICK || k == SH_ALPINE || k == SH_WINDOWS || k == SH_RIPPLE || k == SH_BRICKS || k == SH_TILES || k == SH_SHINGLES
         let f = unit * bleedner.math.fmax(0.6 / s, 1.0) * if real { 1.0 } else { bleedner.math.fmin(4.0 / s, 1.0) }
         m.shader_scale = -m.shader_scale * f
-        // The slopes stay as they were.
-        m.bump = m.bump / f
+        // The slopes stay as they were. In the patterns of rich.blood they do by themselves.
+        if k <= SH_OTHER {
+            m.bump = m.bump / f
+        }
     }
     // Lumps of a fifth of the part, from 2 to 30 cm for real things.
     m.fin_k = unit * bleedner.math.clamp(5.0 / s, 3.0, 50.0) * bleedner.math.fmin(4.0 / s, 1.0)
@@ -476,6 +758,7 @@ pub fn Material.default_mat() -> Material {
         fx: bleedner.math.V3.zero(),
         edge: bleedner.math.V3.zero(),
         aniso: 0.0,
+        grooves: -1.0,
         rough_var: 0.0,
         fin: 0,
         fin_k: 0.0,
@@ -483,6 +766,7 @@ pub fn Material.default_mat() -> Material {
         vary: -1.0,
         brush: 0,
         thin: false,
+        rich: 0u8,
         tscale: 1.0,
         ti: [0u8; 6],
         gl: 0,
@@ -636,6 +920,7 @@ pub fn Mesh.take(mut m: Mesh, mut o: Mesh) {
 
 @inline(never)
 pub fn Mesh.transform(mut m: Mesh, mat: bleedner.math.Mat) {
+    let form: Option<Form> = if m.mat.view().bound() { .None } else { m.form() }
     m.hold()
     let i = 0u64
     while i < m.verts.len() {
@@ -644,6 +929,13 @@ pub fn Mesh.transform(mut m: Mesh, mat: bleedner.math.Mat) {
         i += 1
     }
     m.drape(.None)
+    if form.is_some() {
+        if form is .Some(f) {
+            f.moved(mat, m.verts)
+            let mb = m.mat.view_of_mut()
+            mb[0].set_form(.Some(f))
+        }
+    }
     if mat.det() < 0.0 {
         m.invert()
     }
@@ -1937,6 +2229,57 @@ pub fn revolve(profile: Vec<(f64, f64)>, segs: u64, phase: f64) -> Mesh {
     m
 }
 
+/// The profile turned by `angle` degrees, less than all the way round, from +x toward +y, in `segs` steps, with flat ends. A profile
+/// that is open goes to the axis at both of its ends.
+pub fn revolve_part(profile: Vec<(f64, f64)>, segs: u64, angle: f64) -> Mesh {
+    let m = Mesh.new()
+    let p: Vec<(f64, f64)> = Vec.new()
+    let n = profile.len()
+    let closed = n > 3 && profile[0] == profile[n - 1]
+    if n > 0 && !closed && profile[0].0.abs() > 1e-12 {
+        p.push((0.0, profile[0].1))
+    }
+    for i in 0..(if closed { n - 1 } else { n }) {
+        p.push(profile[i])
+    }
+    if n > 0 && !closed && profile[n - 1].0.abs() > 1e-12 {
+        p.push((0.0, profile[n - 1].1))
+    }
+    if p.len() < 3 || segs < 1 {
+        return m
+    }
+    // Of each point of the profile its first vertex, and how far on the next is: 0 on the axis.
+    let rows: Vec<(u32, u32)> = Vec.new()
+    for q in p {
+        let point = q.0.abs() < 1e-12
+        rows.push((m.verts.len().to_u32(), if point { 0u32 } else { 1u32 }))
+        for j in 0..(if point { 1 } else { segs + 1 }) {
+            let a = angle * bleedner.math.PI / 180.0 * j.to_f64() / segs.to_f64()
+            m.verts.push(bleedner.math.v3(q.0 * bleedner.elementary.cos(a), q.0 * bleedner.elementary.sin(a), q.1))
+        }
+    }
+    let (first, last): (Vec<u32>, Vec<u32>) = (Vec.new(), Vec.new())
+    for i in 0..p.len() {
+        let a = rows[i]
+        let b = rows[(i + 1) % p.len()]
+        for j in 0..segs.to_u32() {
+            if a.1 + b.1 == 2 {
+                m.quad(a.0 + j, a.0 + j + 1, b.0 + j + 1, b.0 + j)
+            } else if a.1 > 0 {
+                m.tri(a.0 + j, a.0 + j + 1, b.0)
+            } else if b.1 > 0 {
+                m.tri(a.0, b.0 + j + 1, b.0 + j)
+            }
+        }
+        first.push(a.0)
+        last.push(rows[p.len() - 1 - i].0 + rows[p.len() - 1 - i].1 * segs.to_u32())
+    }
+    m.faces.push(first)
+    m.faces.push(last)
+    m.orient()
+    m
+}
+
 pub fn make_cyl(r: f64, h: f64, segs: u64) -> Mesh {
     revolve([(r, -h * 0.5), (r, h * 0.5)].to_vec(), segs, 0.0)
 }
@@ -2678,6 +3021,28 @@ fn gid(cols: u64, r: u64, c: u64, back: u64) -> u32 {
     ((r * cols + c) * 2 + back).to_u32()
 }
 
+/// A cloth of thickness `t` on a grid of points, with UVs from 0 to 1 along the rows and up them on both sides.
+@inline(never)
+pub fn woven(g: Vec<Vec<bleedner.math.V3>>, t: f64) -> Mesh {
+    let m = thicken(g, t, 0.0, false)
+    if t > 0.0 && !m.faces.is_empty() {
+        let cols = g[0].len()
+        let uv: Vec<bleedner.math.V3> = Vec.new()
+        let four = bleedner.math.iota32(4)
+        for f in m.faces {
+            let vt: Vec<bleedner.math.V3> = bleedner.math.room(4)
+            for v in f {
+                let k = v.to_u64() / 2
+                vt.push(bleedner.math.v3((k % cols).to_f64() / (cols - 1).to_f64(), (k / cols).to_f64() / (g.len() - 1).to_f64(), 1.0))
+            }
+            bleedner.uv.face(m, f, four, vt, mut uv)
+        }
+        let mat = m.mat.view_of_mut()
+        mat[0].set(.None, uv)
+    }
+    m
+}
+
 /// Thickens a grid of points (rows of one length) into a solid: each point moves `a` along its
 /// normal for the front and `b` against it for the back, and rims join the two round the edge.
 /// `wrap` joins each row's last point to its first. Sculta's sheet, and its loft with a wall. Without any thickness it is
@@ -3035,6 +3400,12 @@ pub fn glyph(c: u32, tr: bool) -> (u64, u64) {
     }
     let idx = if found { pos } else { 99u64 }
     (idx, mark)
+}
+
+/// Row `r` of 7, from the top, of the block letter `c`: 5 bits, the left one first.
+pub fn letter_row(c: u32, r: u64) -> u64 {
+    let (k, _) = glyph(c, false)
+    if k == 99 || r > 6 { 0 } else { FONT.byte(k * 7 + r).to_u64() - 48 }
 }
 
 /// How many characters `s` has, or 0 if one is neither a space nor in the font.

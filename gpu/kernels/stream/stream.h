@@ -111,7 +111,7 @@ FN uint take(device uint *count, uint n) {
     if (wave_before(wave_bits(true)) == 0u && all > 0u) at = __atomic_fetch_add(count, all, __ATOMIC_RELAXED);
     return __builtin_amdgcn_readfirstlane(at) + wave_before(a) + 2u * wave_before(b) + 4u * wave_before(c);
 }
-#elif defined(__NVPTX__)
+#elif defined(__NVPTX__) && !defined(BLEEDNER_OPTIX)
 __attribute__((shared, loader_uninitialized)) static uint taken_[65];
 FN uint take(device uint *count, uint n) {
     // By way of the group's memory, as PTX for old cards has no word for what the others of a warp hold.
@@ -133,7 +133,17 @@ FN uint take(device uint *count, uint n) {
 FN uint take(device uint *count, uint n) { return n ? __atomic_fetch_add(count, n, __ATOMIC_RELAXED) : 0u; }
 #endif
 
+#ifdef BLEEDNER_SPLIT
+// For the second pass over a picture (../gpu/uneven.h): then each place has not a pixel but a portion of samples, and takes the next one
+// when that is done. This lies behind the counters, which have no more than FLOW_ROUNDS + 1 each in use.
+struct Deal { const uint *tiles, *within; Output *sums; uint first, total, some; };
+enum : uint { FLOW_DEAL = 200u, FLOW_NEXT = 240u };
+#endif
 struct Stream {
+#ifdef BLEEDNER_SPLIT
+    uint4 *where;             // of each place the pixel, the first sample and the number of the portion
+    const Deal *deal;         // `total` is 0 in the first pass
+#endif
     device Flow *flows;
     device Cold *cold;
     device Branch *later;     // three a pixel
@@ -147,7 +157,13 @@ struct Stream {
         pixels = j.size.x * j.size.y;
         uint most = pixels * j.batch.x;
         bool odd = j.knobs.y != 0u;
-        flows = (Flow *)j.a, cold = (Cold *)(flows + pixels), later = (Branch *)(cold + pixels);
+#ifdef BLEEDNER_SPLIT
+        where = (uint4 *)j.a, deal = (const Deal *)((uint *)j.b + FLOW_DEAL);
+        flows = (Flow *)(where + pixels);
+#else
+        flows = (Flow *)j.a;
+#endif
+        cold = (Cold *)(flows + pixels), later = (Branch *)(cold + pixels);
         near = (uint *)j.b, dark = near + FLOW_COUNTERS / 2u;
         device Way *lists = (Way *)(near + FLOW_COUNTERS);
         list = lists + (odd ? pixels : 0u), next = lists + (odd ? 0u : pixels);
@@ -188,17 +204,45 @@ FN void flow_save(const thread Stream &m, uint slot, const thread Path &p, const
 }
 FN Way flow_way(const thread Path &p, uint slot) { return {float4(p.o, p.seg), float4(p.d, as_type<float>(slot))}; }
 
+#ifdef BLEEDNER_SPLIT
+// Begins portion k of those at hand in a place, with a sum of its own as trace_pixels() has it. Gives its first sample.
+FN uint portion_start(const Job &j, const Stream &m, uint slot, uint k, Path &path, Rng &rng) {
+    const Deal &deal = *m.deal;
+    uint3 of = portion_in(j.cfg, deal.tiles, deal.within, deal.some, deal.first + k);
+    uint id = of.y * j.cfg.frame.x + of.x;
+    m.where[slot] = uint4(id, of.z, k, 0u);
+    deal.sums[k] = {};
+    rng.init(j.cfg.options.xy, id, 0u, 0u);
+    rng.state += (ulong(hash32(of.z)) << 32) | hash32(~of.z);
+    rng.start(of.z);
+    camera_ray(j.cfg, of.xy, float(j.cfg.frame.x) / float(j.cfg.frame.y), rng, path);
+    return of.z;
+}
+#endif
 inline void stream_start(const thread Job &j, uint i) {
     Stream m(j);
     uint wide = (j.size.x + 7u) / 8u, tile = i >> 6;
     uint2 at = uint2(tile % wide, tile / wide) * 8u + uint2(i & 7u, (i >> 3) & 7u);
+#ifdef BLEEDNER_SPLIT
+    if (m.deal->total) {
+        bool any = i < m.pixels;
+        uint place = take(m.near, uint(any));
+        if (!any) return;
+        Path path;
+        Rng rng;
+        uint first = portion_start(j, m, i, i, path, rng);
+        flow_save(m, i, path, rng, first, 0u, dot(path.d, j.cfg.forward.xyz), 0u, 0u, 0u, true);
+        m.list[place] = flow_way(path, i);
+        return;
+    }
+#endif
     bool on = at.x < j.size.x && at.y < j.size.y;
     uint slot = at.y * j.size.x + at.x, place = take(m.near, uint(on));
     if (!on) return;
     uint id = stream_id(j, slot);
     Rng rng;
-#ifdef BLEEDNER_BETTER
-    // From sample batch.z on, behind those that bleedner_trace has done.
+#if defined(BLEEDNER_BETTER) || defined(BLEEDNER_SPLIT)
+    // From sample batch.z on, behind those that were done before.
     Output sum;
     uint hits;
     pixel_start(j.cfg, id, j.outputs, uint4(j.batch.z, 0u, 0u, 0u), (const device uint *)j.out, sum, hits, rng);
@@ -211,7 +255,11 @@ inline void stream_start(const thread Job &j, uint i) {
 #endif
     Path path;
     camera_ray(j.cfg, uint2(at.x, at.y + j.batch.w), float(j.cfg.frame.x) / float(j.cfg.frame.y), rng, path);
+#ifdef BLEEDNER_SPLIT
+    flow_save(m, slot, path, rng, j.batch.z, hits, dot(path.d, j.cfg.forward.xyz), 0u, 0u, 0u, true);
+#else
     flow_save(m, slot, path, rng, BETTER(j.batch.z, 0u), BETTER(hits, 0u), dot(path.d, j.cfg.forward.xyz), 0u, 0u, 0u, true);
+#endif
     m.list[place] = flow_way(path, slot);
 }
 
@@ -222,9 +270,20 @@ inline Met stream_look(const thread Job &j, const thread Scene &sc, float4 o4, f
     Met met = {0u, 0.0f, 0.0f, 0.0f};
     if (j.cfg.counts.w > 0u && reach > lo) {
         intersector<triangle_data> isect;
+#ifdef BLEEDNER_ENTER_FIRST
         isect.enter_first();
+#endif
         auto h = isect.intersect(ray(o, d, lo, reach), sc.geometry);
         bool hit = h.type != intersection_type::none;
+#ifndef BLEEDNER_ENTER_FIRST
+        if (hit && !h.triangle_front_facing) {  // as surface() does it
+            float pad = h.distance * 4e-6f + 0.1f * epsilon_at(o + d * h.distance);
+            intersector<triangle_data> front;
+            front.set_triangle_cull_mode(triangle_cull_mode::back);
+            auto f = front.intersect(ray(o, d, max(lo, h.distance - pad), min(reach, h.distance + pad)), sc.geometry);
+            if (f.type != intersection_type::none) h = f;
+        }
+#endif
         if (hit) met = {h.primitive_id | 1u << 30, h.distance, h.triangle_barycentric_coord.x, h.triangle_barycentric_coord.y};
 #ifdef BLEEDNER_FUR
         if (sc.geometry.strands) {
@@ -256,7 +315,7 @@ inline void stream_dark(const thread Job &j, const thread Scene &sc, uint i) {
     Stream m(j);
     if (i >= m.dark[j.knobs.x]) return;
     float4 from = m.ways[i].o, way = m.ways[i].d, light = m.light[i];
-    m.light[i] = float4(light.xyz * visibility(sc, from.xyz, way.xyz, way.w), light.w);
+    m.light[i] = float4(light.xyz * arrives(sc, from.xyz, way.xyz, way.w, as_type<uint>(from.w)), light.w);
 }
 
 // What the rays met, and what the paths do next.
@@ -273,6 +332,12 @@ inline void stream_shade(const thread Job &j, const thread Scene &sc, uint i) {
     float along = 0.0f;
     bool more = true, all = false;
     uint id = 0u;
+#ifdef BLEEDNER_SPLIT
+    const bool dealt = m.deal->total != 0u;
+    bool next = false;   // whether this place is free for another portion
+    uint end = j.batch.z + j.batch.y;
+    Output *own = j.outputs;
+#endif
     auto thaw = [&]() {
         const device Cold &c = m.cold[slot];
         float4 g = c.tint, h = c.extinction, k = c.albedo, l = c.normal;
@@ -285,7 +350,14 @@ inline void stream_shade(const thread Job &j, const thread Scene &sc, uint i) {
     if (on) {
         float4 o4 = m.list[i].o, d4 = m.list[i].d;
         slot = as_type<uint>(d4.w);
+#ifdef BLEEDNER_SPLIT
+        if (dealt) {
+            const uint4 at = m.where[slot];
+            id = at.x, end = at.y + PORTION, own = m.deal->sums + at.z;
+        } else id = stream_id(j, slot), own += id;
+#else
         id = stream_id(j, slot);
+#endif
         {
             const device Flow &f = m.flows[slot];
             float4 c = f.L, e = f.beta;
@@ -365,11 +437,28 @@ inline void stream_shade(const thread Job &j, const thread Scene &sc, uint i) {
             } else {
                 if (!all) thaw();
                 all = true;
+#ifdef BLEEDNER_SPLIT
+                Output sum = *own;
+#else
                 Output sum = j.outputs[id];
+#endif
                 add_sample(path, sum, hits);
+                sum.squares.w += sample_lit(path, j.settings.x);
 #ifdef BLEEDNER_AIR
                 if (s < sc.air->depths) j.depth[ulong(id) * sc.air->depths + s] = path.far < 0.0f ? 1e30f : path.far * along;
 #endif
+#ifdef BLEEDNER_SPLIT
+                if (++s >= end) {
+                    if (dealt) sum.normal.w = float(hits), *own = sum;
+                    else pixel_end(cfg, id, j.outputs, uint4(j.batch.z, j.batch.y, 0u, 0u), (uint *)j.out, sum, hits, rng);
+                    alive = false, next = dealt;
+                } else {
+                    *own = sum;
+                    rng.start(s);
+                    camera_ray(cfg, uint2(id % cfg.frame.x, id / cfg.frame.x), float(cfg.frame.x) / float(cfg.frame.y), rng, path);
+                    along = dot(path.d, cfg.forward.xyz);
+                }
+#else
                 if (++s >= cfg.frame.z) {
                     pixel_end(cfg, id, j.outputs, uint4(0u, cfg.frame.z, 0u, 0u), (uint *)j.out, sum, hits, rng);
                     alive = false;
@@ -379,13 +468,24 @@ inline void stream_shade(const thread Job &j, const thread Scene &sc, uint i) {
                     camera_ray(cfg, uint2(slot % j.size.x, slot / j.size.x + j.batch.w), float(cfg.frame.x) / float(cfg.frame.y), rng, path);
                     along = dot(path.d, cfg.forward.xyz);
                 }
+#endif
             }
         }
     }
+#ifdef BLEEDNER_SPLIT
+    if (dealt) {
+        const uint k = take((uint *)j.b + FLOW_NEXT, uint(next));
+        if (next && k < m.deal->total) {
+            s = portion_start(j, m, slot, k, path, rng);
+            hits = 0u, along = dot(path.d, cfg.forward.xyz);
+            alive = true;
+        }
+    }
+#endif
     uint first = take(m.dark + j.knobs.x, later.count), place = take(m.near + j.knobs.x + 1u, uint(alive));
     if (!alive) return;
     for (uint n = 0; n < later.count; ++n) {
-        m.ways[first + n] = {float4(later.from, 0.0f), float4(later.to[n].way, later.to[n].dist)};
+        m.ways[first + n] = {float4(later.from, as_type<float>(later.to[n].turned)), float4(later.to[n].way, later.to[n].dist)};
         m.light[first + n] = float4(later.to[n].light, later.to[n].many);
     }
     // The limit that path_shade() set for them.

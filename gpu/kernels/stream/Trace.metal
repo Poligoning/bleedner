@@ -16,7 +16,15 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
     Sheet sheet;
     sheet.at = sheet.u = sheet.v = 0.0f;
     sheet.covers = 0.0f;
-    if (rest == 0u && raw.pattern.w >= 0.0f) return eval_material(raw, p, n, d, fp, sc.info, sc.pixels, sheet);
+#ifdef BLEEDNER_LOOKS
+    float3 face = n;
+    float edge = 0.0f;
+    if (&raw != sc.materials + sc.cfg->counts.x) edge = rich_face(sc.vertices, sc.attrs, sc.edges, raw, tri, p, face);  // not the ground
+#define LOOK_AT(p, d) rich_material(raw, p, n, edge, face, d, fp, sc.info, sc.pixels, sheet)
+#else
+#define LOOK_AT(p, d) eval_material(raw, p, n, d, fp, sc.info, sc.pixels, sheet)
+#endif
+    if (rest == 0u && raw.pattern.w >= 0.0f) return LOOK_AT(p, d);
     const device float4 *v = sc.vertices + 3u * tri;
     const device float4 *first = sc.edges + 3u * as_type<uint>(sc.attrs[tri].n1.w), *r = first + rest;
     float3 e1 = v[1].xyz - v[0].xyz, e2 = v[2].xyz - v[0].xyz, q = p - v[0].xyz;
@@ -38,13 +46,17 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
             sheet.v = unit_or_z(turn < 0.0f ? -v : v);
         }
     }
-    if (rest == 0u) return eval_material(raw, p, n, d, fp, sc.info, sc.pixels, sheet);
+    if (rest == 0u) return LOOK_AT(p, d);
     float3 a = r[0].xyz, r1 = r[1].xyz - a, r2 = r[2].xyz - a;
     float3x3 from = transpose(triangle_frame(e1, e2)), to = triangle_frame(r1, r2);
     n = to * (from * n);
     sheet.u = to * (from * sheet.u);
     sheet.v = to * (from * sheet.v);
-    Mat m = eval_material(raw, a + r1*uv.x + r2*uv.y, n, to * (from * d), fp, sc.info, sc.pixels, sheet);
+#ifdef BLEEDNER_LOOKS
+    face = to * (from * face);
+#endif
+    Mat m = LOOK_AT(a + r1*uv.x + r2*uv.y, to * (from * d));
+#undef LOOK_AT
     m.bt = transpose(from) * (transpose(to) * m.bt);
     n = transpose(from) * (transpose(to) * n);
     return m;
@@ -93,7 +105,7 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
 // The light of one source on the surface, if nothing is in the way along wi up to dist.
 inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 p,
                             float3 n, float3 ng, float3 wo, float3 probs,
-                            thread Rng &rng, uint index, thread float3 &wi, thread float &dist
+                            thread Rng &rng, uint index, bool spread, thread float3 &wi, thread float &dist, thread uint &turned
 #ifdef BLEEDNER_BETTER
                             , bool even, uint bounce, uint turn  // the turn-th light at this bounce
                             , uint cell, float part, thread uint &tile  // the region, how much of it is led, and the sky's tile
@@ -110,7 +122,7 @@ inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 
         uint2 pixel;
         float3 c = env_spread(sc.cfg->world, even ? rng.pair_at(bounce, 2u) : rng.pair(), sc.pixels, cell, wi, pdf, pixel);
         if (pdf <= 0.0f) return 0.0f;
-        if (led_teaches(sc.cfg->world) && cell != LED_NONE) tile = led_tile(sc.cfg->world, pixel);
+        if (!spread && led_teaches(sc.cfg->world) && cell != LED_NONE) tile = led_tile(sc.cfg->world, pixel);
         ls = {wi, 1e30f, c / pdf, pdf};
     } else {
         ls = emissive_sample(sc, p, even ? float3(rng.pair_at(bounce, 3u).y, rng.pair_at(bounce, 4u)) : float3(rng.f(), rng.pair()));
@@ -125,6 +137,16 @@ inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 
         ls = {wi, 1e30f, environment(sc.cfg->world, wi, sc.pixels) / pdf, pdf};
     } else {
         ls = emissive_sample(sc,p,rng);
+    }
+#endif
+    turned = 0u;
+#ifdef BLEEDNER_FROST
+    if (spread && ls.dist > 0.0f) {
+        // What comes by frosted glass.
+        float over, r = rng.f();
+        turned = way_pack(ls.wi);
+        ls.wi = bent_way(*sc.cfg, ls.wi, ls.dist > 1e29f, r, rng.pair(), over);
+        ls.radiance *= over;
     }
 #endif
     wi = ls.wi;
@@ -159,8 +181,9 @@ inline float3 sample_diffuse(float3 n, thread Rng &rng) {
 // Random-walk subsurface scattering, with a different mean free path per channel.
 inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat &m,
                     thread Hit &s, thread float3 &n, thread float3 &wo,
-                    thread float3 &beta, thread Rng &rng BETTER(COMMA float first,)) {
-    float weight = saturate(raw.fx.w) * (1.0f - m.metallic);
+                    thread float3 &beta, float fine, bool seen, thread Rng &rng BETTER(COMMA float first,)) {
+    // `fine`: how many pixels wide the scattering is. Where it is too few to see there is none, and no edge before that.
+    float weight = saturate(raw.fx.w) * (1.0f - m.metallic) * smoothstep(0.5f, 1.5f, fine);
     if (BETTER(first, rng.f()) >= 0.5f * weight) {
         m.base *= 1.0f - weight;
         beta /= 1.0f - 0.5f * weight;
@@ -170,35 +193,117 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
     float3 a = min(alb, 0.999f);
     float3 extinction = 1.0f / max(raw.sssRadius.xyz, 1e-7f);
     float3 sigma = extinction * (1.0f - exp(a * (-5.09406f + a * (2.61188f - a * 4.31805f))));
-    // Match walk() in render.rt: refract the incoming diffuse sample into the critical cone.
-    float3 w = (1.0f - fresnel_dielectric(dot(n,wo),m.ior)) / (0.8f + 0.2f * alb);
-    float2 r = rng.pair();
-    float3 d = cosine_sample(-s.ng, r.x, r.y / (m.ior * m.ior));
+    // As walk() of src/render.blood: light goes in as the way of the eye is bent there.
+    float3 w = (1.0f - m.f0) * (1.0f - 0.04f * m.clearcoat) / (0.8f + 0.2f * alb);
+    float3 h = m.rough <= 0.03f ? n : dielectric_normal(n, wo, m.rough*m.rough, rng);
+    float c = dot(wo, h), e = 1.0f / max(m.ior, 1.0001f);
+    float3 d = unit(h * (e*c - sqrt(max(1.0f - e*e*(1.0f - c*c), 0.0f))) - wo*e);
+    if (dot(d, s.ng) >= 0.0f) d = -s.ng;
     float3 o = s.p - s.ng*epsilon_at(s.p);
+    // Into other parts, as lips on a face, and out again: walk() and inside_of() of src/render.blood in one loop, so that the tree is
+    // walked at one place. What lies near is looked for where the eye sees it, and not in what is nearly white. `nest` is above 0 while it is looked what lies over `out`, where the walk left a part.
+    const float close = 0.25f * max3(raw.sssRadius.xyz);  // as near as this counts as touching
+    Hit out;
+    float3 way = 0.0f;
+    // Half of the steps are led to where the light came in, see walk(): `like` times as likely as another, as long as in a medium
+    // `thin` times as thick.
+    const float3 up = s.ng;
+    float3 side, over;
+    onb(up, side, over);
+    const float most = clamp(max3(sigma / extinction), 0.2f, 0.9999f);
+    const float far = 1.0f / sqrt(1.0f - pow(most, 2.44294f - 0.0215813f * most + 0.578637f / most)), span = log((far + 1.0f) / (far - 1.0f));
+    float like = 0.0f, thin = 1.0f;
+    const bool leads = most < 0.995f;
+    bool led = false, free = true;  // free: the step's way was not picked here
+    bool deep = false;
+    uint nest = 0u, looks = 0u;
     for (uint i = 0; i < 256; ++i) {
-        uint k = min(uint(rng.f()*3.0f),2u);
-        float dist = -log(1.0f - rng.f()) / extinction[k];
-        Hit exit;
-        bool hit = surface(sc, o, d, dist, exit);
-        float3 tr = exp(-extinction * (hit ? exit.t : dist));
-        if (hit) {
-            beta *= w * tr * (6.0f / max(tr.x + tr.y + tr.z,1e-30f));
-            s = exit;
-            s.ng = -s.ng;
-            s.n = n = wo = -s.n;
-            m.lam = true;
-            m.base = 1.0f;
-            m.metallic = m.clearcoat = 0.0f;
-            m.rough = m.asp = 1.0f;
-            return true;
+        if (i >= 32u && (i & (i - 1u)) == 0u) {
+            // What is lost deep inside brings little back: half of it ends, and the rest counts for both.
+            if (rng.f() < 0.5f) return false;
+            w *= 2.0f;
         }
-        float3 pd = extinction * tr;
-        w *= sigma * tr * (3.0f / max(pd.x + pd.y + pd.z,1e-30f));
-        o += d * dist;
-        float z = 1.0f - 2.0f * rng.f();
-        float r = sqrt(max(1.0f-z*z, 0.0f));
-        float angle = 2.0f * PI * rng.f();
-        d = float3(r*cos(angle), r*sin(angle), z);
+        float all = w.x + w.y + w.z, dist = deep ? 1e30f : close;
+        if (nest == 0u) {
+            // By what is left of each colour, so that no weight gets large.
+            float u = rng.f() * all;
+            if (all <= 0.0f) return false;
+            uint k = u < w.x ? 0u : u < w.x + w.y ? 1u : 2u;
+            dist = -log(1.0f - rng.f()) / (extinction[k] * (led ? thin : 1.0f));
+        }
+        Hit at;
+        bool hit = surface(sc, o, d, dist, at, 1e-7f, !WALK_TWICE || deep || (seen && !leads), false, WALK_TWICE && nest > 0u && !deep), met = false, leaves = false;
+        if (nest > 0u) {
+            met = hit && at.front && looks == 0u && at.t < close;
+            if (!met) {
+                bool inside = hit && !at.front && nest == 1u;
+                if (deep && hit && !inside && ++looks < 4u) {
+                    nest = at.front ? nest + 1u : nest - 1u;
+                    o = at.p + d*epsilon_at(at.p);
+                    continue;
+                }
+                leaves = !inside;
+            }
+            nest = 0u;
+            d = way;
+            o = out.p + d*epsilon_at(out.p);
+            if (!met && !leaves) continue;
+        } else {
+            const float gone = hit ? at.t : dist;
+            float3 tr = exp(-extinction * gone), pass = tr;
+            if (!free) pass = 0.5f * (tr + exp(-extinction * (gone * thin)) * (hit ? like : like * thin));
+            if (!hit) {
+                float3 pd = extinction * pass;
+                w *= sigma * tr * (all / max(dot(w, pd),1e-30f));
+                o += d * dist;
+                led = leads && rng.f() < 0.5f;
+                float v = rng.f();
+                float z = led ? far - (far + 1.0f) * exp(-v * span) : 1.0f - 2.0f * v;
+                float r = sqrt(max(1.0f-z*z, 0.0f));
+                float angle = 2.0f * PI * rng.f();
+                d = unit(side * (r*cos(angle)) + over * (r*sin(angle)) + up * z);
+                like = 2.0f / ((far - z) * span);
+                thin = 1.0f - z / far;
+                free = !leads;
+                continue;
+            }
+            w *= tr * (all / max(dot(w, pass),1e-30f));
+            led = false, free = true;
+            out = at;
+            met = at.front;
+            leaves = !met && !deep && !(seen && leads);
+            if (!met && !leaves) {
+                way = d, d = -at.ng;
+                // Metal and OptiX look for what is entered alone, and from before the surface, as another may lie in the same plane.
+                o = at.p + d*(WALK_TWICE && !deep ? -epsilon_at(at.p) : epsilon_at(at.p));
+                nest = 1u, looks = 0u;
+                continue;
+            }
+        }
+        if (met) {
+            const device RawMat &b = sc.materials[at.mat];
+            if (b.pbr.z <= 0.0f) {
+                // Both are as one body, but what is solid hides in it: as much comes back as if this material went on there.
+                float eps = epsilon_at(out.p);
+                if (b.fx.w > 0.0f || b.color.w < 1.0f) deep = true, o = at.p + d*eps;
+                else {
+                    w *= alb;
+                    o = out.p + out.ng*eps;
+                    float2 r = rng.pair();
+                    d = cosine_sample(out.ng, r.x, r.y);
+                }
+                continue;
+            }
+        }
+        beta *= w * 2.0f;
+        s = out;
+        s.ng = -s.ng;
+        s.n = n = wo = -s.n;
+        m.lam = true;
+        m.base = 1.0f;
+        m.metallic = m.clearcoat = 0.0f;
+        m.rough = m.asp = 1.0f;
+        return true;
     }
     return false;
 }
@@ -371,7 +476,12 @@ struct Shadows {
     uint count;
     float cap;
     float3 from;
-    struct { float3 way, light; float dist, many; } to[6];
+    struct { float3 way, light; float dist, many; uint turned; }
+#ifdef BLEEDNER_FROST
+        to[12];  // twice as many
+#else
+        to[6];
+#endif
 };
 // Goes on from the surface it met. False where this way ends. `Queued`: the ways to lights are left in `later`, else they
 // are walked here, as upstream does. A choice of the compiler's, as bleedner_trace is some 9 % slower if it leaves them for later.
@@ -528,7 +638,7 @@ inline bool path_shade_as(const thread Scene &sc, thread Path &path, thread Hit 
 #ifdef BLEEDNER_BETTER
             // Where glass bends the way, the light picked straight on through it has its share by the direction before.
             uint of_sky = path.glass & 0xffffu;
-            if (path.glass == 0u && cfg.world.image.x > 0u) of_sky = glass_pack(sky_density(sc, path, before));
+            if (path.glass == 0u && smooth && cfg.world.image.x > 0u) of_sky = glass_pack(sky_density(sc, path, before));
             path.glass = glass_pack(glass_far(path.glass) + s.t) << 16 | of_sky;
 #else
             path.glass += s.t;
@@ -539,7 +649,7 @@ inline bool path_shade_as(const thread Scene &sc, thread Path &path, thread Hit 
     }
 
     if (guide) tint *= mix(float3(m.f0), m.base, m.metallic);
-    if (raw.fx.w > 0.0f && s.front && max3(raw.sssRadius.xyz) > travel * cfg.params.z * 4.0f && !scatter(sc,raw,m,s,n,wo,beta,rng BETTER(COMMA even && m.transmission <= 0.0f ? which : rng.f(),))) return false;
+    if (raw.fx.w > 0.0f && s.front && max3(raw.sssRadius.xyz) > travel * cfg.params.z * 0.5f && !scatter(sc,raw,m,s,n,wo,beta,max3(raw.sssRadius.xyz) / (travel * cfg.params.z),bounce < 2u,rng BETTER(COMMA even && m.transmission <= 0.0f ? which : rng.f(),))) return false;
     float3 probs = lobe_probs(m,dot(n,wo));
     // Ways to lights start here, a little above the surface, and are aimed from here. Upstream aims them from the surface
     // itself: then one to a lamp of triangles that is near ends inside it, the lamp stands in its own light, and most of its
@@ -575,7 +685,13 @@ inline bool path_shade_as(const thread Scene &sc, thread Path &path, thread Hit 
     }
     later.from = po;
     later.cap = bounce >= 1 ? cfg.params.y : 0.0f;
-    for (uint i = 0; i < nSamples; ++i) {
+    // All once more by frosted glass, if there is any.
+    const uint straight = nSamples;
+    if (frosted(cfg)) nSamples *= 2u;
+    for (uint each = 0; each < nSamples; ++each) {
+        const bool spread = each >= straight;
+        const uint i = spread ? each - straight : each;
+        if (i == 0u) from = 0u, passed = 0.0f;
         uint j = i;
         float many = 1.0f;
         if (i < picks) {
@@ -598,6 +714,7 @@ inline bool path_shade_as(const thread Scene &sc, thread Path &path, thread Hit 
         }
         float3 way;
         float dist;
+        uint turned;
 #ifdef BLEEDNER_BETTER
         uint tile = LED_NONE;
         const float before = lum(L);
@@ -605,7 +722,7 @@ inline bool path_shade_as(const thread Scene &sc, thread Path &path, thread Hit 
 #ifdef BLEEDNER_FUR
         if (few && j < lights && j != pick) continue;
 #endif
-        float3 light = beta * direct_sample(sc,m,po,n,s.ng,wo,probs,rng,j,way,dist BETTER(COMMA even COMMA bounce COMMA i COMMA path.cell COMMA part COMMA tile,));
+        float3 light = beta * direct_sample(sc,m,po,n,s.ng,wo,probs,rng,j,spread,way,dist,turned BETTER(COMMA even && !spread COMMA bounce COMMA i COMMA path.cell COMMA part COMMA tile,));
 #ifdef BLEEDNER_FUR
         if (few && j < lights) light *= float(lights);
 #endif
@@ -614,9 +731,9 @@ inline bool path_shade_as(const thread Scene &sc, thread Path &path, thread Hit 
 #endif
         if (max3(light) <= 0.0f) continue;
         if constexpr (Queued) {
-            later.to[later.count++] = {way, light, dist, many};
+            later.to[later.count++] = {way, light, dist, many, turned};
         } else {
-            light *= visibility(sc, po, way, dist);
+            light *= arrives(sc, po, way, dist, turned);
             // One light in place of many counts for them only after the limit.
             if (max3(light) > 0.0f) L += limit_energy(light, bounce >= 1 ? cfg.params.y : 0.0f) * many;
 #ifdef BLEEDNER_BETTER
@@ -765,6 +882,11 @@ inline void camera_ray(constant Config &cfg, uint2 xy, float aspect, thread Rng 
 #endif
 }
 
+// The brightest channel of a sample, cut at white, for finish_edge().
+inline float sample_lit(const thread Path &path, float exposure) {
+    return path.missed || !all(isfinite(path.L)) ? 0.0f : saturate(max3(path.L) * exposure);
+}
+
 inline void add_sample(const thread Path &path, thread Output &sum, thread uint &hits) {
     if (path.missed) return;
     ++hits;
@@ -814,6 +936,7 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          device Output *outputs [[buffer(10)]],
                          constant uint4 &job [[buffer(11)]],
                          device uint *hitCounts [[buffer(12)]],
+                         float exposure,
 #ifdef BLEEDNER_AIR
                          device const Air *air, device float *depth,
 #endif
@@ -831,6 +954,7 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     pixel_start(cfg, id, outputs, job, hitCounts, sum, hits, rng);
     float aspect = float(cfg.frame.x)/float(cfg.frame.y);
     Path path;
+    ASIDE float lit = 0.0f, gain = exposure;
     for (uint s = job.x; s < job.x + job.y; ++s) {
         rng.start(s);
         camera_ray(cfg, xy, aspect, rng, path);
@@ -843,6 +967,8 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
         trace_path(sc, path, rng);
 #endif
         add_sample(path, sum, hits);
+        lit = lit + sample_lit(path, gain);
     }
+    sum.squares.w += lit;
     pixel_end(cfg, id, outputs, job, hitCounts, sum, hits, rng);
 }

@@ -1,0 +1,7 @@
+# A rock for a game: 300 triangles with the look of 80,000, by detail(). bleedner eval --roblox --out rock.glb rock.pipe
+units("stud")
+pivot(base)
+_fine = icosphere(3, 6) | deform(noise, amount=1.8, scale=0.28, octaves=2) | deform(noise, amount=0.3, scale=0.9, octaves=5) | smooth(180)
+rock = _fine | decimate(faces=300) | smooth(180) | mat("stone", color="#8a8379", roughness=0.85) | detail(_fine)
+camera((9, -14, 8), (0, 0, 0), fov=34)
+render(size=(480, 360), spp=64)

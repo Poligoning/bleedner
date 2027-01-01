@@ -19,6 +19,7 @@ inline void add_ulong(device ulong *p, ulong n) {
 #define buffer(number) maybe_unused
 
 #define FN inline
+#define CALLED_RICH __attribute__((noinline))
 
 #include "shaders/Shared.metal"
 #ifdef BLEEDNER_FUR
@@ -79,6 +80,7 @@ inline intersector<triangle_data>::result_type tree_hit(const thread intersector
 #include "shaders/Random.metal"
 #include "shaders/BSDF.metal"
 #include "shaders/Materials.metal"
+#include "shaders/Rich.metal"
 #include "shaders/Lights.metal"
 #include "../gpu/rims.h"
 #include "shaders/Intersect.metal"
@@ -114,7 +116,7 @@ struct Job {
     const device void *air;
     device float *depth;
 };
-static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 224 && sizeof(Light) == 112 && sizeof(Output) == 64,
+static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == RAW_MAT && sizeof(Light) == 112 && sizeof(Output) == 64,
               "src/gpu.blood has other sizes");
 
 // `top` is the first row of pixels of a launch: the kernel that traces adds it by itself.
@@ -126,7 +128,7 @@ static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 2
 #define EACH_ROW(name, call) EACH(name, j.batch.w, call)
 
 EACH(bleedner_trace, 0u, trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters, j.info, j.pixels,
-                                      j.geometry, j.outputs, j.batch, nullptr, (device uint *)j.out, p))
+                                      j.geometry, j.outputs, j.batch, nullptr, (device uint *)j.out, j.settings.x, p))
 EACH_ROW(bleedner_moment, add_moment((device Output *)j.a, j.outputs, j.knob, j.other, p.y * j.size.x + p.x))
 EACH_ROW(bleedner_prepare, denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
 EACH_ROW(bleedner_paint, denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knob, p))
@@ -134,4 +136,4 @@ EACH_ROW(bleedner_filter, denoise_atrous(j.cfg, j.outputs, j.a, j.b, j.c, j.knob
 EACH_ROW(bleedner_resolve, resolve_color(j.cfg, j.settings, j.outputs, j.a, p))
 EACH_ROW(bleedner_bloom_start, bloom_start(j.cfg, j.settings, j.a, j.b, p))
 EACH_ROW(bleedner_bloom_pass, bloom_pass(j.cfg, j.settings, j.a, j.b, j.c, j.knob, p))
-EACH_ROW(bleedner_finish, finish_image(j.cfg, j.settings, j.a, (device uchar4 *)j.out, p))
+EACH_ROW(bleedner_finish, finish_image(j.cfg, j.settings, j.a, j.outputs, (device uchar4 *)j.out, p))

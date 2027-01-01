@@ -141,6 +141,66 @@ camera((1.7,0,1.4),(-0.2,0,0.1),fov=50)
         assert grain[0] < 1.3 * grain[1], "a mirrored window is grain"
 
 
+def test_frosted_glass():
+    """Rough glass spreads the light of the sun and of lamps. What comes through is as much as paths alone find; that is known from
+    an even sky, which is the same from all sides, and from a large lamp, which paths find."""
+    rough = lambda r: f'mat("glass", color=(1,1,1), roughness={r})'
+    lamp = DARK + 'light("area", at=(0,0,1.5), look=(0,0,0), size=0.3, power=20)\n'
+    for how in WAYS:
+        for name, sky, pane_, right, near in (
+                ("an even sky through frosted glass", PICTURE, pane(0.5, rough(0.35)), 0.785, 0.03),
+                ("the sun through frosted glass", sun(0), pane(0.5, rough(0.35)), 0.95, 0.05),
+                ("the sun through slightly frosted glass", sun(0), pane(0.5, rough(0.1)), 0.92, 0.04),
+                ("a lamp through frosted glass", lamp, pane(0.7, rough(0.35)), 0.905, 0.04)):
+            got = light((how, sky + PLATE + pane_), 16)[0] / light((how, sky + PLATE), 16)[0]
+            print(f"  {' '.join(how) or 'usual':8} {name}: {got:.3f} of the light, right is {right:.3f}")
+            assert abs(got - right) < near, (got, right)
+        # Under the middle of a hole in a dark sheet: clear glass leaves the edge of the sun's spot sharp, frosted glass does not.
+        hole = "k = box(8,8,0.01,at=(0,0,0.6)) | cut(box(0.3,0.3,1,at=(0,0,0.6))) | mat(color=(0,0,0), roughness=1)\n"
+        inside, outside = [], []
+        for r in (0, 0.35):
+            scene = sun(0) + hole + f"g = box(0.4,0.4,0.01,at=(0,0,0.58)) | {rough(r)}\n"
+            plate = "p = box(4,4,0.01,z0=-0.01) | mat(color=(0.9,0.9,0.9), roughness=1)\n"
+            view = lambda x: f"camera(({x},0,0.5),({x},0,0),fov=2)\n"
+            inside.append(light((how, scene + plate + view(0)), 16)[0])
+            outside.append(light((how, scene + plate + view(0.3)), 16)[0])
+        print(f"  {' '.join(how) or 'usual':8} beside the spot: {outside[0]:.4f} by clear glass, {outside[1]:.4f} by frosted; in it {inside[0]:.3f}, {inside[1]:.3f}")
+        assert outside[1] > 0.003 and outside[1] > 5 * outside[0] and inside[1] < 0.9 * inside[0]
+
+
+def test_soft():
+    """render(soft=): wide shadows, as much light, and nothing else without it."""
+    post = "k = box(0.4,8,0.02,at=(-0.2,0,1)) | mat(color=(0,0,0), roughness=1)\n"
+    plate = "p = box(8,8,0.01,z0=-0.01) | mat(color=(0.5,0.5,0.5), roughness=1)\n"
+    view = lambda x: f"camera(({x},0,0.5),({x},0,0),fov=2)\n"
+    for name, lamp in (("sun", DARK.replace("strength=0", "strength=0, sun=(0,0,1), sun_strength=1")), ("point", DARK + 'light("point", at=(0,0,3), power=100)\n'),
+                       ("area", DARK + 'light("area", at=(0,0,3), look=(0,0,0), size=0.1, power=30)\n')):
+        got = {}
+        for soft in (0, 0.5):
+            extra = f"render(soft={soft})\n"
+            got[soft] = [light(((), lamp + plate + post + view(x) + extra), 1)[0] for x in (0.1, 2.5)] + [light(((), lamp + plate + view(0) + extra), 1)[0]]
+        print(f"  {name}: near the shadow {got[0][0]:.3f}, soft {got[0.5][0]:.3f}; in the open {got[0][2]:.3f}, soft {got[0.5][2]:.3f}")
+        assert got[0.5][0] < 0.9 * got[0][0], "the shadow is as sharp as before"
+        assert abs(got[0.5][2] / got[0][2] - 1) < 0.08, "another amount of light"  # straight under it a large lamp is further off
+        assert shot(((), lamp + plate + post), 1, 16) == shot(((), lamp + plate + post + "render(soft=0)\n"), 1, 16)
+    for args, ok in ((("--soft",), True), (("--soft", "0.3"), True), (("--soft", "2"), False)):
+        d = Path(tempfile.mkdtemp(dir=DIR))
+        (d / "a.pipe").write_text("b = box(1)\nrender(size=(32,32),spp=2)\n")
+        r = subprocess.run([PROGRAM, "render", *args, "--out", d / "a.png", d / "a.pipe"], env=ENV, capture_output=True, text=True, timeout=60)
+        assert (r.returncode == 0) == ok, (args, r.stderr)
+
+
+def test_porcelain():
+    """What light does under a surface: seen at a slant as bright as from above or more, no colour lost, no end where pixels get coarse."""
+    sheet = 'b = box(1.2,1.2,0.03,z0=-0.03) | mat("ceramic", color=(0.9,0.9,0.9), clearcoat=0, roughness=1, wear=0, dirt=0, rough_var=0, subsurface=%d, sss_radius=%s)\n'
+    day = DARK.replace("strength=0", "strength=0, sun=(0,0,1), sun_strength=2, sun_color=(1,1,1)")
+    for name, at in (("from above", (0, -0.001, 0.3)), ("at a slant", (0.2, -0.22, 0.12))):
+        dull, grey, warm = (light(((), day + sheet % k + f"camera({at},(0,0,0),fov=3)\n"), 12, 256) for k in ((0, 0.0013), (1, 0.0013), (1, "(0.002,0.0013,0.0009)")))
+        print(f"  {name}: dull {dull[0]:.3f}, scattered {grey[0]:.3f}, with a radius for each colour {warm[0]:.3f} {warm[1]:.3f} {warm[2]:.3f}")
+        assert 0.88 < grey[0] / dull[0] < 1.12
+        assert all(abs(w / g - 1) < 0.04 for w, g in zip(warm, grey))
+
+
 if __name__ == "__main__":
     bad = 0
     for name, test in list(globals().items()):

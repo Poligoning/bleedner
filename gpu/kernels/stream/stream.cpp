@@ -22,7 +22,25 @@ FN Scene stream_scene(const thread Job &j) {
 #define bleedner_stream_dark bleedner_stream_dark_fur
 #endif
 #define STREAM_LANE (GROUP.x * 64u + LANE)
+#ifdef BLEEDNER_OPTIX
+// The walks, a ray of the lists for each place of a launch. CUDA shades, unless that takes walks of its own.
+PROGRAM(__raygen__near) {
+    const Job &j = bleedner_job;
+    stream_near(j, stream_scene(j), optix_x());
+}
+PROGRAM(__raygen__dark) {
+    const Job &j = bleedner_job;
+    stream_dark(j, stream_scene(j), optix_x());
+}
+#ifdef BLEEDNER_AROUND
+PROGRAM(__raygen__shade) {
+    const Job &j = bleedner_job;
+    stream_shade(j, stream_scene(j), optix_x());
+}
+#endif
+#else
 ENTRY(bleedner_stream_start) { stream_start(j, STREAM_LANE); }
 ENTRY(bleedner_stream_near) { stream_near(j, stream_scene(j), STREAM_LANE); }
 ENTRY(bleedner_stream_shade) { stream_shade(j, stream_scene(j), STREAM_LANE); }
 ENTRY(bleedner_stream_dark) { stream_dark(j, stream_scene(j), STREAM_LANE); }
+#endif

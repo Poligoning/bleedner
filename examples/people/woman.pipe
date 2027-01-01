@@ -1,0 +1,6 @@
+# A woman who walks: bleedner eval woman.pipe --out woman.glb   (the walk is in it, with a skin)
+render(frames=24, fps=24, size=(400,560), spp=48)
+rig = skeleton("person", 1.68, sex=1)
+p = cycle(rig, "walk", frame/frames)
+person(p, wear=["dress","shoes"], hair="chin", skin=(0.88,0.71,0.62), hair_color=(0.42,0.21,0.10), eye_color=(0.25,0.42,0.30), smile=0.5)
+camera((1.5,-4.4,1.4), (0,0,0.86), fov=26)

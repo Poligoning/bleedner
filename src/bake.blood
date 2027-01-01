@@ -48,9 +48,9 @@ fn patterned(sc: bleedner.lang.Scene, mt: bleedner.mesh.Material) -> bool {
                 return false
             }
         }
-        return mt.gl == 0 && !bleedner.mesh.Material.has_uv(mt)
+        return mt.gl == 0 && !mt.own_sheet()
     }
-    mt.sk != 0u8 && mt.sk != bleedner.mesh.SH_OTHER || mt.fin == bleedner.mesh.FN_CLOTH || mt.fx.y > 0.0 || mt.rough_var > 0.0
+    mt.has_over() || mt.sk != 0u8 && mt.sk != bleedner.mesh.SH_OTHER || mt.fin == bleedner.mesh.FN_CLOTH || mt.fx.y > 0.0 || mt.rough_var > 0.0 || mt.aniso > 0.0 && mt.grooves > 0.0
 }
 
 /// The part `m` of `sc` (whose units, photos and threads count), as the script made it, not scaled or split. `size` 0: by
@@ -474,6 +474,9 @@ fn unfold(mut m: bleedner.mesh.Mesh, fl: bleedner.unwrap.Flats, n: u64) -> f64 {
         return 0.0
     }
     let mb = m.mat.view_of_mut()
+    if mb[0].under().is_empty() {
+        mb[0].put_under()
+    }
     mb[0].set(.None, best)
     bleedner.math.fmax(taken, 1e-9)
 }
@@ -609,7 +612,7 @@ fn Job.new(sc: bleedner.lang.Scene, move m: bleedner.mesh.Mesh, n: u64, own: boo
     let mt = m.mat.view()
     let k = mt.sk
     let photo = mt.ti != [0u8; 6]
-    let glows = mt.emissive.max_comp() * mt.emission_strength > 0.0 && (mt.lit > 0.0 || k == bleedner.mesh.SH_WINDOWS || photo)
+    let glows = mt.emissive.max_comp() * mt.emission_strength > 0.0 && (mt.lit > 0.0 || k == bleedner.mesh.SH_WINDOWS || k == bleedner.mesh.SH_CRACKS || photo || mt.has_over())
     let sharp = photo || !(k == 0u8 || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_GRADIENT || k == bleedner.mesh.SH_WAVE || k == bleedner.mesh.SH_ALPINE || k == bleedner.mesh.SH_RIPPLE)
     let fl = flats(m, skin, n)
     let lists: Vec<Vec<u32>> = Vec.with_capacity(n)
@@ -629,14 +632,14 @@ fn Job.new(sc: bleedner.lang.Scene, move m: bleedner.mesh.Mesh, n: u64, own: boo
         }
         t += 1
     }
-    Job { mesh: m, skin, flats: fl, lists, n, glows, sharp, wide: if k == bleedner.mesh.SH_WOOD { 1.0 } else if k == bleedner.mesh.SH_BRICK { 3.0 } else { 6.0 }, own, still: false }
+    Job { mesh: m, skin, flats: fl, lists, n, glows, sharp, wide: if k == bleedner.mesh.SH_WOOD { 1.0 } else if mt.aniso > 0.0 && mt.grooves > 0.0 && k == 0u8 { 1.5 } else if k == bleedner.mesh.SH_BRICK { 3.0 } else { 6.0 }, own, still: false }
 }
 
 /// The part `d` with UVs that suit its picture, and as few pixels as its pattern needs, or if `exact` as many as it says.
 fn Job.fit(sc: bleedner.lang.Scene, d: Need, exact: bool, spare: std.sync.Mutex<Vec<Who>>) -> Option<Job> needs { std.tasks.Tasks } {
     let n = std.num.max(16u64, std.num.min(d.size, 4096u64))
     // Its own UVs do if they are inside the picture and nothing lies on something else.
-    let own = !d.anew && inside(d.mesh)
+    let own = !d.anew && d.mesh.mat.view().tile() == 0.0 && inside(d.mesh)
     let m = d.mesh.clone()
     let full: f64 = 1.0
     let none = bleedner.mesh.Mesh.new()
@@ -1693,7 +1696,9 @@ fn plain(mut m: bleedner.mesh.Material) {
     m.fin = bleedner.mesh.FN_NONE
     m.fx.y = 0.0
     m.rough_var = 0.0
+    m.grooves = -1.0
     m.ti = [0u8; 6]
+    m.drop_over()
 }
 
 /// Whether a picture of k bytes a texel has one value where it is `on`, but for a step or two.
@@ -1729,7 +1734,7 @@ fn flat(px: Vec<u8>, on: Vec<u8>, rough: f64) -> bool {
 }
 
 /// For each texel the nearest one that is `on`, in steps to the sides, up and down.
-fn nearest(on: Vec<u8>, n: u64) -> Vec<u32> {
+pub fn nearest(on: Vec<u8>, n: u64) -> Vec<u32> {
     let from = bleedner.math.filled32(n * n, NO)
     let cur: Vec<u32> = Vec.new()
     let nxt: Vec<u32> = Vec.new()
@@ -1779,7 +1784,7 @@ fn nearest(on: Vec<u8>, n: u64) -> Vec<u32> {
 }
 
 /// Gives each texel, of k bytes, what the one at `from` has.
-fn spread(mut px: Vec<u8>, from: Vec<u32>, k: u64) {
+pub fn spread(mut px: Vec<u8>, from: Vec<u32>, k: u64) {
     let i = 0u64
     while i * k < px.len() {
         let j = from[i].to_u64()

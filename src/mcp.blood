@@ -21,9 +21,9 @@ const LONG: u64 = 300
 /// The most pixels a side of a picture, which goes into the message whole.
 const WIDEST: u64 = 1600
 
-const ABOUT: str = "Bleedner makes 3D models from short scripts: props, buildings and maps for Roblox and other games, and pictures of them. Call guide first, and guide with topic kit for walls, roofs, stairs and the like. Then write a script, use check until there are no errors or warnings, look at it with render from more than one side, and use export at the end. For Roblox set roblox: the numbers of the script are metres unless it says units(\"stud\")."
+const ABOUT: str = "Bleedner makes 3D models from short scripts: props, buildings, maps and animated characters for Roblox and other games, and pictures of them. Call guide first, guide with topic kit for walls, roofs, stairs and the like, and with topic characters for people, creatures and anything that walks. Then write a script, use check until there are no errors or warnings (it tells all errors at once), look at it with render, views for several sides at once, and use export at the end. For Roblox set roblox: the numbers of the script are metres unless it says units(\"stud\")."
 
-const TOOLS: str = r#"[{"name":"guide","title":"How to write scripts","description":"The language of Bleedner's scripts, in short. Without a topic: shapes, operations, looks, lights and an example. Read it before the first script. Topics: kit (walls, floors, roofs, stairs, windows, fences that fit together), roblox (exports for Roblox Studio), materials, scene (lights, camera, render), anim, rig, cli, or the name of an operation such as bevel or loft.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","description":"kit, roblox, materials, scene, anim, rig, cli, or the name of an operation"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"check","title":"Check a script","description":"Runs a script and reports each part: faces, whether it is closed (WT=ok), volume and box, with warnings and errors by line. Writes nothing. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"render","title":"Look at a script's model","description":"A picture of what a script makes, to look at. Drawn at once by default; good: true traces light, which takes seconds. Look from several sides before you call a model done. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"},"view":{"type":"string","enum":["iso","front","back","left","right","top"],"description":"The side to look from, with the whole model in the picture. Without it: the script's own camera, or iso"},"width":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, 768 if not given"},"height":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, 576 if not given"},"good":{"type":"boolean","description":"Trace light and shadows properly instead of drawing"},"gpu":{"type":"boolean","description":"Use the graphics card. An error if there is none that will do"},"save":{"type":"string","description":"Also keep the picture, as this PNG file in the folder"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}},{"name":"export","title":"Write a model file","description":"Writes what a script makes to a file in the folder: glb, obj, stl, 3mf, step, usdz, ply and others, by the ending. An older file of that name is replaced. With roblox: true a GLB in studs for Roblox Studio, with its patterns as pictures, and a .luau beside it that sets colours, anchors and collision boxes once it is run in Studio's command bar after the import. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"},"out":{"type":"string","description":"The file to write, such as props/crate.glb. Its folder has to be there"},"roblox":{"type":"boolean","description":"For Roblox Studio (.glb or .obj)"},"texture":{"type":"integer","minimum":16,"maximum":4096,"description":"With roblox: pixels a side of each picture. 256 is quick to try; leave it out for the final file"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With roblox: the most collision boxes for one part, 16 if not given, 0 for none"},"save_script":{"type":"string","description":"Also keep script, as this file in the folder, such as props/crate.pipe"}},"required":["out"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}},{"name":"inspect","title":"Measure a model file","description":"Reports the parts of a model file in the folder (glb, gltf, obj, stl, 3mf, ply, off, step): faces, whether they are closed, volume and box.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The model file"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
+const TOOLS: str = r#"[{"name":"guide","title":"How to write scripts","description":"The language of Bleedner's scripts, in short. Without a topic: shapes, operations, looks, lights and an example. Read it before the first script. Topics: kit (walls, floors, roofs, stairs, windows, fences that fit together), characters (rigged and animated ones for games, with clips such as walk), people (ready-made, with faces, hair and clothes), roblox (exports for Roblox Studio, characters too), materials, scene (lights, soft light, camera, render), anim (things that move or fall), rig (skeletons, motions, motion files), cli, or the name of an operation such as bevel or loft.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","description":"kit, characters, people, roblox, materials, scene, anim, rig, cli, or the name of an operation"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"check","title":"Check a script","description":"Runs a script and reports all of its errors at once, or each part: faces, whether it is closed (WT=ok), volume and box, with warnings by line. Writes nothing. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"render","title":"Look at a script's model","description":"A picture of what a script makes, to look at. Drawn at once by default; good: true traces light, which takes seconds. Look from several sides before you call a model done: views shows them in one picture. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"},"view":{"type":"string","enum":["iso","front","back","left","right","top"],"description":"The side to look from, with the whole model in the picture. Without it: the script's own camera, or iso"},"views":{"type":"array","items":{"type":"string","enum":["iso","front","back","left","right","top"]},"description":"Several sides in one picture, each with its name, in place of view: [\"front\",\"right\",\"back\",\"iso\"]"},"width":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, 768 if not given. With views: of each, 512 if not given, 800 at most"},"height":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, 576 if not given. With views: of each, 384 if not given, 800 at most"},"good":{"type":"boolean","description":"Trace light and shadows properly instead of drawing"},"gpu":{"type":"boolean","description":"Use the graphics card. An error if there is none that will do"},"save":{"type":"string","description":"Also keep the picture, as this PNG file in the folder"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}},{"name":"export","title":"Write a model file","description":"Writes what a script makes to a file in the folder: glb, obj, stl, 3mf, step, usdz, ply and others, by the ending. An older file of that name is replaced. With roblox: true a GLB in studs for Roblox Studio, with its patterns as pictures, and a .luau beside it that sets colours, anchors and collision boxes once it is run in Studio's command bar after the import. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"},"out":{"type":"string","description":"The file to write, such as props/crate.glb. Its folder has to be there"},"roblox":{"type":"boolean","description":"For Roblox Studio (.glb or .obj)"},"texture":{"type":"integer","minimum":16,"maximum":4096,"description":"With roblox: pixels a side of each picture. 256 is quick to try; leave it out for the final file"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With roblox: the most collision boxes for one part, 16 if not given, 0 for none"},"save_script":{"type":"string","description":"Also keep script, as this file in the folder, such as props/crate.pipe"}},"required":["out"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}},{"name":"inspect","title":"Measure a model file","description":"Reports the parts of a model file in the folder (glb, gltf, obj, stl, 3mf, ply, off, step): faces, whether they are closed, volume and box.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The model file"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
 
 struct Server {
     /// The folder, without links in its path, and this program.
@@ -167,7 +167,7 @@ fn Server.answer(mut s: Server, line: str) -> Option<str> needs { std.sys.Env, s
     let known: [str] = match name {
         "guide" => ["topic"],
         "check" => ["script", "file"],
-        "render" => ["script", "file", "view", "width", "height", "good", "gpu", "save"],
+        "render" => ["script", "file", "view", "views", "width", "height", "good", "gpu", "save"],
         "export" => ["script", "file", "out", "roblox", "texture", "collide", "save_script"],
         "inspect" => ["file"],
         _ => return .Some(failure(id, -32602, bleedner.text.cat2("Unknown tool: ", name), "")),
@@ -489,10 +489,21 @@ fn Server.work(s: Server, name: str, g: Given, script: str, room: str) -> Result
             args.push("--view")
             args.push(v)
         }
+        let many = false
+        if field(g.s, "views") is .Some(v) && v != "null" {
+            if g.text("view")?.is_some() {
+                return .Err("give view or views, not both")
+            }
+            let all = views_of(v)?
+            many = all.len() > 1
+            args.push("--views")
+            args.push(std.text.join(all, ","))
+        }
         args.push("--frames")
         args.push("1")
-        let w = g.whole("width", 64, WIDEST)? ?? 768
-        let h = g.whole("height", 64, WIDEST)? ?? 576
+        let most: u64 = if many { 800 } else { WIDEST }
+        let w = g.whole("width", 64, most)? ?? (if many { 512 } else { 768 })
+        let h = g.whole("height", 64, most)? ?? (if many { 384 } else { 576 })
         args.push("--size")
         args.push(bleedner.text.cat3(w, "x", h))
         if !g.flag("good")? {
@@ -566,6 +577,34 @@ fn Server.work(s: Server, name: str, g: Given, script: str, room: str) -> Result
         a.image = png
     }
     .Ok(a)
+}
+
+/// The sides in `v`, a list of texts or one text with commas.
+fn views_of(v: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new()
+    // No name of a side has a comma or a bracket, so the list needs no more care than this.
+    let all: Vec<str> = Vec.new()
+    if v.starts_with("[") && v.ends_with("]") {
+        let inner = v[1..v.len() - 1].clone()
+        for x in inner.split(",") {
+            all.push(as_text(x.trim()) ?? "")
+        }
+    } else {
+        let inner = as_text(v) ?? ""
+        for x in inner.split(",") {
+            all.push(x.trim().clone())
+        }
+    }
+    for w in all {
+        if out.contains(w) || !bleedner.text.among(w, "iso front back left right top") {
+            return .Err("views must be some of iso, front, back, left, right and top, each once, as in [\"front\", \"right\", \"back\", \"iso\"]")
+        }
+        out.push(w.clone())
+    }
+    if out.is_empty() {
+        return .Err("views must be a list, as in [\"front\", \"right\", \"back\", \"iso\"]")
+    }
+    .Ok(out)
 }
 
 fn put(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {

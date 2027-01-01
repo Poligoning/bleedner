@@ -29,6 +29,8 @@ After a change to the script, do steps 3 to 5 again.
 | `--texture N` | pixels a side of each picture, 16 to 4096 |
 | `--no-lights` | no lights in the parts that glow |
 | `--share-meshes` | `prop.luau` gives copies the mesh of the first of them; see [Sharing meshes](#sharing-meshes) |
+| `--no-rig` | a script with clips gives still parts, as they are at the start; see [Characters](#characters) |
+| `--r15` | writes only a `.luau`, with clips for the characters of players; see [Animations for players](#animations-for-players) |
 | `--no-cache` | makes every picture anew; see [Exporting again](#exporting-again). This one does not turn `--roblox` on |
 | `--roblox-decimate` | simplifies parts over 20,000 triangles, in place of splitting them |
 
@@ -112,12 +114,92 @@ A glowing part becomes Neon, which shines but lights nothing round it. So `prop.
 - Lit windows of `mat("windows")` and other patterns that glow in places get none.
 - Running `prop.luau` again puts back the lights as they were: rename one that you changed, or it is replaced.
 
+## Characters
+
+A script with `skeleton()`, parts that `bind()` bent, and `clips()` gives one skinned character. [imp.pipe](../examples/roblox/imp.pipe) is one, with idle, walk and attack.
+
+> Tried against a stand-in for Studio only (`tests/roblox/rigged.lua`), and the file with Blender's importer. Nobody has seen one in Studio yet.
+
+1. **Write the files:** `bleedner eval --roblox --out imp.glb imp.pipe`. Its lines name each clip, how long it is, and how many studs a second it walks.
+2. **Import** (person, in Studio): File > Import, choose `imp.glb`. Check that Rig Type is Custom. Leave Merge Meshes off. Click Import.
+3. **Set it up** (person): paste all of `imp.luau` into the command bar and press Enter. Output says how many bones and which clips it has.
+4. **See it move** (person): press Play (not Run, which has no player to show it to). The imp stands and plays `idle`.
+
+What the model then has:
+
+| In the model | What it is |
+|---|---|
+| `HumanoidRootPart` | an invisible box, the only part that collides; its front is the front of the figure. Move the model by it |
+| `AnimationController`, or a `Humanoid` | plays the clips. For a Humanoid, so that `Humanoid:MoveTo()` works, set `HUMANOID = true` near the top of the `.luau` before you paste it. Without it the root part is anchored and stands where it is |
+| `Clips` | a KeyframeSequence for each clip, with its loop and priority |
+| `Animations` | a module: `require(model.Animations).play("attack")`, `.stop("attack")` |
+| `Animate`, `PlayOnce` | scripts: idle, walk or run by how fast the root part moves, and any clip whose name is written into the model's attribute `Play` |
+
+```lua
+model:SetAttribute("Play", "attack")  -- from a server script; each player's machine plays it
+```
+
+**For a published game** each clip has to be published once; a clip that was not plays only in Studio. This is Roblox's rule, not ours.
+
+1. Right-click the clip in the folder `Clips` > Save to Roblox. Or select the model, open Avatar > Clip Editor, load the clip there, then **...** > Publish to Roblox.
+2. Copy the number that it gets, and write it into the clip's attribute `AnimationId`.
+
+Running the `.luau` again keeps those numbers. It replaces all else that it made, so rename a script that you changed. After a change to a clip in the `.pipe`, publish the clip anew.
+
+- **Size:** a player is 5 to 5.5 studs high.
+- **On the spot:** clips do not travel; a script moves the model. `Animate` plays a walk up to twice as fast, or half as fast, to fit the speed; past that the feet slide. The export tells the studs a second that each clip covers: the imp's walk 1.3, for its legs are short, while Roblox lets characters walk at 16. For a fast one add the clip `run`, or a longer step with `stride=` in `cycle()`.
+- **Priority** comes from the name: `idle` and `sit` Idle; `walk run crouch climb swim fall jump turn flap glide fly`, and whatever repeats and covers ground, Movement; all else Action, which plays over those. A longer name counts by its first word, as `walk_slow`.
+- **At the end:** a clip that ends in another pose than it began with, such as `die`, stays there until the next.
+- **To hold things:** end a hand with a bone of its own, `add=[("grip",head,tail,"hand_r","socket")]`. It comes as a Bone by that name, and a Bone is an Attachment.
+- **More than 20,000 triangles** are split between triangles, so that the seam bends without a gap. Fewer is better for a character: a lower `remesh()`, or `decimate()` before `bind()`.
+- **Not written:** collision boxes, lights, parts that are not bound, a second skeleton, scaled bones, and parts whose shape changes, such as faces that talk.
+- A part with the name of a bone gets `_part` after it.
+
+## Animations for players
+
+`--r15` turns the clips of a `skeleton("biped")` into ones for the R15 characters of players: emotes, attacks, dances. [emote.pipe](../examples/roblox/emote.pipe) has one of each.
+
+1. **Write the file:** `bleedner eval --r15 --out moves.luau emote.pipe`. The script needs one part that is bound to the skeleton; it is for you to look at and does not go along.
+2. **Paste** all of `moves.luau` into Studio's command bar. Nothing is imported or uploaded.
+3. **Try it:** press Play, then 1, 2, 3 ... for the clips in the order of their names, 0 to stop.
+4. **Use it** in a LocalScript, for the player's own character:
+   ```lua
+   local Emotes = require(game:GetService("ReplicatedStorage").BleednerEmotes.Emotes)
+   Emotes.play(character, "cheer")
+   ```
+   Delete `BleednerEmoteKeys` in StarterPlayerScripts when you have keys or buttons of your own. For a published game publish each clip, as [above](#characters).
+
+- A name that ends in `_upper`, such as `slash_upper`, moves only what is above the waist, so that the legs go on walking.
+- R15 has 15 parts and our biped some bones more. The chest carries what spine and chest do, the head what neck and head do. What the shoulders add, a shrug, gets lost; the arms still point where ours do. Fingers and toes stay still.
+- Bodies differ. Arms and legs point as ours do on all of them, but hands that touch on our figure may miss on one with short arms.
+- To sell an emote, Roblox wants under 10 seconds and a CurveAnimation: open the clip in the Clip Editor and press its Curve Editor button.
+
+### How the turns are worked out
+
+For those who change this. `tests/roblox/test_rig.py` checks it: the joints are where the plain `.glb` has them to 0.01 studs.
+
+A bone of ours rests with the axes of the world and has in each frame a turn `q` about its joint `h` and a shift `v`, both as its parent sees them. What moves the points round bone `i` is then
+
+    M(i) = M(parent) * T(h + v) * q * T(-h)
+
+*A bone in Studio* stands at rest at `B(i)`, its WorldCFrame, which may be turned in any way, and the next bone above it that is there is `j`. Roblox puts it at `parent now * CFrame * Transform`, and at rest `CFrame = B(j)^-1 B(i)`. It is to be at `M(i) B(i)` and its parent is at `M(j) B(j)`, so
+
+    Transform = B(i)^-1 * M(j)^-1 * M(i) * B(i)
+
+with `M(j) = 1` right under a part. That needs neither our parent to be there nor our axes, so bones that the importer drops or turns do no harm. `M` is in the space of the file, and `B` is taken there first, by where the meshes are.
+
+*R15* rests with its arms and legs straight down and no joint turned. So a part `s` that follows our bone `b` has the turn `G(s) = W(b) * C(b)` from its rest. `W(b)` is the turn of our bone in the world. `C(b)` is the shortest turn from straight down to the way our limb lies at rest; for torso, head and feet it is none. A joint holds the part as its parent sees it:
+
+    Transform(s) = G(parent)^-1 * G(s)
+
+Our left is +x, front -y, up +z, and a Roblox character's right is +x, up +y, front -z: (x, y, z) becomes (-x, z, y), a turn without a mirror, so the axis of a quaternion goes the same way. The shift of the hips is scaled by the length of the legs. Its height is then set so that the lower foot is as high over its rest as ours, for thigh and shin are not divided alike.
+
 ## Limits
 
 - 20,000 triangles a mesh. Larger parts are split into `NAME_1`, `NAME_2` and so on, which look the same.
 - One material a part. Patterns such as brick or wood become pictures.
 - Parts must be closed solids, at least 0.05 and at most 2048 studs long.
-- The camera, the sun, skeletons and motion are not written; of the lights, only [those of lamps](#lights).
+- The camera, the sun and motion without a skeleton are not written; of the lights, only [those of lamps](#lights). Skeletons and their clips: [Characters](#characters).
 - `group("House", [...])` makes a Model. Its `pivot=` is where Studio moves and turns it. Without `pivot()` or a group, a part's pivot is the middle of its base.
 
 ### Many parts
@@ -182,7 +264,12 @@ Copies cost some 15 characters each in `prop.luau`: a shape with its collision b
 | N MeshParts, M of them copies of others | see [Many parts](#many-parts) |
 | N MeshParts are many for one import | the same |
 | the file has N MB | `--texture 256`, fewer copies, or several files; see [Many parts](#many-parts) |
-| skeletons and motion are left out | nothing, if the first frame is what you want |
+| skeletons and motion are left out | nothing, if the first frame is what you want. For a character: `clips()`, and parts that `bind()` bent |
+| the skeleton is left out, for it has no clips | nothing for a statue; `clips("idle")` for a character |
+| left out, for they do not move with the skeleton | `bind()` them, or export them in a file of their own |
+| left out, for they move with another skeleton | one file for each character; `bind()` after every change of shape |
+| clip X does not end as it starts | end it on its first pose, or `clips(once=["X"])` |
+| clip X walks N studs away | leave out `path=` and `travel=`: in a game a script moves the model |
 
 ## After the import
 

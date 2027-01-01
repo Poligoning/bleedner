@@ -9,6 +9,7 @@ inline void add_moment(device Output *all, device Output *pixels, uint moment, b
 #else
     a.squares.xyz += pixel_variances(p);
 #endif
+    a.squares.w += p.squares.w;
     a.color.xyz += p.color.xyz, a.albedo.xyz += p.albedo.xyz, a.normal.xyz += p.normal.xyz, a.normal.w += p.normal.w;
     if (!last) {
         all[i] = a;

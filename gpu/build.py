@@ -5,6 +5,7 @@ no ROCm, no CUDA, no card.
 
     python3 gpu/build.py                         every kind of card, to bleedner-gpu.kernels in the folder above
     python3 gpu/build.py --arch gfx1100 -o FILE  for some kinds only ("gfx1100 gfx1030 ptx")
+                                                 ptx is for NVIDIA cards, with the programs for OptiX
     python3 gpu/build.py --arch apple            for a Mac, where this is what is made without --arch too. Needs no clang
     python3 gpu/build.py --testers               bleedner-gpu-testers.kernels: the ray instruction for kinds where nobody has
                                                  run it yet, for BLEEDNER_GPU_KERNELS and their owners to try
@@ -52,7 +53,8 @@ MAGIC = b"BLEEDNR\0"
 # Which kernels belong to which program: the same number as ABI in src/gpu.blood, which takes no file with another. Raise it in both
 # with every change of what they agree on (`Job`, the blobs, the names of the kernels), and also whenever the kernels' pictures
 # change, so that card and CPU never differ without a message because of an old file.
-ABI = 8
+ABI = 13
+MOST = 512  # entries that the program takes: LIST_MOST in src/gpu.blood
 JOB = 496
 NONE = 0xffffffff
 TARGET = b"amdgcn-amd-amdhsa--"
@@ -92,18 +94,34 @@ CARD = ["--cuda-device-only", "-nogpulib", "-nogpuinc", "-fno-unroll-loops", "-f
         "-DCALLED=__attribute__((__noinline__)) inline", "-mllvm", "-inline-threshold=20000"]
 SETS = {"kernels": [], "fur": ["-DBLEEDNER_FUR"], "air": ["-DBLEEDNER_FUR", "-DBLEEDNER_AIR"]}
 # The kernels that draw `--fast` (kernels/draw), with another job. Unrolled loops took a frame from 20 to 17 ms (RX 7900 GRE).
-DRAW = {"draw": ["-funroll-loops"]}
+DRAW = {"draw": ["-funroll-loops"], "drawlook": ["-funroll-loops", "-DBLEEDNER_LOOKS"]}
 DRAWJOB = 512
 # gfx904 has an instruction for numbers of 16 bits, v_fma_mix, that gfx900 has not: clang makes another code of this set.
-APART = {("draw", "gfx904"): "gfx900"}
+APART = {("draw", "gfx904"): "gfx900", ("drawlook", "gfx904"): "gfx900"}
 # The plain set for `render --better`, which picks samples with more care. As a branch in the plain set it cost that 2 to 11 %.
 BETTER = {"better": ["-DBLEEDNER_BETTER"]}
+# Frosted glass, which spreads light: plain scenes, and those with fur or weather. In the other sets it cost every scene 6 to 12 %.
+FROST = {"frost": ["-DBLEEDNER_FROST"], "frostair": ["-DBLEEDNER_FUR", "-DBLEEDNER_AIR", "-DBLEEDNER_FROST"]}
+# Patterns with a colour and a relief of their own and materials that lie over others (shaders/Rich.metal): plain scenes, and those with fur, weather
+# or frosted glass. Scenes that have none of these keep their kernels, word for word.
+LOOKS = {"looks": ["-DBLEEDNER_LOOKS"], "looksair": ["-DBLEEDNER_FUR", "-DBLEEDNER_AIR", "-DBLEEDNER_FROST", "-DBLEEDNER_LOOKS"]}
 INLINE = {"inline": ["-DBLEEDNER_INLINE"]}  # for NVIDIA only
 # Division and square root to the last bit cost several times more on a card, and no picture needs them.
-NVIDIA = ["-fgpu-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0", "--cuda-gpu-arch=sm_52"]
+NVIDIA = ["-fgpu-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0"]
+# What traces on NVIDIA's ray hardware: programs for OptiX (kernels/gpu/optix.h), which the driver compiles. All such cards are sm_75 or
+# later. `last` is what is left for CUDA then, in one set for all, so that no kernel is compiled that is not used.
+OPTIX = ["-DBLEEDNER_OPTIX"]
+OPTIXSETS = ["kernels", "better", "fur", "air", "split", "around"]  # not those for frosted glass: such scenes stay with CUDA
+# The path tracer in pieces for scenes without strands, for NVIDIA only: CUDA shades, and OptiX only walks, or CUDA does that too.
+SPLIT = {"split": ["-DBLEEDNER_SPLIT", "-DBLEEDNER_STREAM"]}
+# The same for OptiX, which shades too: for materials that look around them while they are shaded. The driver takes longer to compile it.
+AROUND = {"around": ["-DBLEEDNER_SPLIT", "-DBLEEDNER_STREAM", "-DBLEEDNER_AROUND"]}
+LAST = {"last": ["-DBLEEDNER_LAST", "-DBLEEDNER_FUR", "-DBLEEDNER_AIR"]}
 # Apple's chips: macOS compiles the text of the kernels itself. Weather and --fast are for the CPU there.
 APPLE = "apple"
-MAC = {"kernels": [], "fur": ["-DBLEEDNER_FUR"], "better": ["-DBLEEDNER_BETTER"]}
+MAC = {"kernels": [], "fur": ["-DBLEEDNER_FUR"], "better": ["-DBLEEDNER_BETTER"],
+       "frost": ["-DBLEEDNER_FROST"], "frostair": ["-DBLEEDNER_FUR", "-DBLEEDNER_FROST"],
+       "looks": ["-DBLEEDNER_LOOKS"], "looksair": ["-DBLEEDNER_FUR", "-DBLEEDNER_FROST", "-DBLEEDNER_LOOKS"]}
 NAMES = ["bleedner_trace", "bleedner_prepare", "bleedner_paint", "bleedner_filter", "bleedner_resolve", "bleedner_bloom_start", "bleedner_bloom_pass", "bleedner_finish", "bleedner_moment"]
 UNEVEN = ["bleedner_need", "bleedner_soften", "bleedner_deal", "bleedner_gather"]  # for the second pass; Macs have none
 AIR = ["bleedner_flakes", "bleedner_strew", "bleedner_fall"]
@@ -115,35 +133,50 @@ PENS = ["draw_1_clear", "draw_2_sort", "draw_3_pixels", "draw_4_maps", "draw_5_s
         "draw_meter_", "draw_bright_", "draw_blur_", "draw_finish_"]
 
 
+STRANDS = ("fur", "air", "frostair", "looksair")
+
+
 def names(which):
-    if which == "draw":
+    if which in DRAW:
         return set(PENS)
-    trace = {"fur": "bleedner_trace_fur", "air": "bleedner_trace_air"}.get(which, "bleedner_trace")
-    return {trace, *NAMES[1:], *(AIR if which == "air" else []), *(UNEVEN if which not in ("fur", "air") else [])}
+    if which == "last":
+        return {*NAMES[1:], *AIR[1:], *UNEVEN}
+    if which == "split":
+        return {*NAMES[1:], *QUEUES, *UNEVEN}
+    trace = {"fur": "bleedner_trace_fur", "air": "bleedner_trace_air", "frostair": "bleedner_trace_air", "looksair": "bleedner_trace_air"}.get(which, "bleedner_trace")
+    return {trace, *NAMES[1:], *(AIR if which in ("air", "frostair", "looksair") else []), *(UNEVEN if which not in STRANDS else [])}
+
+
+def programs(which):
+    """What a set has for OptiX."""
+    if which in ("split", "around"):
+        return {"__raygen__near", "__raygen__dark", "__anyhit__light", *(["__raygen__shade"] if which == "around" else [])}
+    return {"__raygen__trace", "__anyhit__light", *(["__intersection__strand", "__intersection__shade"] if which in ("fur", "air") else []),
+            *(["__raygen__flakes"] if which == "air" else [])}
 
 
 def rays(which, kind, form):
-    return form > 1 and kind in RAYS and which != "draw"
+    return form > 1 and kind in RAYS and which not in DRAW
 
 
 def queues(which, kind, form):
-    return form > 1 and which in ("fur", "air")
+    return form > 1 and which in STRANDS and kind != "optix"
 
 
 def near_of(which, kind, form):
     """The set and kind that this code is packed as the difference from, or None. That one is packed whole."""
+    if kind in ("ptx", "optix", APPLE):
+        return None
     near = dict(NEAR)
     if form > 1:  # there gfx1100 has other kernels than these two
         del near["gfx1102"]
         near["gfx1103"] = "gfx1102"
-    if which == "better" and kind != APPLE:  # nearer to the plain set than to its own of the near kind, which would have to be whole for that
-        return None if kind == "ptx" else ("kernels", near.get(kind, kind))
-    if kind == APPLE:
-        return None
+    if which in (*BETTER, *FROST, *LOOKS):  # nearer to the plain set than to its own of the near kind, which would have to be whole for that
+        return "kernels", near.get(kind, kind)
     if kind in near:
         return which, near[kind]
     # The sets of a kind have much in common too, but others may need this one whole.
-    return ("kernels", kind) if which in ("fur", "air") and kind != "ptx" and kind not in near.values() else None
+    return ("kernels", kind) if which in ("fur", "air") and kind not in near.values() else None
 
 
 def joined(path):
@@ -163,21 +196,23 @@ def compiled(folder, which, kind, out, form, extra=()):
         sound(which, kind, text.encode() + b"\0")
         return text.encode() + b"\0"
     if kind == "ptx":
-        how = ["-x", "cuda", *FLAGS, *CARD, *NVIDIA, "-S"]
+        how = ["-x", "cuda", *FLAGS, *CARD, *NVIDIA, "--cuda-gpu-arch=sm_52", "-S"]
+    elif kind == "optix":
+        how = ["-x", "cuda", *FLAGS, *CARD, *NVIDIA, "--cuda-gpu-arch=sm_75", *OPTIX, "-S"]
     else:
         # Code object version 4 is read by ROCm 4.5 and everything after it.
         how = ["-x", "hip", *FLAGS, *CARD, f"--offload-arch={kind}", "-mcode-object-version=4",
                "-fno-hip-fp32-correctly-rounded-divide-sqrt", "--no-gpu-bundle-output"]
     clang = rays(which, kind, form) and os.environ.get("CLANG_RAYS") or os.environ.get("CLANG") or "clang++"
-    r = subprocess.run([clang, *how, *{**SETS, **INLINE, **DRAW, **BETTER}[which], *(RAYFLAGS if rays(which, kind, form) else []), *(RAYAIR if rays(which, kind, form) and which == "air" else []),
-           *(STREAM if queues(which, kind, form) else []), *extra, "draw.cpp" if which == "draw" else "kernels.cpp", "-o", out],
-                       cwd=folder / ("draw" if which == "draw" else "gpu"), capture_output=True, text=True)
+    r = subprocess.run([clang, *how, *{**SETS, **INLINE, **DRAW, **BETTER, **FROST, **LOOKS, **LAST, **SPLIT, **AROUND}[which], *(RAYFLAGS if rays(which, kind, form) else []), *(RAYAIR if rays(which, kind, form) and which in ("air", "frostair", "looksair") else []),
+           *(STREAM if queues(which, kind, form) else []), *extra, "draw.cpp" if which in DRAW else "kernels.cpp", "-o", out],
+                       cwd=folder / ("draw" if which in DRAW else "gpu"), capture_output=True, text=True)
     if r.stderr:
         print(f"{which} {kind}:\n{r.stderr}", file=sys.stderr)
     if r.returncode:
         raise ValueError(f"{which} for {kind} does not compile")
     code = Path(out).read_bytes()
-    code = code + b"\0" if kind == "ptx" else spread(named(code, kind), kind)
+    code = code + b"\0" if kind in ("ptx", "optix") else spread(named(code, kind), kind)
     sound(which, kind, code)
     return code
 
@@ -271,8 +306,15 @@ def sound(which, kind, code):
         if not so:
             raise ValueError(f"{which} for {kind}: {what}")
     # A file may be from before the queues: the program does without them. But all or none.
-    more = {f"{q}_{which}" for q in QUEUES} if which in ("fur", "air") else set()
-    job = DRAWJOB if which == "draw" else JOB
+    more = {f"{q}_{'fur' if which == 'fur' else 'air'}" for q in QUEUES} if which in STRANDS else set()
+    job = DRAWJOB if which in DRAW else JOB
+    if kind == "optix":
+        text = code[:-1].decode()
+        need(code[-1] == 0, "no 0 at the end")
+        need(set(re.findall(r"\.entry (\w+)\(\)", text)) == programs(which), "it has not the programs that it should")
+        need(re.search(rf"\.visible \.const \.align 16 \.b8 bleedner_job\[{job}\]", text), "it does not take its job")
+        need(".target sm_75" in text and not re.search(r"^\s*\.extern", text, re.M), "it needs something from outside")
+        return
     if kind == "ptx":
         text = code[:-1].decode()
         need(code[-1] == 0, "no 0 at the end")
@@ -358,7 +400,7 @@ def differing(runs, near):
 
 def renamed(code, kind, number):
     """The code of the first kind of a line for another one of it."""
-    if kind in ("ptx", APPLE):
+    if kind in ("ptx", "optix", APPLE):
         return code
     code = bytearray(code)
     code[48] = number
@@ -369,7 +411,7 @@ def renamed(code, kind, number):
 
 def bundle(codes, form):
     """The file. `codes` has for every set and first kind its code."""
-    lines = {next(iter(k)): k for k in AMD} | {"ptx": dict(ptx=0), APPLE: {APPLE: 0}}
+    lines = {next(iter(k)): k for k in AMD} | {"ptx": dict(ptx=0), "optix": dict(optix=0), APPLE: {APPLE: 0}}
     numbers = {k: n for line in AMD for k, n in line.items()}
     lines = {(s, k): {k: numbers[k]} if (s, k) in APART else {n: v for n, v in lines[k].items() if (s, n) not in APART} for s, k in codes}
     index, body = [], b""
@@ -386,6 +428,8 @@ def bundle(codes, form):
             index += [struct.pack("<8s8s8I", which.encode(), name.encode(), number, start + len(body), len(small), len(code),
                                   zlib.crc32(small), zlib.crc32(renamed(code, name, number)), near, len(raw)) + (b"" if form == 1 else struct.pack("<I", 4 if rays(which, kind, form) else 2))]
         body += small
+    if len(index) > MOST:
+        raise ValueError(f"{len(index)} entries, and the program takes {MOST}: raise MOST here and LIST_MOST in src/gpu.blood")
     head, index = MAGIC + struct.pack("<4I", form, ABI, len(index), start + len(body)), b"".join(index)
     return head + struct.pack("<2I", zlib.crc32(head + index), 0) + index + body
 
@@ -421,8 +465,9 @@ def codes(file):
 
 def wanted(kinds, form):
     """Every set and kind that a file for these kinds has to have."""
-    sets = [*SETS, *({**DRAW, **BETTER} if form > 1 else [])]
-    return [(s, k) for k in kinds for s in (MAC if k == APPLE else [*sets, *INLINE] if k == "ptx" else sets)]
+    sets = [*SETS, *({**DRAW, **BETTER, **FROST, **LOOKS} if form > 1 else [])]
+    more = [*INLINE, *([*LAST, *SPLIT] if form > 1 else [])]
+    return [(s, k) for k in kinds for s in (MAC if k == APPLE else [*sets, *more] if k == "ptx" else sets)] + [(s, "optix") for s in OPTIXSETS if form > 1 and "ptx" in kinds]
 
 
 def build(folder, todo, jobs, form, extra=()):

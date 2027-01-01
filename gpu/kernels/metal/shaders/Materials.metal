@@ -452,12 +452,33 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
         if (!laid) onb(n, t, b);
         // Slopes along the tangents: of a normal map (OpenGL style, v up), or of the heights.
         float3 c = LOOK(tilt > 0u ? tilt : m.images.z, float3(0.0f));
+#ifdef BLEEDNER_LOOKS
+        if (tilt > 0u && !laid) {
+            // boxed_slope() in shade.blood: of each side the slopes along its own axes.
+            ImageInfo im = info[tilt - 1u];
+#ifdef BLEEDNER_COARSE
+            float3 q = (floor(pw / tile * 31.0f) + 1e-3f) * (1.0f / 31.0f);
+#else
+            float3 q = pw / tile;
+#endif
+            float3 weight = n*n, g = 0.0f;
+            weight *= weight;
+            if (weight.x > 1e-3f) { float3 x = mat_texel(im, q.yz, pixels); g += float3(0.0f, 0.5f - x.x, 0.5f - x.y) * (weight.x / max(x.z - 0.5f, 1e-3f)); }
+            if (weight.y > 1e-3f) { float3 x = mat_texel(im, q.xz, pixels); g += float3(0.5f - x.x, 0.0f, 0.5f - x.y) * (weight.y / max(x.z - 0.5f, 1e-3f)); }
+            if (weight.z > 1e-3f) { float3 x = mat_texel(im, q.xy, pixels); g += float3(0.5f - x.x, 0.5f - x.y, 0.0f) * (weight.z / max(x.z - 0.5f, 1e-3f)); }
+            g /= weight.x + weight.y + weight.z;
+            n = unit(n - (g - n*dot(g, n)) * (bump > 0.0f ? bump : 1.0f));
+        } else
+#endif
         if (tilt > 0u) {
             n = unit(n - (t*(0.5f - c.x) + b*(0.5f - c.y)) * ((bump > 0.0f ? bump : 1.0f) / max(c.z - 0.5f, 1e-3f)));
         } else {
             float h = lum(c), dx = lum(LOOK(m.images.z, t)) - h, dy = lum(LOOK(m.images.z, b)) - h;
             n = unit(n - (t*dx + b*dy)*bump);
         }
+        // Turned away from the viewer it would shade black: back to just past perpendicular, as look_at() in shade.blood.
+        float cv = -dot(n, d);
+        if (cv < 0.02f) n = unit(n - d*(0.02f - cv));
     }
 #undef LOOK
     out.metallic = saturate(out.metallic);
@@ -471,9 +492,14 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
     out.cc_a = 0.0025f;
     out.edge = m.edge.xyz;
     out.asp = sqrt(1.0f - 0.9f*saturate(m.finish.z));
-    // Spun grooves are circular, sunburst grooves radial. Roughness runs across them.
-    out.bt = m.images.w == 1u ? float3(local.x, local.y, 0.0f) :
-             m.images.w == 2u ? float3(-local.y, local.x, 0.0f) : float3(0.0f);
+#ifdef BLEEDNER_LOOKS
+    const uint brush = m.images.w & 255u;
+#else
+    const uint brush = m.images.w;
+#endif
+    // Spun grooves are circular, sunburst grooves radial. Roughness runs across them: for the first that is the way round, (-y, x, 0), crossed with n.
+    out.bt = brush == 1u ? float3(local.xy*n.z, -dot(local.xy, n.xy)) :
+             brush == 2u ? float3(-local.y, local.x, 0.0f) : float3(0.0f);
     out.lam = false;
     return out;
 }

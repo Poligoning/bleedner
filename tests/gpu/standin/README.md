@@ -27,6 +27,8 @@ Build it again when the kernels change. A mistake in `BLEEDNER_STANDIN_FAULT` or
 | `BLEEDNER_STANDIN_KIND=gfx1030` | AMD's name for the kind (gfx1100) |
 | `BLEEDNER_STANDIN_VERSION=N` | the version of the driver, as its own call gives it |
 | `BLEEDNER_STANDIN_WITHOUT=hipMalloc,...` | functions the library lacks, as an old one does |
+| `BLEEDNER_STANDIN_OPTIX=works` | the library has OptiX: it reads what it is handed by NVIDIA's documentation, builds trees and runs `gpu/optix.h` on the CPU |
+| `BLEEDNER_STANDIN_OPTIX=units` | the same for a card without ray hardware; `refuse`: one that takes no programs; else one too old |
 | `BLEEDNER_STANDIN_FAIL=702` | the error of every wait, as upstream has it |
 | `BLEEDNER_STANDIN_FAULT=...` | the faults below, with commas between |
 | `BLEEDNER_STANDIN_GUARD=1` | stops with code 98 and the kernel's name if one leaves a block by its end |

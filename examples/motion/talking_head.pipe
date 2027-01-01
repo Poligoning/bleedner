@@ -1,0 +1,30 @@
+# A head that speaks, smiles and blinks: each face is a named shape, and a .glb has them as morph targets (names as VRM has them).
+# bleedner eval talking_head.pipe --out head.glb     bleedner eval talking_head.pipe --frames 24 --fast --render head.gif
+clips(talk=2)
+render(fps=24, size=(300,300), spp=32)
+smooth(60)
+rig = skeleton("biped", 1.8, add=[("eye_l",(0.045,-0.085,1.70),(0.045,-0.12,1.70),"head"),("eye_r",(-0.045,-0.085,1.70),(-0.045,-0.12,1.70),"head")])
+p = look(cycle(rig, "idle"), (keys(t,[(0,0),(0.5,0.5),(1.3,-0.5),(2,0)],"flow"), -1.5, 1.68), by=0.7)
+aa = keys(t,[(0,0),(0.15,1),(0.35,0.2),(0.5,0.9),(0.75,0),(2,0)],"flow")
+ou = keys(t,[(0.6,0),(0.8,1),(1.05,0)],"flow")
+happy = keys(t,[(0.9,0),(1.25,1),(1.6,1),(2,0)],"flow")
+blink = keys(t,[(0.95,0),(1.02,1),(1.12,0)],"flow")
+def face(m) = m | bind(p, "head")
+# the mouth: a flat dark shape on the face, and the same one wide open, round and smiling
+def mouth(w, h, up=0) = [(x*w, -0.118+1.6*(x*w)*(x*w), 1.625+up*x*x+h*s*sqrt(max(1-x*x,0))) for s,r in ((1,1),(-1,-1)) for x in [r*(1-i/8) for i in range(16)]]
+def lips(w, h, up=0) = tube(mouth(w,h,up)+mouth(w,h,up)[0:1], 0.006, segs=10)
+def gap(w, h, up=0) = loft([[(q[0]*k,q[1]+y,c+(q[2]-c)*k) for q in mouth(w,h,up)] for k,y in ((1,0.012),(1,0.003),(0.5,0.001),(0.05,0)) for c in (1.625+up*0.4,)])
+head = join(sphere(0.125, segs=64, rings=48, at=(0,0,1.69)) | scale(0.92,1,1), cyl(0.05,0.16,at=(0,0.015,1.55)))
+  | morph("happy", [((0.06,-0.1,1.655),(0.002,-0.006,0.004),0.05),((-0.06,-0.1,1.655),(-0.002,-0.006,0.004),0.05)], happy) | face() | mat("skin", color=(0.87,0.64,0.50))
+lip = lips(0.032,0.003) | morph("aa", lips(0.027,0.022), aa) | morph("ou", lips(0.014,0.013), ou) | morph("happy", lips(0.044,0.006,0.016), happy) | face() | mat("lips", color=(0.72,0.33,0.30))
+inside = gap(0.032,0.003) | morph("aa", gap(0.027,0.022), aa) | morph("ou", gap(0.014,0.013), ou) | morph("happy", gap(0.044,0.006,0.016), happy) | face() | mat("mouth", color=(0.25,0.07,0.08))
+nose = sphere(0.017, at=(0,-0.128,1.668)) | face() | mat("skin", color=(0.87,0.60,0.47))
+eyes = sphere(0.021, segs=32, at=[(s*0.045,-0.098,1.71) for s in (-1,1)]) | face() | mat("white", color=(0.95,0.95,0.93), roughness=0.2)
+pupil_l = sphere(0.010) | scale(1,0.5,1) | move(0.045,-0.117,1.71) | bind(p, "eye_l") | mat("dark", color=(0.07,0.09,0.13), roughness=0.1)
+pupil_r = sphere(0.010) | scale(1,0.5,1) | move(-0.045,-0.117,1.71) | bind(p, "eye_r") | mat("dark", color=(0.07,0.09,0.13), roughness=0.1)
+def lid(a) = sphere(0.0235, segs=32, rings=24) | scale(1,1,0.55) | move(0,0,0.0115) | rot(a,0,0)
+def lids(a) = [lid(a) | move(s*0.045,-0.097,1.71) for s in (-1,1)]
+lid_l = lid(-38) | move(0.045,-0.097,1.71) | morph("blink", lid(42) | move(0.045,-0.097,1.71), blink) | face() | mat("skin", color=(0.84,0.60,0.47))
+lid_r = lid(-38) | move(-0.045,-0.097,1.71) | morph("blink", lid(42) | move(-0.045,-0.097,1.71), blink) | face() | mat("skin", color=(0.84,0.60,0.47))
+brows = tube(spline([(0.026,-0.117,1.753),(0.047,-0.112,1.760),(0.068,-0.099,1.752)],6), 0.0035) | mirror(x) | morph("happy", [((0.045,-0.115,1.752),(0,0,0.012),0.05),((-0.045,-0.115,1.752),(0,0,0.012),0.05)], happy) | face() | mat("hair", color=(0.2,0.13,0.09))
+camera((0.25,-0.95,1.72), (0,0,1.665), fov=24)

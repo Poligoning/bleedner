@@ -57,7 +57,7 @@ pub fn Quat.euler(r: bleedner.math.V3) -> Quat {
 
 /// The shortest turn that takes the direction of `a` to that of `b`.
 @inline(never)
-priv fn Quat.between(a: bleedner.math.V3, b: bleedner.math.V3) -> Quat {
+pub fn Quat.between(a: bleedner.math.V3, b: bleedner.math.V3) -> Quat {
     let a = a.norm()
     let b = b.norm()
     let w = a.dot(b) + 1.0
@@ -72,6 +72,16 @@ pub fn Quat.toward(a: Quat, o: Quat, k0: f64) -> Quat {
     let k = if a.w * o.w + a.v.dot(o.v) < 0.0 { -k0 } else { k0 }
     let j = 1.0 - k.abs()
     Quat { w: a.w * j + o.w * k, v: a.v.mul(j).add(o.v.mul(k)) }.unit()
+}
+
+/// How many degrees are between two turns.
+pub fn Quat.apart(a: Quat, o: Quat) -> f64 {
+    bleedner.elementary.acos(bleedner.math.clamp((a.w * o.w + a.v.dot(o.v)).abs(), 0.0, 1.0)) * 360.0 / bleedner.math.PI
+}
+
+/// The same turn, with the signs that are nearer to those of `o`.
+fn Quat.near(a: Quat, o: Quat) -> Quat {
+    if a.w * o.w + a.v.dot(o.v) < 0.0 { Quat { w: -a.w, v: a.v.neg() } } else { a }
 }
 
 /// The same turn, half as far.
@@ -117,6 +127,8 @@ pub struct Bone {
 /// A skeleton: its bones and their names, one word each.
 pub struct Rig {
     pub names: str,
+    /// The person that it is of, if of one: what body() makes.
+    pub who: bleedner.people.Who,
     /// Whose names for the bones a GLB has: 0 its own, 1 those of humanoid, 2 mixamo, 3 unreal.
     pub like: u64,
     pub bones: Vec<Bone>,
@@ -169,6 +181,25 @@ pub fn Rig.toward(mut r: Rig, o: Rig, k: f64) {
         r.bones[i].q = q.toward(o.bones[i].q, k)
         r.bones[i].mv = r.bones[i].mv.lerp(o.bones[i].mv, k)
         i += 1
+    }
+    let _ = r.settle(0)
+}
+
+/// Goes on from this pose toward `b` as `anim.flow` does, `p` and `q` being the poses before and after the two.
+@inline(never)
+pub fn Rig.flow(mut r: Rig, p: Rig, b: Rig, q: Rig, h: [f64; 3], x: f64) {
+    for i in 0..r.bones.len() {
+        let a = r.bones[i]
+        let (qa, qb) = (a.q, b.bones[i].q.near(a.q))
+        let (qp, qq) = (p.bones[i].q.near(qa), q.bones[i].q.near(qb))
+        let n: [f64; 4] = [0.0; 4]
+        let c = [[qp.w, qa.w, qb.w, qq.w], [qp.v.x, qa.v.x, qb.v.x, qq.v.x], [qp.v.y, qa.v.y, qb.v.y, qq.v.y], [qp.v.z, qa.v.z, qb.v.z, qq.v.z]]
+        for k in 0..4 {
+            n[k] = bleedner.anim.flow(c[k], h, x)
+        }
+        r.bones[i].q = Quat { w: n[0], v: bleedner.math.v3(n[1], n[2], n[3]) }.unit()
+        let (mp, ma, mb, mq) = (p.bones[i].mv, a.mv, b.bones[i].mv, q.bones[i].mv)
+        r.bones[i].mv = bleedner.math.v3(bleedner.anim.flow([mp.x, ma.x, mb.x, mq.x], h, x), bleedner.anim.flow([mp.y, ma.y, mb.y, mq.y], h, x), bleedner.anim.flow([mp.z, ma.z, mb.z, mq.z], h, x))
     }
     let _ = r.settle(0)
 }
@@ -226,6 +257,46 @@ pub fn Rig.settle(mut r: Rig, i: u64) -> Option<u64> {
 pub fn Rig.posed(r: Rig, i: u64, along: f64) -> bleedner.math.V3 {
     let b = r.get(i)
     b.motion.moved(b.head.lerp(b.tail, along))
+}
+
+/// How the pose turns bone `i`, seen from the world.
+pub fn Rig.turned(r: Rig, i: u64) -> Quat {
+    if i < r.bones.len() { r.bones[i].motion.q } else { Quat.one() }
+}
+
+/// Turns neck and head, and eye_l and eye_r where there are such, to the point `to`: no more than `most` degrees from
+/// the front of what the neck stands on, a part `by` of the way. What is left over the eyes do, up to 35 degrees.
+@inline(never)
+pub fn Rig.look(mut r: Rig, to: bleedner.math.V3, most: f64, by: f64) {
+    let .Some(head) = r.find("head", false) else { return }
+    let up = r.bones[head].up
+    let neck = if r.find("neck", false) is .Some(n) && n == up { n } else { head }
+    let from = r.turned(r.bones[neck].up)
+    // Level with the middle of the head, as the eyes are about there.
+    let a = from.inv().turn(to.sub(r.posed(head, 0.5))).norm()
+    let turn = bleedner.math.clamp(bleedner.elementary.atan2(a.x, -a.y) * 180.0 / bleedner.math.PI, -most, most) * by
+    let lift = bleedner.math.clamp(bleedner.elementary.asin(bleedner.math.clamp(a.z, -1.0, 1.0)) * 180.0 / bleedner.math.PI, -most * 0.7, most * 0.7) * by
+    let now = from.inv().mul(r.turned(head))
+    // As far as the pose turned the head by itself, this goes in its place.
+    let want = now.toward(Quat.euler(bleedner.math.v3(-lift, 0.0, turn)), by)
+    if neck != head {
+        r.bones[neck].q = r.bones[neck].q.toward(Quat.one().toward(want, 0.4), by)
+        let _ = r.settle(neck)
+        r.bones[head].q = r.bones[neck].q.inv().mul(want).unit()
+    } else {
+        r.bones[head].q = want
+    }
+    let _ = r.settle(0)
+    for w in ["eye_l", "eye_r"] {
+        if r.find(w, false) is .Some(e) {
+            let b = r.turned(r.bones[e].up)
+            let d = b.inv().turn(to.sub(r.posed(e, 0.0))).norm()
+            let q = Quat.between(bleedner.math.v3(0.0, -1.0, 0.0), d)
+            let full = bleedner.elementary.acos(bleedner.math.clamp(q.w.abs(), 0.0, 1.0)) * 360.0 / bleedner.math.PI
+            r.bones[e].q = r.bones[e].q.toward(Quat.one().toward(q, if full > 35.0 { 35.0 / full } else { 1.0 }), by)
+        }
+    }
+    let _ = r.settle(0)
 }
 
 /// Puts the joint of bone `i` at `p`. The end of its parent, if it was there, comes along, and so
@@ -749,6 +820,20 @@ pub fn weights(m: bleedner.mesh.Mesh, rig: Rig) -> Vec<Rest> {
         out.push(Rest { p: m.verts[i], s })
     }
     out
+}
+
+/// The shares of a vertex, from those of the bones numbered by `of`.
+pub fn shared(rig: Rig, of: [u8; 32], w: [f32; 32]) -> Share {
+    let s: Share = SHARE_NONE
+    for i in 0..32 {
+        if of[i] < 255u8 {
+            s.take(of[i], w[i].to_f64())
+        }
+    }
+    s.even(0.0)
+    s.even(0.01)
+    s.halve(rig)
+    s
 }
 
 /// Where the pose takes the vertex: the sum of the moves rather than of the places, so a rest

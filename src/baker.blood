@@ -10,6 +10,7 @@ pub struct Skin {
     mats: Vec<bleedner.mesh.Material>,
     tex: Vec<(bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3)>,
     edges: Vec<bleedner.math.V3>,
+    rims: Rims,
 }
 
 /// The look of one point, with the normal of the smooth surface there and the one that bumps make of it.
@@ -28,16 +29,35 @@ pub fn Skin.new(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh) -> Skin needs { 
     let made = Made.new()
     let lo = bleedner.math.V3.splat(1e300)
     let hi = bleedner.math.V3.splat(-1e300)
-    made.add(m, false, sc, bleedner.export.unit_mm(sc.units) * 0.001, mut lo, mut hi)
+    // Pictures that go round the part lie as they did before it got the UVs for what is made here.
+    let under = m.mat.view().under()
+    if under.is_empty() {
+        made.add(m, false, sc, bleedner.export.unit_mm(sc.units) * 0.001, mut lo, mut hi)
+    } else {
+        let o = m.clone()
+        let mb = o.mat.view_of_mut()
+        mb[0].set(.None, under)
+        made.add(o, false, sc, bleedner.export.unit_mm(sc.units) * 0.001, mut lo, mut hi)
+    }
     let mats = made.looks(false)
     // Pieces of one part that are alike differ a little, as in a picture of it alone.
     let rank: Vec<u32> = Vec.new()
     differ(mut mats, made.like, rank)
+    let told = m.mat.view()
     for x in mut mats {
+        // The grooves of brushed metal go into files only if the script says how much of them: models stay as they were.
+        if told.aniso > 0.0 && told.grooves < 0.0 && !x.is_rich() {
+            x.rich = 0
+            x.fin = if sc.render.photo && told.fin == 0u8 { told.finish_kind() } else { told.fin }
+        } else if told.grooves < 0.0 {
+            x.grooves = 0.0
+        }
         // Photos lie boxed on it: the UVs are for what is made here.
-        x.tscale = m.mat.view().tscale
+        if under.is_empty() {
+            x.tscale = m.mat.view().tscale
+        }
     }
-    Skin { tris: std.mem.take(mut made.bvh.tris), attrs: std.mem.take(mut made.bvh.attrs), mats, tex: std.mem.take(mut made.tex), edges: std.mem.take(mut made.edges) }
+    Skin { tris: std.mem.take(mut made.bvh.tris), attrs: std.mem.take(mut made.bvh.attrs), mats, tex: std.mem.take(mut made.tex), edges: std.mem.take(mut made.edges), rims: std.mem.replace(mut made.rims, Rims.new()) }
 }
 
 pub fn Skin.len(s: Skin) -> u64 {
@@ -71,6 +91,12 @@ pub fn Skin.at(s: Skin, mut near: Kept, imgs: Vec<bleedner.mesh.Img>, t: u64, u:
     let n = a.n0.mul(1.0 - u - v).add(a.n1.mul(u)).add(a.n2.mul(v)).norm_in()
     let zero = bleedner.math.V3.zero()
     let none: [bleedner.math.V3; 4] = [zero, zero, zero, zero]
+    if m.tscale < 0.0 {
+        none = uv_at(q, bleedner.uv.three(s.edges[0..s.edges.len()], a.edge.to_u64() * 3 + (-m.tscale).to_u64()), u, v, fp)
+    }
+    if m.rich > 0u8 {
+        return s.rich(imgs, t, u, v, n, fp, none)
+    }
     if m.rest == 0u32 {
         let r = look_at(mut near, m, q.p0.add(q.e1.mul(u)).add(q.e2.mul(v)), n, s.tex[k], n.neg(), fp, imgs, none)
         return Look { base: r.0.base, rough: r.0.rough, metal: r.0.metallic, emit: r.0.emit, n, bumped: r.1 }
@@ -84,8 +110,38 @@ pub fn Skin.at(s: Skin, mut near: Kept, imgs: Vec<bleedner.mesh.Img>, t: u64, u:
     }
     let b = near.bent
     let there = turned(n, b.from, b.to)
+    none[1] = turned(none[1], b.from, b.to)
+    none[2] = turned(none[2], b.from, b.to)
     let r = look_at(mut near, m, b.p.add(b.e1.mul(u)).add(b.e2.mul(v)), there, s.tex[k], there.neg(), fp, imgs, none)
     Look { base: r.0.base, rough: r.0.rough, metal: r.0.metallic, emit: r.0.emit, n, bumped: turned(r.1, b.to, b.from) }
+}
+
+/// `Skin.at` of a material that `rich_material` tells.
+@inline(never)
+fn Skin.rich(s: Skin, imgs: Vec<bleedner.mesh.Img>, t: u64, u: f64, v: f64, n: bleedner.math.V3, fp: f64, uv0: [bleedner.math.V3; 4]) -> Look {
+    let q = s.tris[t]
+    let a = s.attrs[t]
+    let k = a.mat.to_u64()
+    let m = s.mats[k]
+    // Edges that shade as if they were round, for what lies along them.
+    let round = n
+    if a.edge != std.u32.MAX {
+        let told = s.edges[a.edge.to_u64() * 3]
+        if told.x >= LISTED {
+            round = s.rims.bend(told, n, q.p0.add(q.e1.mul(u)).add(q.e2.mul(v)), 0.0)
+        }
+    }
+    let c = s.rest(t)
+    let e1 = c[1].sub(c[0])
+    let e2 = c[2].sub(c[0])
+    let from = frame(q.e1, q.e2)
+    let to = frame(e1, e2)
+    let uv = uv0
+    uv[1] = turned(uv0[1], from, to)
+    uv[2] = turned(uv0[2], from, to)
+    let even = turned(n, from, to)
+    let r = rich_material(m, s.tex[k], c[0].add(e1.mul(u)).add(e2.mul(v)), even, edge_near(n, round), across(e1, e2), even.neg(), fp, imgs, uv)
+    Look { base: r.0.base, rough: r.0.rough, metal: r.0.metallic, emit: r.0.emit, n, bumped: turned(r.1, to, from) }
 }
 
 /// A number for the looks of `m`, the same for a copy of it elsewhere, or turned with rot(), if its look goes with it. 0: it
@@ -113,7 +169,7 @@ pub fn like(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh) -> u64 {
         p = bleedner.math.v3(q.x.round(), q.y.round(), q.z.round())
     }
     let mb = o.mat.view_of_mut()
-    mb[0].more = .None
+    mb[0].only_over()
     let h = part_shape(o, sc, step)
     let zero = bleedner.math.V3.zero()
     tally(mut h, zero, m.uvs())

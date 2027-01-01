@@ -39,16 +39,20 @@ pub struct Want {
     pub lights: bool,
     /// The script gives copies the mesh of the first of them.
     pub share: bool,
+    /// Parts that bind() bent and that have clips stay still.
+    pub still: bool,
+    /// Only the clips, for the R15 characters of players.
+    pub r15: bool,
 }
 
 pub fn Want.none() -> Want {
-    Want { on: false, studs: false, simple: false, most: 16, ramps: false, pixels: 0, lights: true, share: false }
+    Want { on: false, studs: false, simple: false, most: 16, ramps: false, pixels: 0, lights: true, share: false, still: false, r15: false }
 }
 
 /// Whether `args[i]` is one of the options here; `i` moves on to the value of one that has it.
 pub fn Want.take(mut w: Want, args: Vec<str>, mut i: u64) -> Result<bool, str> {
-    let k = bleedner.text.which(args[i], "--roblox --studs --roblox-decimate --collide-ramps --collide --texture --no-lights --share-meshes")
-    if k > 7 {
+    let k = bleedner.text.which(args[i], "--roblox --studs --roblox-decimate --collide-ramps --collide --texture --no-lights --share-meshes --no-rig --r15")
+    if k > 9 {
         return .Ok(false)
     }
     w.on = true
@@ -62,6 +66,10 @@ pub fn Want.take(mut w: Want, args: Vec<str>, mut i: u64) -> Result<bool, str> {
         w.lights = false
     } else if k == 7 {
         w.share = true
+    } else if k == 8 {
+        w.still = true
+    } else if k == 9 {
+        w.r15 = true
     } else if k >= 4 {
         i += 1
         let n: Option<u64> = if i < args.len() { bleedner.text.parse_usize(args[i]) } else { .None }
@@ -618,6 +626,43 @@ fn pieces(move s: Soup, mut open: bool) -> Vec<Soup> {
     out
 }
 
+/// The triangles of `s` in lists of at most MOST, each from one side of it.
+fn halves(s: Soup) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = Vec.new()
+    let todo: Vec<Vec<u32>> = [bleedner.math.iota32(s.len().to_u32())]
+    while todo.try_pop() is .Some(list) {
+        if list.len() <= MOST {
+            out.push(list)
+            continue
+        }
+        let lo = bleedner.math.V3.splat(1e300)
+        let hi = bleedner.math.V3.splat(-1e300)
+        for t in list {
+            lo = lo.min(s.pos[t.to_u64() * 3])
+            hi = hi.max(s.pos[t.to_u64() * 3])
+        }
+        let ax = longest((lo, hi))[0]
+        let mids: Vec<u64> = bleedner.math.room(list.len())
+        for t in list {
+            let c = t.to_u64() * 3
+            mids.push(bleedner.math.fkey(s.pos[c].axis(ax) + s.pos[c + 1].axis(ax) + s.pos[c + 2].axis(ax)))
+        }
+        let ord = bleedner.math.sort_order(mids)
+        let parts = (list.len() + MOST - 1) / MOST
+        let mid = list.len() * (parts / 2) / parts
+        let low: Vec<u32> = Vec.new()
+        let high: Vec<u32> = Vec.new()
+        let i = 0u64
+        for o in ord {
+            if i < mid { low.push(list[o]) } else { high.push(list[o]) }
+            i += 1
+        }
+        todo.push(high)
+        todo.push(low)
+    }
+    out
+}
+
 // ------------------------------------------------------------------ names
 
 /// `s` with only letters, digits and _, and without the endings that importers add or take off.
@@ -823,11 +868,14 @@ struct Out {
     /// (group, node).
     grouped: Vec<(str, u64)>,
     data: str,
+    /// The node over the bones of a character, and its skin; empty for none.
+    top: str,
+    skin: str,
 }
 
 /// Three numbers for the script.
-struct Nums {
-    p: bleedner.math.V3,
+pub struct Nums {
+    pub p: bleedner.math.V3,
 }
 
 impl bleedner.text.Piece for Nums {
@@ -841,7 +889,7 @@ impl bleedner.text.Piece for Nums {
 }
 
 /// `x` with at most `digits` after the point, and no more of them than it needs.
-fn short(x: f64, digits: u64) -> str {
+pub fn short(x: f64, digits: u64) -> str {
     let s = ""
     bleedner.text.put1(mut s, bleedner.text.fixed(x, digits))
     let n = s.len()
@@ -890,7 +938,7 @@ fn Lines.number(mut l: Lines, line: str) -> u64 {
 }
 
 /// The digits of a place in a part, 64 of them: none that a script, a chat or a search for "--" or "]]" would take for more.
-priv const DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_."
+pub const DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_."
 /// The longest part whose places have two digits: they are at most 0.005 studs off. Others have three.
 priv const SHORT: f64 = 40.0
 
@@ -1136,8 +1184,8 @@ impl bleedner.text.Piece for Row {
 }
 
 /// Where a node is.
-struct Shift {
-    p: bleedner.math.V3,
+pub struct Shift {
+    pub p: bleedner.math.V3,
 }
 
 impl bleedner.text.Piece for Shift {
@@ -1231,7 +1279,7 @@ fn Out.material(mut w: Out, name: str, mt: bleedner.mesh.Material, l: Look, s: S
 }
 
 /// Adds one mesh and its node, `at` from the origin of its group.
-fn Out.piece(mut w: Out, name: str, v: bleedner.export.Shaded, mat: u64, at: bleedner.math.V3, pivot: bleedner.math.V3, group: str) {
+fn Out.piece(mut w: Out, name: str, v: bleedner.export.Shaded, mat: u64, at: bleedner.math.V3, pivot: bleedner.math.V3, group: str, shares: Vec<[u64; 4]>, weights: Vec<[f64; 4]>) {
     if w.obj {
         bleedner.text.put3(mut w.text, "o ", name.clone(), "\n")
         for p in v.pos {
@@ -1288,13 +1336,38 @@ fn Out.piece(mut w: Out, name: str, v: bleedner.export.Shaded, mat: u64, at: ble
     bleedner.text.put8(mut w.accessors, bleedner.text.sep(), "{\"bufferView\":", b, ",\"componentType\":", if short { "5123" } else { "5125" }, ",\"count\":", v.idx.len(), ",\"type\":\"SCALAR\"}")
     let a = w.n_acc
     w.n_acc = a + if v.uv.is_empty() { 3 } else { 4 }
+    if !shares.is_empty() {
+        from = w.bin.len()
+        for s in shares {
+            for x in s {
+                w.bin.push(x.to_u8())
+            }
+        }
+        b = w.view(from, 34962)
+        bleedner.text.put6(mut w.accessors, bleedner.text.sep(), "{\"bufferView\":", b, ",\"componentType\":5121,\"count\":", v.pos.len(), ",\"type\":\"VEC4\"}")
+        from = w.bin.len()
+        for s in weights {
+            for x in s {
+                w.bin.push_u32_le(x.to_f32().to_bits())
+            }
+        }
+        b = w.view(from, 34962)
+        bleedner.text.put6(mut w.accessors, bleedner.text.sep(), "{\"bufferView\":", b, ",\"componentType\":5126,\"count\":", v.pos.len(), ",\"type\":\"VEC4\"}")
+        w.n_acc = w.n_acc + 2
+    }
     bleedner.text.put6(mut w.meshes, bleedner.text.sep(), "{\"name\":", bleedner.text.quoted(name, true), ",\"primitives\":[{\"attributes\":{\"POSITION\":", a, ",\"NORMAL\":")
     bleedner.text.put1(mut w.meshes, a + 1)
     if !v.uv.is_empty() {
         bleedner.text.put2(mut w.meshes, ",\"TEXCOORD_0\":", a + 2)
     }
+    if !shares.is_empty() {
+        bleedner.text.put4(mut w.meshes, ",\"JOINTS_0\":", w.n_acc - 2, ",\"WEIGHTS_0\":", w.n_acc - 1)
+    }
     bleedner.text.put5(mut w.meshes, "},\"indices\":", if v.uv.is_empty() { a + 2 } else { a + 3 }, ",\"material\":", mat, "}]}")
     bleedner.text.put5(mut w.nodes, bleedner.text.sep(), "{\"name\":", bleedner.text.quoted(name, true), ",\"mesh\":", w.n_mesh)
+    if !shares.is_empty() {
+        w.nodes.push(",\"skin\":0")
+    }
     bleedner.text.put2(mut w.nodes, Shift { p: at }, "}")
     w.grouped.push((group.clone(), w.n_mesh))
     w.n_mesh = w.n_mesh + 1
@@ -1351,6 +1424,9 @@ fn Out.glb(move w: Out, sc: bleedner.lang.Scene, k: f64) -> Vec<u8> {
         }
         i += 1
     }
+    if !w.top.is_empty() {
+        bleedner.text.put2(mut tops, bleedner.text.sep(), w.top)
+    }
     let json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"bleedner\"},\"scene\":0,\"scenes\":[{"
     if !tops.is_empty() {
         bleedner.text.put3(mut json, "\"nodes\":[", tops, "]")
@@ -1361,12 +1437,26 @@ fn Out.glb(move w: Out, sc: bleedner.lang.Scene, k: f64) -> Vec<u8> {
         bleedner.text.put6(mut json, "],\"accessors\":[", w.accessors, "],\"bufferViews\":[", w.views, "],\"buffers\":[{\"byteLength\":", w.bin.len())
         json.push("}]")
     }
+    json.push(w.skin)
     if w.n_tex > 0 {
         bleedner.text.put5(mut json, ",\"images\":[", w.images, "],\"textures\":[", w.textures, "]")
     }
     json.push("}")
     let jb = std.bytes.of_str(json)
     bleedner.kernel.glb(mut jb, mut w.bin) ?? Vec.new()
+}
+
+/// The bones `b` of a character, when all meshes are there.
+fn Out.bones(mut w: Out, b: bleedner.rbxrig.Bones) {
+    let (nodes, joints) = bleedner.rbxrig.nodes(b, w.n_mesh)
+    w.nodes.push(nodes)
+    let from = w.bin.len()
+    bleedner.rbxrig.binds(b, mut w.bin)
+    let v = w.view(from, 0)
+    bleedner.text.put6(mut w.accessors, bleedner.text.sep(), "{\"bufferView\":", v, ",\"componentType\":5126,\"count\":", b.joints.len(), ",\"type\":\"MAT4\"}")
+    bleedner.text.put1(mut w.top, w.n_mesh)
+    bleedner.text.put7(mut w.skin, ",\"skins\":[{\"skeleton\":", w.n_mesh, ",\"inverseBindMatrices\":", w.n_acc, ",\"joints\":[", joints, "]}]")
+    w.n_acc = w.n_acc + 1
 }
 
 /// The path above group `g`.
@@ -1738,6 +1828,8 @@ struct Piece {
     box: (bleedner.math.V3, bleedner.math.V3),
     count: u64,
     v: bleedner.export.Shaded,
+    /// For a character: the bones and shares of each vertex.
+    s: Vec<bleedner.rig.Share>,
 }
 
 /// A part as it goes into the file: its pictures, whether its UVs leave them, its triangles, whether a cut stayed open, and
@@ -1752,13 +1844,13 @@ struct Cut {
 
 /// All parts so: `made` before its pictures, `worn` with them, `known` the textures of each sheet, and `groups` that they are in.
 /// `photos` gets those that they have on.
-fn cut_up(sc: bleedner.lang.Scene, chosen: Vec<u64>, made: Vec<(bleedner.mesh.Mesh, u64)>, worn: Vec<bleedner.bake.Worn>, known: Vec<[u64; 4]>, groups: Map<str, str>, k: f64, obj: bool, mut photos: Vec<Photo>) -> Vec<Cut> needs { std.tasks.Tasks } {
+fn cut_up(sc: bleedner.lang.Scene, chosen: Vec<u64>, made: Vec<(bleedner.mesh.Mesh, u64)>, worn: Vec<bleedner.bake.Worn>, known: Vec<[u64; 4]>, groups: Map<str, str>, k: f64, obj: bool, shares: Vec<Vec<bleedner.rig.Share>>, mut photos: Vec<Photo>) -> Vec<Cut> needs { std.tasks.Tasks } {
     // The photos first, each by all threads: those of many parts may be the same.
     let sheets: Vec<Sheets> = Vec.new()
     let i = 0u64
     while i < chosen.len() {
         let mt = made[i].0.mat.view()
-        let photo = !obj && !sc.parts[chosen[i]].1.faces.is_empty() && mt.ti != [0u8; 6] && bleedner.mesh.Material.has_uv(mt)
+        let photo = !obj && !sc.parts[chosen[i]].1.faces.is_empty() && mt.ti != [0u8; 6] && mt.own_sheet()
         sheets.push(if photo { Sheets.of_photos(sc, mt, mut photos) } else { Sheets.none() })
         i += 1
     }
@@ -1774,7 +1866,11 @@ fn cut_up(sc: bleedner.lang.Scene, chosen: Vec<u64>, made: Vec<(bleedner.mesh.Me
             if !sc.parts[chosen[j]].1.faces.is_empty() {
                 let i = chosen[j]
                 let (_, pivot) = pivots(sc, i, groups.lookup(sc.parts[i].0) ?? "", mut origins)
-                some.push((j, cut_one(sheets[j], pivot, made[j].0, worn, known, j, k, obj)))
+                if shares.is_empty() {
+                    some.push((j, cut_one(sheets[j], pivot, made[j].0, worn, known, j, k, obj, [])))
+                } else {
+                    some.push((j, cut_one(sheets[j], bleedner.math.V3.zero(), made[j].0, worn, known, j, k, obj, shares[j])))
+                }
             }
         }
         some
@@ -1792,12 +1888,12 @@ fn cut_up(sc: bleedner.lang.Scene, chosen: Vec<u64>, made: Vec<(bleedner.mesh.Me
     out
 }
 
-fn cut_one(photo: Sheets, pivot: bleedner.math.V3, plain: bleedner.mesh.Mesh, worn: Vec<bleedner.bake.Worn>, known: Vec<[u64; 4]>, j: u64, k: f64, obj: bool) -> Cut {
+fn cut_one(photo: Sheets, pivot: bleedner.math.V3, plain: bleedner.mesh.Mesh, worn: Vec<bleedner.bake.Worn>, known: Vec<[u64; 4]>, j: u64, k: f64, obj: bool, shares: Vec<bleedner.rig.Share>) -> Cut {
     let sheets = photo
     let mt = plain.mat.view()
     let dressed = false
     if !obj {
-        if !(mt.ti != [0u8; 6] && bleedner.mesh.Material.has_uv(mt)) && worn[j].sheet != bleedner.bake.NONE {
+        if !(mt.ti != [0u8; 6] && mt.own_sheet()) && worn[j].sheet != bleedner.bake.NONE {
             sheets.known = known[worn[j].sheet]
             dressed = true
         }
@@ -1820,6 +1916,36 @@ fn cut_one(photo: Sheets, pivot: bleedner.math.V3, plain: bleedner.mesh.Mesh, wo
     let from = s.len()
     let raw = false
     let ps: Vec<Piece> = Vec.new()
+    if !shares.is_empty() {
+        // A cut would need bones for its new corners: these are split between triangles, and the corners there bend alike.
+        let ts = if dressed { worn[j].mesh.tri_mesh().1 } else { plain.tri_mesh().1 }
+        for list in halves(s) {
+            let one = bleedner.export.Shaded.none()
+            let q = Soup.new()
+            let src: Vec<u32> = Vec.new()
+            for t in list {
+                q.take_tri(s, t.to_u64())
+                let c3 = 0u64
+                while c3 < 3 {
+                    src.push(ts[t.to_u64()][c3])
+                    c3 += 1
+                }
+            }
+            one.pos = q.pos.clone()
+            one.nrm = q.nrm.clone()
+            one.uv = q.uv.clone()
+            one.idx = bleedner.math.iota32(q.pos.len().to_u32())
+            let v = bleedner.export.weld(one, mut src)
+            let own: Vec<bleedner.rig.Share> = bleedner.math.room(v.pos.len())
+            let i = 0u64
+            while i < v.pos.len() {
+                own.push(shares[src[i].to_u64()])
+                i += 1
+            }
+            ps.push(Piece { box: q.box(), count: q.len(), v, s: own })
+        }
+        return Cut { sheets, outside, from, raw, ps }
+    }
     for q in pieces(move s, mut raw) {
         let one = bleedner.export.Shaded.none()
         one.pos = q.pos.clone()
@@ -1827,24 +1953,49 @@ fn cut_one(photo: Sheets, pivot: bleedner.math.V3, plain: bleedner.mesh.Mesh, wo
         one.uv = q.uv.clone()
         one.idx = bleedner.math.iota32(q.pos.len().to_u32())
         let src: Vec<u32> = Vec.new()
-        ps.push(Piece { box: q.box(), count: q.len(), v: bleedner.export.weld(one, mut src) })
+        ps.push(Piece { box: q.box(), count: q.len(), v: bleedner.export.weld(one, mut src), s: Vec.new() })
     }
     Cut { sheets, outside, from, raw, ps }
 }
 
 /// The `chosen` parts of `sc` as a file (`obj`: OBJ, else GLB), and the script that goes beside it. What it did
-/// goes to the scene's log, and what is wrong to its warnings. `kept`: where baked pictures are.
-pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: str, obj: bool, kept: bleedner.keep.Place) -> (Vec<u8>, str) needs { std.tasks.Tasks, std.sys.Fs } {
+/// goes to the scene's log, and what is wrong to its warnings. `kept`: where baked pictures are. With `cast` they are one
+/// character, and at rest.
+pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: str, obj: bool, kept: bleedner.keep.Place, cast: Option<bleedner.rbxrig.Cast>) -> (Vec<u8>, str) needs { std.tasks.Tasks, std.sys.Fs } {
     let k = if want.studs { 1.0 } else { bleedner.export.unit_mm(sc.units) / STUD_MM }
-    let w = Out { obj, text: "# bleedner, in studs, Y up\n", base: [0, 0, 0], bin: Vec.new(), views: "", accessors: "", meshes: "", materials: "", nodes: "", images: "", textures: "", n_view: 0, n_mesh: 0, n_acc: 0, n_mat: 0, n_tex: 0, grouped: Vec.new(), data: "" }
+    let w = Out { obj, text: "# bleedner, in studs, Y up\n", base: [0, 0, 0], bin: Vec.new(), views: "", accessors: "", meshes: "", materials: "", nodes: "", images: "", textures: "", n_view: 0, n_mesh: 0, n_acc: 0, n_mat: 0, n_tex: 0, grouped: Vec.new(), data: "", top: "", skin: "" }
     let warn: Vec<str> = Vec.new()
     let log: Vec<str> = Vec.new()
+    let want = want
+    let rigged = cast.is_some()
+    if rigged {
+        // What does not bend with the bones stays out.
+        want.most = 0
+        want.lights = false
+    }
+    let shares: Vec<Vec<bleedner.rig.Share>> = Vec.new()
+    if cast is .Some(ca) {
+        for t in ca.takes {
+            if shares.len() < chosen.len() {
+                shares.push(bleedner.rbxrig.shares(t))
+            }
+        }
+    }
     // The names of all parts first, so that no piece takes one of theirs.
     let taken: Set<str> = Set.new()
+    if cast is .Some(ca) {
+        for n in bleedner.rbxrig.called(ca.takes[0]) {
+            let _ = taken.insert(bleedner.text.lower(n))
+        }
+    }
     let names: Vec<str> = Vec.new()
     for i in chosen {
         let old = sc.parts[i].0.clone()
         let c = clean(old)
+        // A part and a bone of one name would be taken for each other.
+        if rigged && taken.contains(bleedner.text.lower(c)) && !names.contains(c) {
+            c = bleedner.text.cat2(c, "_part")
+        }
         let name = free(c, taken)
         if name != c {
             warn.push(bleedner.text.cat5("roblox: the name of ", old, " clashes with another part's, so it is ", name.clone(), " in the file: rename it"))
@@ -1868,6 +2019,13 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
                     note.0 = bleedner.text.cat4(" simplified from ", before, " to ", m.tri_mesh().1.len())
                     if r.1 {
                         note.1 = " lost its shape when simplified: leave out --roblox-decimate to split it instead"
+                    }
+                    if rigged {
+                        let own: Vec<bleedner.rig.Share> = bleedner.math.room(from.len())
+                        for v in from {
+                            own.push(shares[told.len()][v.to_u64()])
+                        }
+                        shares[told.len()] = own
                     }
                 },
                 .Err(_) => {},
@@ -1920,7 +2078,11 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
     let all = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
     let groups = groups_of(sc)
     let pictures: Vec<Photo> = Vec.new()
-    let cuts = cut_up(sc, chosen, made, worn, known, groups, k, obj, mut pictures)
+    let cuts = cut_up(sc, chosen, made, worn, known, groups, k, obj, shares, mut pictures)
+    let bones_of: Option<bleedner.rbxrig.Bones> = .None
+    if cast is .Some(ca) {
+        bones_of = .Some(bleedner.rbxrig.bones(ca.takes[0], shares, k))
+    }
     let np = 0u64
     let nb = 0u64
     let shapes = Lines.new("S")
@@ -1946,11 +2108,11 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
             continue
         }
         bones = bones || bleedner.mesh.Material.bind(m.mat.view()).is_some()
-        let g = groups.lookup(sc.parts[i].0) ?? ""
+        let g = if rigged { "" } else { groups.lookup(sc.parts[i].0) ?? "" }
         let (lo, hi) = m.bbox()
         let d = hi.sub(lo).mul(k)
         check(name, m, d, mut warn)
-        let (base, pivot) = pivots(sc, i, g, mut origins)
+        let (base, pivot) = if rigged { (bleedner.math.V3.zero(), bleedner.math.V3.zero()) } else { pivots(sc, i, g, mut origins) }
         let blocks: Vec<bleedner.collide.Block> = Vec.new()
         let left = 0.0
         if want.most > 0 {
@@ -1977,7 +2139,7 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
         let mt = m.mat.view()
         let photos = mt.ti != [0u8; 6]
         if !obj {
-            if !(photos && bleedner.mesh.Material.has_uv(mt)) {
+            if !(photos && bleedner.mesh.Material.own_sheet(mt)) {
                 if worn[j - 1].sheet != bleedner.bake.NONE {
                     m = worn[j - 1].mesh.clone()
                 } else if photos {
@@ -2015,7 +2177,21 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
             if ps[q].count > MOST {
                 warn.push(bleedner.text.cat5("roblox: ", pn.clone(), " still has ", ps[q].count, " triangles, over Roblox's 20000: add --roblox-decimate or build it with fewer segments"))
             }
-            w.piece(pn, ps[q].v, mat, shift, pv, g)
+            let js: Vec<[u64; 4]> = Vec.new()
+            let ws: Vec<[f64; 4]> = Vec.new()
+            if bones_of is .Some(b) {
+                for s in ps[q].s {
+                    let to: [u64; 4] = [0; 4]
+                    let e = 0u64
+                    while e < 4 {
+                        to[e] = if s.w[e] > 0.0 { b.slot[s.b[e].to_u64()] } else { 0 }
+                        e += 1
+                    }
+                    js.push(to)
+                    ws.push(s.w)
+                }
+            }
+            w.piece(pn, ps[q].v, mat, shift, pv, g, js, ws)
             let kn = sheets.known
             let ti = m.mat.view().ti
             let key = mesh_key(ps[q].v, a, [kn[0], kn[1], kn[2], kn[3], ti[0].to_u64(), ti[1].to_u64(), ti[2].to_u64(), ti[3].to_u64(), ti[4].to_u64(), ti[5].to_u64()])
@@ -2126,8 +2302,19 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
             log.push(bleedner.text.cat3("roblox: ", away, " light()s are at no lamp and stay out: put a part that glows there, or light the place in Studio"))
         }
     }
-    if bones || sc.render.frames > 1.0 || !sc.clips.is_empty() {
+    if cast is .Some(ca) && bones_of is .Some(b) {
+        w.bones(b)
+        w.data.push(b.lines)
+        let (line, wrong) = bleedner.rbxrig.own(ca, 0, k, clean(bleedner.text.leaf(beside(path)[0..beside(path).len() - 5])), mut w.data)
+        log.push(bleedner.text.cat5("roblox: a character with ", b.joints.len(), " bones, and ", if ca.spans.len() == 1 { "the clip " } else { "clips " }, line))
+        log.push("roblox: for a published game, publish each clip to Roblox and write its number into its attribute AnimationId. In Studio they play without")
+        for x in wrong {
+            warn.push(x.clone())
+        }
+    } else if sc.render.frames > 1.0 || !sc.clips.is_empty() {
         warn.push(bleedner.text.st("roblox: skeletons and motion are left out: the parts are as in the first frame"))
+    } else if bones {
+        warn.push(bleedner.text.st("roblox: the skeleton is left out, for it has no clips: the parts stand as they are. clips(\"idle\", \"walk\") makes a character of them"))
     }
     let lua = beside(path)
     let title = clean(bleedner.text.leaf(path[0..lua.len() - 5]))
@@ -2142,7 +2329,12 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
         bleedner.text.put3(mut w.data, "O ", Nums { p: o }, ";\n")
         log.push(bleedner.text.cat7("roblox: ", np, " MeshParts, ", nb, " collision boxes; after the import, paste ", bleedner.text.leaf(lua), " into Studio's command bar"))
     }
-    let script = bleedner.text.cat6("--[[ ", title.clone(), HEAD.clone(), w.data.clone(), "]]\n", if want.share { LUAU.replace("@SHARE@", SHARE) } else { LUAU.replace("@SHARE@", "") }).replace("@NAME@", title)
+    let body = if want.share { LUAU.replace("@SHARE@", SHARE) } else { LUAU.replace("@SHARE@", "") }
+    let head = HEAD.clone()
+    if rigged {
+        head = head.replace("local TURN = nil\n", "local TURN = nil\nlocal HUMANOID = false\n").replace("scale, pivots, anchors and collision boxes.", "and scale, joins the parts to a HumanoidRootPart and makes the clips.").replace("If the collision boxes face", "With HUMANOID = true it gets a Humanoid, for Humanoid:MoveTo(); else an AnimationController, and stays anchored. If it faces")
+    }
+    let script = bleedner.text.cat6("--[[ ", title.clone(), head, w.data.clone(), "]]\n", body.replace("@RIG@", if rigged { bleedner.rbxrig.character() } else { "" })).replace("@NAME@", title)
     if script.len() > 190000 {
         warn.push(bleedner.text.cat3("roblox: the .luau has ", script.len(), " characters and may be too long for Studio: lower --collide, or export the scene in several files"))
     } else if script.len() > 50000 {
@@ -2457,7 +2649,7 @@ local function fix()
 			lit = lit + 1
 		end
 	end
-@SHARE@	local function some(names)
+@SHARE@@RIG@	local function some(names)
 		if #names <= 12 then return table.concat(names, ", ") end
 		return table.concat(names, ", ", 1, 10) .. " and " .. #names - 10 .. " more"
 	end
@@ -2519,8 +2711,12 @@ Import the GLB in Studio, then paste prop.luau into the command bar: it sets col
  --texture N         pixels a side of each picture, 16 to 4096 (default by size: 256 up to 5 studs, 512 up to 10, else 1024)
  --no-lights         no lights in the parts that glow
  --share-meshes      prop.luau gives copies the mesh of the first of them, so that Roblox can draw them together (not yet tried in Studio)
+ --no-rig            a script with clips() gives still parts, as they are at the start
+ --r15               with --out moves.luau: only the clips, for the R15 characters of players, from a skeleton("biped") with any part bound to it. Paste it into the command bar. A clip whose name ends in _upper leaves the legs walking
  --no-cache          bake every picture anew. Else those of parts that did not change come from a folder that `bleedner cache` tells of (--clear empties it)
  Any of these but --no-cache turns --roblox on. All parts that show are written; --scene adds helpers. --out FILE.obj works too, without pictures.
 Parts: one material each, closed, at least 0.05 and at most 2048 studs. group() makes Models, with its pivot=; pivot() sets a part's own, or else it is the middle of its base.
-Looks: patterns become pictures. transmission= is Glass, a glow Neon, metallic= 0.5 or more Metal, alpha= Transparency. Parts that glow by 0.5 or more light what is round them, at most 16 of them, the brightest; a light() point or spot in one goes there. Other lights, skeletons, motion and the camera stay out.
+Looks: patterns become pictures. transmission= is Glass, a glow Neon, metallic= 0.5 or more Metal, alpha= Transparency. Parts that glow by 0.5 or more light what is round them, at most 16 of them, the brightest; a light() point or spot in one goes there. Other lights, motion without a skeleton and the camera stay out.
+Characters: clips() (or frames) and parts that bind() bent make one skinned character, other parts stay out. Import with Rig Type Custom; the .luau adds a HumanoidRootPart and each clip as a KeyframeSequence, and plays idle, walk and run by speed. model:SetAttribute("Play","attack") plays one. 4 to 6 studs high is as tall as a player; clips stay on the spot (no path=, travel=).
+In Studio clips play at once; a published game needs each published to Roblox, and its number in the clip's attribute AnimationId.
 A long .luau: put it in a ModuleScript in ServerStorage named as the file, and run the line at its top in the command bar."#;

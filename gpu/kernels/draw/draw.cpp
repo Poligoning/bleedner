@@ -7,6 +7,7 @@
 #define BLEEDNER_ENTER_FIRST
 // Boxed pictures are looked up at 31 places a tile, as the CPU does when it draws (`tri` in shade.blood).
 #define BLEEDNER_COARSE
+#define CALLED_RICH CALLED
 
 namespace {
 #include "../metal/shaders/Shared.metal"
@@ -17,6 +18,7 @@ CALLED Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n, fl
 #include "../metal/shaders/Random.metal"
 #include "../metal/shaders/BSDF.metal"
 #include "../metal/shaders/Materials.metal"
+#include "../metal/shaders/Rich.metal"
 #include "../metal/shaders/Lights.metal"
 #include "../gpu/rims.h"
 #include "../metal/shaders/Intersect.metal"
@@ -710,12 +712,18 @@ FN float3 shade(const Job &j, const thread Point &s, const thread Mat &m, float3
     return l + direct(j, s, m, n, wo, a, dull);
 }
 
+// The grooves of brushed metal fade by themselves before they are too fine.
+#ifdef BLEEDNER_LOOKS
+#define WIDER(raw) ((raw).finish.z > 0.0f ? 1.2f : 2.5f)
+#else
+#define WIDER(raw) 2.5f
+#endif
 FN Mat stuff(const Job &j, const thread Point &s, thread float3 &n) {
     Scene sc = scene_of(j);
     float pix = s.t * j.cfg.params.z, wide = pix / max(abs(dot(s.ng, s.d)), 0.1f);
     const RawMat &raw = j.materials[s.mat];
     n = s.n;
-    Mat m = material_at(sc, raw, s.p, n, s.tri, s.d, wide * 2.5f, pix);
+    Mat m = material_at(sc, raw, s.p, n, s.tri, s.d, wide * WIDER(raw), pix);
     uint sk = uint(raw.pattern.x);
     float bump = raw.pattern.y, scale = raw.secondary.w, far = bump > 0.0f && sk ? saturate(pix * scale * 4.0f - 0.3f) : 0.0f;
     n = unit(mix(n, s.n, far));
@@ -1040,7 +1048,7 @@ FN void draw_blur(const Job &j, uint2 p) {
 FN void draw_finish(const Job &j, uint2 p) {
     uchar4 c;
     uint i = p.y * j.cfg.frame.x + p.x;
-    finish_image(j.cfg, float4(as_type<float>(j.knob[8]), as_type<float>(j.knob[9]), as_type<float>(j.knob[10]), as_type<float>(j.knob[11])), j.pic, &c - i, p);
+    finish_image(j.cfg, float4(as_type<float>(j.knob[8]), as_type<float>(j.knob[9]), as_type<float>(j.knob[10]), as_type<float>(j.knob[11])), j.pic, nullptr, &c - i, p);
     uint each = j.cfg.options.w ? 4u : 3u;
     uchar *out = (uchar *)j.out + i * each;
     out[0] = c.x, out[1] = c.y, out[2] = c.z;

@@ -1,0 +1,402 @@
+// Intel Open Image Denoise (OIDN, https://www.openimagedenoise.org, Apache License 2.0) in place of our own denoiser, if it is there.
+//
+// Like the drivers of cards it is found when a picture wants it: nothing is linked. This needs version 2, whose calls and their order
+// are in its README.md. It is asked for its device for the CPU, and loads nothing of a card then. Its threads and its memory stay until
+// the program ends or a picture of another size comes, as it takes longer to get ready than to clean a small picture.
+
+namespace bleedner.oidn
+
+/// The functions of the library, by their addresses. A bool of C is handed over as a whole word, 0 or 1.
+pub shareable extern service Intel {
+    @indirect
+    fn device(fp: u64, kind: i32) -> u64
+    @indirect
+    fn error(fp: u64, device: u64, mut message: u64) -> i32
+    /// Commits, runs or releases something.
+    @indirect
+    fn one(fp: u64, what: u64)
+    @indirect
+    fn set(fp: u64, what: u64, name: std.ffi.CStr, v: i32)
+    @indirect
+    fn get(fp: u64, device: u64, name: std.ffi.CStr) -> i32
+    @indirect
+    fn buffer(fp: u64, device: u64, bytes: std.ffi.CSize) -> u64
+    @indirect
+    fn write(fp: u64, buffer: u64, at: std.ffi.CSize, bytes: std.ffi.CSize, @ptr from: [f32])
+    @indirect
+    fn read(fp: u64, buffer: u64, at: std.ffi.CSize, bytes: std.ffi.CSize, @ptr mut to: [f32])
+    @indirect
+    fn filter(fp: u64, device: u64, kind: std.ffi.CStr) -> u64
+    @indirect
+    fn image(fp: u64, filter: u64, name: std.ffi.CStr, buffer: u64, format: i32, w: std.ffi.CSize, h: std.ffi.CSize, at: std.ffi.CSize, pixel: std.ffi.CSize, row: std.ffi.CSize)
+}
+
+/// What `render(denoiser=)` and `--denoiser` choose from, by their places there.
+pub const NAMES: str = "auto own oidn"
+pub const AUTO: u64 = 0
+pub const OWN: u64 = 1
+pub const INTEL: u64 = 2
+
+const CPU: i32 = 1 // OIDN_DEVICE_TYPE_CPU
+const FLOAT3: i32 = 3 // OIDN_FORMAT_FLOAT3
+
+/// The colour, which the result replaces, the albedo and the normal.
+const IMAGES: u64 = 3
+
+/// The addresses of what is called.
+@derive(Copy)
+struct Calls {
+    device: u64,
+    error: u64,
+    commit: u64,
+    drop: u64,
+    set_int: u64,
+    set_bool: u64,
+    get: u64,
+    buffer: u64,
+    drop_buffer: u64,
+    write: u64,
+    read: u64,
+    filter: u64,
+    drop_filter: u64,
+    image: u64,
+    filter_bool: u64,
+    filter_int: u64,
+    commit_filter: u64,
+    run: u64,
+}
+
+/// The library and what it has for pictures of one size.
+pub struct Cleaner {
+    /// What came of looking beside the program, and of looking everywhere: none if nobody has looked yet.
+    near: Option<Result<Calls, str>>,
+    any: Option<Result<Calls, str>>,
+    /// Whether it was said that `auto` goes without a library that is there.
+    said: bool,
+    calls: Option<Calls>,
+    device: u64,
+    version: str,
+    threads: u64,
+    size: (u64, u64),
+    buffers: [u64; 3],
+    filters: [u64; 3],
+    /// How many MB its own work may take, beside the three images.
+    room: u64,
+}
+
+/// The most that it gets. With more it is hardly faster, and with half of it 1.7 times slower; the picture stays the same.
+const MOST: u64 = 1000
+const LEAST: u64 = 200
+
+pub fn Cleaner.new() -> Cleaner {
+    Cleaner { near: .None, any: .None, said: false, calls: .None, device: 0, version: "", threads: 0, size: (0u64, 0u64), buffers: [0u64; 3], filters: [0u64; 3], room: MOST }
+}
+
+/// Where to get it.
+fn missing() -> str {
+    let how = if std.os.target() is .Windows {
+        "take oidn-2.x.x.x64.windows.zip from https://github.com/RenderKit/oidn/releases and put its folder beside bleedner.exe, with the name oidn"
+    } else if std.os.macos() {
+        "`brew install open-image-denoise`, or take oidn-2.x.x.arm64.macos.tar.gz from https://github.com/RenderKit/oidn/releases and put its folder beside bleedner, with the name oidn"
+    } else {
+        "install the package openimagedenoise (Arch) or oidn-libs (Fedora), or take oidn-2.x.x.x86_64.linux.tar.gz from https://github.com/RenderKit/oidn/releases and put its folder beside bleedner, with the name oidn"
+    }
+    "Intel Open Image Denoise 2 is not on this machine: $how. --denoiser own does without it."
+}
+
+/// The places of the library: in the folder `oidn` beside the program, as Intel packs it or with the files right in there, and then, if
+/// `all` are wanted, where the system has it.
+fn places(all: bool) -> Vec<str> needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    if bleedner.gpu.variable(c"BLEEDNER_OIDN") is .Some(other) {
+        // For the checks: this one alone.
+        return [other]
+    }
+    let (inner, name) = if std.os.target() is .Windows {
+        ("bin\\", "OpenImageDenoise.dll")
+    } else if std.os.macos() {
+        ("lib/", "libOpenImageDenoise.2.dylib")
+    } else {
+        ("lib/", "libOpenImageDenoise.so.2")
+    }
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    let out: Vec<str> = Vec.new()
+    let folder = bleedner.gpu.folder()
+    // Without a whole path it would be looked for where somebody works.
+    if !folder.is_empty() {
+        out.push("${folder}oidn$sep$inner$name")
+        out.push("${folder}oidn$sep$name")
+    }
+    if all && std.os.macos() {
+        out.push("/opt/homebrew/lib/$name")
+        out.push("/usr/local/lib/$name")
+    } else if all && !(std.os.target() is .Windows) {
+        out.push(name)
+    }
+    out
+}
+
+/// The library in the first of its places that has one. Empty errors say that there is none.
+fn look(all: bool) -> Result<Calls, str> needs { bleedner.gpu.C, bleedner.gpu.Card } {
+    let lib = 0u64
+    for p in places(all) {
+        if lib == 0 {
+            if std.os.target() is .Windows && p.ends_with("OpenImageDenoise.dll") {
+                // The library loads its part for the CPU by itself, and does not say that what that needs lies beside it.
+                let _ = bleedner.gpu.open(bleedner.text.cat2(p[0..p.len() - 20].clone(), "tbb12.dll"))
+            }
+            lib = bleedner.gpu.open(p)
+        }
+    }
+    if lib == 0 {
+        return .Err("")
+    }
+    let at: [u64; 18] = [0u64; 18]
+    let i = 0u64
+    // The names since version 2.0.
+    for name in ["oidnNewDevice", "oidnGetDeviceError", "oidnCommitDevice", "oidnReleaseDevice", "oidnSetDeviceInt", "oidnSetDeviceBool", "oidnGetDeviceInt", "oidnNewBuffer", "oidnReleaseBuffer", "oidnWriteBuffer", "oidnReadBuffer", "oidnNewFilter", "oidnReleaseFilter", "oidnSetFilterImage", "oidnSetFilterBool", "oidnCommitFilter", "oidnExecuteFilter", "oidnSetFilterInt"] {
+        at[i] = bleedner.gpu.find(lib, name)
+        if at[i] == 0 {
+            return .Err("it has no $name: this needs version 2")
+        }
+        i += 1
+    }
+    .Ok(Calls { device: at[0], error: at[1], commit: at[2], drop: at[3], set_int: at[4], set_bool: at[5], get: at[6], buffer: at[7], drop_buffer: at[8], write: at[9], read: at[10], filter: at[11], drop_filter: at[12], image: at[13], filter_bool: at[14], commit_filter: at[15], run: at[16], filter_int: at[17] })
+}
+
+/// The first error of this thread since the last call of this, which takes it away, or none. Without a device: why there is none.
+fn Calls.check(c: Calls, device: u64, what: str) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, Intel } {
+    let p = 0u64
+    let code = Intel.error(c.error, device, mut p)
+    if code == 0 {
+        return .Ok(())
+    }
+    let why = bleedner.gpu.text_at(p, 512)
+    .Err(if why.is_empty() { "$what: error $code" } else { "$what: $why (error $code)" })
+}
+
+/// Whether Intel's is to clean a picture that asks for `which`. If it was asked for by name and cannot, that is an error, and `auto`
+/// takes our own then. A library that lies there and does not work is told once, in `note`.
+pub fn Cleaner.choose(mut k: Cleaner, which: u64, threads: u64, mut note: str) -> Result<bool, str> needs { bleedner.gpu.C, bleedner.gpu.Card, Intel } {
+    if which == OWN {
+        return .Ok(false)
+    }
+    let all = which == INTEL
+    let known = if all { k.any.clone() } else { k.near.clone() }
+    let found = known ?? look(all)
+    if all {
+        k.any = .Some(found.clone())
+    } else {
+        k.near = .Some(found.clone())
+    }
+    let r: Result<(), str> = match found {
+        .Ok(c) => k.ready(c, threads),
+        .Err(e) => .Err(e),
+    }
+    match r {
+        .Ok(_) => .Ok(true),
+        .Err(e) => {
+            if all {
+                return .Err(if e.is_empty() { missing() } else { "Intel Open Image Denoise: $e\nUse --denoiser own to do without it." })
+            }
+            if !e.is_empty() {
+                k.give_up(e, mut note)
+            }
+            .Ok(false)
+        },
+    }
+}
+
+/// `auto` does without it from now on.
+pub fn Cleaner.give_up(mut k: Cleaner, why: str, mut note: str) {
+    k.near = .Some(.Err(""))
+    if !std.mem.replace(mut k.said, true) {
+        note = "note: our own denoiser cleans the pictures, because Intel's in the folder oidn did not\n  $why"
+    }
+}
+
+/// How many MB are free, or 0 if that is not known: it takes a quarter of them at most.
+pub fn Cleaner.share(mut k: Cleaner, free: u64) {
+    k.room = if free == 0 { MOST } else { std.num.max(std.num.min(free / 4, MOST), LEAST) }
+}
+
+/// Makes the device, unless there is one with as many threads.
+fn Cleaner.ready(mut k: Cleaner, c: Calls, threads: u64) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, Intel } {
+    if k.device != 0 && k.threads == threads {
+        return .Ok(())
+    }
+    k.close()
+    let d = Intel.device(c.device, CPU)
+    if d == 0 {
+        c.check(0, "it does not start")?
+        return .Err("it does not start")
+    }
+    k.calls = .Some(c)
+    k.device = d
+    k.threads = threads
+    let r = k.start(c, d, threads)
+    if r.is_err() {
+        k.close()
+    }
+    r
+}
+
+fn Cleaner.start(mut k: Cleaner, c: Calls, d: u64, threads: u64) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, Intel } {
+    Intel.set(c.set_int, d, c"numThreads", threads.to_i32())
+    // Bound to cores, its threads would be in the way of other programs, and of ours.
+    Intel.set(c.set_bool, d, c"setAffinity", 0)
+    Intel.one(c.commit, d)
+    c.check(d, "it does not start")?
+    let (a, b, p) = (Intel.get(c.get, d, c"versionMajor"), Intel.get(c.get, d, c"versionMinor"), Intel.get(c.get, d, c"versionPatch"))
+    c.check(d, "it does not say its version")?
+    if a != 2 {
+        return .Err("it is version $a.$b.$p, and this needs version 2")
+    }
+    k.version = "$a.$b.$p"
+    .Ok(())
+}
+
+/// Gives back what it has for the pictures of one size.
+fn Cleaner.clear(mut k: Cleaner) needs { Intel } {
+    let .Some(c) = k.calls else { return }
+    for i in 0..IMAGES {
+        if k.filters[i] != 0 {
+            Intel.one(c.drop_filter, k.filters[i])
+        }
+        k.filters[i] = 0
+    }
+    for i in 0..IMAGES {
+        if k.buffers[i] != 0 {
+            Intel.one(c.drop_buffer, k.buffers[i])
+        }
+        k.buffers[i] = 0
+    }
+    k.size = (0u64, 0u64)
+}
+
+/// Gives back all but the library itself.
+pub fn Cleaner.close(mut k: Cleaner) needs { Intel } {
+    k.clear()
+    if k.calls is .Some(c) {
+        if k.device != 0 {
+            Intel.one(c.drop, k.device)
+        }
+    }
+    k.device = 0
+    k.calls = .None
+}
+
+/// The buffers and the filters for pictures of w by h. The albedo and the normals are taken as they are (`cleanAux`), so where they have
+/// noise each is cleaned by itself first: see `grainy`.
+fn Cleaner.shape(mut k: Cleaner, c: Calls, w: u64, h: u64) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, Intel } {
+    if k.size.0 == w && k.size.1 == h {
+        return .Ok(())
+    }
+    k.clear()
+    let d = k.device
+    let zero = std.ffi.CSize.from_u64(0)
+    let what = "no room for a picture of ${w}x$h"
+    for i in 0..IMAGES {
+        k.buffers[i] = Intel.buffer(c.buffer, d, std.ffi.CSize.from_u64(w * h * 12))
+        c.check(d, what)?
+        k.filters[i] = Intel.filter(c.filter, d, c"RT")
+        c.check(d, "no filter")?
+        if k.buffers[i] == 0 || k.filters[i] == 0 {
+            return .Err(what)
+        }
+    }
+    let (wide, high) = (std.ffi.CSize.from_u64(w), std.ffi.CSize.from_u64(h))
+    let f = k.filters
+    let b = k.buffers
+    Intel.image(c.image, f[0], c"color", b[0], FLOAT3, wide, high, zero, zero, zero)
+    Intel.image(c.image, f[0], c"albedo", b[1], FLOAT3, wide, high, zero, zero, zero)
+    Intel.image(c.image, f[0], c"normal", b[2], FLOAT3, wide, high, zero, zero, zero)
+    Intel.set(c.filter_bool, f[0], c"hdr", 1)
+    Intel.set(c.filter_bool, f[0], c"cleanAux", 1)
+    Intel.image(c.image, f[1], c"albedo", b[1], FLOAT3, wide, high, zero, zero, zero)
+    Intel.image(c.image, f[2], c"normal", b[2], FLOAT3, wide, high, zero, zero, zero)
+    for i in 0..IMAGES {
+        Intel.image(c.image, f[i], c"output", b[i], FLOAT3, wide, high, zero, zero, zero)
+        Intel.set(c.filter_int, f[i], c"maxMemoryMB", k.room.to_i32())
+        Intel.one(c.commit_filter, f[i])
+        c.check(d, what)?
+    }
+    k.size = (w, h)
+    .Ok(())
+}
+
+/// Whether the albedo and the normals of a picture have noise that would be taken for what is to be seen. To clean them too takes three
+/// times as long, and from 64 samples on it changed nothing in seven scenes that were sharp; where a lens, motion or fur blurs them it does.
+pub fn grainy(samples: u64, blurred: bool) -> bool { samples < 64 || blurred }
+
+/// Cleans the colours of `t`, whose rows have them, the albedo and the normals in planes, as `render_row` in render.blood makes them.
+/// With `clear`, plane 12 is how much of each pixel the parts cover. `first` cleans the albedo and the normals before. Gives what the library is called. After an error the colours are
+/// as they were, and nothing is kept.
+pub fn Cleaner.clean(mut k: Cleaner, mut t: Vec<Vec<f32>>, w: u64, clear: bool, first: bool) -> Result<str, str> needs { bleedner.gpu.C, bleedner.gpu.Card, Intel } {
+    let .Some(c) = k.calls else { return .Err("it is not ready") }
+    let r = k.pass(c, mut t, w, clear, first)
+    if r is .Err(e) {
+        k.close()
+        return .Err(e.clone())
+    }
+    .Ok("oidn-${k.version}")
+}
+
+fn Cleaner.pass(mut k: Cleaner, c: Calls, mut t: Vec<Vec<f32>>, w: u64, clear: bool, first: bool) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, Intel } {
+    let h = t.len()
+    k.shape(c, w, h)?
+    let d = k.device
+    let row = std.ffi.CSize.from_u64(w * 12)
+    let line: Vec<f32> = bleedner.math.filled(w * 3, 0.0f32)
+    for y in 0..h {
+        for i in 0..IMAGES {
+            into(t[y], w, i, clear, mut line)
+            Intel.write(c.write, k.buffers[i], std.ffi.CSize.from_u64(y * w * 12), row, line)
+        }
+    }
+    c.check(d, "it did not take the picture")?
+    for i in [1u64, 2, 0] {
+        if i > 0 && !first {
+            continue
+        }
+        Intel.one(c.run, k.filters[i])
+        c.check(d, "it could not clean the picture")?
+    }
+    // All of it is looked at before any of it is taken.
+    let out: Vec<Vec<f32>> = bleedner.math.room<Vec<f32>>(h)
+    for y in 0..h {
+        let got: Vec<f32> = bleedner.math.filled(w * 3, 0.0f32)
+        Intel.read(c.read, k.buffers[0], std.ffi.CSize.from_u64(y * w * 12), row, mut got)
+        for v in got {
+            if !(v.abs() < 3.0e38f32) {
+                return .Err("what it made of the picture are no numbers")
+            }
+        }
+        out.push(move got)
+    }
+    c.check(d, "the picture did not come back")?
+    for y in 0..h {
+        for x in 0..w {
+            let by = if clear { t[y][w * 12 + x] } else { 1.0f32 }
+            for j in 0u64..3 {
+                let v = out[y][x * 3 + j]
+                t[y][w * j + x] = if v <= 0.0f32 || by <= 0.0f32 { 0.0f32 } else { v / by }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Image `i` of a row, pixel by pixel. A transparent picture goes in as if it stood before black, as where nothing is there is no colour
+/// that could be right.
+fn into(r: Vec<f32>, w: u64, i: u64, clear: bool, mut line: [f32]) {
+    for x in 0..w {
+        // Where there is fur the normals are no directions: see `trace_by` in render.blood.
+        let none = i == 2 && r[w * 10 + x] > 9.0f32
+        let by = if none { 0.0f32 } else if clear { r[w * 12 + x] } else { 1.0f32 }
+        for j in 0u64..3 {
+            let v = r[w * (i * 4 + j) + x]
+            // That of the sky is as bright as the sky is.
+            line[x * 3 + j] = by * if i == 1 { if v > 1.0f32 { 1.0f32 } else { v } } else { v }
+        }
+    }
+}

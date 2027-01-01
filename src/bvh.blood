@@ -1194,7 +1194,7 @@ fn Bvh.traverse(bvh: Bvh, o: bleedner.math.V3, d: bleedner.math.V3, tmax: f64, s
                                 return .Some(Hit { t: tt, u, v, tri: k })
                             }
                             let t = bvh.tris[k]
-                            let pt = pass_through(c.mats[mi], c.there(mi, (k, u, v)), across(t.e1, t.e2), d, tt)
+                            let pt = pass_through(c.mats[mi], c.there(mi, (k, u, v)), across(t.e1, t.e2), d, tt, false)
                             tr = tr.hadamard(pt)
                             if tr.max_comp() < 1e-3 {
                                 return .Some(Hit { t: tt, u, v, tri: k })
@@ -1373,8 +1373,9 @@ fn Bvh.leaf(bvh: Bvh, mut r: Ray, mut stack: [(u32, f32); 512]) -> u32 {
 /// Fraction of light a shadow ray carries through a see-through surface:
 /// the alpha cutout passes untinted, glass passes what Fresnel does not
 /// reflect, tinted once on entry.
-fn pass_through(m: bleedner.mesh.Material, alpha: f64, ng: bleedner.math.V3, d: bleedner.math.V3, t: f64) -> bleedner.math.V3 {
-    let tm = alpha * bleedner.math.clamp(m.transmission, 0.0, 1.0) * (1.0 - bleedner.math.clamp(m.metallic, 0.0, 1.0))
+fn pass_through(m: bleedner.mesh.Material, alpha: f64, ng: bleedner.math.V3, d: bleedner.math.V3, t: f64, spread: bool) -> bleedner.math.V3 {
+    // Frosted glass spreads what it lets through: `veil` sees to that, with `spread`.
+    let tm = if !spread && m.roughness > FROST { 0.0 } else { alpha * bleedner.math.clamp(m.transmission, 0.0, 1.0) * (1.0 - bleedner.math.clamp(m.metallic, 0.0, 1.0)) }
     let cos = ng.dot(d)
     let front = cos < 0.0
     let ior = bleedner.math.fmax(m.ior, 1.0001)

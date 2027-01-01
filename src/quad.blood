@@ -565,7 +565,7 @@ pub struct Look4 {
 fn wide_kind(m: bleedner.mesh.Material) -> bool {
     let k = m.sk
     let known = k == 0u8 || k == bleedner.mesh.SH_CHECKER || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_WOOD || k == bleedner.mesh.SH_GRADIENT || k == bleedner.mesh.SH_BRICK || k == bleedner.mesh.SH_STRIPES || k == bleedner.mesh.SH_WINDOWS
-    known && m.fin != bleedner.mesh.FN_CLOTH && m.ti == [0u8; 6]
+    known && m.rich == 0u8 && m.fin != bleedner.mesh.FN_CLOTH && m.ti == [0u8; 6]
 }
 
 /// `eval_material` at four points of a triangle, seen straight on: colour, roughness, metal, light and normal.

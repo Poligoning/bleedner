@@ -1,0 +1,263 @@
+// A cloth that falls on a part and comes to rest: points in a grid that keep their distances, first a coarse one, then finer
+// ones from where that came to lie. In the namespace of render.blood for its tree of boxes, as baker.blood is.
+
+namespace bleedner.render
+
+/// What the cloth lies on, and how near it comes, with its longer side as 1.
+struct Below {
+    bvh: Bvh,
+    gap: f64,
+    floor: f64,
+}
+
+/// How the points of a grid `nx` by `ny` go on; `held` ones stay.
+struct Cloth {
+    nx: u64,
+    ny: u64,
+    at: Vec<bleedner.math.V3>,
+    /// Where each was last, which is never inside of anything.
+    was: Vec<bleedner.math.V3>,
+    held: Vec<bool>,
+    /// How far apart neighbours are along x and along y.
+    dx: f64,
+    dy: f64,
+}
+
+/// The grid of a cloth of `sx` by `sy` in the middle of `at` that has come to rest on `m`, about `res` pieces along the
+/// longer side: rows along y. `pins` are places on it that stay, from its middle. `stiff`: 0 falls in fine folds, 1 as card.
+@inline(never)
+pub fn drape(m: bleedner.mesh.Mesh, sx: f64, sy: f64, at: bleedner.math.V3, res: u64, stiff: f64, pins: Vec<bleedner.math.V3>) -> Vec<Vec<bleedner.math.V3>> needs { std.tasks.Tasks } {
+    let long = bleedner.math.fmax(sx, sy)
+    let small = m.transformed(bleedner.math.Mat.scale(bleedner.math.V3.splat(1.0 / long)).mul(bleedner.math.Mat.translate(at.neg())))
+    let (lo, _) = small.bbox()
+    let under = Below { bvh: fine(small), gap: 0.0, floor: lo.z }
+    let c = Cloth { nx: 0, ny: 0, at: Vec.new(), was: Vec.new(), held: Vec.new(), dx: 0.0, dy: 0.0 }
+    let level = 0u64
+    while level < 3 {
+        let n = (res >> (2 - level).to_u32()).to_f64()
+        let nx = bleedner.math.fmax((sx / long * n).round(), 4.0)
+        let ny = bleedner.math.fmax((sy / long * n).round(), 4.0)
+        let next = Cloth { nx: nx.to_u64() + 1, ny: ny.to_u64() + 1, at: Vec.new(), was: Vec.new(), held: Vec.new(), dx: sx / long / nx, dy: sy / long / ny }
+        under.gap = bleedner.math.fmin(next.dx, next.dy) * 0.3
+        let j = 0u64
+        while j < next.ny {
+            let i = 0u64
+            while i < next.nx {
+                let (u, v) = (i.to_f64() / nx, j.to_f64() / ny)
+                next.at.push(if level == 0 { bleedner.math.v3((u - 0.5) * sx / long, (v - 0.5) * sy / long, if pins.is_empty() { under.gap } else { 0.0 }) } else { c.between(u, v) })
+                i += 1
+            }
+            j += 1
+        }
+        next.held = bleedner.math.filled(next.at.len(), false)
+        for p in pins {
+            let i = bleedner.math.clamp(((p.x / sx + 0.5) * nx).round(), 0.0, nx).to_u64()
+            let j = bleedner.math.clamp(((p.y / sy + 0.5) * ny).round(), 0.0, ny).to_u64()
+            next.held[j * next.nx + i] = true
+        }
+        c = next
+        if level > 0 {
+            c.lift(under)
+        }
+        c.was = c.at.clone()
+        c.fall(under, if level == 0 { 420 } else if level == 1 { 200 } else { 140 }, stiff)
+        level += 1
+    }
+    c.even(under)
+    c.even(under)
+    let out: Vec<Vec<bleedner.math.V3>> = Vec.new()
+    let j = 0u64
+    while j < c.ny {
+        let row: Vec<bleedner.math.V3> = bleedner.math.room(c.nx)
+        let i = 0u64
+        while i < c.nx {
+            row.push(c.at[j * c.nx + i].mul(long).add(at))
+            i += 1
+        }
+        out.push(row)
+        j += 1
+    }
+    out
+}
+
+/// The point at (u, v), 0 to 1 each, between four of the grid.
+fn Cloth.between(c: Cloth, u: f64, v: f64) -> bleedner.math.V3 {
+    let x = u * (c.nx - 1).to_f64()
+    let y = v * (c.ny - 1).to_f64()
+    let i = std.num.min(x.to_u64(), c.nx - 2)
+    let j = std.num.min(y.to_u64(), c.ny - 2)
+    let k = j * c.nx + i
+    let (s, t) = (x - i.to_f64(), y - j.to_f64())
+    c.at[k].lerp(c.at[k + 1], s).lerp(c.at[k + c.nx].lerp(c.at[k + c.nx + 1], s), t)
+}
+
+/// Lifts the points that are in what is under them, or too near it, along the upper side of the cloth.
+@inline(never)
+fn Cloth.lift(mut c: Cloth, under: Below) {
+    let tr = bleedner.math.V3.splat(1.0)
+    let stack: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+    let far = bleedner.math.fmax(c.dx, c.dy) * 4.0
+    let old = c.at.clone()
+    let k = 0u64
+    while k < old.len() {
+        let (i, j) = (k % c.nx, k / c.nx)
+        let a = old[if i > 0 { k - 1 } else { k }]
+        let b = old[if i + 1 < c.nx { k + 1 } else { k }]
+        let d = old[if j > 0 { k - c.nx } else { k }]
+        let e = old[if j + 1 < c.ny { k + c.nx } else { k }]
+        let n = b.sub(a).cross(e.sub(d)).norm()
+        if !c.held[k] {
+            // What is met from behind on the way out is the side that it is under.
+            let out = false
+            if under.bvh.traverse(old[k], n, far, .None, mut tr, mut stack) is .Some(h) {
+                let g = side_of(under.bvh, h.tri)
+                if g.dot(n) > 0.0 {
+                    c.at[k] = old[k].add(n.mul(h.t)).add(g.mul(under.gap))
+                    out = true
+                }
+            }
+            if !out && under.bvh.traverse(old[k], n.neg(), under.gap, .None, mut tr, mut stack) is .Some(h) {
+                let g = side_of(under.bvh, h.tri)
+                if g.dot(n) > 0.0 {
+                    c.at[k] = old[k].add(g.mul(under.gap - h.t * g.dot(n)))
+                }
+            }
+        }
+        c.at[k].z = bleedner.math.fmax(c.at[k].z, under.floor + under.gap)
+        k += 1
+    }
+}
+
+/// Takes the smallest creases out: each point goes half of the way to the middle of its four neighbours, if nothing is there.
+fn Cloth.even(mut c: Cloth, under: Below) {
+    let tr = bleedner.math.V3.splat(1.0)
+    let stack: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+    let old = c.at.clone()
+    let j = 1u64
+    while j + 1 < c.ny {
+        let i = 1u64
+        while i + 1 < c.nx {
+            let k = j * c.nx + i
+            if !c.held[k] {
+                let to = old[k].mul(0.5).add(old[k - 1].add(old[k + 1]).add(old[k - c.nx]).add(old[k + c.nx]).mul(0.125))
+                let way = to.sub(old[k])
+                let l = way.len()
+                if l > 1e-12 && under.bvh.traverse(old[k], way.mul(1.0 / l), l + under.gap * 0.5, .None, mut tr, mut stack).is_none() {
+                    c.at[k] = to
+                }
+            }
+            i += 1
+        }
+        j += 1
+    }
+}
+
+/// Where the front of triangle t faces.
+fn side_of(b: Bvh, t: u64) -> bleedner.math.V3 {
+    let q: view Tri = b.tris[t]
+    q.e1.cross(q.e2).norm()
+}
+
+/// `steps` steps of 1/120 s. The cloth is taken to be a metre or so long, so that its folds do not go by the unit of the script.
+@inline(never)
+fn Cloth.fall(mut c: Cloth, under: Below, steps: u64, stiff: f64) {
+    let tr = bleedner.math.V3.splat(1.0)
+    let stack: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+    let (nx, ny) = (c.nx, c.ny)
+    let slant = (c.dx * c.dx + c.dy * c.dy).sqrt()
+    // Of each tie: how many points on along x and y, how long it is, and how much of an error goes at once.
+    let ties: [(u64, u64, f64, f64); 6] = [(1, 0, c.dx, 1.0), (0, 1, c.dy, 1.0), (1, 1, slant, 0.4), (1, 1, -slant, 0.4), (2, 0, c.dx * 2.0, stiff), (0, 2, c.dy * 2.0, stiff)]
+    let speed = bleedner.math.filled(c.at.len(), bleedner.math.V3.zero())
+    let step = 0u64
+    while step < steps {
+        let k = 0u64
+        while k < c.at.len() {
+            if !c.held[k] {
+                c.at[k] = c.was[k].add(speed[k].mul(0.985)).add(bleedner.math.v3(0.0, 0.0, -9.81 / 14400.0))
+            }
+            k += 1
+        }
+        let turn = 0u64
+        while turn < 12 {
+            for (a, b, l, part) in ties {
+                let j = 0u64
+                while j + b < ny && part > 0.0 {
+                    let i = 0u64
+                    while i + a < nx {
+                        // The second slant goes the other way.
+                        let p = if l < 0.0 { j * nx + i + 1 } else { j * nx + i }
+                        let q = if l < 0.0 { (j + 1) * nx + i } else { (j + b) * nx + i + a }
+                        let d = c.at[q].sub(c.at[p])
+                        let much = d.len()
+                        let (hp, hq) = (c.held[p], c.held[q])
+                        if much > 1e-12 && !(hp && hq) {
+                            let by = d.mul((much - l.abs()) / much * part * (if hp || hq { 1.0 } else { 0.5 }))
+                            if !hp { c.at[p] = c.at[p].add(by) }
+                            if !hq { c.at[q] = c.at[q].sub(by) }
+                        }
+                        i += 1
+                    }
+                    j += 1
+                }
+            }
+            turn += 1
+            if turn % 6 == 0 {
+                let k = 0u64
+                while k < c.at.len() {
+                    if !c.held[k] {
+                        c.at[k] = under.stop(c.was[k], c.at[k], mut tr, mut stack)
+                    }
+                    k += 1
+                }
+            }
+        }
+        let k = 0u64
+        while k < c.at.len() {
+            speed[k] = c.at[k].sub(c.was[k])
+            c.was[k] = c.at[k]
+            k += 1
+        }
+        step += 1
+    }
+}
+
+/// Where a point comes to that is to go from `a`, which is outside, to `b`: along what it meets, more slowly.
+@inline(never)
+fn Below.stop(under: Below, a: bleedner.math.V3, b: bleedner.math.V3, mut tr: bleedner.math.V3, mut stack: [(u32, f32); 512]) -> bleedner.math.V3 {
+    let to = b
+    let turn = 0u64
+    while turn < 3 {
+        let low = under.floor + under.gap
+        if to.z < low {
+            to = bleedner.math.v3(a.x + (to.x - a.x) * 0.5, a.y + (to.y - a.y) * 0.5, low)
+        }
+        let way = to.sub(a)
+        let l = way.len()
+        if l < 1e-12 {
+            return a
+        }
+        let d = way.mul(1.0 / l)
+        let n = bleedner.math.V3.zero()
+        let more = 0.0
+        if under.bvh.traverse(a, d, l + under.gap, .None, mut tr, mut stack) is .Some(h) {
+            n = side_of(under.bvh, h.tri)
+            if n.dot(d) > 0.0 {
+                n = n.neg()
+            }
+            more = under.gap - to.sub(a.add(d.mul(h.t))).dot(n)
+            if more <= 0.0 {
+                return to
+            }
+        } else {
+            return to
+        }
+        // Out to the gap, and half of the way along the side is lost by rubbing.
+        let out = to.add(n.mul(more))
+        let w = out.sub(a)
+        let up = n.mul(w.dot(n))
+        to = a.add(up).add(w.sub(up).mul(0.5))
+        turn += 1
+    }
+    // In a corner it stays.
+    a
+}

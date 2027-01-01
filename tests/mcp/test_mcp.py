@@ -134,6 +134,30 @@ class Mcp(unittest.TestCase):
         s.assertFalse(bad, t); s.assertEqual(size(pics[0]), (96, 64))
         s.assertEqual(size(v.call("render", script=BOX)[2][0]), (768, 576)); s.assertEqual(os.listdir(s.d), ["look.png"])
 
+    def test_several_views(s):
+        v = s.server(); size = lambda p: struct.unpack(">II", p[16:24])
+        for w in (["front", "right", "back", "iso"], "front, right, back, iso"):
+            bad, t, (p,) = v.call("render", script=BOX, views=w, width=100, height=80); s.assertFalse(bad, t); s.assertEqual(size(p), (200, 160))
+        s.assertEqual(size(v.call("render", script=BOX, views=["top"], width=100, height=80)[2][0]), (100, 80))
+        s.assertEqual(size(v.call("render", script=BOX, views=["top", "iso"])[2][0]), (1024, 384))
+        for a in ({"views": []}, {"views": ["below"]}, {"views": ["top", "top"]}, {"views": [1]}, {"views": 3}, {"views": ["top", "iso"], "view": "top"}, {"views": ["top", "iso"], "width": 1600}):
+            bad, t, pics = v.call("render", script=BOX, **a); s.assertTrue(bad, a); s.assertEqual(pics, [])
+
+    def test_all_errors_at_once(s):
+        bad, t, _ = s.server().call("check", script="a = bx(1)\nb = a | move(1,0,0)\nc = by(1)\n"); s.assertTrue(bad); s.assertIn("line 1", t); s.assertNotIn("line 2", t); s.assertIn("line 3", t)
+
+    def test_finds_characters(s):
+        v = s.server(); t = v.call("guide")[1]; s.assertIn("characters", t)
+        for w in ("characters", "character", "NPC", "animation", "people"):
+            bad, t, _ = v.call("guide", topic=w); s.assertFalse(bad, w); s.assertIn("skeleton(", t)
+        # Its two examples work as they stand there.
+        lines = v.call("guide", topic="characters")[1].splitlines(); all = [[]]
+        for l in lines:
+            if l.startswith(" "): all[-1].append(l[1:])
+            elif all[-1]: all.append([])
+        for a in [a for a in all if a]:
+            bad, t, _ = v.call("check", script="\n".join(a) + "\n"); s.assertFalse(bad, t); s.assertNotIn("warning", t)
+
     def test_export_and_inspect(s):
         v = s.server(); os.mkdir(s.d + "/props")
         bad, t, _ = v.call("export", script=BOX, out="props/a.glb", save_script="props/a.pipe"); s.assertFalse(bad, t); s.assertEqual(sorted(os.listdir(s.d + "/props")), ["a.glb", "a.pipe"])

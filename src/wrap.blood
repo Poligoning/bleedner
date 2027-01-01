@@ -1,0 +1,578 @@
+// Round things: which way a part is turned, and UVs that take a picture round it.
+//
+// A picture goes round a whole number of times, so that its two ends meet and no seam shows if it repeats. What is turned
+// about an axis is told by the directions of its faces, a tube by its rings of five or more faces with four corners.
+
+namespace bleedner.wrap
+
+const TAU: f64 = 6.283185307179586
+/// The sine of how far a face of something round may look past its axis: the halves of a side of a prism with 10 sides do by more.
+const ASKEW: f64 = 0.1
+
+/// What a shape is turned about: the axis (0 z, 1 x, 2 y) through a point, and if it is a ball, its radius and how far along the axis its
+/// middle is.
+@derive(Copy)
+pub struct Turned {
+    pub axis: u8,
+    pub ball: bool,
+    pub radius: f64,
+    pub off: f64,
+    /// How long the way up its side is to the height, if that is the same everywhere, else 1.
+    pub lean: f64,
+}
+
+/// The coordinates of v with the axis last.
+pub fn upright(v: bleedner.math.V3, axis: u8) -> bleedner.math.V3 {
+    if axis == 0u8 { v } else if axis == 1u8 { bleedner.math.v3(v.y, v.z, v.x) } else { bleedner.math.v3(v.z, v.x, v.y) }
+}
+
+/// What the triangles are turned about, if that goes through `mid`: each three corners of `ps`.
+@inline(never)
+pub fn about(ps: Vec<bleedner.math.V3>, mid: bleedner.math.V3) -> Option<Turned> {
+    for axis in 0..3 {
+        let ax = axis.to_u8()
+        let side = 0.0
+        let round = 0.0
+        let all = 0.0
+        let radius = 0.0
+        // For a ball: where the normals meet the axis. For a lean: the sum of the slopes and of their squares.
+        let meet = 0.0
+        let meet2 = 0.0
+        let far = 0.0
+        let lean = 0.0
+        let lean2 = 0.0
+        let quarter: [f64; 4] = [0.0; 4]
+        let i = 0u64
+        while i + 2 < ps.len() {
+            let a = upright(ps[i].sub(mid), ax)
+            let b = upright(ps[i + 1].sub(mid), ax)
+            let c = upright(ps[i + 2].sub(mid), ax)
+            i += 3
+            let x = b.sub(a).cross(c.sub(a))
+            let big = x.len()
+            all += big
+            if big <= 1e-300 {
+                continue
+            }
+            let n = x.mul(1.0 / big)
+            let p = a.add(b).add(c).mul(1.0 / 3.0)
+            radius = bleedner.math.fmax(radius, bleedner.math.fmax((a.x * a.x + a.y * a.y).sqrt(), bleedner.math.fmax((b.x * b.x + b.y * b.y).sqrt(), (c.x * c.x + c.y * c.y).sqrt())))
+            let nr = (n.x * n.x + n.y * n.y).sqrt()
+            let r = (p.x * p.x + p.y * p.y).sqrt()
+            if nr < 0.1 || r <= 0.0 {
+                continue
+            }
+            side += big
+            // What a cut left does not face away from the axis.
+            if ((n.y * p.x - n.x * p.y) / (r * nr)).abs() > ASKEW {
+                continue
+            }
+            round += big
+            quarter[(if p.x > 0.0 { 1u64 } else { 0u64 }) + (if p.y > 0.0 { 2u64 } else { 0u64 })] += big
+            let z = p.z - n.z * r / nr
+            meet += big * z
+            meet2 += big * z * z
+            lean += big / nr
+            lean2 += big / (nr * nr)
+        }
+        if side <= all * 0.3 || round < side * 0.7 {
+            continue
+        }
+        let least = bleedner.math.fmin(bleedner.math.fmin(quarter[0], quarter[1]), bleedner.math.fmin(quarter[2], quarter[3]))
+        if least < round * 0.12 {
+            continue
+        }
+        let z = meet / round
+        let same = (bleedner.math.fmax(meet2 / round - z * z, 0.0)).sqrt() < radius * 0.05
+        if same {
+            // As far from there everywhere?
+            let on = 0.0
+            for p in ps {
+                far = bleedner.math.fmax(far, upright(p.sub(mid), ax).sub(bleedner.math.v3(0.0, 0.0, z)).len())
+            }
+            let i = 0u64
+            while i + 2 < ps.len() {
+                let big = ps[i + 1].sub(ps[i]).cross(ps[i + 2].sub(ps[i])).len()
+                let near = far
+                for k in 0..3 {
+                    near = bleedner.math.fmin(near, upright(ps[i + k].sub(mid), ax).sub(bleedner.math.v3(0.0, 0.0, z)).len())
+                }
+                on += if near > far * 0.97 { big } else { 0.0 }
+                i += 3
+            }
+            if on > all * 0.6 {
+                return .Some(Turned { axis: ax, ball: true, radius: far, off: z, lean: 1.0 })
+            }
+        }
+        let l = lean / round
+        let steady = lean2 / round - l * l < 1e-3 * l * l
+        return .Some(Turned { axis: ax, ball: false, radius, off: 0.0, lean: if steady { l } else { 1.0 } })
+    }
+    .None
+}
+
+/// How a part lies for the rows of its pattern: `ps` has the corners of its triangles, `mid` is the middle of the box around it.
+@inline(never)
+pub fn lay(ps: Vec<bleedner.math.V3>, mid: bleedner.math.V3, half: bleedner.math.V3) -> bleedner.mesh.Lay {
+    if about(ps, mid) is .Some(t) {
+        let low = upright(half, t.axis).z
+        return if t.ball {
+            bleedner.mesh.Lay { kind: bleedner.mesh.LAY_BALL, axis: t.axis, a: t.radius, b: t.off, low, mid: bleedner.math.V3.zero() }
+        } else {
+            bleedner.mesh.Lay { kind: bleedner.mesh.LAY_TURNED, axis: t.axis, a: t.radius, b: t.lean, low, mid: bleedner.math.V3.zero() }
+        }
+    }
+    bleedner.mesh.Lay { kind: bleedner.mesh.LAY_BOX, axis: 0u8, a: half.x, b: half.y, low: half.z, mid: bleedner.math.V3.zero() }
+}
+
+/// UVs as `More::uv` has them that take a picture `tile` wide round m, if it is round.
+@inline(never)
+pub fn round(m: bleedner.mesh.Mesh, tile: f64) -> Option<Vec<bleedner.math.V3>> {
+    if m.faces.is_empty() || !(tile > 0.0) {
+        return .None
+    }
+    let (vs, ts) = m.tri_mesh()
+    // On the axes that it was made on, before rot().
+    let ax = m.mat.view().axes()
+    let ps: Vec<bleedner.math.V3> = Vec.with_capacity(ts.len() * 3)
+    for t in ts {
+        for k in t {
+            let p = vs[k.to_u64()]
+            ps.push(bleedner.math.v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2])))
+        }
+    }
+    let (lo, hi) = bleedner.mesh.extent(ps)
+    let mid = lo.add(hi).mul(0.5)
+    let uv: Vec<bleedner.math.V3> = Vec.new()
+    if about(ps, mid) is .Some(t) {
+        uv = turned(ps, ts, t, mid, tile)
+    } else if tube(m, ps, tile) is .Some(x) {
+        uv = move x
+    } else {
+        return .None
+    }
+    let out: Vec<bleedner.math.V3> = Vec.with_capacity(ps.len() * 2)
+    let i = 0u64
+    while i < ts.len() {
+        for k in ts[i] {
+            out.push(vs[k.to_u64()])
+        }
+        for k in 0..3 {
+            out.push(uv[i * 3 + k])
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// A flat picture on a triangle that faces n, in tiles.
+fn flat(ps: [bleedner.math.V3], i: u64, n: bleedner.math.V3, tile: f64, mut out: Vec<bleedner.math.V3>) {
+    let k = 1.0 / tile
+    let a = bleedner.math.v3(n.x.abs(), n.y.abs(), n.z.abs())
+    for j in 0..3 {
+        let p = ps[i + j]
+        let q = if a.z >= a.x && a.z >= a.y {
+            bleedner.math.v3(p.x * n.z.signum(), p.y, 1.0)
+        } else if a.x >= a.y {
+            bleedner.math.v3(p.y * n.x.signum(), p.z, 1.0)
+        } else {
+            bleedner.math.v3(-p.x * n.y.signum(), p.z, 1.0)
+        }
+        out.push(bleedner.math.v3(q.x * k, q.y * k, 1.0))
+    }
+}
+
+/// The UVs of each corner of what is turned.
+fn turned(ps: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, t: Turned, mid: bleedner.math.V3, tile: f64) -> Vec<bleedner.math.V3> {
+    let n = ts.len()
+    let many = bleedner.math.fmax((TAU * t.radius / tile).round(), 1.0)
+    let wide = TAU * t.radius / many
+    let q: Vec<bleedner.math.V3> = Vec.with_capacity(ps.len())
+    for p in ps {
+        q.push(upright(p.sub(mid), t.axis))
+    }
+    // Flat ends get the picture flat.
+    let ends = bleedner.math.filled(n, false)
+    let dirs: Vec<bleedner.math.V3> = Vec.with_capacity(n)
+    let flats: f64 = 0.0
+    let all: f64 = 0.0
+    for i in 0..n {
+        let x = q[i * 3 + 1].sub(q[i * 3]).cross(q[i * 3 + 2].sub(q[i * 3]))
+        let big = x.len()
+        dirs.push(x.norm())
+        all += big
+        // And so do the sides of a cut.
+        let p = q[i * 3].add(q[i * 3 + 1]).add(q[i * 3 + 2]).mul(1.0 / 3.0)
+        if t.ball {
+            ends[i] = p.sub(bleedner.math.v3(0.0, 0.0, t.off)).norm().dot(dirs[i]) < 0.96
+        } else if dirs[i].z.abs() > 0.9999 {
+            flats += big
+        } else {
+            let (d, r) = (dirs[i], (p.x * p.x + p.y * p.y).sqrt())
+            ends[i] = (d.y * p.x - d.x * p.y).abs() > 0.25 * r * (d.x * d.x + d.y * d.y).sqrt()
+        }
+    }
+    if flats > all * 0.02 {
+        for i in 0..n {
+            ends[i] = ends[i] || dirs[i].z.abs() > 0.9999
+        }
+    }
+    // How far up the side each corner is: told from triangle to triangle, over the corners they share.
+    let v = bleedner.math.filled(n * 3, 0.0f64)
+    let loop_ = 0.0
+    if t.ball {
+        for i in 0..n * 3 {
+            let p = q[i].sub(bleedner.math.v3(0.0, 0.0, t.off))
+            v[i] = bleedner.elementary.asin(bleedner.math.clamp(p.z / bleedner.math.fmax(p.len(), 1e-300), -1.0, 1.0)) * t.radius
+        }
+    } else {
+        let keys: Vec<u64> = Vec.with_capacity(n * 3)
+        for i in 0..n * 3 {
+            let c = ts[i / 3]
+            keys.push(bleedner.math.ekey(c[i % 3], c[(i + 1) % 3]))
+        }
+        let ord = bleedner.math.sort_order(keys)
+        let twin = bleedner.math.filled32(n * 3, std.u32.MAX)
+        let i = 0u64
+        while i + 1 < ord.len() {
+            if keys[ord[i]] == keys[ord[i + 1]] {
+                twin[ord[i]] = ord[i + 1].to_u32()
+                twin[ord[i + 1]] = ord[i].to_u32()
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        let seen = bleedner.math.filled(n, false)
+        let queue: Vec<u64> = Vec.new()
+        for first in 0..n {
+            if seen[first] || ends[first] {
+                continue
+            }
+            seen[first] = true
+            climb(mut v, q, dirs, first, 0u64, q[first * 3].z)
+            queue.clear()
+            queue.push(first)
+            let at = 0u64
+            while at < queue.len() {
+                let f = queue[at]
+                at += 1
+                for k in 0..3 {
+                    let h = f * 3 + k
+                    if twin[h] == std.u32.MAX {
+                        continue
+                    }
+                    let o = twin[h].to_u64()
+                    let g = o / 3
+                    if ends[g] {
+                        continue
+                    }
+                    // The corner that half-edge h starts at, in the other triangle.
+                    let c = ts[f][k]
+                    let j = if ts[g][0] == c { 0u64 } else if ts[g][1] == c { 1u64 } else { 2u64 }
+                    if !seen[g] {
+                        seen[g] = true
+                        climb(mut v, q, dirs, g, j, v[h])
+                        queue.push(g)
+                    } else {
+                        // Where a ring closes the ways differ by all of its length.
+                        loop_ = bleedner.math.fmax(loop_, (v[g * 3 + j] - v[h]).abs())
+                    }
+                }
+            }
+        }
+    }
+    let high = wide
+    let least = 1e300
+    let most = -1e300
+    for i in 0..n * 3 {
+        if !ends[i / 3] {
+            least = bleedner.math.fmin(least, v[i])
+            most = bleedner.math.fmax(most, v[i])
+        }
+    }
+    if loop_ < (most - least) * 0.6 {
+        // No ring: what the ways differ by is from faces that lean a little otherwise. Each corner gets the mean of its own.
+        let count = bleedner.math.filled(0u64, 0.0f64)
+        let sums = bleedner.math.filled(0u64, 0.0f64)
+        for i in 0..n * 3 {
+            let c = ts[i / 3][i % 3].to_u64()
+            while sums.len() <= c {
+                sums.push(0.0)
+                count.push(0.0)
+            }
+            if !ends[i / 3] {
+                sums[c] += v[i]
+                count[c] += 1.0
+            }
+        }
+        for i in 0..n * 3 {
+            let c = ts[i / 3][i % 3].to_u64()
+            if count[c] > 0.0 {
+                v[i] = sums[c] / count[c]
+            }
+        }
+    } else {
+        high = loop_ / bleedner.math.fmax((loop_ / wide).round(), 1.0)
+    }
+    let out: Vec<bleedner.math.V3> = Vec.with_capacity(n * 3)
+    for i in 0..n {
+        if ends[i] {
+            flat(q, i * 3, dirs[i], wide, mut out)
+            continue
+        }
+        // Round from where the middle of the triangle is, so none goes across the seam.
+        let c = q[i * 3].add(q[i * 3 + 1]).add(q[i * 3 + 2])
+        let a0 = bleedner.elementary.atan2(c.y, c.x)
+        let u: [f64; 3] = [0.0; 3]
+        let sum: f64 = 0.0
+        let count: f64 = 0.0
+        for k in 0..3 {
+            let p = q[i * 3 + k]
+            let d = std.f64.NAN
+            if (p.x * p.x + p.y * p.y).sqrt() > t.radius * 1e-6 {
+                d = bleedner.elementary.atan2(p.y, p.x) - a0
+                d = d - (d / TAU).round() * TAU
+                sum += d
+                count += 1.0
+            }
+            u[k] = d
+        }
+        for k in 0..3 {
+            // On the axis itself it is between the other two.
+            let d = if u[k] == u[k] { u[k] } else { sum / bleedner.math.fmax(count, 1.0) }
+            out.push(bleedner.math.v3(((a0 + d) / TAU + 0.5) * many, v[i * 3 + k] / high, 1.0))
+        }
+    }
+    out
+}
+
+/// Sets how far up the corners of triangle f are, from its corner j on, which is at `from`.
+fn climb(mut v: Vec<f64>, q: Vec<bleedner.math.V3>, dirs: Vec<bleedner.math.V3>, f: u64, j: u64, from: f64) {
+    let n = dirs[f]
+    let r: [f64; 3] = [0.0; 3]
+    for k in 0..3 {
+        let p = q[f * 3 + k]
+        r[k] = (p.x * p.x + p.y * p.y).sqrt()
+    }
+    // Outward or inward.
+    let c = q[f * 3].add(q[f * 3 + 1]).add(q[f * 3 + 2])
+    let nr = (n.x * c.x + n.y * c.y) / bleedner.math.fmax((c.x * c.x + c.y * c.y).sqrt(), 1e-300)
+    for k in 0..3 {
+        v[f * 3 + k] = from - n.z * (r[k] - r[j]) + nr * (q[f * 3 + k].z - q[f * 3 + j].z)
+    }
+}
+
+/// The UVs of each corner of a tube: rings of faces with four corners that lie side by side. None if m has hardly any.
+fn tube(m: bleedner.mesh.Mesh, ps: Vec<bleedner.math.V3>, tile: f64) -> Option<Vec<bleedner.math.V3>> {
+    let nf = m.faces.len()
+    // The faces across each side of those with four corners: the face times 4, plus the side there.
+    let keys: Vec<u64> = Vec.new()
+    let of: Vec<u64> = Vec.new()
+    let first: Vec<u64> = Vec.with_capacity(nf)
+    let tris = 0u64
+    let quads = 0u64
+    for f in 0..nf {
+        first.push(tris)
+        let c = m.faces[f].len()
+        tris += if c > 2 { c - 2 } else { 0 }
+        if c == 4 {
+            quads += 1
+            for k in 0..4 {
+                keys.push(bleedner.math.ekey(m.faces[f][k], m.faces[f][(k + 1) % 4]))
+                of.push(f * 4 + k)
+            }
+        }
+    }
+    if quads < 6 || quads * 2 < nf || tris * 3 != ps.len() {
+        return .None
+    }
+    let twin = bleedner.math.filled(nf * 4, std.u64.MAX)
+    let ord = bleedner.math.sort_order(keys)
+    let i = 0u64
+    while i + 1 < ord.len() {
+        if keys[ord[i]] == keys[ord[i + 1]] {
+            twin[of[ord[i]]] = of[ord[i + 1]]
+            twin[of[ord[i + 1]]] = of[ord[i]]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let out = bleedner.math.filled(ps.len(), bleedner.math.V3.splat(std.f64.NAN))
+    let done = bleedner.math.filled(nf, false)
+    let ring: Vec<u64> = Vec.new()
+    let rings: Vec<Vec<u64>> = Vec.new()
+    for f in 0..nf {
+        if done[f] || m.faces[f].len() != 4 {
+            continue
+        }
+        // Round by sides 1 and 3, or by 0 and 2: the shorter way that comes back.
+        let best: (u64, u64) = (std.u64.MAX, 0u64)
+        for s in 0..2 {
+            if go_round(twin, done, f * 4 + s, mut ring) && ring.len() < best.0 {
+                best = (ring.len(), s)
+            }
+        }
+        if best.0 == std.u64.MAX || best.0 < 5 {
+            continue
+        }
+        // From there ring by ring, first one way and then the other.
+        rings.clear()
+        let s0 = f * 4 + best.1
+        go_round(twin, done, s0, mut ring)
+        mark(mut done, ring)
+        rings.push(ring.clone())
+        let below: Vec<Vec<u64>> = Vec.new()
+        let closed = false
+        for side in 0..2 {
+            // Side `h` of a face is the one it was entered by, going round; the next ring lies across the side after or before it.
+            let at = s0
+            loop {
+                let e = at / 4 * 4 + (at + if side == 0 { 1 } else { 3 }) % 4
+                let o = twin[e]
+                if o == std.u64.MAX {
+                    break
+                }
+                if done[o / 4] {
+                    closed = closed || side == 0
+                    break
+                }
+                let next = o / 4 * 4 + (o + if side == 0 { 1 } else { 3 }) % 4
+                if !go_round(twin, done, next, mut ring) || ring.len() != rings[0].len() {
+                    break
+                }
+                mark(mut done, ring)
+                if side == 0 {
+                    rings.push(ring.clone())
+                } else {
+                    below.push(ring.clone())
+                }
+                at = next
+            }
+        }
+        below.reverse()
+        for r in rings {
+            below.push(r.clone())
+        }
+        lay_rings(m, below, first, ps, tile, closed, mut out)
+    }
+    // What is in no ring: the ends.
+    let some = 0u64
+    let i = 0u64
+    while i < ps.len() {
+        if out[i].x == out[i].x {
+            some += 1
+        } else {
+            let n = ps[i + 1].sub(ps[i]).cross(ps[i + 2].sub(ps[i]))
+            let t: Vec<bleedner.math.V3> = Vec.new()
+            flat(ps, i, n, tile, mut t)
+            for k in 0..3 {
+                out[i + k] = t[k]
+            }
+        }
+        i += 3
+    }
+    if some * 6 < ps.len() { .None } else { .Some(move out) }
+}
+
+fn mark(mut done: Vec<bool>, ring: Vec<u64>) {
+    for h in ring {
+        done[h / 4] = true
+    }
+}
+
+/// From side `h` of a face out by the one across from it and on, until it comes back to the face. `ring` gets the sides that
+/// each face was entered by.
+fn go_round(twin: Vec<u64>, done: Vec<bool>, h: u64, mut ring: Vec<u64>) -> bool {
+    ring.clear()
+    let at = h
+    loop {
+        if done[at / 4] || ring.len() > 65536 {
+            return false
+        }
+        ring.push(at)
+        let o = twin[at / 4 * 4 + (at + 2) % 4]
+        if o == std.u64.MAX {
+            return false
+        }
+        if o == h {
+            return true
+        }
+        if o / 4 == h / 4 {
+            return false
+        }
+        at = o
+    }
+}
+
+/// The lower or the upper corner of a side.
+fn row_at(m: bleedner.mesh.Mesh, h: u64, up: bool) -> u32 {
+    m.faces[h / 4][(h + if up { 1 } else { 0 }) % 4]
+}
+
+/// Lays the picture on rings of faces that lie side by side.
+fn lay_rings(m: bleedner.mesh.Mesh, rings: Vec<Vec<u64>>, first: Vec<u64>, ps: Vec<bleedner.math.V3>, tile: f64, closed: bool, mut out: Vec<bleedner.math.V3>) {
+    // Each ring has a lower and an upper row of corners; the upper one is the lower of the next.
+    let n = rings[0].len()
+    let round = 0.0
+    let highs: Vec<f64> = [0.0f64].to_vec()
+    let parts: Vec<Vec<f64>> = Vec.new()
+    for r in 0..rings.len() + 1 {
+        let up = r == rings.len()
+        let ring = rings[if up { r - 1 } else { r }]
+        let sums: Vec<f64> = [0.0f64].to_vec()
+        let sum: f64 = 0.0
+        for k in 0..n {
+            let a = m.verts[row_at(m, ring[k], up).to_u64()]
+            let b = m.verts[row_at(m, ring[(k + 1) % n], up).to_u64()]
+            sum += a.to(b)
+            sums.push(sum)
+        }
+        for k in 0..n + 1 {
+            sums[k] = if sum > 0.0 { sums[k] / sum } else { k.to_f64() / n.to_f64() }
+        }
+        round = bleedner.math.fmax(round, sum)
+        parts.push(move sums)
+        if r < rings.len() {
+            let h = 0.0
+            for k in 0..n {
+                h += m.verts[row_at(m, ring[k], false).to_u64()].to(m.verts[row_at(m, ring[k], true).to_u64()])
+            }
+            highs.push(highs[r] + h / n.to_f64())
+        }
+    }
+    let many = bleedner.math.fmax((round / tile).round(), 1.0)
+    let high = round / many
+    let all = highs[rings.len()]
+    if closed && all > 0.0 {
+        high = all / bleedner.math.fmax((all / high).round(), 1.0)
+    }
+    // Faces are seen from outside, so going round may run against the picture.
+    for r in 0..rings.len() {
+        for k in 0..n {
+            let h = rings[r][k]
+            let f = h / 4
+            let t = first[f]
+            for j in t * 3..t * 3 + 6 {
+                // Which of the four corners of the face it is.
+                let p = ps[j]
+                let best = 0u64
+                let d = 1e300
+                let ax = m.mat.view().axes()
+                for c in 0..4 {
+                    let q = m.verts[m.faces[f][(h + c) % 4].to_u64()]
+                    let e = bleedner.math.v3(q.dot(ax[0]), q.dot(ax[1]), q.dot(ax[2])).to(p)
+                    if e < d {
+                        d = e
+                        best = c
+                    }
+                }
+                // The corners from side h on: here below, here above, there above, there below.
+                let up = best == 1 || best == 2
+                let on = if best >= 2 { k + 1 } else { k }
+                out[j] = bleedner.math.v3(-parts[if up { r + 1 } else { r }][on] * many, highs[if up { r + 1 } else { r }] / high, 1.0)
+            }
+        }
+    }
+}

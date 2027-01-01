@@ -116,8 +116,16 @@ __attribute__((noinline)) float3 halo(const thread Scene &sc, float3 o, float3 d
         float3 q = p * a.unit - a.wind.xyz * a.wind.w;
         float thick = fog * (w.fog.w > 0.0f ? exp(-p.z / w.fog.w) : 1.0f) * (0.4f + 1.2f * mat_noise(q * float3(0.7f, 0.7f, 1.2f)).w);
         if (a.low > 0.0f) thick += 2.5f * a.low * exp(-p.z * a.unit / AIR_LOW) * streaks(a, p);
-        k *= many * thick * exp(-murk(fog, w.fog.w, o, d, t) - murk(a.low, AIR_LOW / a.unit, o, d, t)) * ahead(dot(ls.wi, d), 0.5f);
-        if (k * max3(ls.radiance) > 0.0f) sum += ls.radiance * k * visibility(sc, p, ls.wi, ls.dist);
+        k *= many * thick * exp(-murk(fog, w.fog.w, o, d, t) - murk(a.low, AIR_LOW / a.unit, o, d, t));
+        if (k * max3(ls.radiance) <= 0.0f) continue;
+        sum += ls.radiance * (k * ahead(dot(ls.wi, d), 0.5f)) * visibility(sc, p, ls.wi, ls.dist);
+#ifdef BLEEDNER_FROST
+        if (frosted(*sc.cfg)) {
+            float over, r = rng.f();
+            float3 way = bent_way(*sc.cfg, ls.wi, ls.dist > 1e29f, r, rng.pair(), over);
+            sum += ls.radiance * (k * over * ahead(dot(way, d), 0.5f)) * veil(sc, p, way, ls.wi, ls.dist);
+        }
+#endif
     }
     return sum;
 }

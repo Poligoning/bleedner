@@ -2,11 +2,11 @@
 //
 // The driver of the card is found when the program runs, by dlopen: nothing of AMD or NVIDIA is linked, and a
 // machine with neither starts and renders as ever. HIP was made after CUDA, so every call used here takes the same
-// arguments in both, but for making a card current and for how an error is named. CUDA has not been tried here.
+// arguments in both, but for making a card current and for how an error is named.
 //
 // On a Mac there is Metal in their place: gpu_metal.blood says to it what this file asks of a card (`Driver.metal`).
 //
-// These two are the only files with addresses in them. Memory that C keeps an address of is C's own (aligned_alloc), never
+// These two and gpu_optix.blood, for NVIDIA's ray hardware, are the only files with addresses in them. Memory that C keeps an address of is C's own (aligned_alloc), never
 // Blood's, and every length that goes to a driver is that of the list it goes with.
 
 namespace bleedner.gpu
@@ -18,6 +18,8 @@ pub struct Picture {
     pub build_ms: f64,
     pub trace_ms: f64,
     pub finish_ms: f64,
+    /// Which denoiser cleaned it, or "".
+    pub cleaner: str,
 }
 
 /// The cards of this machine. One lock holds what is on them, so calls from several threads wait for each other.
@@ -37,11 +39,20 @@ pub shareable service Gpu {
     fn wide_steps()
     /// Whether the command line asks for a card.
     fn asked() -> bool
+    /// Whether the card builds its own trees for this scene: then it needs none of ours.
+    fn grows(p: bleedner.render.Packed) -> bool
+    /// Does without OptiX from now on, as a picture failed with it. False if the card does not answer: then there is no use in another try.
+    fn ungrown(why: str) -> bool
     /// One line per card, then why a maker has none.
     fn devices() -> str
     /// Renders a moment of a frame, and after the last one finishes the picture. `tree` is that of the triangles, `extra`
     /// what else was built for them. The moments of a frame are added up in its `lane`, so those of others may come between.
     fn picture(move p: bleedner.render.Packed, tree: bleedner.gpu_tree.Tree, extra: bleedner.gpu_film.Extra, lane: u64, moment: u64, last: bool) -> Result<Picture, str>
+    /// Whether Intel's denoiser is to clean a picture that asks for `which` of `oidn.NAMES`, and an error if it was asked for by name and
+    /// is not there. It is found and made ready by this.
+    fn cleaner(which: u64, threads: u64) -> Result<bool, str>
+    /// Has it clean the colours of these rows: see `Cleaner.clean` in oidn.blood. Gives its name, or "" if it failed and our own may do it.
+    fn clean(mut rows: Vec<Vec<f32>>, w: u64, clear: bool, first: bool, which: u64, threads: u64) -> Result<str, str>
     /// Runs kernels of the drawing, on the lists of a lane. See gpu_draw.blood.
     fn draw(move p: Plan, lane: u64) -> Result<Drawn, str>
     /// Waits a little, so that other pictures get on.
@@ -52,6 +63,9 @@ pub shareable service Gpu {
     fn give_up(why: str)
     /// Whether scenes with strands go through queues, or none for what the driver would choose: for the check of a card.
     fn queues(on: Option<bool>)
+    /// Whether NVIDIA's cards find the way of rays by OptiX, or none for what the size of the scene says: for the check too. It says
+    /// whether the card in use can do so.
+    fn rays(on: Option<bool>) -> bool
     /// Whether there are a card and kernels for it, without giving it any work: what is missing if not.
     fn ready() -> Result<(), str>
     /// What is known of the kernels in use, for a report.
@@ -77,6 +91,8 @@ pub struct Settings {
     patience: f64,
     /// BLEEDNER_GPU_QUEUES, 0 or 1: whether scenes with strands are traced with queues, whatever the driver would choose.
     queues: Option<bool>,
+    /// BLEEDNER_GPU_RAYS, 0 or 1: whether NVIDIA's cards trace by OptiX, whatever is in the scene and however large it is.
+    rays: Option<bool>,
     /// BLEEDNER_GPU_TIMES, whether to say what the card does and how long it takes.
     told: bool,
 }
@@ -94,11 +110,15 @@ fn settings() -> Settings needs { C, Card } {
             .Some(v) => .Some(v != "0"),
             .None => .None,
         },
+        rays: match variable(c"BLEEDNER_GPU_RAYS") {
+            .Some(v) => .Some(v != "0"),
+            .None => .None,
+        },
         told: variable(c"BLEEDNER_GPU_TIMES").is_some(),
     }
 }
 
-priv fn variable(name: std.ffi.CStr) -> Option<str> needs { C, Card } {
+fn variable(name: std.ffi.CStr) -> Option<str> needs { C, Card } {
     if std.os.target() is .Windows {
         return bleedner.windows.variable(name)
     }
@@ -222,6 +242,9 @@ pub shareable extern service Card {
     fn both(fp: u64, mut free: u64, mut all: u64) -> i32
     @indirect
     fn global(fp: u64, mut p: u64, mut bytes: u64, module: u64, name: std.ffi.CStr) -> i32
+    // Of OptiX, all functions of which are called with this: what has fewer arguments does not look at the rest.
+    @indirect
+    fn twelve(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64, k: u64, l: u64) -> i32
     @indirect
     fn word(fp: u64, code: i32) -> u64
     @indirect
@@ -274,7 +297,7 @@ pub fn end(code: u8) needs { C, Card } {
 }
 
 /// Memory of C's, or 0.
-priv fn room(align: u64, bytes: u64) -> u64 needs { C, Card } {
+fn room(align: u64, bytes: u64) -> u64 needs { C, Card } {
     if std.os.target() is .Windows {
         return bleedner.windows.room(bytes)
     }
@@ -283,12 +306,12 @@ priv fn room(align: u64, bytes: u64) -> u64 needs { C, Card } {
 }
 
 /// What `room` gave.
-priv fn give_back(p: u64) needs { C, Card } {
+fn give_back(p: u64) needs { C, Card } {
     if std.os.target() is .Windows { bleedner.windows.give_back(p) } else { C.free(p) }
 }
 
 /// The library of this name, or 0.
-priv fn open(name: str) -> u64 needs { C, Card } {
+fn open(name: str) -> u64 needs { C, Card } {
     if std.os.target() is .Windows {
         return bleedner.windows.library(name)
     }
@@ -312,7 +335,7 @@ pub fn find(lib: u64, name: str) -> u64 needs { C } {
 }
 
 /// The text that C keeps at `p`, up to `most` bytes.
-priv fn text_at(p: u64, most: u64) -> str needs { C, Card } {
+fn text_at(p: u64, most: u64) -> str needs { C, Card } {
     if p == 0 {
         return ""
     }
@@ -369,13 +392,27 @@ const DEAL: u64 = 14
 const GATHER: u64 = 15
 
 /// The plain set, that with the strands of fur, one for NVIDIA cards and simple scenes with the step of a path
-/// inlined into its loop, that with fur and weather, and the plain one for `--better`.
-const SETS: [str; 5] = ["kernels", "fur", "inline", "air", "better"]
+/// inlined into its loop, that with fur and weather, the plain one for `--better`, two that know frosted glass, a plain one
+/// and one with fur and weather, all that OptiX leaves to CUDA, and the plain path tracer in pieces, for NVIDIA cards too:
+/// with queues, in which OptiX walks or CUDA. The last two know the patterns and layers of rich.blood, the second also all the
+/// others but `--better`.
+const SETS: [str; 12] = ["kernels", "fur", "inline", "air", "better", "frost", "frostair", "last", "split", "around", "looks", "looksair"]
 const PLAIN: u64 = 0
 const FUR: u64 = 1
 const INLINE: u64 = 2
 const AIR: u64 = 3
 const BETTER: u64 = 4
+const FROST: u64 = 5
+const FROSTAIR: u64 = 6
+const LAST: u64 = 7
+const SPLIT: u64 = 8
+/// The same with OptiX for shading too. It has no kernels for CUDA: those of `SPLIT` do the rest.
+const AROUND: u64 = 9
+const LOOKS: u64 = 10
+const LOOKSAIR: u64 = 11
+
+/// Which of the first four the kernels of a set are named as, and have the same of. A Mac's know no weather.
+fn kin(set: u64) -> u64 { if set == FROSTAIR || set == LOOKSAIR { if MAC { FUR } else { AIR } } else if set == FROST || set == LOOKS { PLAIN } else { set } }
 
 /// How long a launch may take, in ms. Upstream gives cards that do not draw the screen 400, but AMD's driver on Linux
 /// does not say of a card that it does.
@@ -383,6 +420,8 @@ priv const SLICE: f64 = 100.0
 
 priv const FILE: str = "bleedner-gpu.kernels"
 priv const FILE_MOST: u64 = 0x400_0000
+/// The most entries of its list, the same number as `MOST` in gpu/build.py, which writes no file with more.
+priv const LIST_MOST: u64 = 512
 priv const CODE_MOST: u64 = 0x200_0000
 
 priv fn le(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
@@ -407,38 +446,59 @@ fn differing(runs: [u8], near: [u8], most: u64) -> Option<Vec<u8>> {
     .Some(code)
 }
 
-/// The inflated data of entry `at` of the file.
-priv fn part(file: [u8], at: u64) -> Option<Vec<u8>> {
+/// `n` bytes of a file from `from` on; fewer if it ends before.
+priv fn piece(fd: std.os.Fd, from: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < n && std.sys.Fs.read_at(fd, from + b.len(), n - b.len(), mut b)? > 0 {}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The inflated data of entry `at`: `file` is the head of the file with its entries, `long` its whole length. Only this data is read,
+/// as all kinds of cards together are over 20 MB.
+priv fn part(fd: std.os.Fd, file: [u8], long: u64, at: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
     let from = le(file, at + 20)
     let n = le(file, at + 24)
     let raw = le(file, at + 44)
-    if from + n > file.len() || n < 8 || raw > CODE_MOST {
+    if from + n > long || n < 8 || raw > CODE_MOST {
         return .None
     }
-    if std.hash.crc32(file[from..from + n]).to_u64() != le(file, at + 32) {
+    let packed = piece(fd, from, n)?
+    if packed.len() != n || std.hash.crc32(packed).to_u64() != le(file, at + 32) {
         return .None
     }
-    let d = bleedner.uv.inflate(file[from..from + n], raw)
+    let d = bleedner.uv.inflate(packed[0..n], raw)
     if d.len() == raw { .Some(d) } else { .None }
 }
 
 /// Which kernels belong to this program: the same number as `ABI` in gpu/build.py. It goes up whenever what the host hands over
 /// changes, and also whenever the kernels' pictures do, so that card and CPU never differ without a message because of an old file.
 /// 2: lists of rounded edges, and the tables of `--better`. 3: light through clear glass. 4: a shadow by one walk, and a denoiser
-/// that keeps textures. 7: the lists of triangles and things of `--fast`. 8: two passes, the second where the noise is.
-priv const ABI: u64 = 8
+/// that keeps textures. 7: the lists of triangles and things of `--fast`. 8: two passes, the second where the noise is. 9: light through
+/// frosted glass, and what scatters under a surface, and a denoiser that leaves no patches on walls. 10: programs for OptiX, and the
+/// path tracer in pieces for scenes without strands. 11: patterns with a relief of their own, layers over a material, and metal brushed round. 12: the grooves of brushed metal. 13: light under a surface goes on through parts that touch.
+priv const ABI: u64 = 13
 
 /// The code of a set for one kind of card, as gfx1036 or gfx90a:sramecc+:xnack-, or ptx: see gpu/build.py for the file.
 /// With it, whether it walks trees with four children a node.
-fn code_of(file: [u8], set: str, kind: str) -> Result<(Vec<u8>, bool), str> {
+fn code_of(path: str, set: str, kind: str) -> Result<(Vec<u8>, bool), str> needs { std.sys.Fs } {
+    try { found_in(path, set, kind)? } catch { std.sys.IoError { .. } => .Err("cannot read the kernels for the card, $FILE") }
+}
+
+priv fn found_in(path: str, set: str, kind: str) -> Result<(Vec<u8>, bool), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    // The head and the most entries that there may be.
+    let top = piece(fd, 0, std.num.min(size, 32 + LIST_MOST * 52))?
+    let file = top[0..top.len()]
     let broken = "bleedner-gpu.kernels is broken or of another version of Bleedner: copy it again beside the program"
-    if file.len() < 32 || file.len() > FILE_MOST || !file.starts_with(b"BLEEDNR\x00") || le(file, 8) < 1 || le(file, 8) > 2 || le(file, 12) != ABI || le(file, 20) != file.len() || le(file, 28) != 0 {
+    if file.len() < 32 || size > FILE_MOST || !file.starts_with(b"BLEEDNR\x00") || le(file, 8) < 1 || le(file, 8) > 2 || le(file, 12) != ABI || le(file, 20) != size || le(file, 28) != 0 {
         return .Err(broken)
     }
     let n = le(file, 16)
     // Since format 2 an entry ends with the kind of tree. Before it all had the plain one.
     let long = if le(file, 8) == 2 { 52u64 } else { 48u64 }
-    if n > 256 || 32 + n * long > file.len() {
+    if n > LIST_MOST || 32 + n * long > file.len() {
         return .Err(broken)
     }
     let head: Vec<u8> = Vec.new()
@@ -459,20 +519,21 @@ fn code_of(file: [u8], set: str, kind: str) -> Result<(Vec<u8>, bool), str> {
         if tree != 2 && tree != 4 {
             return .Err(broken)
         }
-        let .Some(d) = part(file, at) else { return .Err(broken) }
+        let .Some(d) = part(fd, file, size, at)? else { return .Err(broken) }
         let code = move d
         if near != 0xffff_ffff {
             if near >= n || le(file, 32 + near * long + 40) != 0xffff_ffff || full > CODE_MOST {
                 return .Err(broken)
             }
-            let .Some(other) = part(file, 32 + near * long) else { return .Err(broken) }
+            let .Some(other) = part(fd, file, size, 32 + near * long)? else { return .Err(broken) }
             let .Some(whole) = differing(code, other, full) else { return .Err(broken) }
             code = move whole
         }
         if code.len() != full || full < 64 {
             return .Err(broken)
         }
-        if name != "ptx" && name != "apple" {
+        let text_only = name == "ptx" || name == "optix" || name == "apple"
+        if !text_only {
             // In the head of the code, and in its note about the target.
             code[48] = (le(file, at + 16) & 255).to_u8()
             let key = b"amdgcn-amd-amdhsa--"
@@ -491,7 +552,7 @@ fn code_of(file: [u8], set: str, kind: str) -> Result<(Vec<u8>, bool), str> {
             return .Err(broken)
         }
         // Neither driver is told how long the code is.
-        let whole = if name == "ptx" || name == "apple" {
+        let whole = if text_only {
             code[full - 1] == 0u8
         } else {
             code[0..4].starts_with(b"\x7fELF") && std.bytes.load_u64_le(code, 40) <= full && std.bytes.load_u64_le(code, 40) + std.bytes.load_u16_le(code, 58).to_u64() * std.bytes.load_u16_le(code, 60).to_u64() <= full
@@ -501,7 +562,7 @@ fn code_of(file: [u8], set: str, kind: str) -> Result<(Vec<u8>, bool), str> {
     if name.is_empty() {
         return .Err("the driver does not say what kind of card it is")
     }
-    .Err(if name == "ptx" { "bleedner-gpu.kernels has no kernels for NVIDIA cards" } else if name == "apple" { "bleedner-gpu.kernels has no kernels for Macs" } else { "this kind of AMD card ($name) has no kernels in bleedner-gpu.kernels" })
+    .Err(if name == "optix" { "bleedner-gpu.kernels has no programs for OptiX" } else if name == "ptx" { "bleedner-gpu.kernels has no kernels for NVIDIA cards" } else if name == "apple" { "bleedner-gpu.kernels has no kernels for Macs" } else { "this kind of AMD card ($name) has no kernels in bleedner-gpu.kernels" })
 }
 
 priv fn length_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -527,20 +588,26 @@ priv fn place_of(mut b: Vec<u8>) -> i64 needs { C, Card } {
     if there == 0 { 0 } else { text(b).len().to_i64() }
 }
 
-/// The file of the kernels: beside the program, or where BLEEDNER_GPU_KERNELS says.
-priv fn kernel_file(e: Settings) -> Result<Vec<u8>, str> needs { C, Card, std.sys.Fs } {
+/// The folder of this program, with the / or \ at its end, or "".
+fn folder() -> str needs { C, Card } {
+    if std.os.target() is .Windows {
+        return bleedner.windows.folder()
+    }
+    let b: Vec<u8> = bleedner.math.filled(4096, 0u8)
+    let f = own(c"readlink")
+    let n = if MAC { place_of(mut b) } else if f == 0 { 0i64 } else { Card.read_link(f, c"/proc/self/exe", mut b, size(4096)) }
+    let cut = if n < 0 { 0u64 } else { std.num.min(n.to_u64(), 4096) }
+    while cut > 0 && b[cut - 1] != 47u8 {
+        cut -= 1
+    }
+    std.text.from_utf8_lossy(b[0..cut])
+}
+
+/// Where the kernels are: beside the program, or where BLEEDNER_GPU_KERNELS says.
+priv fn kernel_path(e: Settings) -> Result<str, str> needs { C, Card, std.sys.Fs } {
     let path = match e.kernels {
         .Some(p) => p.clone(),
-        .None => if std.os.target() is .Windows { bleedner.text.cat2(bleedner.windows.folder(), FILE.clone()) } else {
-            let b: Vec<u8> = bleedner.math.filled(4096, 0u8)
-            let f = own(c"readlink")
-            let n = if MAC { place_of(mut b) } else if f == 0 { 0i64 } else { Card.read_link(f, c"/proc/self/exe", mut b, size(4096)) }
-            let cut = if n < 0 { 0u64 } else { std.num.min(n.to_u64(), 4096) }
-            while cut > 0 && b[cut - 1] != 47u8 {
-                cut -= 1
-            }
-            bleedner.text.cat2(std.text.from_utf8_lossy(b[0..cut]), FILE.clone())
-        },
+        .None => bleedner.text.cat2(folder(), FILE.clone()),
     }
     // A pipe or a disk without end is not read.
     let long = length_of(path) catch { std.sys.IoError { .. } => 0u64 }
@@ -548,6 +615,12 @@ priv fn kernel_file(e: Settings) -> Result<Vec<u8>, str> needs { C, Card, std.sy
         // Without the path: this may be put into an issue, and folders have the names of people.
         return .Err("the kernels for the card are missing: $FILE should be beside the program, or where BLEEDNER_GPU_KERNELS says")
     }
+    .Ok(path)
+}
+
+/// The whole file, for its sum.
+priv fn kernel_file(e: Settings) -> Result<Vec<u8>, str> needs { C, Card, std.sys.Fs } {
+    let path = kernel_path(e)?
     try { .Ok(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .Err("cannot read the kernels for the card, $FILE") }
 }
 
@@ -797,7 +870,7 @@ const QUEUES: [str; 4] = ["bleedner_stream_start", "bleedner_stream_near", "blee
 
 /// Has the card take a set of kernels: its module, and whether they walk trees with four children a node.
 fn Driver.module(d: Driver, id: i32, set: str, e: Settings) -> Result<(u64, bool), str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
-    let (code, wide) = code_of(kernel_file(e)?, set, if d.cuda { "ptx" } else { d.kind(id) })?
+    let (code, wide) = code_of(kernel_path(e)?, set, if d.cuda { "ptx" } else { d.kind(id) })?
     if d.apple() {
         return .Ok((d.metal.library(code, e.patience * COMPILE)?, wide))
     }
@@ -834,9 +907,12 @@ fn Driver.module(d: Driver, id: i32, set: str, e: Settings) -> Result<(u64, bool
 /// The same, and finds each of them.
 fn Driver.load(d: Driver, id: i32, set: u64, e: Settings) -> Result<Kernels, str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
     let (module, wide) = d.module(id, SETS[set], e)?
+    let set = kin(set)
     let found: [u64; 16] = [0u64; 16]
     for i in 0u64..16 {
-        if i >= NEED && (set == FUR || set == AIR || d.apple()) || i >= FLAKES && i < NEED && set != AIR {
+        let weather = i >= FLAKES && i < NEED
+        let traces = i == TRACE || i == FLAKES
+        if i >= NEED && (set == FUR || set == AIR || d.apple()) || weather && set != AIR && set != LAST || traces && (set == LAST || set == SPLIT) {
             continue
         }
         let name = if i > 0 { KERNELS[i] } else if set == FUR { "bleedner_trace_fur" } else if set == AIR { "bleedner_trace_air" } else { KERNELS[0] }
@@ -863,10 +939,10 @@ fn Driver.load(d: Driver, id: i32, set: u64, e: Settings) -> Result<Kernels, str
         return .Err("the kernels for this card are not for the tree that their file names: bleedner-gpu.kernels is of another version of Bleedner")
     }
     let queues: [u64; 4] = [0u64; 4]
-    if (set == FUR || set == AIR) && !d.apple() {
+    if (set == FUR || set == AIR || set == SPLIT) && !d.apple() {
         for i in 0..4 {
             let f = 0u64
-            let name = bleedner.text.cat2(QUEUES[i].clone(), if set == FUR { "_fur" } else { "_air" })
+            let name = bleedner.text.cat2(QUEUES[i].clone(), if set == FUR { "_fur" } else if set == AIR { "_air" } else { "" })
             let code = provide { std.mem.Arena } {
                 try { Card.function(d.function, mut f, module, std.ffi.CStr.from_str(name)?) } catch { std.Malformed { .. } => 1i32 }
             }
@@ -1001,6 +1077,8 @@ struct State {
     due: bool,
     /// The card that could not be used then, or did not take the kernels of the drawing, and why.
     refused: Option<(u64, str)>,
+    /// Intel's denoiser.
+    cleaner: bleedner.oidn.Cleaner,
 }
 
 /// What a thread has got ready while the script ran.
@@ -1060,7 +1138,7 @@ fn State.settle(mut s: State, early: view std.sync.Mutex<Early>) {
 }
 
 fn State.new() -> std.sync.Mutex<State> {
-    std.sync.Mutex.new(State { settings: .None, asked: false, number: .None, never: false, said: false, plain: false, even: false, gpu: .None, due: false, refused: .None })
+    std.sync.Mutex.new(State { settings: .None, asked: false, number: .None, never: false, said: false, plain: false, even: false, gpu: .None, due: false, refused: .None, cleaner: bleedner.oidn.Cleaner.new() })
 }
 
 fn State.known(mut s: State) -> Settings needs { C, Card } {
@@ -1073,7 +1151,7 @@ fn State.known(mut s: State) -> Settings needs { C, Card } {
 struct Loaded {
     card: Found,
     /// Of the sets of `SETS`; 0 for those not loaded yet.
-    kernels: [Kernels; 5],
+    kernels: [Kernels; 12],
     /// C's memory for what a launch hands over.
     job: u64,
     /// How many seconds to wait for the card before it counts as lost.
@@ -1084,15 +1162,19 @@ struct Loaded {
     slots: Vec<Slot>,
     /// The kernels of the drawing and their lists: see gpu_draw.blood.
     easel: Easel,
+    /// NVIDIA's ray hardware: see gpu_optix.blood.
+    rays: Rays,
     lanes: Vec<Lane>,
     /// Whether the tree of the triangles there has four children a node.
     wide: bool,
+    /// Whether that tree is one that the card has built, by OptiX.
+    grown: bool,
     /// It has not answered: nothing more is asked of it, not even to free something.
     dead: bool,
 }
 
 fn Loaded.new(card: Found, e: Settings) -> Loaded {
-    let g = Loaded { card: card.clone(), patience: e.patience, wide: false, kernels: [NONE; 5], job: 0, host: .None, slots: Vec.new(), lanes: Vec.new(), dead: false, easel: Easel.new() }
+    let g = Loaded { card: card.clone(), patience: e.patience, wide: false, grown: false, rays: Rays.new(), kernels: [NONE; 12], job: 0, host: .None, slots: Vec.new(), lanes: Vec.new(), dead: false, easel: Easel.new() }
         for _ in 0..SLOTS {
             g.slots.push(Slot { p: 0, bytes: 0, words: Vec.new(), used: false })
         }
@@ -1171,12 +1253,20 @@ fn about(mut s: State) -> str needs { C, Card, std.sys.Fs } {
     let d = g.card.driver
     let kind = if d.cuda { "ptx" } else { d.kind(g.card.id) }
     let sets = ""
-    for i in 0u64..5 {
-        if g.kernels[i].each[0] != 0 {
+    for i in 0u64..12 {
+        if g.kernels[i].each[FINISH] != 0 {
             let tree = if g.kernels[i].wide { "ray hardware" } else { "plain" }
             let more = if g.kernels[i].queues[0] != 0 { " with queues" } else { "" }
             sets.push(", ${SETS[i]} $tree$more")
         }
+    }
+    for i in 0u64..10 {
+        if g.rays.sets[i].pipeline != 0 {
+            sets.push(", ${SETS[i]} by OptiX")
+        }
+    }
+    if g.rays.why is .Some(w) {
+        sets.push(", no OptiX as ${w.lines()[0]}")
     }
     s.gpu = .Some(move g)
     "$kind$sets; $file"
@@ -1201,9 +1291,8 @@ fn list(e: Settings) -> str needs { C, Card } {
     s
 }
 
-/// Makes the card current for this thread and has it take this set of kernels.
-fn Loaded.ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
-    let start = std.perf.now_ns()
+/// Makes the card current for this thread.
+fn Loaded.begin(mut g: Loaded) -> Result<(), str> needs { C, Card } {
     if g.card.driver.apple() && g.card.driver.metal.queue == 0 {
         match g.card.driver.metal.started() {
             .Ok(m) => { g.card.driver.metal = m },
@@ -1220,7 +1309,15 @@ fn Loaded.ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> needs {
             return .Err("no memory for the card's work")
         }
     }
-    if g.kernels[set].each[0] == 0 {
+    .Ok(())
+}
+
+/// The same, and has it take this set of kernels.
+fn Loaded.ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    let start = std.perf.now_ns()
+    g.begin()?
+    let d = g.card.driver
+    if g.kernels[set].each[FINISH] == 0 {
         match d.load(g.card.id, set, e) {
             .Ok(k) => { g.kernels[set] = k },
             .Err(e) => return .Err("${g.card.name}: $e"),
@@ -1257,7 +1354,7 @@ fn Driver.room(d: Driver, bytes: u64, what: str) -> Result<u64, str> needs { C, 
 }
 
 /// Has slot `i` hold at least this much. If the card is full, what this picture does not use makes room.
-priv fn Loaded.room(mut g: Loaded, i: u64, bytes: u64, what: str) -> Result<u64, str> needs { C, Card } {
+fn Loaded.room(mut g: Loaded, i: u64, bytes: u64, what: str) -> Result<u64, str> needs { C, Card } {
     let d = g.card.driver
     g.slots[i].used = true
     if g.slots[i].p != 0 && g.slots[i].bytes >= bytes {
@@ -1436,7 +1533,7 @@ priv const OUT: u64 = 104
 priv const SIZE: u64 = 106
 priv const SETTINGS: u64 = 108
 priv const BATCH: u64 = 112
-priv const KNOBS: u64 = 116
+const KNOBS: u64 = 116
 priv const WEATHER: u64 = 118
 priv const DEPTH: u64 = 120
 
@@ -1458,6 +1555,8 @@ struct Work {
     kernels: [u64; 16],
     stopped: u64,
     queues: [u64; 4],
+    /// Whether the kernels are those in pieces for a scene without strands, which have no whole path tracer beside them.
+    apart: bool,
     /// C's memory for the job.
     at: u64,
     busy: f64,
@@ -1469,6 +1568,15 @@ struct Work {
     card: f64,
     /// Of each kernel how often it ran, how long in all and at most, in ms.
     spent: [(u64, f64, f64); 16],
+    /// Of the queues: how many places there is room for, with how many ways to lights, the longest launch, and how long the walks of paths, the shading and the ways
+    /// to lights took in all, in ms. Only known if somebody asks.
+    places: u64,
+    each: u64,
+    longest: f64,
+    pieces: (f64, f64, f64),
+    /// What OptiX has of this set, if it traces in place of the kernels.
+    optix: Optix,
+    programs: Programs,
 }
 
 /// Runs a kernel over the size in the job. A launch is kept to a fraction of a second, or a card that also draws the
@@ -1478,6 +1586,12 @@ fn Work.run(mut r: Work, kernel: u64, job: [u32; 124], wait: bool) -> Result<(),
     let d = r.driver
     let x = (j[SIZE].to_u64() + 7) / 8
     let high = (j[SIZE + 1].to_u64() + 7) / 8
+    if kernel == FILTER && !d.apple() && j[KNOBS] > 2 {
+        // Groups that lie within each other, as many each way as its taps are apart: see gpu/kernels/gpu/filter.h.
+        let gap = j[KNOBS].to_u64()
+        x = (x + gap - 1) / gap * gap
+        high = (high + gap - 1) / gap * gap
+    }
     // The first pixel row of those that trace is in the job already, the others start at the top.
     let most = if kernel == TRACE { std.num.max(high, 1) } else { std.num.max((if d.apple() { 8192u64 } else { 32768u64 }) / x, 1) }
     let first = 0u64
@@ -1490,6 +1604,10 @@ fn Work.run(mut r: Work, kernel: u64, job: [u32; 124], wait: bool) -> Result<(),
         r.card = 0.0
         if d.apple() {
             named(d.metal.launch(r.kernels[kernel], x, std.num.min(most, high - first), r.at, JOB * 4), KERNELS[kernel])?
+        } else if r.programs.pipeline != 0 && (kernel == TRACE || kernel == FLAKES) {
+            // OptiX takes pixels, not groups of them.
+            let rows = std.num.min(most * 8, j[SIZE + 1].to_u64() - first * 8)
+            r.start_rays(if kernel == TRACE { r.programs.trace } else { r.programs.flakes }, j[SIZE].to_u64(), rows, KERNELS[kernel])?
         } else {
             let args: [u64; 1] = [r.at]
             d.ok(Card.launch(d.launch, r.kernels[kernel], x.to_u32(), std.num.min(most, high - first).to_u32(), 1, 64, 1, 1, 0, 0, args, 0), KERNELS[kernel])?
@@ -1569,34 +1687,42 @@ priv fn Work.piece(mut r: Work, mut j: [u32; 124], w: u64, first: u64, batch: u6
 /// so it is the size of the picture that counts, more than how much fur is in it (docs/GPU.md has the times). It is not
 /// decided by how long the card takes: both ways round differently, and the same scene has to give the same bytes.
 /// With weather and the card's ray hardware `bleedner_trace` is as quick or quicker at every size up to 2560x1440 (snow).
-fn queues_pay(pixels: u64, set: u64, wide: bool) -> bool { pixels >= QUEUE_FROM && !(set == AIR && wide) }
+fn queues_pay(pixels: u64, set: u64, wide: bool) -> bool { pixels >= QUEUE_FROM && !(kin(set) == AIR && wide) }
 
 /// From this many pixels on, a little less than 1280 x 720.
-priv const QUEUE_FROM: u64 = 900000
+const QUEUE_FROM: u64 = 900000
 /// The most pixels that go through the queues at once, and the least that are worth it.
 priv const QUEUE_MOST: u64 = 0x20_0000
 priv const QUEUE_LEAST: u64 = 0x8_0000
 
+/// The most rounds that are launched without a stop.
+const ROUNDS: u64 = 64
+
+/// Where among the counters the words of a deal lie, and how many portions of it are taken: as in kernels/stream/stream.h.
+priv const FLOW_DEAL: u64 = 200
+priv const FLOW_NEXT: u64 = 240
+/// How many portions are dealt out to the queues at once, 64 bytes each.
+priv const DEALT: u64 = 0x40_0000
+
 /// The bytes of the four blocks for `n` pixels with `each` ways to lights: see gpu/kernels/README.md.
-priv fn queue_bytes(n: u64, each: u64) -> [u64; 4] { [284 * n, 1024 + 64 * n, 16 * n, 64 * n * each] }
+priv fn queue_bytes(n: u64, each: u64, split: bool) -> [u64; 4] { [(if split { 300 } else { 284 }) * n, 1024 + 64 * n, 16 * n, 64 * n * each] }
 
 /// Traces all samples with queues: a kernel walks the rays of a round, one shades what they met and one walks the ways
 /// to lights. False if the card has no room for it or it does not come to an end: `bleedner_trace` has to do it then, which
-/// begins anew.
-fn Work.queued(mut r: Work, mut g: Loaded, job: [u32; 124]) -> Result<bool, str> needs { C, Card, std.sys.Stdio } {
+/// begins anew. It traces `samples` samples, from `begin` on.
+fn Work.queued(mut r: Work, mut g: Loaded, job: [u32; 124], begin: u64, samples: u64) -> Result<bool, str> needs { C, Card, std.sys.Stdio } {
     let j = job
     let d = r.driver
     let w = j[20].to_u64()
     let h = j[21].to_u64()
-    let samples = j[22].to_u64()
     let lights = j[25].to_u64()
-    let each = std.num.max((if lights > 4 { 2 } else { lights }) + (if j[64] != 0 { 1 } else { 0 }) + (if j[26] != 0 { 1 } else { 0 }), 1)
+    let each = std.num.max((if lights > 4 { 2 } else { lights }) + (if j[64] != 0 { 1 } else { 0 }) + (if j[26] != 0 { 1 } else { 0 }), 1) * if j[30] & 2 != 0 { 2 } else { 1 }
     // As much of the picture at once as takes no more than half of the memory that is free.
     let pixels = std.num.min(w * h, QUEUE_MOST)
     let rows = 0u64
     while rows == 0 {
         let some = if w * h <= pixels { h } else { std.num.min(std.num.max(pixels / w / 8 * 8, 8), h) }
-        let bytes = queue_bytes(w * some, each)
+        let bytes = queue_bytes(w * some, each, r.split())
         let more = 0u64
         for i in 0..4 {
             if g.slots[S_QUEUES + i].bytes < bytes[i] {
@@ -1625,87 +1751,114 @@ fn Work.queued(mut r: Work, mut g: Loaded, job: [u32; 124]) -> Result<bool, str>
             }
         }
     }
+    r.places = w * rows
+    r.each = each
     for i in 0..4 {
         put64(mut j, IMAGES + i * 2, g.slots[S_QUEUES + i].p)
     }
     let counts = g.slots[S_QUEUES + 1].p
     let start = std.perf.now_ns()
-    // Paths in fur have no fixed end, only a chance to end at each step.
-    let limit = samples * 256 + 4096
     let rounds = 0u64
     let parts = 0u64
-    let longest = 0.0
+    r.longest = 0.0
+    r.pieces = (0.0, 0.0, 0.0)
     let y = 0u64
     while y < h {
         let some = std.num.min(rows, h - y)
         let n = w * some
         j[SIZE] = w.to_u32()
         j[SIZE + 1] = some.to_u32()
-        set4(mut j, BATCH, each, samples, 0, y)
+        set4(mut j, BATCH, each, samples, begin, y)
         j[KNOBS] = 0
         j[KNOBS + 1] = 0
-        r.count(counts, 0)?
-        longest = bleedner.math.fmax(longest, r.groups(0, j, (w + 7) / 8 * ((some + 7) / 8))?)
+        r.count(counts, 0, [0u32; 12], 0)?
+        r.longest = bleedner.math.fmax(r.longest, r.groups(0, j, (w + 7) / 8 * ((some + 7) / 8))?)
         r.wait(QUEUES[0])?
-        r.count(counts, n)?
-        // So many rounds without a stop as stay well inside the time that a launch may take.
-        let most = 1u64
-        let side = 0u32
-        let done = 0u64
-        while n > 0 {
-            if done > limit {
-                if r.told {
-                    std.sys.Stdio.eprintln("gpu: the queues have not come to an end after $done rounds")
-                }
-                return .Ok(false)
-            }
-            let t = std.perf.now_ns()
-            for k in 0..most {
-                j[KNOBS] = k.to_u32()
-                j[KNOBS + 1] = side
-                longest = bleedner.math.fmax(longest, r.groups(1, j, (n + 63) / 64)?)
-                longest = bleedner.math.fmax(longest, r.groups(2, j, (n + 63) / 64)?)
-                longest = bleedner.math.fmax(longest, r.groups(3, j, (n * each + 63) / 64)?)
-                side = 1 - side
-            }
-            r.wait("the queues")?
-            let took = ms(t) / 1000.0
-            // What the card has counted is the size of the next launches, so it is not taken on trust.
-            let b: Vec<u8> = bleedner.math.filled(1024, 0u8)
-            d.ok(Card.download(d.download, mut b, counts, size(1024)), "the counts of the queues")?
-            let left = n
-            for k in 0..most + 1 {
-                let now = le(b, k * 4)
-                if now > left || le(b, (128 + k) * 4) > now * each {
-                    return .Err("the card has miscounted the rays of the picture")
-                }
-                left = now
-            }
-            n = left
-            done += most
-            if took * 2.0 < r.busy * 0.4 && most < 64 {
-                most *= 2
-            } else if took > r.busy * 0.5 && most > 1 {
-                most /= 2
-            }
-            if n > 0 {
-                r.count(counts, n)?
-            }
-        }
+        let .Some(done) = r.rounds(j, n, each, [0u32; 12])? else { return .Ok(false) }
         rounds += done
         parts += 1
         y += some
     }
     if r.told {
-        std.sys.Stdio.eprintln(bleedner.text.cat9("gpu: queues ran ", rounds, " rounds in ", parts, " parts, ", bleedner.text.fixed(ms(start), 1), " ms, the longest launch ", bleedner.text.fixed(longest, 1), " ms"))
+        std.sys.Stdio.eprintln(bleedner.text.cat9("gpu: queues ran ", rounds, " rounds in ", parts, " parts, ", bleedner.text.fixed(ms(start), 1), " ms, the longest launch ", bleedner.text.fixed(r.longest, 1), " ms"))
     }
     .Ok(true)
 }
 
+/// Has the card go round until all paths that `start` began have ended, `n` places with up to `each` ways to lights. `deal` is what
+/// kernels/stream/stream.h has as Deal. Gives the number of rounds, or none if they do not come to an end.
+priv fn Work.rounds(mut r: Work, job: [u32; 124], places: u64, each: u64, deal: [u32; 12]) -> Result<Option<u64>, str> needs { C, Card, std.sys.Stdio } {
+    let j = job
+    let n = places
+    let d = r.driver
+    let counts = j[IMAGES + 2].to_u64() | (j[IMAGES + 3].to_u64() << 32)
+    // Paths in fur have no fixed end, only a chance to end at each step. Places that take other portions go on for longer.
+    let limit = j[BATCH + 1].to_u64() * 256 + 4096 + deal[7].to_u64() / std.num.max(n, 1) * 2048
+    // As many as there are places have been dealt out.
+    let next = n.to_u32()
+    r.count(counts, n, deal, next)?
+    let optix = r.programs.pipeline != 0
+    if optix {
+        r.hand_over(j)?
+    }
+    // So many rounds without a stop as stay well inside the time that a launch may take.
+    let most = 1u64
+    let side = 0u32
+    let done = 0u64
+    while n > 0 {
+        if done > limit {
+            if r.told {
+                std.sys.Stdio.eprintln("gpu: the queues have not come to an end after $done rounds")
+            }
+            return .Ok(.None)
+        }
+        let t = std.perf.now_ns()
+        for k in 0..most {
+            j[KNOBS] = k.to_u32()
+            j[KNOBS + 1] = side
+            let near = if optix { r.walk(r.programs.trace, k, side.to_u64(), n)? } else { r.groups(1, j, (n + 63) / 64)? }
+            let shade = if r.programs.shade != 0 { r.walk(r.programs.shade, k, side.to_u64(), n)? } else { r.groups(2, j, (n + 63) / 64)? }
+            let dark = if optix { r.walk(r.programs.flakes, k, side.to_u64(), n * each)? } else { r.groups(3, j, (n * each + 63) / 64)? }
+            r.longest = bleedner.math.fmax(r.longest, bleedner.math.fmax(near, bleedner.math.fmax(shade, dark)))
+            r.pieces = (r.pieces.0 + near, r.pieces.1 + shade, r.pieces.2 + dark)
+            side = 1 - side
+        }
+        r.wait("the queues")?
+        let took = ms(t) / 1000.0
+        // What the card has counted is the size of the next launches, so it is not taken on trust.
+        let b: Vec<u8> = bleedner.math.filled(1024, 0u8)
+        d.ok(Card.download(d.download, mut b, counts, size(1024)), "the counts of the queues")?
+        let left = n
+        for k in 0..most + 1 {
+            let now = le(b, k * 4)
+            if now > left || le(b, (128 + k) * 4) > now * each {
+                return .Err("the card has miscounted the rays of the picture")
+            }
+            left = now
+        }
+        n = left
+        done += most
+        if took * 2.0 < r.busy * 0.4 && most < ROUNDS {
+            most *= 2
+        } else if took > r.busy * 0.5 && most > 1 {
+            most /= 2
+        }
+        if n > 0 {
+            next = le(b, FLOW_NEXT * 4).to_u32()
+            r.count(counts, n, deal, next)?
+        }
+    }
+    .Ok(.Some(done))
+}
+
 /// Sets the counters of the queues to 0, but for the first, which is the number of pixels at work.
-priv fn Work.count(mut r: Work, at: u64, n: u64) -> Result<(), str> needs { C, Card } {
+priv fn Work.count(mut r: Work, at: u64, n: u64, deal: [u32; 12], next: u32) -> Result<(), str> needs { C, Card } {
     let c: [u32; 256] = [0u32; 256]
     c[0] = n.to_u32()
+    for i in 0u64..12 {
+        c[FLOW_DEAL + i] = deal[i]
+    }
+    c[FLOW_NEXT] = if deal[7] > 0 { next } else { 0u32 }
     r.driver.ok(Card.upload(r.driver.upload, at, c, size(1024)), "the counts of the queues")
 }
 
@@ -1723,7 +1876,7 @@ priv fn Work.groups(mut r: Work, i: u64, j: [u32; 124], n: u64) -> Result<f64, s
 }
 
 /// Waits until the card is done. It is asked again and again, as a wait in the driver could not end if the card hangs.
-priv fn Work.wait(mut r: Work, what: str) -> Result<(), str> needs { C, Card } {
+fn Work.wait(mut r: Work, what: str) -> Result<(), str> needs { C, Card } {
     let d = r.driver
     let t = std.perf.now_ns()
     while d.busy() {
@@ -1749,7 +1902,7 @@ priv fn samples_teach(p: bleedner.render.Packed) -> bool { p.better && !p.sky.is
 priv const WHAT: [str; 8] = ["the triangles", "the normals", "the rounded edges", "the materials", "the lights", "the emitters", "the textures", "the pixels of the textures"]
 
 /// Renders a moment of a frame. What it takes on the card stays there for the next, unless it fails.
-fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.Tree, extra: bleedner.gpu_film.Extra, lane: u64, moment: u64, last: bool) -> Result<Picture, str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.Tree, extra: bleedner.gpu_film.Extra, lane: u64, moment: u64, last: bool) -> Result<Picture, str> needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sys.Stdio } {
     let e = s.known()
     if p.blobs.len() != 12 || p.blobs[0].len() != 68 {
         return .Err("invalid picture configuration")
@@ -1780,13 +1933,15 @@ fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.T
         }
     }
     if p.plain && !std.mem.replace(mut s.plain, true) {
-        std.sys.Stdio.eprintln("note: on the card, fur and weather are rendered without --better")
+        std.sys.Stdio.eprintln("note: on the card, fur, weather and frosted glass are rendered without --better, and so are brushed metal, the patterns from cracks to bark and what lies under over()")
     }
     if p.adaptive && (MAC || !p.spread) && !std.mem.replace(mut s.even, true) {
         std.sys.Stdio.eprintln("note: on the card, --adaptive does nothing for fur and weather, without the denoiser, and on Macs")
     }
     // The trees are built elsewhere: each has to be that of these lists.
-    if !MAC && (triangles > 0 && tree.nodes.is_empty() || tree.nodes.len() % 16 != 0 || tree.order.len() != triangles * 12 || pieces > 0 && extra.hair.nodes.is_empty() || extra.hair.nodes.len() % 16 != 0 || extra.hair.pieces.len() != pieces * 8 || extra.hair.looks.len() != pieces * 4) {
+    let bare = extra.grown && (extra.hair.nodes.len() != pieces * 6 || s.gpu.is_none())
+    let odd = !MAC && !extra.grown && (triangles > 0 && tree.nodes.is_empty() || tree.nodes.len() % 16 != 0 || tree.order.len() != triangles * 12 || pieces > 0 && extra.hair.nodes.is_empty() || extra.hair.nodes.len() % 16 != 0)
+    if bare || odd || !MAC && (extra.hair.pieces.len() != pieces * 8 || extra.hair.looks.len() != pieces * 4) {
         return .Err("a tree that is not that of the scene")
     }
     if air > 0 && !p.blobs[11].is_empty() {
@@ -1801,17 +1956,18 @@ fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.T
     // RawMat: its fourth vector has the metal and the glass.
     let clear = false
     let m = 0u64
-    while m + 56 <= p.blobs[4].len() {
+    let each = if p.looks { 68u64 } else { 56u64 }
+    while m + each <= p.blobs[4].len() {
         if std.f32.from_bits(p.blobs[4][m + 14]) > 0.0f32 && std.f32.from_bits(p.blobs[4][m + 12]) < 1.0f32 {
             clear = true
         }
-        m += 56
+        m += each
     }
     if s.gpu.is_none() {
         // The best card that takes the kernels.
         let why: Vec<str> = Vec.new()
         for card in pick(s.number, e)? {
-            let set = set_for(card, air > 0, !p.blobs[9].is_empty(), p.better, clear, triangles)
+            let set = set_for(card, air > 0, !p.blobs[9].is_empty(), p.better, p.looks, p.blobs[0][30] & 2 != 0, clear, triangles)
             let g = Loaded.new(card, e)
             if MAC && card.score < 1.0 && !s.asked {
                 return .Err("${card.name}: it has no hardware for rays, so the CPU may be as fast. --gpu uses it all the same.")
@@ -1834,14 +1990,14 @@ fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.T
     }
     let .Some(g) = std.mem.replace(mut s.gpu, .None) else { return .Err("no usable GPU") }
     let gpu = move g
-    let set = set_for(gpu.card, air > 0, !p.blobs[9].is_empty(), p.better, clear, triangles)
+    let set = set_for(gpu.card, air > 0, !p.blobs[9].is_empty(), p.better, p.looks, p.blobs[0][30] & 2 != 0, clear, triangles)
     while gpu.lanes.len() <= lane {
         gpu.lanes.push(Lane { sums: [0u64, 0u64], count: 0, elapsed: (0.0, 0.0) })
     }
     for i in 0..SLOTS {
         gpu.slots[i].used = false
     }
-    let r = if gpu.dead { .Err("the card does not answer") } else { gpu.trace(move p, tree, extra, set, lane, moment, last, e) }
+    let r = if gpu.dead { .Err("the card does not answer") } else { gpu.trace(move p, tree, extra, set, lane, moment, last, e, mut s.cleaner) }
     if r.is_err() {
         for i in 0..SLOTS {
             gpu.free(i)
@@ -1854,8 +2010,12 @@ fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.T
     r
 }
 
-priv fn set_for(card: Found, air: bool, fur: bool, better: bool, clear: bool, triangles: u64) -> u64 {
-    if air {
+priv fn set_for(card: Found, air: bool, fur: bool, better: bool, looks: bool, frost: bool, clear: bool, triangles: u64) -> u64 {
+    if looks {
+        if air || fur || frost { LOOKSAIR } else { LOOKS }
+    } else if frost {
+        if air || fur { FROSTAIR } else { FROST }
+    } else if air {
         AIR
     } else if fur {
         FUR
@@ -1868,13 +2028,28 @@ priv fn set_for(card: Found, air: bool, fur: bool, better: bool, clear: bool, tr
     }
 }
 
-fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.Tree, extra: bleedner.gpu_film.Extra, set: u64, lane: u64, moment: u64, last: bool, e: Settings) -> Result<Picture, str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.Tree, extra: bleedner.gpu_film.Extra, usual: u64, lane: u64, moment: u64, last: bool, e: Settings, mut cleaner: bleedner.oidn.Cleaner) -> Result<Picture, str> needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sys.Stdio } {
     let start = std.perf.now_ns()
-    g.ready(set, e)?
+    let set = usual
+    let programs = NO_PROGRAMS
+    if extra.grown {
+        set = rays_set(p, e.queues)
+        g.rays_ready(set, e)?
+        g.begin()?
+        programs = g.rays.sets[set]
+    } else {
+        if g.card.driver.cuda && splits(p, false, e.queues) && !around(p) {
+            set = SPLIT
+        }
+        g.ready(set, e)?
+    }
     let d = g.card.driver
-    let r = Work { driver: d, kernels: g.kernels[set].each, stopped: g.kernels[set].stopped, queues: g.kernels[set].queues, at: g.job, busy: g.card.busy, told: e.told, patience: e.patience * 1000.0, dead: false, card: 0.0, spent: [(0u64, 0.0, 0.0); 16] }
+    let k = if set == SPLIT || set == AROUND { g.kernels[SPLIT] } else if extra.grown { g.rays.last } else { g.kernels[set] }
+    let r = Work { driver: d, optix: g.rays.optix, programs, kernels: k.each, stopped: k.stopped, queues: k.queues, apart: set == SPLIT || set == AROUND, at: g.job, busy: g.card.busy, told: e.told, patience: e.patience * 1000.0, dead: false, card: 0.0, places: 0, each: 1, longest: 0.0, pieces: (0.0, 0.0, 0.0), spent: [(0u64, 0.0, 0.0); 16] }
     // A previous moment may have had weather even if this one has none.
-    r.kernels[FALL] = g.kernels[AIR].each[FALL]
+    if !extra.grown {
+        r.kernels[FALL] = g.kernels[if g.kernels[AIR].each[FALL] != 0 { AIR } else if g.kernels[FROSTAIR].each[FALL] != 0 { FROSTAIR } else { LOOKSAIR }].each[FALL]
+    }
     let j: [u32; 124] = [0u32; 124]
     for i in 0..68 {
         j[i] = p.blobs[0][i]
@@ -1885,10 +2060,13 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
     let w = j[20].to_u64()
     let h = j[21].to_u64()
     let count = w * h
-    let flakes = if set == AIR { p.blobs[11].len() / 16 } else { 0u64 }
-    let depths = if set == AIR { p.blobs[10][11].to_u64() } else { 0u64 }
+    let weather = kin(set) == AIR
+    let flakes = if weather { p.blobs[11].len() / 16 } else { 0u64 }
+    let depths = if weather { p.blobs[10][11].to_u64() } else { 0u64 }
 
-    let wide = g.kernels[set].wide
+    let wide = k.wide
+    // The card's own tree also knows which triangles are clear: with another list of them it is another tree.
+    let other = extra.grown && g.renew(S_CORNERS, clear_ones(p.blobs[2], p.blobs[4], j[27].to_u64()), "the clear triangles")?
     // Room for what the first samples teach, behind the pictures.
     let teach = if samples_teach(p) { p.blobs[8].len() * 4 } else { 0u64 }
     if teach > 0 {
@@ -1902,19 +2080,31 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
             if fresh || g.slots[S_NODES].p == 0 {
                 g.grow(p.blobs[0][27].to_u64(), "the tree")?
             }
-        } else if i == 0 && (fresh || g.wide != wide || g.slots[S_NODES].p == 0 || g.slots[S_CORNERS].p == 0) {
+        } else if i == 0 && (fresh || other || g.grown != extra.grown || g.wide != wide || g.slots[S_NODES].p == 0 || g.slots[S_CORNERS].p == 0) {
             // Should one of these fail, `frame` frees the corners too.
-            let _ = g.put_tree(S_NODES, tree.nodes, wide, "the tree")?
+            if !extra.grown {
+                let _ = g.put_tree(S_NODES, tree.nodes, wide, "the tree")?
+                let _ = g.put(S_CORNERS, tree.order, "the triangles of the tree")?
+            } else if j[27] > 0 {
+                g.grow_triangles(j[27].to_u64())?
+            } else {
+                let _ = g.room(S_NODES, 256, "the tree")?
+            }
             g.wide = wide
-            let _ = g.put(S_CORNERS, tree.order, "the triangles of the tree")?
+            g.grown = extra.grown
         }
         g.slots[S_NODES].used = true
         g.slots[S_CORNERS].used = true
     }
-    put64(mut j, NODES, g.slots[S_NODES].p)
-    put64(mut j, CORNERS, g.slots[S_CORNERS].p)
+    put64(mut j, NODES, if extra.grown && j[27] == 0 { 0u64 } else if extra.grown { g.rays.trees[0] } else { g.slots[S_NODES].p })
+    put64(mut j, CORNERS, g.slots[if extra.grown { S_INPUTS } else { S_CORNERS }].p)
     if !p.blobs[9].is_empty() {
-        put64(mut j, HAIR, g.put_tree(S_HAIR, extra.hair.nodes, wide, "the tree of the fur")?)
+        if extra.grown {
+            g.grow_strands(p.blobs[9].len() / 12, extra.hair.nodes)?
+            put64(mut j, HAIR, g.rays.trees[1])
+        } else {
+            put64(mut j, HAIR, g.put_tree(S_HAIR, extra.hair.nodes, wide, "the tree of the fur")?)
+        }
         put64(mut j, HAIR + 2, g.put(S_HAIR + 1, extra.hair.pieces, "the fur")?)
         put64(mut j, HAIR + 4, g.put(S_HAIR + 2, extra.hair.looks, "the colours of the fur")?)
     }
@@ -1937,7 +2127,7 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
     // Only the first moment with flakes starts their sum. Later moments may have none.
     let previous = g.lanes[lane].sums[1]
     let falls: [u64; 4] = [0u64, 0u64, 0u64, previous]
-    if set == AIR {
+    if weather {
         put64(mut j, WEATHER, g.put(S_WEATHER, p.blobs[10], "the weather")?)
         put64(mut j, DEPTH, g.room(S_DEPTH, count * 4 * depths, "the depths of the samples")?)
         if flakes > 0 {
@@ -1953,11 +2143,11 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
         }
     }
     let strands = p.blobs[9].len() / 12
-    if !(e.queues ?? queues_pay(count, set, wide)) || strands == 0 {
+    if set != SPLIT && set != AROUND && (!(e.queues ?? queues_pay(count, set, wide)) || strands == 0) {
         r.queues = [0u64; 4]
     }
     // From here on only the card is at work. If it hangs, nothing more is asked of it.
-    let done = r.work(mut g, mut j, falls, previous, flakes, p.settings, p.denoise, lane, moment, last, ms(start), teach, p.sky, p.spread && !MAC && moment == 0 && last && p.blobs[0][22] > (if p.adaptive { 4u32 } else { 47 }))
+    let done = r.work(mut g, mut j, falls, previous, flakes, p.settings, p.denoise, lane, moment, last, ms(start), teach, p.sky, p.spread && !MAC && moment == 0 && last && p.blobs[0][22] > (if p.adaptive { 4u32 } else { 47 }), usual, e, p.cleaner, mut cleaner)
     g.dead = g.dead || r.dead
     done
 }
@@ -2012,6 +2202,41 @@ fn Work.passes(mut r: Work, job: [u32; 124], first: u64, samples: u64, move befo
     .Ok(move pieces)
 }
 
+/// Whether the path tracer is in pieces for a scene without strands.
+priv fn Work.split(r: Work) -> bool { r.apart && r.queues[0] != 0 }
+
+/// Has the queues trace `many` portions of the second pass from number `first` on.
+priv fn Work.dealt(mut r: Work, mut g: Loaded, job: [u32; 124], lists: u64, within: u64, sums: u64, some: u64, first: u64, many: u64) -> Result<bool, str> needs { C, Card, std.sys.Stdio } {
+    if many == 0 {
+        return .Ok(true)
+    }
+    let j = job
+    let n = std.num.min(many, r.places)
+    let each = r.each
+    for i in 0..4 {
+        put64(mut j, IMAGES + i * 2, g.slots[S_QUEUES + i].p)
+    }
+    j[SIZE] = n.to_u32()
+    j[SIZE + 1] = 1
+    set4(mut j, BATCH, each, PORTION, some, 0)
+    j[KNOBS] = 0
+    j[KNOBS + 1] = 0
+    let deal: [u32; 12] = [0u32; 12]
+    for i in 0u64..3 {
+        let p = [lists, within, sums][i]
+        deal[i * 2] = (p & 0xffff_ffff).to_u32()
+        deal[i * 2 + 1] = (p >> 32).to_u32()
+    }
+    deal[6] = first.to_u32()
+    deal[7] = many.to_u32()
+    deal[8] = some.to_u32()
+    r.count(g.slots[S_QUEUES + 1].p, 0, deal, 0)?
+    let _ = r.groups(0, j, (n + 63) / 64)?
+    r.wait(QUEUES[0])?
+    let done = r.rounds(j, n, each, deal)?
+    .Ok(done.is_some())
+}
+
 /// How many portions are traced before their sums are added up, 64 bytes each: more than the 64 pixels of a tile can have.
 priv const PORTIONS: u64 = 0x10_0000
 priv const PORTION: u64 = 4
@@ -2024,6 +2249,7 @@ fn Work.spread(mut r: Work, mut g: Loaded, job: [u32; 124], some: u64, took: f64
     let j = job
     let start = std.perf.now_ns()
     let d = r.driver
+    let split = r.split()
     let w = j[20].to_u64()
     let h = j[21].to_u64()
     let spp = j[22].to_u64()
@@ -2036,7 +2262,10 @@ fn Work.spread(mut r: Work, mut g: Loaded, job: [u32; 124], some: u64, took: f64
     let without = g.room(S_IMAGES, count * 16, what)?
     let need = g.room(S_IMAGES + 1, std.num.max(count * 16, count * 8 + tiles * 256), what)?
     let lists = g.room(S_IMAGES + 3, std.num.max(count * 16, 65536 + tiles * 4), what)?
-    let sums = g.room(S_IMAGES + 4, std.num.max(count * 16, PORTIONS * 64), what)?
+    // More at once for the queues, where every deal ends with rounds of few paths, if that takes no more than a quarter of what is free.
+    let (free, _) = d.memory_left()
+    let room = if split && free / 4 > DEALT * 64 { DEALT } else { PORTIONS }
+    let sums = g.room(S_IMAGES + 4, std.num.max(count * 16, room * 64), what)?
     let soft = need + count * 4
     let within = need + count * 8
     g.send(lists, bleedner.math.filled32(NEEDS * 2, 0u32), what)?
@@ -2084,13 +2313,19 @@ fn Work.spread(mut r: Work, mut g: Loaded, job: [u32; 124], some: u64, took: f64
     while t0 < tiles {
         // As many whole tiles as there is room for their sums.
         let t1 = t0 + 1
-        while t1 < tiles && first[t1 + 1].to_u64() - first[t0].to_u64() <= PORTIONS {
+        while t1 < tiles && first[t1 + 1].to_u64() - first[t0].to_u64() <= room {
             t1 += 1
         }
         let from = first[t0].to_u64()
         let end = first[t1].to_u64()
         j[KNOBS] = from.to_u32()
         let at = from
+        if split {
+            if !r.dealt(mut g, j, lists, within, sums, some, from, end - from)? {
+                return .Err("the samples of the second pass have not come to an end")
+            }
+            at = end
+        }
         while at < end {
             let n = std.num.min(groups, (end - at + 63) / 64)
             set4(mut j, BATCH, at, PORTION, some, end)
@@ -2124,7 +2359,7 @@ priv fn fitting(pieces: Vec<Piece>, aim: f64) -> u64 {
     std.num.max(bleedner.math.fmin(aim / bleedner.math.fmax(all, 1e-9), 64.0).to_u64(), 1)
 }
 
-fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], previous: u64, flakes: u64, settings: [f32; 4], denoised: bool, lane: u64, moment: u64, last: bool, build: f64, teach: u64, sky: Vec<f64>, two: bool) -> Result<Picture, str> needs { C, Card, std.sys.Stdio } {
+fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], previous: u64, flakes: u64, settings: [f32; 4], denoised: bool, lane: u64, moment: u64, last: bool, build: f64, teach: u64, sky: Vec<f64>, two: bool, usual: u64, e: Settings, which: Option<(u64, u64)>, mut cleaner: bleedner.oidn.Cleaner) -> Result<Picture, str> needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sys.Stdio } {
     let d = r.driver
     let told = r.told
     let w = j[20].to_u64()
@@ -2134,7 +2369,35 @@ fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], pre
     let count = w * h
     let spread = two
     let start = std.perf.now_ns()
-    if r.queues[0] == 0 || !r.queued(mut g, j)? {
+    let traced = false
+    if r.split() {
+        // In pieces, both passes.
+        let some = if spread { bleedner.render.gpu_first(samples) } else { samples }
+        traced = r.queued(mut g, j, 0, some)?
+        if traced && spread && !r.spread(mut g, j, some, ms(start))? {
+            traced = r.queued(mut g, j, some, samples - some)?
+        }
+        if told && traced {
+            let (near, shade, dark) = r.pieces
+            let spent = bleedner.text.cat7("paths ", bleedner.text.fixed(near, 1), ", shading ", bleedner.text.fixed(shade, 1), ", lights ", bleedner.text.fixed(dark, 1), " ms")
+            std.sys.Stdio.eprintln("gpu: of the queues, $spent")
+        }
+    } else if r.queues[0] != 0 {
+        traced = r.queued(mut g, j, 0, samples)?
+    }
+    if !traced {
+        if r.apart && r.programs.flakes != 0 {
+            // The pieces had no room, or the file lacks one: the whole path tracer, with the same trees.
+            g.rays_ready(PLAIN, e)?
+            g.begin()?
+            r.programs = g.rays.sets[PLAIN]
+        } else if r.apart {
+            g.ready(usual, e)?
+            r.kernels[TRACE] = g.kernels[usual].each[TRACE]
+            r.stopped = g.kernels[usual].stopped
+        }
+        r.apart = false
+        r.queues = [0u64; 4]
         let pieces: Vec<Piece> = Vec.new()
         let some = 0u64
         if teach > 0 {
@@ -2193,7 +2456,7 @@ fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], pre
     r.whole()?
     let build = if moment > 0 { build + g.lanes[lane].elapsed.0 } else { build }
     let traced = if moment > 0 { ms(start) + g.lanes[lane].elapsed.1 } else { ms(start) }
-    let done = Picture { rgba: Vec.new(), device: g.card.name.clone(), build_ms: build, trace_ms: traced, finish_ms: 0.0 }
+    let done = Picture { rgba: Vec.new(), device: g.card.name.clone(), build_ms: build, trace_ms: traced, finish_ms: 0.0, cleaner: "" }
     if !last {
         g.lanes[lane].elapsed = (build, traced)
         return .Ok(done)
@@ -2207,7 +2470,16 @@ fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], pre
     let a = g.room(S_IMAGES, count * 16, "the picture")?
     let b = if denoise || bloom { g.room(S_IMAGES + 1, count * 16, "the picture")? } else { 0u64 }
     let c = if bloom { g.room(S_IMAGES + 2, count * 16, "the bloom")? } else { 0u64 }
-    if denoise {
+    if denoise && which is .Some(by) {
+        // The lens, which a view without perspective has not, and strands.
+        let blurred = std.f32.from_bits(j[11]) > 0.0f32 && !(std.f32.from_bits(j[7]) > 0.0f32) || (j[HAIR] | j[HAIR + 1]) != 0
+        r.step(mut j, RESOLVE, [a, 0, 0, 0], 0, 0, true)?
+        done.cleaner = elsewhere(mut g, mut cleaner, a, w, h, total, j[31] != 0, bleedner.oidn.grainy(total, moment > 0 || blurred), by)?
+    }
+    if !done.cleaner.is_empty() {
+        // Intel's has done it.
+    } else if denoise {
+        done.cleaner = "own"
         let paint = g.room(S_IMAGES + 3, count * 16, "the denoiser")?
         let guides = g.room(S_IMAGES + 4, count * 16, "the denoiser")?
         r.step(mut j, PREPARE, [a, paint, guides, 0], 0, 0, false)?
@@ -2219,8 +2491,11 @@ fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], pre
             }
             let from = if pass % 2 == 1 { b } else { side }
             let to = if pass % 2 == 1 { side } else { b }
-            // The second and last passes over the light allow for more noise.
-            r.step(mut j, FILTER, [from, to, guides, 0], 1u64 << (if pass < 2 { pass } else { pass - 2 }), if pass == 3 || pass == 5 { 1 } else { 0 }, false)?
+            // How far apart the taps are, and what is added up of 1, where the second and last passes over the light allow for more
+            // noise, and 2, for light that was filtered before.
+            let steps: [u64; 6] = [1, 2, 1, 2, 8, 4]
+            let kinds: [u64; 6] = [0, 0, 0, 3, 2, 3]
+            r.step(mut j, FILTER, [from, to, guides, 0], steps[pass], kinds[pass], false)?
         }
         r.step(mut j, PAINT, [a, paint, 0, 0], 1, 0, false)?
     } else {
@@ -2253,6 +2528,56 @@ fn Work.work(mut r: Work, mut g: Loaded, mut j: [u32; 124], falls: [u64; 4], pre
     .Ok(done)
 }
 
+/// Has Intel's denoiser clean the picture `a` of `total` samples, on the CPU, as `by` says: which of `oidn.NAMES` was asked for and how many
+/// threads. Gives its name, or "" if it has not and the card may do it.
+fn elsewhere(mut g: Loaded, mut cleaner: bleedner.oidn.Cleaner, a: u64, w: u64, h: u64, total: u64, clear: bool, first: bool, by: (u64, u64)) -> Result<str, str> needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sys.Stdio } {
+    let what = "the picture did not come back"
+    let from = g.slots[S_OUTPUTS].p
+    // The planes of a row as `render_row` in render.blood has them, without the variances.
+    let rows: Vec<Vec<f32>> = bleedner.math.room<Vec<f32>>(h)
+    let hits: Vec<u32> = bleedner.math.room<u32>(w * h)
+    let b: Vec<u8> = bleedner.math.filled(w * 64, 0u8)
+    for y in 0..h {
+        g.bring(mut b, from + y * w * 64, what)?
+        let row: Vec<f32> = bleedner.math.filled(w * 13, 0.0f32)
+        for x in 0..w {
+            // `Output` in Shared.metal: the sums of the colour, the albedo and the normal, with the samples they are of in the last.
+            let n = std.bytes.load_u32_le(b, x * 64 + 44)
+            hits.push(n)
+            let n = std.f32.from_bits(n)
+            let k = if n < 1.0f32 { 1.0f32 } else { 1.0f32 / n }
+            for i in 0u64..3 {
+                for c in 0u64..3 {
+                    let v = std.f32.from_bits(std.bytes.load_u32_le(b, x * 64 + i * 16 + c * 4)) * k
+                    row[(i * 4 + c) * w + x] = if v.abs() < 1e30f32 { v } else { 0.0f32 }
+                }
+            }
+            row[w * 12 + x] = n / total.to_f32()
+        }
+        rows.push(move row)
+    }
+    let note = ""
+    cleaner.share(bleedner.cli.memory("/proc/meminfo", "MemAvailable:") / 1000)
+    let name = cleaned(mut cleaner, mut rows, w, clear, first, by.0, by.1, mut note)?
+    if !note.is_empty() {
+        std.sys.Stdio.eprintln(note)
+    }
+    if name.is_empty() {
+        return .Ok(name)
+    }
+    let words: Vec<u32> = bleedner.math.filled32(w * 4, 0u32)
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0u64..3 {
+                words[x * 4 + c] = rows[y][c * w + x].to_bits()
+            }
+            words[x * 4 + 3] = hits[y * w + x]
+        }
+        g.send(a + y * w * 16, words, what)?
+    }
+    .Ok(name)
+}
+
 /// Runs a kernel over the whole picture with these images and knobs.
 priv fn Work.step(mut r: Work, mut j: [u32; 124], kernel: u64, images: [u64; 4], knob: u64, other: u64, wait: bool) -> Result<(), str> needs { C, Card } {
     for i in 0..4 {
@@ -2266,11 +2591,86 @@ priv fn Work.step(mut r: Work, mut j: [u32; 124], kernel: u64, images: [u64; 4],
 @overflow(wrap)
 priv fn seed_of(seed: u64, moment: u64, by: u64) -> u64 { seed + moment * by }
 
+/// Has Intel's denoiser clean the rows, which `choose` of oidn.blood was for. If it fails, that is an error only where it was asked for.
+fn cleaned(mut k: bleedner.oidn.Cleaner, mut rows: Vec<Vec<f32>>, w: u64, clear: bool, first: bool, which: u64, threads: u64, mut note: str) -> Result<str, str> needs { C, Card, bleedner.oidn.Intel } {
+    // Another picture may have been there since, with other threads.
+    if !k.choose(which, threads, mut note)? {
+        return .Ok("")
+    }
+    match k.clean(mut rows, w, clear, first) {
+        .Ok(name) => .Ok(name),
+        .Err(e) => {
+            if which == bleedner.oidn.INTEL {
+                return .Err("Intel Open Image Denoise: $e\nUse --denoiser own to do without it.")
+            }
+            k.give_up(e, mut note)
+            .Ok("")
+        },
+    }
+}
+
 // ---- The service.
 
-pub layer Gpu.Live: Gpu needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+pub layer Gpu.Live: Gpu needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sys.Stdio } {
     let state: std.sync.Mutex<State> = State.new()
     let early: std.sync.Mutex<Early> = Early.new()
+    // What `grows` has said of each set, so that nobody waits for the picture of another thread to hear it again.
+    let grown: std.sync.Mutex<[Option<bool>; 10]> = std.sync.Mutex.new([.None, .None, .None, .None, .None, .None, .None, .None, .None, .None])
+    // And what BLEEDNER_GPU_RAYS and BLEEDNER_GPU_QUEUES have it that every scene is for.
+    let wished: std.sync.Mutex<Option<(Option<bool>, Option<bool>)>> = std.sync.Mutex.new(.None)
+
+    fn grows(p: bleedner.render.Packed) -> bool {
+        let said = wished.with { mut a => a }
+        let (rays, queues) = match said {
+            .Some(b) => b,
+            .None => {
+                let b = state.with { mut s => (s.known().rays, s.known().queues) }
+                wished.with { mut a => a = .Some(b) }
+                b
+            },
+        }
+        if frosted(p) || p.looks {
+            return false
+        }
+        let set = rays_set(p, queues)
+        let from = if set == SPLIT || set == AROUND { SPLIT_FROM } else { GROWN_FROM }
+        if !(rays ?? (p.blobs[0][27].to_u64() >= from && set != AIR && set != FUR)) {
+            return false
+        }
+        let known = grown.with { mut k => k[set] }
+        if known is .Some(b) {
+            return b
+        }
+        let b = state.with { mut s =>
+            s.settle(early)
+            rays_for(mut s, set)
+        }
+        grown.with { mut k => k[set] = .Some(b) }
+        b
+    }
+
+    fn ungrown(why: str) -> bool {
+        let again = state.with { mut s =>
+            let .Some(g) = std.mem.replace(mut s.gpu, .None) else { return false }
+            let gpu = move g
+            let new = !gpu.dead && gpu.rays.why.is_none()
+            if new {
+                gpu.drop_rays(why)
+                std.sys.Stdio.eprintln("note: rendering without the card's ray hardware, because of\n  $why")
+            }
+            let alive = !gpu.dead
+            s.gpu = .Some(move gpu)
+            alive
+        }
+        if again {
+            grown.with { mut k =>
+                for i in 0..10 {
+                    k[i] = .Some(false)
+                }
+            }
+        }
+        again
+    }
 
     fn expect() {
         state.with { mut s => s.due = true }
@@ -2346,6 +2746,28 @@ pub layer Gpu.Live: Gpu needs { C, Card, std.sys.Fs, std.sys.Stdio } {
         }
     }
 
+    fn cleaner(which: u64, threads: u64) -> Result<bool, str> {
+        let note = ""
+        let r = state.with { mut s => s.cleaner.choose(which, threads, mut note) }
+        if !note.is_empty() {
+            std.sys.Stdio.eprintln(note)
+        }
+        r
+    }
+
+    fn clean(mut rows: Vec<Vec<f32>>, w: u64, clear: bool, first: bool, which: u64, threads: u64) -> Result<str, str> {
+        let note = ""
+        let free = bleedner.cli.memory("/proc/meminfo", "MemAvailable:") / 1000
+        let r = state.with { mut s =>
+            s.cleaner.share(free)
+            cleaned(mut s.cleaner, mut rows, w, clear, first, which, threads, mut note)
+        }
+        if !note.is_empty() {
+            std.sys.Stdio.eprintln(note)
+        }
+        r
+    }
+
     fn draw(move p: Plan, lane: u64) -> Result<Drawn, str> {
         state.with { mut s =>
             s.settle(early)
@@ -2370,12 +2792,36 @@ pub layer Gpu.Live: Gpu needs { C, Card, std.sys.Fs, std.sys.Stdio } {
             e.queues = on
             s.settings = .Some(e)
         }
+        wished.with { mut a => a = .None }
+        grown.with { mut k =>
+            for i in 0..10 {
+                k[i] = .None
+            }
+        }
+    }
+
+    fn rays(on: Option<bool>) -> bool {
+        state.with { mut s =>
+            let e = s.known()
+            e.rays = on
+            s.settings = .Some(e)
+        }
+        wished.with { mut a => a = .None }
+        grown.with { mut k =>
+            for i in 0..10 {
+                k[i] = .None
+            }
+        }
+        state.with { mut s =>
+            s.settle(early)
+            (on ?? false) && rays_for(mut s, SPLIT)
+        }
     }
 
     fn ready() -> Result<(), str> {
         let (number, e) = state.with { mut s => (s.number, s.known()) }
         let c = pick(number, e)?[0].clone()
-        let _ = code_of(kernel_file(e)?, SETS[PLAIN], if c.driver.cuda { "ptx" } else { c.driver.kind(c.id) })?
+        let _ = code_of(kernel_path(e)?, SETS[PLAIN], if c.driver.cuda { "ptx" } else { c.driver.kind(c.id) })?
         .Ok(())
     }
 

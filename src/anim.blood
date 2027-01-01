@@ -7,8 +7,8 @@ namespace bleedner.anim
 pub fn shape(name: str, x: f64) -> Option<f64> {
     let x = bleedner.math.clamp(x, 0.0, 1.0)
     let y = 1.0 - x
-    .Some(match bleedner.text.which(name, "smooth linear hold in out spring bounce") {
-        0 => x * x * (3.0 - x * 2.0),
+    .Some(match bleedner.text.which(name, "smooth linear hold in out spring bounce flow") {
+        0 | 7 => x * x * (3.0 - x * 2.0),
         1 => x,
         2 => x.floor(),
         3 => x * x,
@@ -27,6 +27,21 @@ pub fn shape(name: str, x: f64) -> Option<f64> {
         }
         _ => return .None,
     })
+}
+
+/// The value at the part `x` of the time from `v[1]` to `v[2]`, with the speed there that suits the keys beside them too,
+/// and never past a key: a key that is a turning point, or has none beyond (NaN), is a stop. `h` is how long the three
+/// stretches take.
+pub fn flow(v: [f64; 4], h: [f64; 3], x: f64) -> f64 {
+    let d = [(v[1] - v[0]) / h[0], (v[2] - v[1]) / h[1], (v[3] - v[2]) / h[2]]
+    let m: [f64; 2] = [0.0, 0.0]
+    for i in 0..2 {
+        if d[i] * d[i + 1] > 0.0 {
+            m[i] = (h[i] + h[i + 1]) * 3.0 / ((h[i + 1] * 2.0 + h[i]) / d[i] + (h[i + 1] + h[i] * 2.0) / d[i + 1])
+        }
+    }
+    let y = 1.0 - x
+    v[1] + x * x * (3.0 - x * 2.0) * (v[2] - v[1]) + h[1] * x * y * (y * m[0] - x * m[1])
 }
 
 // A turn and the shift after it: where something that rests at the origin and faces -y is.
@@ -115,19 +130,23 @@ fn wrapped(a: f64) -> f64 {
     a - (a / 360.0).round() * 360.0
 }
 
-/// The ready-made motions: how long each takes in seconds, and the ground it covers by the length of a
-/// leg, or the wingspan. Those from `ONCE` on do not repeat.
-pub const MOVES: [(f64, f64); 9] = [(1.1, 1.25), (0.7, 2.4), (4.0, 0.0), (0.5, 2.5), (2.0, 5.0), (1.3, 0.0), (1.0, 0.0), (2.0, 0.0), (1.0, 0.0)];
-pub const NAMES: str = "walk run idle flap glide jump turn wave attack"
-pub const ONCE: u64 = 5;
+/// The ready-made motions, as NAMES has them: how long each takes in seconds, the ground it covers by the length of a
+/// leg or the wingspan, whether it repeats, and what it is for: 0 what has feet, 1 a biped, 2 a bird.
+pub const MOVES: [(f64, f64, bool, u64); 19] = [
+    (1.1, 1.4, true, 0), (0.7, 2.6, true, 0), (4.0, 0.0, true, 0), (0.5, 2.5, true, 2), (2.0, 5.0, true, 2),
+    (1.3, 0.0, false, 1), (1.0, 0.0, false, 1), (2.0, 0.0, false, 1), (1.0, 0.0, false, 1), (1.3, 1.0, true, 1),
+    (1.2, 0.6, true, 1), (1.6, 1.6, true, 1), (1.3, 0.0, false, 1), (4.0, 0.0, true, 1), (1.0, 0.0, true, 1),
+    (2.0, 0.0, true, 1), (0.7, 0.0, false, 1), (1.8, 0.0, false, 1), (1.8, 0.0, false, 1),
+]
+pub const NAMES: str = "walk run idle flap glide jump turn wave attack crouch climb swim sitdown sit fall dance hit die pickup"
+/// The one that goes up, not ahead.
+pub const CLIMB: u64 = 10
 
 /// Which motion a name like `walk` or `walk_loop` is.
 @inline(never)
 pub fn kind_of(w: str) -> Option<u64> {
-    let i = 0u64
-    while i < MOVES.len() {
+    for i in 0..MOVES.len() {
         if bleedner.text.starts(w, bleedner.text.nth(NAMES, i)) { return .Some(i) }
-        i += 1
     }
     .None
 }
@@ -144,27 +163,17 @@ pub fn moved(mut r: bleedner.rig.Rig, f: (bleedner.rig.Quat, bleedner.math.V3)) 
     let _ = r.settle(0)
 }
 
-// The motions are in anim.txt, in Bleedner's language: _NAME() gives [pose, turn, foot, ...] of the skeleton _r after
-// _n cycles, _s how large, _L the length of its legs or its wingspan. A foot is [height, heel up, turn,
-// way forward], lengths by _L, and stands where that puts it. Timing and angles are those of adults
-// (Perry, Gait Analysis; Novacheck, The biomechanics of running). _go has them for one gait g: the
-// part of a cycle a foot is down, the ground covered, degrees the toes are up as the heel lands and
-// the heel is up as they leave, the lift; how low the hips are and go up, down and aside; twist, arms,
-// elbow, lean; where in its cycle a front leg is when the hind leg of its side lands.
-
-/// Puts foot `k` of a skeleton with 2 or 4 down at the place `f`, as _ft in anim.txt gives it.
+/// Puts foot `k` of a skeleton with 2 or 4 down at the place `f`, as `_ft` in moves.blood gives it.
 @inline(never)
-pub fn stand(mut r: bleedner.rig.Rig, k: u64, four: bool, up_tip_yaw: [f64; 3], size: f64, f: (bleedner.rig.Quat, bleedner.math.V3)) {
-    let up = up_tip_yaw[0]
-    let tip = up_tip_yaw[1]
-    let yaw = up_tip_yaw[2]
+pub fn stand(mut r: bleedner.rig.Rig, k: u64, four: bool, how: [f64; 4], size: f64, f: (bleedner.rig.Quat, bleedner.math.V3)) {
+    let (up, tip, yaw, side) = (how[0], how[1], how[2], how[3])
     let zero = 0.0
     let .Some(i) = r.find(bleedner.text.nth("foot_l foot_r hand_l hand_r", k % 4), false) else { return }
     // The foot rolls over the heel as it lands and over the ball as it leaves.
     let b = r.bones[i]
     let back = if tip < zero { (b.tail.y - b.head.y) * 0.4 } else { b.head.y - b.tail.y }
     let (s, c) = (bleedner.elementary.sin(bleedner.math.deg(tip)), bleedner.elementary.cos(bleedner.math.deg(tip)))
-    let to = bleedner.math.v3(b.head.x, b.head.y + back * c - b.head.z * s - back, back * s + b.head.z * c + up * size)
+    let to = bleedner.math.v3(b.head.x + side * size, b.head.y + back * c - b.head.z * s - back, back * s + b.head.z * c + up * size)
     let q = f.0.mul(bleedner.rig.Quat.euler(bleedner.math.v3(zero, zero, yaw)))
     let d = q.turn(bleedner.math.vf(0.0, -1.0, 0.0))
     let pole = if four { bleedner.math.V3.splat(std.f64.INFINITY) } else { q.turn(bleedner.math.v3(b.head.x * 0.9 / size, -1.0, zero)) }

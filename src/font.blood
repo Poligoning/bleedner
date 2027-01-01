@@ -1,0 +1,603 @@
+// Letters from a TrueType font file (.ttf, .ttc and the .otf files that have such outlines), as loops for text3d(). The
+// file may be broken or made to do harm: what is past its end reads as 0, and how many points, parts and pairs are looked
+// at is limited.
+
+namespace bleedner.font
+
+pub struct Font {
+    data: Vec<u8>,
+    /// Where its tables are, 0 for one that is not there.
+    glyf: u64,
+    loca: u64,
+    hmtx: u64,
+    cmap: u64,
+    kern: u64,
+    gpos: u64,
+    /// Whether `loca` has 4 bytes for each glyph, how many glyphs there are, and how many of them have a width.
+    wide: bool,
+    glyphs: u64,
+    widths: u64,
+    /// How tall a capital is and how far apart lines are, in units of the font.
+    pub cap: f64,
+    pub line: f64,
+}
+
+/// The most points in one line of letters, and how deep glyphs may be made of others.
+const MOST: u64 = 200000
+const DEEP: u64 = 6
+const TAU: f64 = 6.283185307179586
+
+@inline(never)
+fn u16(b: [u8], i: u64) -> u64 {
+    bleedner.uv.byte(b, i) << 8 | bleedner.uv.byte(b, i + 1)
+}
+
+@inline(never)
+fn i16(b: [u8], i: u64) -> f64 {
+    let n = u16(b, i)
+    if n < 32768 { n.to_f64() } else { n.to_f64() - 65536.0 }
+}
+
+/// Where the table `tag` of the font at `at` begins, or 0.
+@inline(never)
+fn table(b: [u8], at: u64, tag: u64) -> u64 {
+    let n = u16(b, at + 4)
+    let i = 0u64
+    while i < n {
+        let e = at + 12 + i * 16
+        if bleedner.uv.be(b, e) == tag {
+            let o = bleedner.uv.be(b, e + 8)
+            return if o < b.len() { o } else { 0 }
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn read(move data: Vec<u8>) -> Result<Font, str> {
+    let b: [u8] = data
+    // A collection has several fonts: the first.
+    let at = if bleedner.uv.be(b, 0) == 0x74746366 { bleedner.uv.be(b, 12) } else { 0 }
+    let kind = bleedner.uv.be(b, at)
+    if kind == 0x774f4632 || kind == 0x774f4646 {
+        return .Err(bleedner.text.st(": a web font (WOFF) is packed: text3d() needs the .ttf file"))
+    }
+    if kind != 0x00010000 && kind != 0x74727565 && kind != 0x4f54544f {
+        return .Err(bleedner.text.st(": not a TrueType font"))
+    }
+    let head = table(b, at, 0x68656164)
+    let hhea = table(b, at, 0x68686561)
+    let f = Font {
+        data: Vec.new(),
+        glyf: table(b, at, 0x676c7966),
+        loca: table(b, at, 0x6c6f6361),
+        hmtx: table(b, at, 0x686d7478),
+        cmap: 0,
+        kern: table(b, at, 0x6b65726e),
+        gpos: table(b, at, 0x47504f53),
+        wide: u16(b, head + 50) != 0,
+        glyphs: u16(b, table(b, at, 0x6d617870) + 4),
+        widths: u16(b, hhea + 34),
+        cap: 0.0,
+        line: i16(b, hhea + 4) - i16(b, hhea + 6) + i16(b, hhea + 8),
+    }
+    if f.glyf == 0 && table(b, at, 0x43464620) + table(b, at, 0x43464632) > 0 {
+        return .Err(bleedner.text.st(": its letters are PostScript outlines, which text3d() does not read: take the .ttf file of this font"))
+    }
+    // The best of its lists of characters: all of Unicode, or else the first 65536.
+    let cmap = table(b, at, 0x636d6170)
+    let best = 0u64
+    let i = 0u64
+    while i < u16(b, cmap + 2) && cmap > 0 {
+        let e = cmap + 4 + i * 8
+        let sub = cmap + bleedner.uv.be(b, e + 4)
+        let form = u16(b, sub)
+        let worth = if u16(b, e) == 1 { 0u64 } else if form == 12 { 2u64 } else if form == 4 { 1u64 } else { 0u64 }
+        if worth > best {
+            best = worth
+            f.cmap = sub
+        }
+        i += 1
+    }
+    let units = u16(b, head + 18)
+    if head == 0 || hhea == 0 || f.glyf == 0 || f.loca == 0 || f.hmtx == 0 || f.cmap == 0 || f.widths == 0 || units == 0 {
+        return .Err(bleedner.text.st(": the font is broken or cut short"))
+    }
+    f.data = data
+    // By an H, which has no round top; fonts of signs have none.
+    let h = f.place(f.glyph(72u32)).0
+    f.cap = if h > 0 && f.glyph(72u32) > 0 { i16(f.data, h + 8) } else { 0.0 }
+    if f.cap <= 0.0 {
+        f.cap = units.to_f64() * 0.7
+    }
+    if f.line < f.cap {
+        f.line = units.to_f64() * 1.2
+    }
+    .Ok(f)
+}
+
+/// The glyph for a character, 0 if there is none.
+@inline(never)
+fn Font.glyph(f: Font, c: u32) -> u64 {
+    let b: [u8] = f.data
+    let t = f.cmap
+    let c = c.to_u64()
+    if u16(b, t) == 12 {
+        let n = std.num.min(bleedner.uv.be(b, t + 12), b.len() / 12)
+        let lo = 0u64
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let e = t + 16 + mid * 12
+            if c > bleedner.uv.be(b, e + 4) {
+                lo = mid + 1
+            } else if c < bleedner.uv.be(b, e) {
+                hi = mid
+            } else {
+                return bleedner.uv.be(b, e + 8) + c - bleedner.uv.be(b, e)
+            }
+        }
+        return 0
+    }
+    let n = u16(b, t + 6) / 2
+    let i = 0u64
+    while i < n && c <= 0xffff {
+        if c <= u16(b, t + 14 + i * 2) {
+            let from = u16(b, t + 16 + n * 2 + i * 2)
+            if c < from {
+                return 0
+            }
+            let add = u16(b, t + 16 + n * 4 + i * 2)
+            let p = t + 16 + n * 6 + i * 2
+            let o = u16(b, p)
+            if o == 0 {
+                return (c + add) & 0xffff
+            }
+            let g = u16(b, p + o + (c - from) * 2)
+            return if g == 0 { 0 } else { (g + add) & 0xffff }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Where the outline of a glyph is, and where it ends; the same twice for one without.
+@inline(never)
+fn Font.place(f: Font, g: u64) -> (u64, u64) {
+    let b: [u8] = f.data
+    if g >= f.glyphs {
+        return (0, 0)
+    }
+    let k = if f.wide { 1u64 } else { 0u64 }
+    let from = if k == 1 { bleedner.uv.be(b, f.loca + g * 4) } else { u16(b, f.loca + g * 2) * 2 }
+    let to = if k == 1 { bleedner.uv.be(b, f.loca + g * 4 + 4) } else { u16(b, f.loca + g * 2 + 2) * 2 }
+    if to <= from || f.glyf + to > b.len() { (0, 0) } else { (f.glyf + from, f.glyf + to) }
+}
+
+/// How far the next letter is from this one.
+@inline(never)
+fn Font.width(f: Font, g: u64) -> f64 {
+    u16(f.data, f.hmtx + std.num.min(g, f.widths - 1) * 4).to_f64()
+}
+
+/// The point (x, y) of a glyph where `m` puts it.
+fn put(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+/// Adds the curve from the last point of `l` to `q`, pulled toward `c`, in `segs` pieces for a quarter turn.
+@inline(never)
+fn curve(mut l: Vec<(f64, f64)>, c: (f64, f64), q: (f64, f64), segs: f64) {
+    let p = l[l.len() - 1]
+    let (ux, uy, vx, vy) = (c.0 - p.0, c.1 - p.1, q.0 - c.0, q.1 - c.1)
+    let turn = bleedner.elementary.atan2(ux * vy - uy * vx, ux * vx + uy * vy).abs()
+    let n = bleedner.math.clamp((turn * segs * 4.0 / TAU - 1e-6).ceil(), 1.0, 64.0)
+    let i = 1.0
+    while i < n {
+        let t = i / n
+        let (a, h, d) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t)
+        l.push((a * p.0 + h * c.0 + d * q.0, a * p.1 + h * c.1 + d * q.1))
+        i += 1.0
+    }
+    l.push(q)
+}
+
+/// Adds the loops of glyph `g`, moved by `m`. `left` is how many points there may still be.
+@inline(never)
+fn Font.loops(f: Font, g: u64, m: [f64; 6], segs: f64, deep: u64, mut left: u64, mut out: Vec<Vec<(f64, f64)>>) {
+    let b: [u8] = f.data
+    let (at, end) = f.place(g)
+    if at == end || left == 0 {
+        return
+    }
+    let n = u16(b, at)
+    let i = at + 10
+    if n >= 32768 {
+        // Made of others, each moved and scaled.
+        let more = deep < DEEP
+        while more && i < end && left > 0 {
+            left -= 1
+            let flag = u16(b, i)
+            let part = u16(b, i + 2)
+            i += 4
+            let s: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+            // Without the second bit these are numbers of points, which hardly any font has: nothing is moved.
+            let moved = flag & 2 != 0
+            if flag & 1 != 0 {
+                if moved { s[4] = i16(b, i); s[5] = i16(b, i + 2) }
+                i += 4
+            } else {
+                let (x, y) = (bleedner.uv.byte(b, i).to_f64(), bleedner.uv.byte(b, i + 1).to_f64())
+                if moved { s[4] = if x < 128.0 { x } else { x - 256.0 }; s[5] = if y < 128.0 { y } else { y - 256.0 } }
+                i += 2
+            }
+            let k = if flag & 8 != 0 { 1u64 } else if flag & 64 != 0 { 2u64 } else if flag & 128 != 0 { 4u64 } else { 0u64 }
+            let j = 0u64
+            while j < k {
+                let x = i16(b, i + j * 2) / 16384.0
+                if k == 4 { s[j] = x } else { s[j * 3] = x }
+                if k == 1 { s[3] = x }
+                j += 1
+            }
+            i += k * 2
+            let o = put(m, s[4], s[5])
+            let t: [f64; 6] = [m[0] * s[0] + m[2] * s[1], m[1] * s[0] + m[3] * s[1], m[0] * s[2] + m[2] * s[3], m[1] * s[2] + m[3] * s[3], o.0, o.1]
+            f.loops(part, t, segs, deep + 1, mut left, mut out)
+            more = flag & 32 != 0
+        }
+        return
+    }
+    let ends = i
+    let count = if n == 0 { 0 } else { u16(b, ends + n * 2 - 2) + 1 }
+    // A point takes at least a bit of the file: one that says it has more is broken.
+    if count > left || count > (end - at) * 256 {
+        left = 0
+        return
+    }
+    left -= count
+    i = ends + n * 2
+    i += 2 + u16(b, i)
+    let flags: Vec<u8> = Vec.new()
+    while flags.len() < count && i < end {
+        let c = bleedner.uv.byte(b, i)
+        i += 1
+        let again = 1u64
+        if c & 8 != 0 {
+            again += bleedner.uv.byte(b, i)
+            i += 1
+        }
+        while again > 0 && flags.len() < count {
+            flags.push(c.to_u8())
+            again -= 1
+        }
+    }
+    if flags.len() < count {
+        return
+    }
+    // All x come first, then all y.
+    let xy: [Vec<f64>; 2] = [Vec.new(), Vec.new()]
+    let k = 0u64
+    while k < 2 {
+        let (short, same) = if k == 0 { (2u8, 16u8) } else { (4u8, 32u8) }
+        let v = 0.0
+        for c in flags {
+            if c & short != 0u8 {
+                let d = bleedner.uv.byte(b, i).to_f64()
+                v += if c & same != 0u8 { d } else { -d }
+                i += 1
+            } else if c & same == 0u8 {
+                v += i16(b, i)
+                i += 2
+            }
+            xy[k].push(v)
+        }
+        k += 1
+    }
+    let from = 0u64
+    let c = 0u64
+    while c < n {
+        let to = u16(b, ends + c * 2) + 1
+        if to > count || to <= from {
+            return
+        }
+        let len = to - from
+        // Between two points off the curve there is one on it.
+        let first = 0u64
+        while first < len && flags[from + first] & 1u8 == 0u8 {
+            first += 1
+        }
+        let l: Vec<(f64, f64)> = Vec.new()
+        let begin = if first < len { first } else { 0 }
+        let a = put(m, xy[0][from + begin], xy[1][from + begin])
+        if first == len {
+            let z = put(m, xy[0][to - 1], xy[1][to - 1])
+            a = ((a.0 + z.0) * 0.5, (a.1 + z.1) * 0.5)
+        }
+        l.push(a)
+        let j = if first < len { 1u64 } else { 0u64 }
+        let held: Option<(f64, f64)> = .None
+        while j < len {
+            let q = from + (begin + j) % len
+            let p = put(m, xy[0][q], xy[1][q])
+            let on = flags[q] & 1u8 != 0u8
+            if held is .Some(h) {
+                curve(mut l, h, if on { p } else { ((h.0 + p.0) * 0.5, (h.1 + p.1) * 0.5) }, segs)
+            } else if on {
+                l.push(p)
+            }
+            held = if on { .None } else { .Some(p) }
+            j += 1
+        }
+        if held is .Some(h) {
+            curve(mut l, h, a, segs)
+        }
+        // The first point is not the last one too.
+        if l.len() > 1 && l[l.len() - 1] == a {
+            let _ = l.try_pop()
+        }
+        if l.len() > 2 {
+            out.push(l)
+        }
+        from = to
+        c += 1
+    }
+}
+
+/// Which place `g` has in the list of glyphs at `t`, or `NO`.
+const NO: u64 = std.u64.MAX
+@inline(never)
+fn covered(b: [u8], t: u64, g: u64) -> u64 {
+    let form = u16(b, t)
+    let n = u16(b, t + 2)
+    let i = 0u64
+    while i < n {
+        if form == 1 {
+            if u16(b, t + 4 + i * 2) == g { return i }
+        } else if g >= u16(b, t + 4 + i * 6) && g <= u16(b, t + 6 + i * 6) {
+            return u16(b, t + 8 + i * 6) + g - u16(b, t + 4 + i * 6)
+        }
+        i += 1
+    }
+    NO
+}
+
+/// The class of `g` in the list at `t`.
+@inline(never)
+fn class(b: [u8], t: u64, g: u64) -> u64 {
+    if u16(b, t) == 1 {
+        let from = u16(b, t + 2)
+        return if g >= from && g - from < u16(b, t + 4) { u16(b, t + 6 + (g - from) * 2) } else { 0 }
+    }
+    let n = u16(b, t + 2)
+    let i = 0u64
+    while i < n {
+        if g >= u16(b, t + 4 + i * 6) && g <= u16(b, t + 6 + i * 6) { return u16(b, t + 8 + i * 6) }
+        i += 1
+    }
+    0
+}
+
+/// How many numbers the bits of `v` say there are.
+fn ones(v: u64) -> u64 {
+    let n = 0u64
+    let i = 0u32
+    while i < 8 {
+        n += (v >> i) & 1
+        i += 1
+    }
+    n
+}
+
+/// How much nearer the letters `g` and `h` are than their widths say, by the pairs at `t`; none if they are not in it.
+@inline(never)
+fn pair(b: [u8], t: u64, g: u64, h: u64) -> Option<f64> {
+    let at = covered(b, t + u16(b, t + 2), g)
+    if at == NO {
+        return .None
+    }
+    let (v1, v2) = (u16(b, t + 4), u16(b, t + 6))
+    // The numbers for the first letter: its width comes after where it stands.
+    let w = (ones(v1) + ones(v2)) * 2
+    let skip = ones(v1 & 3) * 2
+    if u16(b, t) == 2 {
+        let c = class(b, t + u16(b, t + 8), g)
+        let d = class(b, t + u16(b, t + 10), h)
+        let n = u16(b, t + 14)
+        if c >= u16(b, t + 12) || d >= n {
+            return .None
+        }
+        return .Some(if v1 & 4 == 0 { 0.0 } else { i16(b, t + 16 + (c * n + d) * w + skip) })
+    }
+    let set = t + u16(b, t + 10 + at * 2)
+    let n = if at < u16(b, t + 8) { u16(b, set) } else { 0 }
+    let i = 0u64
+    while i < n {
+        let e = set + 2 + i * (w + 2)
+        if u16(b, e) == h {
+            return .Some(if v1 & 4 == 0 { 0.0 } else { i16(b, e + 2 + skip) })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The lists of pairs that the font has for kerning: where each begins, those of one lookup with the same number.
+@inline(never)
+fn Font.pairs(f: Font) -> Vec<(u64, u64)> {
+    let b: [u8] = f.data
+    let out: Vec<(u64, u64)> = Vec.new()
+    if f.gpos == 0 {
+        return out
+    }
+    let feats = f.gpos + u16(b, f.gpos + 6)
+    let looks = f.gpos + u16(b, f.gpos + 8)
+    let seen: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < u16(b, feats) && seen.len() < 64 {
+        let e = feats + 2 + i * 6
+        let t = feats + u16(b, e + 4)
+        let k = 0u64
+        while bleedner.uv.be(b, e) == 0x6b65726e && k < u16(b, t + 2) && seen.len() < 64 {
+            let look = u16(b, t + 4 + k * 2)
+            k += 1
+            if seen.contains(look) {
+                continue
+            }
+            seen.push(look)
+            let l = looks + u16(b, looks + 2 + look * 2)
+            let s = 0u64
+            while s < u16(b, l + 4) && out.len() < 256 {
+                let p = l + u16(b, l + 6 + s * 2)
+                let kind = u16(b, l)
+                // One that is further off than 16 bits say.
+                if kind == 9 {
+                    kind = u16(b, p + 2)
+                    p += bleedner.uv.be(b, p + 4)
+                }
+                if kind == 2 {
+                    out.push((look, p))
+                }
+                s += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+@inline(never)
+fn Font.nearer(f: Font, pairs: Vec<(u64, u64)>, g: u64, h: u64) -> f64 {
+    let b: [u8] = f.data
+    let sum = 0.0
+    if !pairs.is_empty() {
+        let done = NO
+        for (look, t) in pairs {
+            if look != done && pair(b, t, g, h) is .Some(x) {
+                sum += x
+                done = look
+            }
+        }
+        return sum
+    }
+    if f.kern == 0 || u16(b, f.kern) != 0 {
+        return 0.0
+    }
+    let t = f.kern + 4
+    if u16(b, t + 4) != 1 {
+        return 0.0
+    }
+    let want = g << 16 | h
+    let lo = 0u64
+    let hi = u16(b, t + 6)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = t + 14 + mid * 6
+        let v = bleedner.uv.be(b, e)
+        if v == want {
+            return i16(b, e + 4)
+        }
+        if v < want { lo = mid + 1 } else { hi = mid }
+    }
+    0.0
+}
+
+/// Whether sides of the loops cross more often than in any letter: each crossing is a corner of the shape, and a small file can
+/// ask for millions. `most` are allowed, and `looks` is how many pairs may still be looked at.
+@inline(never)
+fn tangled(ls: [Vec<(f64, f64)>], most: u64, mut looks: u64) -> bool {
+    let sides: Vec<[f64; 4]> = Vec.new()
+    let keys: Vec<u64> = Vec.new()
+    for l in ls {
+        let p = l[l.len() - 1]
+        for q in l {
+            sides.push(if p.0 < q.0 { [p.0, p.1, q.0, q.1] } else { [q.0, q.1, p.0, p.1] })
+            keys.push(bleedner.math.fkey(bleedner.math.fmin(p.0, q.0)))
+            p = q
+        }
+    }
+    let order = bleedner.math.sort_order(keys)
+    let found = 0u64
+    let i = 0u64
+    while i < order.len() {
+        let a = sides[order[i]]
+        let j = i + 1
+        while j < order.len() {
+            let b = sides[order[j]]
+            // From here on all begin further right than this one ends.
+            if b[0] > a[2] {
+                break
+            }
+            if looks == 0 {
+                return true
+            }
+            looks -= 1
+            let s = (a[2] - a[0]) * (b[1] - a[1]) - (b[0] - a[0]) * (a[3] - a[1])
+            let t = (a[2] - a[0]) * (b[3] - a[1]) - (b[2] - a[0]) * (a[3] - a[1])
+            let u = (b[2] - b[0]) * (a[1] - b[1]) - (a[0] - b[0]) * (b[3] - b[1])
+            let v = (b[2] - b[0]) * (a[3] - b[1]) - (a[2] - b[0]) * (b[3] - b[1])
+            if s * t < 0.0 && u * v < 0.0 {
+                found += 1
+                if found > most {
+                    return true
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// The outlines of `text`, its capitals `size` tall, in the middle of each line and of all lines: loops with the inside on
+/// their left, of `segs` pieces for a quarter turn. `\n` begins a new line.
+@inline(never)
+pub fn Font.write(f: Font, text: str, size: f64, segs: f64) -> Result<Vec<Vec<(f64, f64)>>, str> {
+    let k = size / f.cap
+    let all: Vec<Vec<(f64, f64)>> = Vec.new()
+    let left = MOST
+    let looks = 1u64 << 28
+    let pairs = f.pairs()
+    let rows: f64 = 0.0
+    for _ in text.split("\\n") {
+        rows += 1.0
+    }
+    let row: f64 = 0.0
+    for l in text.split("\\n") {
+        // First how wide the line is.
+        let gs: Vec<(u64, f64)> = Vec.new()
+        let x = 0.0
+        let last = NO
+        for c in l.chars() {
+            let g = f.glyph(c)
+            if g == 0 {
+                let what = ""
+                std.text.push_scalar(mut what, c)
+                return .Err(bleedner.text.cat3("text3d: the font has no '", what, "'"))
+            }
+            if last != NO {
+                x += f.nearer(pairs, last, g)
+            }
+            gs.push((g, x))
+            x += f.width(g)
+            last = g
+        }
+        let y = ((rows - 1.0) * 0.5 - row) * f.line - f.cap * 0.5
+        for (g, at) in gs {
+            let from = all.len()
+            f.loops(g, [k, 0.0, 0.0, k, (at - x * 0.5) * k, y * k], segs, 0, mut left, mut all)
+            if tangled(all[from..all.len()], 1000, mut looks) {
+                return .Err(bleedner.text.st("text3d: the lines of a letter in this font cross each other too often"))
+            }
+        }
+        if left == 0 {
+            return .Err(bleedner.text.st("text3d: too many points: a shorter text, or a font with plainer letters"))
+        }
+        row += 1.0
+    }
+    // Letters that lie over each other cross too.
+    if tangled(all[0..all.len()], 1000 + 64 * text.len(), mut looks) {
+        return .Err(bleedner.text.st("text3d: the letters of this font lie over each other and cross too often"))
+    }
+    // Strokes that overlap are one, and what goes round the other way is a hole.
+    .Ok(bleedner.flat.r#region(all, Vec.new(), bleedner.flat.JOIN))
+}

@@ -27,9 +27,9 @@ Most other programs take this in their settings:
 
 | Tool | |
 |---|---|
-| `guide` | the language in short, and its topics: `kit` (walls, roofs, stairs), `roblox`, `materials`, `scene`, ... |
-| `check` | runs a script: each part with faces, whether it is closed, volume and box; errors by line. Writes nothing |
-| `render` | a picture to look at, from the side you name: `iso`, `front`, `back`, `left`, `right`, `top`. `good` traces light |
+| `guide` | the language in short, and its topics: `kit` (walls, roofs, stairs), `characters` (with a skeleton and clips), `people`, `roblox`, `materials`, `scene`, ... |
+| `check` | runs a script: each part with faces, whether it is closed, volume and box; all errors at once, by line. Writes nothing |
+| `render` | a picture to look at, from the side you name: `iso`, `front`, `back`, `left`, `right`, `top`, or with `views` from several sides in one picture. `good` traces light |
 | `export` | writes a model (GLB, OBJ, STL, 3MF, STEP and more); with `roblox` one for Studio, with its script beside it |
 | `inspect` | measures a model file |
 

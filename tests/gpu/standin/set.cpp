@@ -12,7 +12,10 @@ struct Kernel {
     for (uint lane = 0; lane < 64; ++lane) name(*(const Job *)job, lane, uint2(x, y)); }}
 
 extern "C" const Kernel SET[] = {
-    ONE(bleedner_trace), ONE(bleedner_prepare), ONE(bleedner_paint), ONE(bleedner_filter), ONE(bleedner_resolve), ONE(bleedner_bloom_start),
+#ifndef BLEEDNER_SPLIT
+    ONE(bleedner_trace),
+#endif
+    ONE(bleedner_prepare), ONE(bleedner_paint), ONE(bleedner_filter), ONE(bleedner_resolve), ONE(bleedner_bloom_start),
     ONE(bleedner_bloom_pass), ONE(bleedner_finish), ONE(bleedner_moment),
 #ifndef BLEEDNER_FUR
     ONE(bleedner_need), ONE(bleedner_soften), ONE(bleedner_deal), ONE(bleedner_gather),

@@ -363,10 +363,10 @@ fn Ink.part(mut k: Ink, m: bleedner.mesh.Mesh) {
     for p in [t.color, t.emissive, t.color2, t.fx, t.edge, t.sss_radius, t.sss_color] {
         k.point(p)
     }
-    for x in [t.alpha, t.metallic, t.roughness, t.emission_strength, t.transmission, t.ior, t.depth, t.clearcoat, t.sheen, t.shader_scale, t.bump, t.snow, t.lit, t.aniso, t.rough_var, t.fin_k, t.vary, t.tscale, t.cut, t.sss] {
+    for x in [t.alpha, t.metallic, t.roughness, t.emission_strength, t.transmission, t.ior, t.depth, t.clearcoat, t.sheen, t.shader_scale, t.bump, t.snow, t.lit, t.aniso, t.rough_var, t.fin_k, t.vary, t.tscale, t.cut, t.sss, t.grooves] {
         k.num(x)
     }
-    for x in [t.sk.to_u64(), t.fin.to_u64(), t.brush.to_u64(), t.rest.to_u64(), t.gl.to_u64(), if t.thin { 1u64 } else { 0u64 }] {
+    for x in [t.sk.to_u64(), t.fin.to_u64(), t.brush.to_u64(), t.rest.to_u64(), t.gl.to_u64(), if t.thin { 1u64 } else { 0u64 }, t.rich.to_u64()] {
         k.v.push(x)
     }
     for x in t.ti {
@@ -418,12 +418,12 @@ fn Ink.whole(mut k: Ink, ti: [u8; 6]) -> bleedner.mesh.Mesh {
     for i in 0..7 {
         p[i] = k.p()
     }
-    let x: [f64; 20] = [0.0; 20]
-    for i in 0..20 {
+    let x: [f64; 21] = [0.0; 21]
+    for i in 0..21 {
         x[i] = k.f()
     }
-    let w: [u64; 6] = [0; 6]
-    for i in 0..6 {
+    let w: [u64; 7] = [0; 7]
+    for i in 0..7 {
         w[i] = k.next()
     }
     let has = ti
@@ -449,14 +449,14 @@ fn Ink.whole(mut k: Ink, ti: [u8; 6]) -> bleedner.mesh.Mesh {
             let mid = k.p()
             fur = .Some(bleedner.mesh.Fur { num, lie, color, tip, mid, first: k.next().to_u32() })
         }
-        more = .Some(bleedner.mesh.More { bind: .None, uv, axes, fur })
+        more = .Some(bleedner.mesh.More { bind: .None, uv, axes, fur, form: .None, over: Vec.new(), lay: bleedner.mesh.Lay.none(), tile: 0.0, under: Vec.new() })
     }
     let mat = bleedner.mesh.Material {
         name: "", color: p[0], emissive: p[1], color2: p[2], fx: p[3], edge: p[4], sss_radius: p[5], sss_color: p[6],
         alpha: x[0], metallic: x[1], roughness: x[2], emission_strength: x[3], transmission: x[4], ior: x[5], depth: x[6],
         clearcoat: x[7], sheen: x[8], shader_scale: x[9], bump: x[10], snow: x[11], lit: x[12], aniso: x[13], rough_var: x[14],
-        fin_k: x[15], vary: x[16], tscale: x[17], cut: x[18], sss: x[19],
-        sk: w[0].to_u8(), fin: w[1].to_u8(), brush: w[2].to_u8(), rest: w[3].to_u32(), gl: w[4].to_u32(), thin: w[5] == 1,
+        fin_k: x[15], vary: x[16], tscale: x[17], cut: x[18], sss: x[19], grooves: x[20],
+        sk: w[0].to_u8(), fin: w[1].to_u8(), brush: w[2].to_u8(), rest: w[3].to_u32(), gl: w[4].to_u32(), thin: w[5] == 1, rich: w[6].to_u8(),
         ti: has, shader, more,
     }
     bleedner.mesh.Mesh { verts, faces, mat: Box.new(mat), smooth, pivot: .None }
@@ -612,8 +612,8 @@ fn named(sc: bleedner.lang.Scene, needs_: Vec<bleedner.bake.Need>, exact: bool) 
                 .Some(photo(sc.images[used[j]]))
             } else {
                 let d: view bleedner.bake.Need = needs_[j - used.len()]
-                // What a skeleton does to a part is too much to tell, and such parts are few.
-                if d.mesh.mat.view().bound() { .None } else { .Some(asked(sc, d, exact).hash()) }
+                // What a skeleton does to a part is too much to tell, and so is what lies over it or goes round it. Such parts are few.
+                if d.mesh.mat.view().bound() || d.mesh.mat.view().has_over() || d.mesh.mat.view().tile() > 0.0 { .None } else { .Some(asked(sc, d, exact).hash()) }
             }))
         }
         some
@@ -1107,7 +1107,7 @@ priv fn sample() -> bleedner.bake.Need {
     mat.sk = bleedner.mesh.SH_BRICK
     mat.shader = "brick"
     mat.ti = [1, 2, 3, 4, 5, 6]
-    mat.more = .Some(bleedner.mesh.More { bind: .None, uv: [k, k, k, k, k, k], axes: bleedner.math.AXES, fur: .Some(bleedner.mesh.Fur { num: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], lie: k, color: k, tip: k, mid: k, first: 3 }) })
+    mat.more = .Some(bleedner.mesh.More { bind: .None, uv: [k, k, k, k, k, k], axes: bleedner.math.AXES, fur: .Some(bleedner.mesh.Fur { num: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], lie: k, color: k, tip: k, mid: k, first: 3 }), form: .None, over: Vec.new(), lay: bleedner.mesh.Lay.none(), tile: 0.0, under: Vec.new() })
     let z = bleedner.math.V3.zero()
     bleedner.bake.Need { mesh: bleedner.mesh.Mesh { verts: [z, bleedner.math.vf(1.0, 0.0, 0.0), bleedner.math.vf(0.0, 1.0, 0.0), k], faces: [[0, 1, 2]], mat: Box.new(mat), smooth: 30.0, pivot: .None }, size: 256, anew: false }
 }

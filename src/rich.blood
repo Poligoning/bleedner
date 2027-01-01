@@ -1,0 +1,643 @@
+// Patterns with a colour, a gloss and a height of their own at each place (cracks, rust, bark, tiles, ...), and materials that
+// lie over others. In the namespace of render.blood.
+//
+// They are apart from `look_at`, so that what does not use them pays nothing. gpu/kernels/metal/shaders/Rich.metal is the same
+// in single precision: change both.
+
+namespace bleedner.render
+
+/// What a pattern tells of a place.
+@derive(Copy)
+struct Rich {
+    base: bleedner.math.V3,
+    rough: f64,
+    metal: f64,
+    /// Times the light that the material gives off.
+    glow: bleedner.math.V3,
+    /// How steep its relief is, per unit of length, on the axes of the part.
+    slope: bleedner.math.V3,
+    /// How deep down between stones, tiles or planks it is, 0 to 1.
+    low: f64,
+}
+
+/// A place in rows of bricks or tiles: how far it is from the left and the lower side of its own, how wide and high that is, the
+/// ways along the row and up, and numbers for the row and the place in it.
+@derive(Copy)
+struct Slab {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    u: bleedner.math.V3,
+    v: bleedner.math.V3,
+    row: f64,
+    col: f64,
+}
+
+/// A place among stones: how far it is from the nearest gap, the way from there, and a number for the stone.
+@derive(Copy)
+struct Stone {
+    d: f64,
+    away: bleedner.math.V3,
+    id: f64,
+}
+
+/// The point that the cell (x, y, z) has somewhere in it, by one hash, and a number.
+@overflow(wrap)
+fn seed(x: i64, y: i64, z: i64) -> (bleedner.math.V3, f64) {
+    let s = spread(x, y, z)
+    let h = (s[0] ^ s[1] ^ s[2]).to_u64()
+    h ^= h >> 33
+    h = h.wrapping_mul(0xff51afd7ed558ccd)
+    h ^= h >> 33
+    h = h.wrapping_mul(0xc4ceb9fe1a85ec53)
+    h ^= h >> 33
+    let k = 1.0 / 65536.0
+    (bleedner.math.v3((h & 0xffff).to_f64() * k, ((h >> 16) & 0xffff).to_f64() * k, ((h >> 32) & 0xffff).to_f64() * k), ((h >> 48) & 0xffff).to_f64() * k)
+}
+
+/// The cells around the points `seed`, and how far q is from where two of them meet.
+@inline(never)
+fn stone(q: bleedner.math.V3) -> Stone {
+    let c0 = [bleedner.math.sat_i64(q.x.floor()), bleedner.math.sat_i64(q.y.floor()), bleedner.math.sat_i64(q.z.floor())]
+    // The points, as seen from q.
+    let ps: [bleedner.math.V3; 27] = [bleedner.math.V3.zero(); 27]
+    let best: f64 = 1e9
+    let at = 0u64
+    let id: f64 = 0.0
+    for i in 0..27 {
+        let x = c0[0] + (i / 9).to_i64() - 1
+        let y = c0[1] + (i / 3 % 3).to_i64() - 1
+        let z = c0[2] + (i % 3).to_i64() - 1
+        let s = seed(x, y, z)
+        let p = bleedner.math.v3(x.to_f64() - q.x, y.to_f64() - q.y, z.to_f64() - q.z).add(s.0)
+        ps[i] = p
+        let d = p.len2()
+        if d < best {
+            best = d
+            at = i
+            id = s.1
+        }
+    }
+    let p = ps[at]
+    let far: f64 = 1e9
+    let away = bleedner.math.vf(0.0, 0.0, 1.0)
+    for i in 0..27 {
+        let e = ps[i].sub(p)
+        let l = e.len2()
+        if l > 1e-12 {
+            let n = e.mul(1.0 / l.sqrt())
+            let d = n.dot(ps[i].add(p)) * 0.5
+            if d < far {
+                far = d
+                away = n.neg()
+            }
+        }
+    }
+    Stone { d: bleedner.math.fmax(far, 0.0), away, id }
+}
+
+/// q, moved by up to half of `k` in a slow wave of `f` to a unit.
+@inline(never)
+fn stray(q: bleedner.math.V3, f: f64, k: f64) -> bleedner.math.V3 {
+    let p = q.mul(f)
+    q.add(bleedner.math.v3(noise_v(p) - 0.5, noise_v(p.add(bleedner.math.vf(17.3, 5.1, 9.7))) - 0.5, noise_v(p.add(bleedner.math.vf(3.7, 29.9, 14.2))) - 0.5).mul(k))
+}
+
+fn rise_to(a: f64, b: f64, x: f64) -> f64 {
+    bleedner.mesh.smooth_step(a, b, x)
+}
+
+/// How steep a round shoulder `wide` across and `high` is at d from its foot.
+fn shoulder(d: f64, wide: f64, high: f64) -> f64 {
+    2.0 * high / wide * (1.0 - bleedner.math.clamp(d / wide, 0.0, 1.0))
+}
+
+fn grey(x: f64) -> bleedner.math.V3 {
+    bleedner.math.V3.splat(x)
+}
+
+/// A vector of the axes with `axis` upright, in the order of x, y, z, or back.
+fn upright(v: bleedner.math.V3, axis: u8, back: bool) -> bleedner.math.V3 {
+    if axis == 0u8 {
+        v
+    } else if (axis == 1u8) != back {
+        bleedner.math.v3(v.y, v.z, v.x)
+    } else {
+        bleedner.math.v3(v.z, v.x, v.y)
+    }
+}
+
+/// Where p, with the face's own normal n, is among slabs about `w0` wide and `h0` high. Each row is moved by `shift` of a slab against the one
+/// below it. They go round what is turned a whole number of times, and end at the corners of a box.
+@inline(never)
+fn slab_at(l: bleedner.mesh.Lay, p0: bleedner.math.V3, n0: bleedner.math.V3, scale: f64, w0: f64, h0: f64, shift: f64) -> Slab {
+    let p = upright(p0, l.axis, false)
+    let n = upright(n0, l.axis, false)
+    let nr = (n.x * n.x + n.y * n.y).sqrt()
+    let low = l.low * scale
+    if l.kind == bleedner.mesh.LAY_BALL || l.kind == bleedner.mesh.LAY_TURNED && nr > 0.3 {
+        let h = h0
+        let v = 0.0
+        let r = 0.0
+        let lean = 0.0
+        let out = n
+        let big = l.a * scale
+        if l.kind == bleedner.mesh.LAY_BALL {
+            out = bleedner.math.v3(p.x, p.y, p.z - l.b * scale).norm()
+            let half = bleedner.math.PI * 0.5
+            h = big * bleedner.math.PI / bleedner.math.fmax((big * bleedner.math.PI / h0).round(), 2.0)
+            v = (bleedner.elementary.asin(bleedner.math.clamp(out.z, -1.0, 1.0)) + half) * big
+        } else {
+            r = (p.x * n.x + p.y * n.y) / nr
+            lean = if r < 0.0 { n.z } else { -n.z }
+            r = r.abs()
+            v = (p.z + low) * l.b
+        }
+        let row = (v / h).floor()
+        let mid = (row + 0.5) * h
+        // As many in the row as fit round its middle.
+        let rc = if l.kind == bleedner.mesh.LAY_BALL { big * bleedner.elementary.sin(bleedner.math.clamp(mid / big, 0.0, bleedner.math.PI)) } else { bleedner.math.fmax(r + (mid - v) * lean, 0.0) }
+        let many = bleedner.math.fmax((rc * 2.0 * bleedner.math.PI / w0).round(), 3.0)
+        let here = if l.kind == bleedner.mesh.LAY_BALL { big * (out.x * out.x + out.y * out.y).sqrt() } else { r }
+        let w = bleedner.math.fmax(here, 1e-6) * 2.0 * bleedner.math.PI / many
+        let t = (bleedner.elementary.atan2(p.y, p.x) / (2.0 * bleedner.math.PI) + 0.5) * many + fract(row * shift)
+        let col = t.floor()
+        let k = 1.0 / bleedner.math.fmax((p.x * p.x + p.y * p.y).sqrt(), 1e-9)
+        let u = bleedner.math.v3(-p.y * k, p.x * k, 0.0)
+        let flat = bleedner.math.fmax((out.x * out.x + out.y * out.y).sqrt(), 1e-6)
+        let up = bleedner.math.v3(-out.z * out.x / flat, -out.z * out.y / flat, flat)
+        return Slab { x: (t - col) * w, y: v - row * h, w, h, u: upright(u, l.axis, true), v: upright(up, l.axis, true), row, col: if col >= many { col - many } else { col } }
+    }
+    let x = 0.0
+    let y = 0.0
+    let w = w0
+    let move_by = 0.0
+    let u = bleedner.math.vf(1.0, 0.0, 0.0)
+    let up = bleedner.math.vf(0.0, 1.0, 0.0)
+    let long = 0.0
+    if nr < 0.3 {
+        x = p.x + l.a * scale
+        y = p.y + l.b * scale
+        long = l.a * 2.0 * scale
+    } else {
+        // Of the way round only 48 are told apart, and of the lean 8, so that what is nearly flat is one plane.
+        let step = bleedner.math.PI / 24.0
+        let turn = (bleedner.elementary.atan2(n.x, -n.y) / step).round() * step
+        u = bleedner.math.v3(bleedner.elementary.cos(turn), bleedner.elementary.sin(turn), 0.0)
+        y = (p.z + low) / bleedner.math.fmax((nr * 8.0).round() / 8.0, 0.25)
+        if u.x.abs() > 0.999 {
+            u = bleedner.math.vf(1.0, 0.0, 0.0)
+            x = p.x + l.a * scale
+            long = l.a * 2.0 * scale
+        } else if u.y.abs() > 0.999 {
+            u = bleedner.math.vf(0.0, 1.0, 0.0)
+            x = p.y + l.b * scale
+            long = l.b * 2.0 * scale
+            // Round the corner goes the other half of the slab.
+            move_by = shift
+        } else {
+            x = p.dot(u)
+        }
+        up = bleedner.math.v3(-n.z * n.x / nr, -n.z * n.y / nr, nr)
+    }
+    if l.kind == bleedner.mesh.LAY_BOX && long > w0 * 0.7 {
+        w = long / (long / w0).round()
+    }
+    let row = (y / h0).floor()
+    let t = x / w + fract(row * shift + move_by)
+    let col = t.floor()
+    Slab { x: (t - col) * w, y: y - row * h0, w, h: h0, u: upright(u, l.axis, true), v: upright(up, l.axis, true), row, col: col + (u.y * 64.0).round() }
+}
+
+/// Four numbers of the slab s, each from 0 to 1.
+fn Slab.luck(s: Slab) -> [f64; 3] {
+    let a = chance(s.col, s.row, 31.0)
+    let b = again(a)
+    [a, b, again(b + 0.137)]
+}
+
+/// How far from the nearest side of the slab a place is, and the way from there.
+fn Slab.side(s: Slab, wave: f64) -> (f64, bleedner.math.V3) {
+    let l = s.x
+    let r = s.w - s.x
+    let b = s.y
+    let t = s.h - s.y
+    let d = bleedner.math.fmin(bleedner.math.fmin(l, r), bleedner.math.fmin(b, t))
+    let way = if d == l { s.u } else if d == r { s.u.neg() } else if d == b { s.v } else { s.v.neg() }
+    (d + wave, way)
+}
+
+/// The pattern `m.sk` at p, from the middle of the part, on a face with the normal n. `fp`: how wide the ray is there.
+@inline(never)
+fn rich_at(m: bleedner.mesh.Material, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), l: bleedner.mesh.Lay, p: bleedner.math.V3, n: bleedner.math.V3, fp0: f64) -> Rich {
+    let k = m.sk
+    let q = p.mul(m.shader_scale).add(grey(1.234e-4))
+    let fp = fp0 * m.shader_scale
+    let kept = Fresh {}
+    let zero = bleedner.math.V3.zero()
+    let one = grey(1.0)
+    let o = Rich { base: m.color, rough: m.roughness, metal: m.metallic, glow: one, slope: zero, low: 0.0 }
+    if k == bleedner.mesh.SH_CRACKS {
+        let c = stone(stray(q, 1.7, 0.45))
+        // Some are wide, and some close again.
+        let w = (0.025 + 0.06 * noise_v(q.mul(0.9).add(grey(5.0)))) * (1.0 - 0.9 * rise_to(0.66, 0.78, noise_v(q.mul(0.7).add(grey(11.0)))))
+        let line = 1.0 - rise_to(w * 0.45, w + fp, c.d)
+        let fine = stone(stray(q.mul(2.6).add(grey(31.0)), 1.3, 0.5))
+        let some = rise_to(0.58, 0.72, noise_v(q.mul(1.1).add(grey(23.0))))
+        let thin = (1.0 - rise_to(0.008, 0.035 + fp * 2.6, fine.d)) * some
+        let rock = fbm_d(mut kept, 0, q.mul(3.0), 5, fp * 3.0)
+        let dark = bleedner.math.fmax(line, thin * 0.8)
+        o.base = m.color.mul(0.55 + 0.9 * rock.0).lerp(m.color2, dark)
+        // White hot in the middle, red at the sides and a little beyond them.
+        let hot = line * (1.0 - bleedner.math.clamp(c.d / bleedner.math.fmax(w, 1e-6), 0.0, 1.0))
+        let near = 1.0 - rise_to(0.0, 0.05 + w * 3.0, c.d)
+        o.glow = bleedner.math.vf(1.0, 0.16, 0.03).lerp(one, hot).mul(line * (0.35 + 0.65 * hot)).add(bleedner.math.vf(1.0, 0.1, 0.01).mul(0.05 * near * near)).add(bleedner.math.vf(1.0, 0.2, 0.04).mul(0.25 * thin))
+        o.slope = c.away.mul(shoulder(c.d, w * 2.0 + 0.1, 0.1)).add(fine.away.mul(shoulder(fine.d, 0.12, 0.02) * some * 2.6)).add(rock.1.mul(3.0 * 0.05))
+        o.low = line
+        o.rough = m.roughness + (1.0 - m.roughness) * 0.5 * dark
+    } else if k == bleedner.mesh.SH_RUST {
+        let big = fbm_d(mut kept, 0, q, 6, fp)
+        let fine = fbm_d(mut kept, 6, q.mul(7.0).add(grey(3.0)), 4, fp * 7.0)
+        // `grime=` says how much of it there is.
+        let much = if m.snow > 0.0 { m.snow } else { 0.5 }
+        let c = 0.72 - 0.44 * bleedner.math.clamp(much, 0.0, 1.0)
+        let v = big.0 + 0.16 * (fine.0 - 0.5)
+        let a = rise_to(c - 0.02, c + 0.02 + fp * 0.3, v)
+        let t = fbm_v(mut kept, 10, q.mul(3.1).add(grey(7.0)), 5, fp * 3.1) + 0.5 * (fine.0 - 0.5)
+        let rust = m.color.mul(0.22).lerp(m.color, rise_to(0.33, 0.56, t)).lerp(bleedner.math.v3(m.color.x * 1.5, m.color.y * 2.0, m.color.z * 2.2), 0.8 * rise_to(0.56, 0.74, t))
+        // Freshly eaten, at the border, it is darkest. Around it the metal is stained.
+        rust = rust.mul(0.45 + 0.55 * rise_to(c, c + 0.09, v))
+        let stain = rise_to(c - 0.13, c, v) * (1.0 - a)
+        let bare = m.color2.mul(0.86 + 0.28 * fine.0).hadamard(one.lerp(bleedner.math.vf(0.62, 0.42, 0.3), stain * 0.8))
+        o.base = bare.lerp(rust, a)
+        o.metal = (1.0 - a) * (1.0 - 0.5 * stain)
+        o.rough = m.roughness + 0.25 * (fine.0 - 0.5) + 0.25 * stain
+        o.rough = o.rough + (0.93 - o.rough) * a
+        o.slope = fine.1.mul(7.0 * 0.03 * a).add(big.1.mul(0.9 * a * (1.0 - a)))
+    } else if k == bleedner.mesh.SH_TIMBER {
+        let ax = grain(tex.2, tex.3)
+        let g = bleedner.math.v3(q.dot(ax[0]), q.dot(ax[1]), q.dot(ax[2]))
+        let tone = 1.0
+        let gap = 0.0
+        if m.snow != 0.0 {
+            let pl = planks(g.mul(1.0 / m.shader_scale), m.snow, fp0)
+            g = pl.0.mul(m.shader_scale)
+            tone = pl.1
+            gap = pl.2
+        }
+        // Rings around the middle of the tree, which is outside of the board and wanders, with waves along them.
+        let y = g.y + 2.6
+        let z = g.z * 1.2 + 1.1
+        let r = (y * y + z * z).sqrt() + 0.55 * fbm_v(mut kept, 0, g.hadamard(bleedner.math.vf(0.22, 0.6, 0.6)), 3, fp) + 0.05 * noise_v(g.hadamard(bleedner.math.vf(0.7, 3.0, 3.0)))
+        let f = r * 7.0
+        let ring = fract(f)
+        let wide = rise_to(1.4, 0.35, fp * 7.0)
+        let late = rise_to(0.25, 0.9, ring) * rise_to(1.0, 0.93, ring) * (0.55 + 0.45 * chance(f.floor(), 5.0, 9.0))
+        late = late * wide + 0.28 * (1.0 - wide)
+        let near = rise_to(0.12, 0.03, fp)
+        let hair = noise_at(mut kept, 3, g.hadamard(bleedner.math.vf(0.7, 26.0, 26.0)), true)
+        let fibre = ((hair.0 * 0.6 + noise_v(g.hadamard(bleedner.math.vf(1.8, 85.0, 85.0))) * 0.4) - 0.5) * near
+        let pore = rise_to(0.72, 0.86, noise_v(g.hadamard(bleedner.math.vf(3.5, 70.0, 70.0)))) * near
+        o.base = m.color.lerp(m.color2, bleedner.math.clamp(0.9 * late + 0.55 * fibre, 0.0, 1.0)).mul(tone * (1.0 - 0.4 * pore) * (1.0 - 0.8 * gap))
+        o.rough = m.roughness + 0.12 * (0.4 - late) + 0.15 * pore + (0.9 - m.roughness) * gap
+        let s = hair.1.hadamard(bleedner.math.vf(0.7, 26.0, 26.0)).mul(0.006 * near)
+        o.slope = ax[0].mul(s.x).add(ax[1].mul(s.y)).add(ax[2].mul(s.z))
+        o.low = gap
+    } else if k == bleedner.mesh.SH_VEINS {
+        // Veins run more one way than the others.
+        let way = bleedner.math.vf(0.62, 0.35, 0.702)
+        let w = stray(q, 0.7, 0.9)
+        w = w.sub(way.mul(w.dot(way) * 0.76))
+        let cloud = fbm_v(mut kept, 0, w.mul(0.7), 4, fp)
+        let t = 0.0
+        let soft = 0.0
+        let size: [f64; 3] = [0.9, 1.9, 4.1]
+        let wide: [f64; 3] = [0.06, 0.034, 0.022]
+        let dark: [f64; 3] = [0.95, 0.65, 0.4]
+        for i in 0..3 {
+            let f = size[i]
+            let v = fbm_d(mut kept, 4, w.mul(f).add(grey(i.to_f64() * 13.7)), 2, fp * f)
+            // How far the middle of the vein is, by how steep the noise is.
+            let d = (v.0 - 0.5).abs() / bleedner.math.fmax(v.1.len(), 0.35)
+            let here = noise_v(q.mul(0.9 * f).add(grey(41.0 + i.to_f64() * 7.0)))
+            let line = wide[i] * (0.35 + 1.3 * here)
+            let on = rise_to(0.3, 0.62, here) * dark[i]
+            t = bleedner.math.fmax(t, (1.0 - rise_to(0.0, line + fp * f, d)) * on)
+            if i == 0 {
+                soft = (1.0 - rise_to(0.0, 0.3, d)) * on * 0.28
+            }
+        }
+        o.base = m.color.lerp(m.color2, bleedner.math.clamp(t + soft * (1.0 - t), 0.0, 1.0)).mul(1.0 - 0.3 * bleedner.math.fmax(cloud - 0.5, 0.0))
+        o.rough = m.roughness + 0.06 * t
+    } else if k == bleedner.mesh.SH_COBBLES {
+        let c = stone(stray(q, 1.6, 0.3))
+        let b = again(c.id)
+        let s = rise_to(0.035, 0.085 + fp, c.d)
+        let face = fbm_d(mut kept, 0, q.mul(3.3).add(grey(c.id * 50.0)), 5, fp * 3.3)
+        let near = rise_to(1.2, 0.3, fp)
+        let own = m.color.mul((0.6 + 0.75 * c.id) * (0.5 + face.0)).hadamard(bleedner.math.v3(1.04 - 0.08 * b, 1.0, 0.94 + 0.12 * b))
+        // The foot of a stone is dirty.
+        own = own.mul(0.55 + 0.45 * rise_to(0.03, 0.26, c.d))
+        o.base = m.color2.mul(0.5 + face.0).lerp(own, s)
+        o.rough = bleedner.math.fmin(m.roughness + 0.2 * (face.0 - 0.5) + 0.1 * (1.0 - s), 1.0)
+        o.slope = c.away.mul(shoulder(c.d, 0.34, 0.2)).add(face.1.mul(3.3 * (0.03 + 0.03 * s))).mul(near)
+        o.low = 1.0 - rise_to(0.03, 0.2, c.d)
+    } else if k == bleedner.mesh.SH_BARK {
+        let ax = upright(bleedner.math.vf(0.0, 0.0, 1.0), l.axis, true)
+        let along = q.dot(ax)
+        let n_up = n.dot(ax).abs()
+        if n_up > 0.9 && l.kind != bleedner.mesh.LAY_BALL {
+            // Where the log is sawn off it shows its rings.
+            let side = q.sub(ax.mul(along))
+            let r = side.len() + 0.12 * (fbm_v(mut kept, 0, q.mul(0.8), 3, fp) - 0.5) * 4.0
+            let f = r * 7.0
+            let late = rise_to(0.3, 0.9, fract(f)) * rise_to(1.0, 0.92, fract(f)) * rise_to(1.5, 0.4, fp * 7.0)
+            let wood = bleedner.math.vf(0.5, 0.33, 0.18)
+            o.base = wood.lerp(bleedner.math.vf(0.25, 0.13, 0.06), 0.7 * late).mul(0.7 + 0.6 * noise_v(q.mul(5.0)))
+            o.rough = 0.85
+            o.slope = side.norm().mul(late * 0.1)
+            return o
+        }
+        let t = stray(q, 1.1, 0.7)
+        // Plates, far longer than wide.
+        let flat = t.sub(ax.mul(t.dot(ax) * 0.74))
+        let c = stone(flat.mul(1.7))
+        let fq = q.sub(ax.mul(along * 0.8))
+        let rough = fbm_d(mut kept, 0, fq.mul(5.0).add(grey(c.id * 20.0)), 5, fp * 5.0)
+        let deep = 1.0 - rise_to(0.0, 0.24, c.d + 0.1 * (rough.0 - 0.5))
+        let b = again(c.id)
+        let moss = rise_to(0.56, 0.72, fbm_v(mut kept, 9, q.mul(0.8).add(grey(19.0)), 4, fp))
+        o.base = m.color.mul((0.7 + 0.5 * c.id) * (0.45 + 1.1 * rough.0)).lerp(m.color2, deep * 0.93).hadamard(one.lerp(bleedner.math.v3(0.9, 1.0 + 0.1 * b, 0.8), moss))
+        o.rough = m.roughness
+        let away = c.away.sub(ax.mul(c.away.dot(ax) * 0.74))
+        let near = rise_to(1.0, 0.2, fp)
+        let rs = rough.1.sub(ax.mul(rough.1.dot(ax) * 0.8))
+        o.slope = away.mul(1.7 * shoulder(c.d, 0.27, 0.19)).add(rs.mul(5.0 * 0.05)).mul(near)
+        o.low = deep
+    } else if k == bleedner.mesh.SH_BRICKS {
+        let top = n.dot(upright(bleedner.math.vf(0.0, 0.0, 1.0), l.axis, true)).abs() > 0.95 && l.kind != bleedner.mesh.LAY_BALL
+        let s = slab_at(l, p.mul(m.shader_scale), n, m.shader_scale, 2.0, if top { 1.0 } else { 0.625 }, 0.5)
+        let luck = s.luck()
+        let face = fbm_d(mut kept, 0, q.mul(4.5).add(grey(luck[0] * 30.0)), 4, fp * 4.5)
+        let e = s.side(0.05 * (noise_v(q.mul(6.0)) - 0.5))
+        let on = rise_to(0.05, 0.085 + fp * 0.7, e.0)
+        let near = rise_to(0.9, 0.25, fp)
+        let tone = (0.72 + 0.5 * luck[0]) * if luck[1] > 0.92 { 0.5 } else { 1.0 }
+        let own = m.color.mul(tone * (0.6 + 0.8 * face.0)).hadamard(bleedner.math.v3(1.0, 1.06 - 0.16 * luck[1], 1.08 - 0.22 * luck[2]))
+        let joint = m.color2.mul(0.72 + 0.4 * face.0)
+        o.base = joint.lerp(own, on * near + 0.84 * (1.0 - near))
+        o.rough = 0.95 + (m.roughness - 0.95) * on
+        o.slope = e.1.mul(shoulder(e.0 - 0.04, 0.09, 0.05)).add(face.1.mul(4.5 * 0.012)).add(s.u.mul(luck[1] - 0.5).add(s.v.mul(luck[2] - 0.5)).mul(0.06 * on)).mul(near)
+        o.low = 1.0 - rise_to(0.04, 0.13, e.0)
+    } else if k == bleedner.mesh.SH_TILES {
+        let s = slab_at(l, p.mul(m.shader_scale), n, m.shader_scale, 1.0, 1.25, 1.0)
+        let luck = s.luck()
+        let face = fbm_d(mut kept, 0, q.mul(4.0).add(grey(luck[0] * 30.0)), 4, fp * 4.0)
+        let near = rise_to(0.8, 0.2, fp)
+        // From the trough over the round back, each lying over the next at the side and below.
+        let a = s.x / s.w * 2.0 * bleedner.math.PI
+        let back = (0.5 - 0.5 * bleedner.elementary.cos(a)).sqrt()
+        let under = rise_to(s.h - 0.22, s.h, s.y)
+        let lip = 1.0 - rise_to(0.0, 0.07, s.y)
+        let old = rise_to(0.52, 0.72, fbm_v(mut kept, 9, q.mul(0.9).add(grey(3.0)), 5, fp))
+        let own = m.color.mul((0.72 + 0.55 * luck[0]) * (0.6 + 0.8 * face.0)).hadamard(bleedner.math.v3(1.0, 1.08 - 0.2 * luck[1], 1.1 - 0.3 * luck[1]))
+        o.base = own.lerp(m.color2, 0.55 * old).mul((1.0 - 0.75 * under * near) * (1.0 - 0.7 * near * (1.0 - rise_to(0.0, 0.55, back))))
+        o.slope = s.u.mul(0.3 * bleedner.math.PI * bleedner.elementary.sin(a) / s.w).add(s.v.mul(1.5 * lip - 0.1)).add(face.1.mul(4.0 * 0.012)).mul(near)
+        o.rough = m.roughness + 0.15 * old
+        o.low = bleedner.math.fmax(under, 1.0 - rise_to(0.0, 0.25, back))
+    } else if k == bleedner.mesh.SH_SHINGLES {
+        let row = slab_at(l, p.mul(m.shader_scale), n, m.shader_scale, 0.75, 0.8, 0.37)
+        // Each side of a shingle is moved a little, so no two are as wide, and its lower end too.
+        let left = (chance(row.col, row.row, 7.0) - 0.5) * 0.45 * row.w
+        let right = row.w + (chance(row.col + 1.0, row.row, 7.0) - 0.5) * 0.45 * row.w
+        let s = row
+        if row.x < left {
+            s.col = row.col - 1.0
+            s.w = left + row.w
+            s.x = row.x - left + s.w
+        } else if row.x > right {
+            s.col = row.col + 1.0
+            s.x = row.x - right
+            s.w = row.w
+        } else {
+            s.x = row.x - left
+            s.w = right - left
+        }
+        let luck = s.luck()
+        let near = rise_to(0.7, 0.18, fp)
+        let end = 0.09 * luck[2]
+        let y = s.y - end
+        // Above its end, or on the one below.
+        if y < 0.0 {
+            y += s.h
+        }
+        let g = bleedner.math.v3(s.x * 11.0 + luck[0] * 90.0, s.y * 0.9, luck[1] * 70.0 + s.row)
+        let hair = noise_at(mut kept, 3, g, true)
+        let side = bleedner.math.fmin(s.x, s.w - s.x)
+        let gap = (1.0 - rise_to(0.008, 0.03 + fp, side)) * near
+        let under = rise_to(s.h - 0.2, s.h, y)
+        let lip = 1.0 - rise_to(0.0, 0.05, y)
+        let old = fbm_v(mut kept, 9, q.mul(0.8), 4, fp)
+        o.base = m.color.lerp(m.color2, bleedner.math.clamp(luck[1] * 0.8 + 0.7 * (old - 0.5), 0.0, 1.0)).mul((0.6 + 0.65 * luck[0]) * (0.72 + 0.56 * hair.0) * (1.0 - 0.7 * under * near) * (1.0 - 0.85 * gap))
+        o.slope = s.u.mul(hair.1.x * 11.0 * 0.012 + (luck[1] - 0.5) * 0.1).add(s.v.mul(1.4 * lip - 0.07)).mul(near)
+        o.low = bleedner.math.fmax(gap, under)
+    }
+    o
+}
+
+/// How light each of many lines side by side is, from -0.5 to 0.5: `x` counts the lines and `y` goes along them, as far as one stays as it is. Where one
+/// of the two goes round, `px` or `py` is how many there are on the whole way, else 0.
+@inline(never)
+fn lines(x: f64, y: f64, px: f64, py: f64, k: f64) -> f64 {
+    let (a, b) = (x.floor(), y.floor())
+    let (a1, b1) = (if px > 0.0 && a + 1.0 >= px { 0.0 } else { a + 1.0 }, if py > 0.0 && b + 1.0 >= py { 0.0 } else { b + 1.0 })
+    let t = smooth_t(x - a)
+    let u = smooth_t(y - b)
+    let p = chance(a, b, k)
+    let q = chance(a1, b, k)
+    let r = chance(a, b1, k)
+    let s = chance(a1, b1, k)
+    (p + (q - p) * t) * (1.0 - u) + (r + (s - r) * t) * u - 0.5
+}
+
+/// Three sizes of lines together, those that are finer than `fp` left out. `long`: how many lengths of a line there are to a unit of y.
+@inline(never)
+fn groove(x: f64, y: f64, f: f64, px: f64, long: f64, py: f64, fp: f64) -> f64 {
+    let sum = 0.0
+    let size: [f64; 3] = [0.3, 1.0, 3.1]
+    let much: [f64; 3] = [0.26, 0.62, 0.9]
+    for i in 0..3 {
+        let g = f * size[i]
+        let near = 1.0 - bleedner.mesh.smooth_step(0.3, 0.8, fp * g)
+        if near > 0.0 {
+            // Round an axis there is a whole number of them.
+            let n = (px * size[i]).round()
+            sum += near * much[i] * lines(if px > 0.0 { x * n } else { x * g }, y * long, n, py, 61.0 + i.to_f64())
+        }
+    }
+    sum
+}
+
+/// The grooves of brushed metal on the look `x`, `p` from the middle of the part: lines that differ a little in gloss, tilt and lightness. By the
+/// axis that they go round, or run to, metal is brushed less and less. Gives the normal.
+@inline(never)
+fn brushed(m: bleedner.mesh.Material, l: bleedner.mesh.Lay, p: bleedner.math.V3, n: bleedner.math.V3, nn: bleedner.math.V3, mut x: Mat, fp: f64) -> bleedner.math.V3 {
+    let out = (p.x * p.x + p.y * p.y).sqrt()
+    let upright = l.kind != bleedner.mesh.LAY_BOX && l.axis == 0u8
+    // The way across its own grooves, as in `look_at`.
+    if m.brush == 1u8 {
+        x.bt = bleedner.math.v3(-p.y, p.x, 0.0).cross(nn)
+    } else if m.brush == 2u8 {
+        x.bt = bleedner.math.v3(-p.y, p.x, 0.0)
+    }
+    let calm = 1.0
+    // In the very middle a groove is no longer than it is wide.
+    let middle = 1.0
+    if m.brush > 0u8 || l.kind == bleedner.mesh.LAY_BALL {
+        // Towards the axis, over a fifth of the part's radius.
+        let wide = if l.kind == bleedner.mesh.LAY_BOX { bleedner.math.fmin(l.a, l.b) } else { l.a }
+        calm = bleedner.mesh.smooth_step(0.0, 0.22, out / bleedner.math.fmax(wide, 1e-9))
+        x.asp = 1.0 + (x.asp - 1.0) * calm
+        middle = bleedner.mesh.smooth_step(0.01, 0.07, out / bleedner.math.fmax(wide, 1e-9))
+    }
+    let much = m.grooves * bleedner.math.fmin(m.aniso * 1.25, 1.0)
+    if much <= 0.0 || fp * m.shader_scale * 12.0 > 0.8 {
+        return nn
+    }
+    // Lines to a unit of length: about 200 across a part.
+    let f = m.shader_scale.abs() * 40.0
+    let turn = bleedner.elementary.atan2(p.y, p.x) / (2.0 * bleedner.math.PI) + 0.5
+    let level = bleedner.math.fmin(n.z * n.z, 1.0)
+    let v = 0.0
+    if m.brush == 1u8 {
+        // Round the axis: by how far out on what lies level, by how high on what stands.
+        v = groove(out, turn, f, 0.0, 5.0, 5.0, fp) * level.sqrt() + groove(p.z, turn, f, 0.0, 5.0, 5.0, fp) * (1.0 - level).sqrt()
+        v *= middle
+    } else if m.brush == 2u8 || upright && level < 0.98 {
+        // Out from the axis, and up what stands round it: as many lines as are right halfway out.
+        let many = bleedner.math.fmax((2.0 * bleedner.math.PI * f * bleedner.math.fmax(l.a * 0.6, 1e-9)).round(), 8.0)
+        let here = many / (2.0 * bleedner.math.PI * bleedner.math.fmax(out, 1e-9))
+        v = groove(turn, if level > 0.5 { out } else { p.z }, here, many, f * 0.02, 0.0, fp) * calm
+    } else {
+        // Straight ones: along y on top, and up each side.
+        let ax = n.x * n.x
+        let ay = n.y * n.y + level
+        v = groove(p.x, if level > 0.5 { p.y } else { p.z }, f, 0.0, f * 0.02, 0.0, fp) * ay.sqrt() + groove(p.y, p.z, f, 0.0, f * 0.02, 0.0, fp) * ax.sqrt()
+    }
+    v *= much
+    x.base = x.base.mul(1.0 + 0.42 * v)
+    x.rough = bleedner.math.clamp(x.rough * (1.0 + 0.5 * v), 0.02, 1.0)
+    // Each leans to one side, across the grooves.
+    let t = brush_frame(nn, x.bt).0
+    nn.add(t.mul(0.24 * v)).norm_in()
+}
+
+/// What one layer looks like, and the way it faces.
+@inline(never)
+fn layer_at(m: bleedner.mesh.Material, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), l: bleedner.mesh.Lay, pw: bleedner.math.V3, n: bleedner.math.V3, face: bleedner.math.V3, d: bleedner.math.V3, fp: f64, imgs: Vec<bleedner.mesh.Img>, uv: [bleedner.math.V3; 4]) -> (Mat, bleedner.math.V3, f64) {
+    if m.sk <= bleedner.mesh.SH_OTHER {
+        let r = eval_material(m, pw, n, tex, d, fp, imgs, uv)
+        if m.aniso > 0.0 {
+            r.1 = brushed(m, l, pw.sub(tex.0).sub(l.mid), n, r.1, mut r.0, fp)
+        }
+        let low = if m.sk == bleedner.mesh.SH_BRICK && mortar(pattern_at(pw.sub(tex.0), m.shader_scale, n, true)) { 1.0f64 } else { 0.0f64 }
+        return (r.0, r.1, low)
+    }
+    // The rest of the material as it is without a pattern: coat, wear, grooves and pictures of the relief.
+    let p = pw.sub(tex.0)
+    let r = rich_at(m, tex, l, p, face, fp)
+    // It knows no pattern of these numbers, so that is without one.
+    let plain = eval_material(m, pw, n, tex, d, fp, imgs, uv)
+    let x = plain.0
+    let dirt = Fresh {}
+    let base = r.base
+    if m.snow > 0.0 && (m.sk == bleedner.mesh.SH_BRICKS || m.sk == bleedner.mesh.SH_COBBLES || m.sk == bleedner.mesh.SH_TILES || m.sk == bleedner.mesh.SH_SHINGLES) {
+        let sm = m.shader_scale / 9.0
+        base = base.mul(grime(mut dirt, pw.mul(sm), (p.z + tex.1) * sm, (tex.1 - p.z) * sm, n, m.snow))
+    }
+    x.base = base
+    x.rough = bleedner.math.clamp(r.rough + (x.rough - m.roughness), 0.02, 1.0)
+    x.metallic = bleedner.math.clamp(r.metal, 0.0, 1.0)
+    x.emit = m.emissive.mul(m.emission_strength).hadamard(r.glow)
+    let s = r.slope.mul(m.bump)
+    let nn = plain.1.sub(s.sub(n.mul(s.dot(n)))).norm_in()
+    let cv = -nn.dot(d)
+    if cv < 0.02 {
+        nn = nn.sub(d.mul(0.02 - cv)).norm_in()
+    }
+    (x, nn, r.low)
+}
+
+/// How much of a layer there is at p, from the middle of the part: `up` says how far the surface faces up, `edge` how near a
+/// sharp edge is, and `low` how deep in the pattern below it is, each to 1.
+@inline(never)
+fn covers(o: bleedner.mesh.Over, l: bleedner.mesh.Lay, p: bleedner.math.V3, up: f64, edge: f64, low: f64, fp: f64) -> f64 {
+    let k = 1.0 / bleedner.math.fmax(o.size, 1e-9)
+    let w = o.kind
+    let f = if w == bleedner.mesh.OVER_EDGES { k * 1.3 } else { k }
+    let kept = Fresh {}
+    let v = fbm_v(mut kept, 0, p.mul(f).add(grey(7.7)), 5, fp * f) - 0.5
+    let more = 1.0 - o.much
+    if w == bleedner.mesh.OVER_PATCHES {
+        // Half of the noise is above its middle, and all of it within a quarter of that.
+        return rise_to(-0.025, 0.025, v - (more - 0.5) * 0.56)
+    }
+    let t = if w == bleedner.mesh.OVER_TOP {
+        0.5 + 0.5 * p.z / bleedner.math.fmax(l.low, 1e-9) + v * 0.5
+    } else if w == bleedner.mesh.OVER_BOTTOM {
+        0.5 - 0.5 * p.z / bleedner.math.fmax(l.low, 1e-9) + v * 0.5
+    } else if w == bleedner.mesh.OVER_UP {
+        up + v * 1.1
+    } else if w == bleedner.mesh.OVER_GAPS {
+        low * 0.8 + v * 0.9
+    } else {
+        edge + v * 1.3 * bleedner.math.fmin(edge * 6.0, 1.0)
+    }
+    rise_to(more - 0.06, more + 0.06, t) * if w == bleedner.mesh.OVER_EDGES { rise_to(0.0, 0.1, edge) } else if w == bleedner.mesh.OVER_GAPS { rise_to(0.0, 0.2, low + o.much - 0.5) } else { 1.0 }
+}
+
+fn mixed_by(a: f64, b: f64, k: f64) -> f64 { a + (b - a) * k }
+
+/// How near an edge is where its rounding turns the normal `even` to `round`: 1 on it, if the two faces meet at a right angle.
+fn edge_near(even: bleedner.math.V3, round: bleedner.math.V3) -> f64 {
+    bleedner.math.fmin(((1.0 - bleedner.math.fmin(round.dot(even).abs(), 1.0)) * 3.414).sqrt(), 1.0)
+}
+
+/// A material with a pattern of this file, or with others over it. `edge` is how near an edge is, `face` the normal of the triangle.
+@inline(never)
+fn rich_material(m: bleedner.mesh.Material, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), pw: bleedner.math.V3, n: bleedner.math.V3, edge: f64, face0: bleedner.math.V3, d: bleedner.math.V3, fp: f64, imgs: Vec<bleedner.mesh.Img>, uv: [bleedner.math.V3; 4]) -> (Mat, bleedner.math.V3) {
+    let face = if face0.dot(n) < 0.0 { face0.neg() } else { face0 }
+    let l = m.lay()
+    let r = layer_at(m, tex, l, pw, n, face, d, fp, imgs, uv)
+    let x = r.0
+    let nn = r.1
+    if m.more is .Some(more) {
+        let zero = bleedner.math.V3.zero()
+        let none: [bleedner.math.V3; 4] = [zero, zero, zero, zero]
+        for o in more.over {
+            let k = covers(o, l, pw.sub(tex.0), nn.z, edge, r.2, fp)
+            if k <= 0.0 {
+                continue
+            }
+            let t = layer_at(o.mat, tex, l, pw, n, face, d, fp, imgs, none)
+            let y = t.0
+            x.base = x.base.lerp(y.base, k)
+            x.emit = x.emit.lerp(y.emit, k)
+            x.edge = if k > 0.5 { y.edge } else { x.edge }
+            x.metallic = mixed_by(x.metallic, y.metallic, k)
+            x.rough = mixed_by(x.rough, y.rough, k)
+            x.transmission = mixed_by(x.transmission, y.transmission, k)
+            x.clearcoat = mixed_by(x.clearcoat, y.clearcoat, k)
+            x.sheen = mixed_by(x.sheen, y.sheen, k)
+            x.f0 = mixed_by(x.f0, y.f0, k)
+            x.asp = mixed_by(x.asp, y.asp, k)
+            if k > 0.5 {
+                x.bt = y.bt
+            }
+            // What lies over a relief fills it.
+            nn = nn.lerp(t.1, k).norm_in()
+        }
+    }
+    (x, nn)
+}

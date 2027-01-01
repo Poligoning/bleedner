@@ -7,7 +7,11 @@
 #define noinline always_inline
 #endif
 
-#define BLEEDNER_ENTER_FIRST  // include/metal_raytracing has it, Metal has not
+#ifndef BLEEDNER_OPTIX  // NVIDIA's ray hardware, by programs for OptiX (optix.h)
+#define BLEEDNER_ENTER_FIRST  // include/metal_raytracing has it, Metal and OptiX have not
+#endif
+
+#define CALLED_RICH CALLED  // also on AMD's cards: only the sets with BLEEDNER_LOOKS have it, and copied in it is there many times
 
 namespace {  // so that nothing is kept but the entries below
 
@@ -33,10 +37,18 @@ struct Hit;
 struct Rng;
 FN bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng);
 FN bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s, thread Rng &rng);
+#elif defined(BLEEDNER_OPTIX)
+// In a function that is called, the lanes meet again after each step. Copied into the loop they never did: that took 1.6 to 2 times
+// as long. To have the card sort the rays before they are shaded (optixReorder) was slower: 2.5 times in a small scene, 1.2 in a large one.
+struct Scene;
+struct Path;
+struct Rng;
+CALLED bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng);
 #endif
 #include "../metal/shaders/Random.metal"
 #include "../metal/shaders/BSDF.metal"
 #include "../metal/shaders/Materials.metal"
+#include "../metal/shaders/Rich.metal"
 #include "../metal/shaders/Lights.metal"
 #include "rims.h"
 #include "../metal/shaders/Intersect.metal"
@@ -79,7 +91,7 @@ struct Job {
     const void *air;        // the weather, and the depths of the samples
     float *depth;
 };
-static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 224 && sizeof(Light) == 112
+static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == RAW_MAT && sizeof(Light) == 112
               && sizeof(Output) == 64 && sizeof(TreeNode) == 64);
 
 // Work goes out in groups of 8 by 8 pixels.
@@ -102,7 +114,7 @@ static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 2
 #endif
 
 // `top` is the first row of pixels of a launch: the kernel that traces adds it by itself.
-#ifndef BLEEDNER_FUR
+#if !defined(BLEEDNER_FUR) || defined(BLEEDNER_LAST)
 #include "uneven.h"
 #endif
 #define EACH_PIXEL(call) EACH(0u, call)
@@ -139,9 +151,11 @@ static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 2
 __attribute__((amdgpu_num_vgpr(TRACE_VGPRS)))
 #pragma clang diagnostic pop
 #endif
+// OptiX has programs in place of it, the set `last` has all but what traces, and `split` has the pieces of ../stream.
+#if !defined(BLEEDNER_OPTIX) && !defined(BLEEDNER_LAST) && !defined(BLEEDNER_SPLIT)
 #ifdef BLEEDNER_FUR
 ENTRY(bleedner_trace) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
-                                               j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, WEATHER p))
+                                               j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, j.settings.x, WEATHER p))
 #else
 ENTRY(bleedner_trace) {
     const uint lane = LANE;
@@ -155,8 +169,11 @@ ENTRY(bleedner_trace) {
         p = of.xy, batch = uint4(of.z, PORTION, 0u, 0u), part = (Output *)j.c + (at - j.knobs.x);
     } else if (p.x >= j.size.x || p.y >= j.size.y) return;
     trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
-                 j.info, j.pixels, j.geometry, j.outputs, batch, part, (uint *)j.out, p);
+                 j.info, j.pixels, j.geometry, j.outputs, batch, part, (uint *)j.out, j.settings.x, p);
 }
+#endif
+#endif
+#if !defined(BLEEDNER_OPTIX) && (!defined(BLEEDNER_FUR) || defined(BLEEDNER_LAST))
 ENTRY(bleedner_need) EACH_ROW(need(j, p))
 ENTRY(bleedner_soften) EACH_ROW(soften(j, p))
 ENTRY(bleedner_deal) {
@@ -184,10 +201,19 @@ FN void add_fall(const Job &j, uint2 p) {
 FN void put_fall(const Job &j, uint i) {
     j.a[i] = fallen(j.a[i], j.d[i] / float(j.knobs.x), j.cfg.options.w != 0u, float(j.cfg.frame.z));
 }
+#ifdef BLEEDNER_OPTIX
+#include "optix.h"
+#else
+#ifndef BLEEDNER_LAST
 ENTRY(bleedner_flakes) EACH_ROW(light_flakes(j, p.y * j.size.x + p.x))
+#endif
 ENTRY(bleedner_strew) EACH_ROW(add_fall(j, p))
 ENTRY(bleedner_fall) EACH_ROW(put_fall(j, p.y * j.size.x + p.x))
 #endif
+#elif defined(BLEEDNER_OPTIX)
+#include "optix.h"
+#endif
+#ifndef BLEEDNER_OPTIX
 ENTRY(bleedner_moment) EACH_ROW(add_moment((Output *)j.a, j.outputs, j.knobs.x, j.knobs.y, p.y * j.size.x + p.x))
 ENTRY(bleedner_prepare) EACH_ROW(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
 ENTRY(bleedner_paint) EACH_ROW(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))
@@ -195,7 +221,7 @@ ENTRY(bleedner_paint) EACH_ROW(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs
 ENTRY(bleedner_filter) {
     // Of the whole group, also where the picture ends within it: its lanes work for each other.
     uint lane = LANE;
-    filter_group(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, GROUP * 8u + uint2(0u, j.batch.w), lane);
+    filter_group(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, GROUP + uint2(0u, j.batch.w / 8u), lane);
 }
 #else
 ENTRY(bleedner_filter) EACH_ROW(denoise_atrous(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, p))
@@ -203,7 +229,8 @@ ENTRY(bleedner_filter) EACH_ROW(denoise_atrous(j.cfg, j.outputs, j.a, j.b, j.c, 
 ENTRY(bleedner_resolve) EACH_ROW(resolve_color(j.cfg, j.settings, j.outputs, j.a, p))
 ENTRY(bleedner_bloom_start) EACH_ROW(bloom_start(j.cfg, j.settings, j.a, j.b, p))
 ENTRY(bleedner_bloom_pass) EACH_ROW(bloom_pass(j.cfg, j.settings, j.a, j.b, j.c, j.knobs.x, p))
-ENTRY(bleedner_finish) EACH_ROW(finish_image(j.cfg, j.settings, j.a, (uchar4 *)j.out, p))
+ENTRY(bleedner_finish) EACH_ROW(finish_image(j.cfg, j.settings, j.a, j.outputs, (uchar4 *)j.out, p))
+#endif
 
 #ifdef BLEEDNER_STREAM
 #include "../stream/stream.cpp"

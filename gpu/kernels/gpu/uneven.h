@@ -97,11 +97,10 @@ FN void deal(const Job &j, uint2 p, uint lane) {
     ((uint *)j.b)[tile * 64u + lane] = before;
     if (lane == 63u) ((uint *)j.c)[tile] = before + own;
 }
-// Which pixel portion `at` of the picture is for, and the first of its samples. a: where the portions of each tile begin, and behind the
-// last where they end; b: as `deal` left it.
-FN uint3 portion_of(const Job &j, uint at) {
-    const uint2 size = uint2((j.cfg.frame.x + 7u) >> 3, (j.cfg.frame.y + 7u) >> 3);
-    const uint *tiles = (const uint *)j.a, *in = (const uint *)j.b;
+// Which pixel portion `at` of the picture is for, and the first of its samples. tiles: where the portions of each tile begin, and behind
+// the last where they end; in: as `deal` left it; some: how many samples all pixels had before.
+FN uint3 portion_in(const Config &cfg, const uint *tiles, const uint *in, uint some, uint at) {
+    const uint2 size = uint2((cfg.frame.x + 7u) >> 3, (cfg.frame.y + 7u) >> 3);
     uint lo = 0u, hi = size.x * size.y - 1u;  // the last tile that does not begin behind it
     while (lo < hi) {
         const uint mid = (lo + hi + 1u) >> 1;
@@ -112,8 +111,10 @@ FN uint3 portion_of(const Job &j, uint at) {
     uint k = 0u;
     for (uint by = 32u; by != 0u; by >>= 1)
         if (in[lo * 64u + k + by] <= left) k += by;
-    return uint3((lo % size.x) * 8u + (k & 7u), (lo / size.x) * 8u + (k >> 3), j.batch.z + (left - in[lo * 64u + k]) * PORTION);
+    return uint3((lo % size.x) * 8u + (k & 7u), (lo / size.x) * 8u + (k >> 3), some + (left - in[lo * 64u + k]) * PORTION);
 }
+// The same with the lists in a and b of the job.
+FN uint3 portion_of(const Job &j, uint at) { return portion_in(j.cfg, (const uint *)j.a, (const uint *)j.b, j.batch.z, at); }
 // Adds to each pixel of a tile what its portions found, always in the same order. c: their sums, from that of portion knobs.x on.
 FN void gather(const Job &j, uint tile, uint lane) {
     const uint across = (j.cfg.frame.x + 7u) >> 3;
@@ -125,7 +126,7 @@ FN void gather(const Job &j, uint tile, uint lane) {
     float hits = j.cfg.options.w != 0u ? float(((const uint *)j.out)[i]) : float(j.batch.z);
     for (uint k = from; k < to; ++k) {
         const Output &o = ((const Output *)j.c)[k - j.knobs.x];
-        a.color.xyz += o.color.xyz, a.squares.xyz += o.squares.xyz, a.albedo.xyz += o.albedo.xyz, a.normal.xyz += o.normal.xyz, hits += o.normal.w;
+        a.color.xyz += o.color.xyz, a.squares += o.squares, a.albedo.xyz += o.albedo.xyz, a.normal.xyz += o.normal.xyz, hits += o.normal.w;
     }
     a.albedo.w = 1.0f / max(hits, 1.0f);
     // What is covered of a transparent picture is told from this as if each pixel had had all samples: see finish_image().

@@ -21,7 +21,20 @@ struct RawMat {
     float4 grain;       // xyz direction the piece runs in, w finish (0 or 1 = none, 2 solid, 3 cloth)
     float4 thin;        // xyz its thinnest way across, w lumps of the finish to a unit of length
     uint4 images;       // xyz 1-based colour, roughness, bump (0 = none), w brush
+#ifdef BLEEDNER_LOOKS   // for Rich.metal; then w above also has how many layers lie over it (times 256), and how far on they begin (times 4096)
+    float4 lay;         // how the part lies: kind, axis, a, b of `Lay` in src/mesh.blood
+    float4 how;         // half its height along that axis, whether a layer lies on its edges, how much its grooves show; of a layer where it lies (and behind the point half of its grooves), how much, and how large
+    float4 mid;         // from the middle of its patterns to that of this piece, for what is brushed round
+#endif
 };
+#ifdef BLEEDNER_LOOKS
+constant uint RAW_MAT = 272;
+#ifndef CALLED_RICH
+#define CALLED_RICH inline
+#endif
+#else
+constant uint RAW_MAT = 224;
+#endif
 
 struct Mat {
     float3 base;
@@ -76,12 +89,20 @@ struct Config {
 
 struct ImageInfo { uint width, height, offset, length; }; // length with its smaller copies, which follow it
 struct Emitter { uint tri; float cdf; float lum; float pad; };
-// squares accumulates the squared lengths of the colour, albedo and normal. The guide w lanes hold
+// squares accumulates the squared lengths of the colour, albedo and normal, and last the brightest channel cut at white. The guide w lanes hold
 // the RNG state between batches, then the inverse hit count and hit count respectively. That of the
 // colour counts the samples that met fur.
 struct Output { float4 color; float4 albedo; float4 normal; float4 squares; };
 struct Attr { float4 n0, n1, n2; }; // n0.w = bitcast material index, n1.w = bitcast edge index
 struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // dist <= 0 if invalid, radiance pre-divided by pdf
+
+// For a number that waits through all of a path: on AMD's cards it then stays in the lane's own memory. There are no registers left,
+// and each more makes the whole path slower.
+#ifdef __AMDGCN__
+#define ASIDE volatile
+#else
+#define ASIDE
+#endif
 
 inline float max3(float3 v) { return max(max(v.x, v.y), v.z); }
 inline float lum(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }

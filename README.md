@@ -15,12 +15,14 @@ crate = box(1, 1, 1) | bevel(all, 0.04, segs=3) | mat("wood")
 - **Real rendering:** path traced on the processor or the graphics card, or drawn in a few hundredths of a second.
 - **Gaussian splats:** `splats("room.ply")` shows a place rebuilt from photographs, with your parts in it.
 - **Live preview:** a window that follows your script each time you save it.
+- **Characters:** people, animals and anything with a skeleton, with ready motions or your own from BVH and GLB files.
+- **Materials:** bricks, rust, bark, marble, brushed metal and more, which need no pictures, and one over another.
 - **Building pieces:** walls, floors, stairs, roofs, windows and fences that snap together.
 - **For AI agents:** a built-in [MCP server](docs/MCP.md), by which an agent reads the language, checks its scripts, looks at
   pictures of them and writes files.
 - **Formats:** GLB, STL, OBJ, 3MF, STEP, USDZ, PLY, SVG and more, both ways for most of them.
-- **Game engines:** GLB goes into most of them as it is. For Roblox there is a mode of its own, with textures and collision
-  boxes ([docs/ROBLOX.md](docs/ROBLOX.md)).
+- **Game engines:** GLB goes into most of them as it is. For Roblox there is a mode of its own, with textures, collision
+  boxes and animated characters ([docs/ROBLOX.md](docs/ROBLOX.md)).
 
 | | | |
 |---|---|---|
@@ -46,29 +48,27 @@ bleedner spec                                       # the language
 You don't have to learn the language: give `bleedner spec` to your AI agent, or add the MCP server, and say what you want.
 Every part comes back with checks (closed, pieces, holes, volume, size), so the agent can find and fix its own mistakes.
 
-## Light and edges done right
+## Side by side
 
-Bleedner grew out of [Bob](https://github.com/Bndrwe/bob) 1.4. Scripts for it still run, and some of them look better now. The same
-script with the same settings, once in each:
+Bleedner grew out of [Bob](https://github.com/Bndrwe/bob) 1.4. Scripts for it still run, and most of them look better now. The same scenes in Bob 1.4,
+Blender 5.3.1 and Bleedner 1.2, with the same light and the same number of samples:
 
-| Bob 1.4 | Bleedner 1.1 |
-|---|---|
-| ![No sun through the window once it stands high](docs/images/compare/window-before.jpg)<br>No sun through the window once it stands high | ![Sunlight comes in, however high the sun stands](docs/images/compare/window-bleedner.jpg)<br>**Sunlight comes in, however high the sun stands** |
-| ![Things that glow hardly light what is near them](docs/images/compare/glow-before.jpg)<br>Things that glow hardly light what is near them | ![They light it](docs/images/compare/glow-bleedner.jpg)<br>**They light it** |
-| ![Ragged highlights where faces meet](docs/images/compare/edges-before.jpg)<br>Ragged highlights where faces meet | ![Hard edges catch the light evenly](docs/images/compare/edges-bleedner.jpg)<br>**Hard edges catch the light evenly** |
-| ![Bevels break up on plates full of holes](docs/images/compare/bevel-before.jpg)<br>Bevels break up on plates full of holes | ![Bevels stay whole](docs/images/compare/bevel-bleedner.jpg)<br>**Bevels stay whole** |
+![A room with a window, and glowing balls](docs/images/compare/light.jpg)
+![Metal and bevels up close](docs/images/compare/edges.jpg)
+![A can with a label, and a bottle with a glass](docs/images/compare/objects.jpg)
+![A coffee cup and a living room](docs/images/compare/scenes.jpg)
 
-The scripts are in [docs/images/compare](docs/images/compare), what was wrong and why in [docs/DIFFERENCES.md](docs/DIFFERENCES.md).
+What was wrong and why is in [docs/DIFFERENCES.md](docs/DIFFERENCES.md).
 
 ## How fast
 
 Whole runs on a graphics card, start to picture, at 1280x720 with 128 samples a pixel and no denoiser:
 
-| Scene | Bleedner 1.1 | Bob 1.4 | Blender 5.3.1, Cycles |
+| Scene | Bleedner 1.2 | Bob 1.4 | Blender 5.3.1, Cycles |
 |---|---|---|---|
-| still life | **0.8 s** | 1.7 s | 2.5 s |
-| cup | **1.0 s** | 2.1 s | 3.1 s |
-| interior | **1.3 s** | 2.8 s | 4.7 s |
+| still life | **0.9 s** | 1.7 s | 2.5 s |
+| cup | **1.1 s** | 2.1 s | 3.1 s |
+| interior | **1.4 s** | 2.8 s | 4.7 s |
 
 On the processor Bleedner 1.1 takes 6 to 10 s for the same scenes, and Bob 12 to 14 % longer. Blender took about twice as long as Bleedner 1.0.
 Models of large scenes are written in about 70 % of Bob's time: a street of houses in 28 ms instead of 37.
@@ -90,7 +90,7 @@ python3 gpu/build.py    # only for --gpu: bleedner-gpu.kernels; on a Mac it need
 [`release/build.sh`](release/README.md) makes a somewhat faster program from the same sources, on Linux.
 
 - **`--gpu`** needs an AMD card with the HIP runtime, an NVIDIA card with its driver, or a Mac with a chip of Apple's. It has
-  run on three so far, a Radeon RX 7900 GRE, an Apple M4 and an RTX 4070 Ti; for all others the code is only compiled.
+  run on three so far, a Radeon RX 7900 GRE, an Apple M4 and a GeForce RTX 4070 Ti; for all others the code is only compiled.
   `bleedner devices --check` tests yours in a few seconds and prints a report to put into an issue. Without a card, everything runs on the processor.
 - **`bleedner view`** needs SDL 3, on a Mac `brew install sdl3`; [docs/VIEW.md](docs/VIEW.md) has the other ways.
 
@@ -103,6 +103,7 @@ python3 gpu/build.py    # only for --gpu: bleedner-gpu.kernels; on a Mac it need
 | [docs/MCP.md](docs/MCP.md) | for AI agents: how to add the server, and what it can do |
 | [docs/GPU.md](docs/GPU.md) | graphics cards: which ones, how to test yours |
 | [docs/SAMPLING.md](docs/SAMPLING.md) | `--better` and `--adaptive`: cleaner pictures in the same time |
+| [docs/DENOISER.md](docs/DENOISER.md) | `--denoiser`: Intel Open Image Denoise, for walls without patches |
 | [docs/ROBLOX.md](docs/ROBLOX.md) | models for Roblox Studio, step by step |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | what was mended in the pictures and models, and why |
 

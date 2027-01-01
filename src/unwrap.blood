@@ -10,6 +10,8 @@ namespace bleedner.unwrap
 
 /// How much shorter or longer than on the part something may be.
 const LIMIT: f64 = 1.25;
+/// The same for pieces that are to be few.
+const LOOSE: f64 = 2.0;
 
 /// No half-edge.
 const NONE: u32 = std.u32.MAX;
@@ -29,6 +31,8 @@ struct Net {
     uv: Vec<bleedner.math.V3>,
     /// The number of each triangle's piece from 1 on, or 0.
     piece: Vec<u32>,
+    /// `LIMIT` or `LOOSE`.
+    limit: f64,
 }
 
 /// Whether triangles a and b, counter-clockwise, have no more than an edge in common.
@@ -100,14 +104,14 @@ fn Net.unfold_as(n: Net, h: u64, t: bleedner.math.V3) -> bleedner.math.V3 {
 
 /// Whether a triangle that lies as l, as `lay` gives it, lies in the plane at u without too much change.
 @inline(always)
-fn fits(l: bleedner.math.V3, u: [bleedner.math.V3; 3]) -> bool {
+fn fits(l: bleedner.math.V3, u: [bleedner.math.V3; 3], limit: f64) -> bool {
     let s = u[1].sub(u[0]).mul(1.0 / l.z)
     let t = u[2].sub(u[0]).sub(s.mul(l.x)).mul(1.0 / l.y)
     // The squares of the longest and the shortest that a unit length becomes.
     let m = (s.len2() + t.len2()) * 0.5
     let d = s.cross(t).z
     let r = bleedner.math.fmax(m * m - d * d, 0.0).sqrt()
-    d > 0.0 && m + r < LIMIT * LIMIT && m - r > 1.0 / (LIMIT * LIMIT)
+    d > 0.0 && m + r < limit * limit && m - r > 1.0 / (limit * limit)
 }
 
 /// The new corner c of the triangle across half-edge h, seen from all the triangles of piece n around it.
@@ -180,7 +184,7 @@ fn Net.grow(mut n: Net, first: u64, pi: u32, cell: f64, eps: f64, mut cells: Vec
             let c = if old.0 == pi && old.1.to(c0) <= near { old.1 } else { n.middle(h, pi, c0, near) }
             [n.uv[nx(h)], n.uv[h], c]
         }
-        if !fits(l, u) {
+        if !fits(l, u, n.limit) {
             continue
         }
         // The other triangles of the piece in the cells it is in.
@@ -473,9 +477,18 @@ pub fn unwrap(m: bleedner.mesh.Mesh, angle: f64, margin: f64) -> Vec<bleedner.ma
     flats(m, angle).place(margin)
 }
 
+/// `unwrap` in few and large pieces, which stretch a picture more.
+@inline(never)
+pub fn few(m: bleedner.mesh.Mesh, angle: f64, margin: f64) -> Vec<bleedner.math.V3> {
+    flats_by(m, angle, LOOSE).place(margin)
+}
+
 /// The pieces of m, cut where it turns more than `angle` degrees.
 @inline(never)
-pub fn flats(m: bleedner.mesh.Mesh, angle: f64) -> Flats {
+pub fn flats(m: bleedner.mesh.Mesh, angle: f64) -> Flats { flats_by(m, angle, LIMIT) }
+
+@inline(never)
+fn flats_by(m: bleedner.mesh.Mesh, angle: f64, limit: f64) -> Flats {
     let pair = m.tri_mesh()
     let vs = pair.0
     let ts = pair.1
@@ -485,7 +498,7 @@ pub fn flats(m: bleedner.mesh.Mesh, angle: f64) -> Flats {
     let twin = bleedner.math.filled32(n * 3, NONE)
     let uvs = bleedner.math.filled(n * 3, bleedner.math.v3(0.0, 0.0, 1.0))
     let pieces = bleedner.math.filled32(n, 0)
-    let net = Net { vs, ts, twin, uv: uvs, piece: pieces }
+    let net = Net { vs, ts, twin, uv: uvs, piece: pieces, limit }
     // Of each half-edge the edge, and of each triangle its direction, twice as long as its area.
     let keys: Vec<u64> = bleedner.math.room(n * 3)
     let dir: Vec<bleedner.math.V3> = bleedner.math.room(n)

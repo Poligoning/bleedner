@@ -9,6 +9,7 @@
 | `metal/kernels.metal`, `metal/strands.h` | its entries for Apple's chips, what `gpu/kernels.cpp` is for the others, and the walk through the strands of fur there |
 | `stream/` | the path tracer in pieces, for the queues |
 | `draw/draw.cpp` | `--fast` of `src/draw.blood` for cards, with the shaders above |
+| `gpu/optix.h`, `gpu/include/optix_words.h` | the same path tracer as programs for OptiX, NVIDIA's ray hardware |
 
 MIT License, see [LICENSE](../../LICENSE). The trees and much of the way to walk them (`gpu/include/metal_raytracing`) come from
 Benjamin Hornung's renderer for ROCm.
@@ -75,6 +76,71 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
   0 to 3 % faster. Not in the plain walk: there clang 24 made `room` 8 % faster by it and clang 23, which most kinds are compiled
   with, 9 % slower, by how the registers fall.
 
+- **NVIDIA's ray hardware** (`-DBLEEDNER_OPTIX`, in `gpu/optix.h` and `gpu/include/optix_words.h`): the same path tracer as programs
+  for OptiX, which has the trees and the walks. Everything else still runs by CUDA, from the set `last`. Nothing is from NVIDIA's
+  headers: what OptiX takes is written as words, by our own code, here and in `src/gpu_optix.blood`. There are no programs for frosted glass
+  (`-DBLEEDNER_FROST`), so scenes with it stay with CUDA. The stand-in of the tests runs these programs on the CPU (`tests/gpu/standin/optix_driver.h`).
+
+  Time of tracing at 1920x1080 and 64 samples, in ms, on an RTX 4070 Ti that did nothing else, the middle of three runs (of the last three
+  scenes: two). The grids are of clay balls with one of glass, the large scene has pictures and is 1800x1200:
+
+  | Scene | Triangles | CUDA in 1.1.0 | CUDA | OptiX |
+  |---|---|---|---|---|
+  | house | 1,320 | 402 | 364 | 724 |
+  | crate | 988 | 416 | 366 | 1246 |
+  | stair_tower | 1,112 | 379 | 325 | 720 |
+  | grid of 10 by 10 | 96,972 | 351 | 338 | 558 |
+  | grid of 30 by 30 | 864,972 | 1118 | 1097 | 903 |
+  | large scene | 2,228,167 | 4885 | 4006 | 3118 |
+  | grid of 60 by 60 | 3,456,972 | 1348 | 1316 | 969 |
+
+  So for a path tracer in one piece Bleedner takes OptiX from 400,000 triangles on, somewhere between the second grid and the third. In small trees a walk costs next to
+  nothing (to walk every near ray twice took 2 % longer), and the time goes to lanes that wait for each other.
+
+  The card says which triangle a ray meets; how far off it is `tree_true` counts as the other cards do, as for Apple's: on a plain of 20 km
+  (`tests/gpu/scenes/wide.pipe`) the plain shaded itself before, 15 dB from the CPU's picture, now 58. It also made the grids 8 % faster.
+
+  Not for fur and weather. At 1920x1080 and 32 samples (the last 64), in ms, one run each:
+
+  | Scene of `tests/gpu/scenes` | CUDA | CUDA with queues | OptiX |
+  |---|---|---|---|
+  | furnoise | 1312 | 821 | 868 |
+  | furfar | 2505 | 1456 | 1813 |
+  | furclear, 16 moments | 753 | 716 | 495 |
+  | furrain | 888 | 822 | 998 |
+  | fogair | 482 | 514 | 926 |
+  | the grid of 60 by 60 with a furry ball | | 1489 | 1838 |
+
+  And the driver takes about 10 s to compile the programs for fur and 45 s for those for weather, once, against 6 to 9 s for the
+  others. `BLEEDNER_GPU_RAYS=1` uses them all the same.
+
+  Tried and left out: the step of a path copied into the loop (1.6 to 2 times as long: the lanes never meet again), more functions that
+  are called (the same within 7 %), rays sorted before they are shaded (`optixReorder`; 2.5 times as long in the house, 1.2 in the large scene).
+
+- **In pieces without strands** (`-DBLEEDNER_SPLIT`, sets `split` and `around`, for NVIDIA only): the queues below for scenes without fur. OptiX only walks
+  (`__raygen__near`, `__raygen__dark`) and CUDA shades, whose lanes then wait neither for walks nor for each other's materials. Materials with
+  light below their surface or with dirt look around them while they are shaded, for which CUDA has no tree then: for those OptiX shades as well
+  (`__raygen__shade`, the set `around`). In the second pass of `gpu/uneven.h` each place takes the next portion of samples when it is done with
+  one. On the stand-in every pixel is the same as in one piece. At 1920x1080 and 64 samples, in ms, the middle of two runs:
+
+  | Scene | Triangles | CUDA | OptiX | OptiX walks, in pieces |
+  |---|---|---|---|---|
+  | house | 1,320 | 368 | 726 | 469 |
+  | grid of 10 by 10 | 96,972 | 339 | 557 | 458 |
+  | grid of 14 by 14 | 189,132 | 483 | 641 | 496 |
+  | grid of 20 by 20 | 384,972 | 775 | 783 | 558 |
+  | grid of 30 by 30 | 864,972 | 1095 | 904 | 623 |
+  | grid of 60 by 60 | 3,456,972 | 1320 | 971 | 663 |
+  | large scene, with the denoiser | 2,228,167 | 4012 | 3125 | 1395 |
+
+  So it is used from 200,000 triangles on, if the picture has 900,000 pixels. With walks by CUDA the pieces were 18 to 39 % slower than one piece in
+  small scenes and the same in the grids, so there they have to be asked for with `BLEEDNER_GPU_QUEUES=1`.
+
+- **NVIDIA's instructions for curves** (`gpu/include/metal_stdlib`): 2^x, log2, sin and cos are instructions there, and the series that the other
+  cards evaluate took longer: with the instructions the three small scenes take 5 to 13 % less. NVIDIA documents them to 2 units in the last place for
+  2^x, 2^-22 for log2 and 2^-20.4 for sin and cos within a turn, so an angle is brought there first. A shadow ray in the set `inline`, which is for
+  scenes without glass, no longer carries the arithmetic of glass: with it that set was 2 % slower than with the walk from surface to surface.
+
 - **Queues** (`-DBLEEDNER_STREAM`, with `-DBLEEDNER_RAYS` or without; `stream/`): the path tracer in pieces, for scenes with strands. One kernel walks
   all rays of a round, one shades what they met, one walks the ways to lights, and between them the paths lie in memory. In fur
   the lanes of `bleedner_trace` wait for each other (3 to 6 of 32 at work, 91 % of the time in walks); a kernel that only walks starts
@@ -106,7 +172,7 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
 
   `check.py` passes with them too, and on the stand-in fur, snow and rain equal `bleedner_trace` in every pixel. The queues compile
   for every kind of AMD card in the list of `build.py`, in waves of 32 or 64 lanes, and as PTX for sm_52, where a group shares
-  out room in a list by a barrier and its own memory. They have run on gfx1100 only: neither on other AMD cards nor on NVIDIA.
+  out room in a list by a barrier and its own memory. They have run on gfx1100 and on an RTX 4070 Ti, on no other AMD card.
 
   **Waves of 64 lanes**, which Vega and Instinct cards (gfx9) have, were tested on RDNA 3, not on such a card: the plain kernels
   with queues, compiled with `-mwavefrontsize64`, ran on gfx1100. Fur and snow at 1920x1080 are the same to the byte as in waves
@@ -221,6 +287,12 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
   2.8 %, a furnished room 1.5 % (1920x1080, 20 rounds, on kernels with a single walk for shadow rays). Kernels of their own for scenes
   with glass would spare the others; that was not built.
 
+- **Frosted glass** (`-DBLEEDNER_FROST`, sets `frost` and `frostair`). It spreads light: each light is asked twice, the second time by `bent_way` and
+  `veil` (`metal/shaders/Intersect.metal`). As a branch in the usual sets this made every scene 6 to 12 % slower, so scenes with such glass have sets
+  of their own; `frostair` also knows fur and weather. `Config::options.z` says if there is some and how rough it is. In the queues `Way::o.w` has the lamp's direction.
+- **Patterns with a relief and layers** (`-DBLEEDNER_LOOKS`, sets `looks`, `looksair` and, for `--fast`, `drawlook`; `metal/shaders/Rich.metal`). What `src/rich.blood` does on
+  the CPU. In sets of their own, as the plain path tracer has no registers left: the other sets have no word of it. `looksair` also knows fur, weather and frosted glass.
+  `RawMat` has 272 bytes there in place of 224, and word 3 of `images` also says how many layers lie over a material (bits 8 to 11) and how far behind it they begin (from bit 12 on).
 - **Better sampling** (`-DBLEEDNER_BETTER`, for `--better`). As in `src/render.blood`: even pairs of numbers for each bounce, the sky picked by
   row and column with the weights of its blended pixels, and in rooms the first samples teach the others where light comes
   from. Without the flag every word of the kernels is as before. Variance times time on the card at 1280x720 and 128 samples,
@@ -284,7 +356,8 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
   and `noise` can be summed for each tile first); `as_type` of floats for the bins; `Job::a` to `c` are lists in the kernels of this pass,
   not images; word 2 of `batch` is the number of first samples; lanes past the last portion return at once.
 - **The denoiser works by groups** (`gpu/filter.h`). 8 by 8 pixels work out the distances between their neighbourhoods once,
-  in the memory of the group: 30 to 12 ms at 1920x1080. About ten pixels in a million differ, by 1 of 255.
+  in the memory of the group: 30 to 12 ms at 1920x1080. In the two wide passes the pixels of a neighbourhood are as far apart as the taps, so are those of a group, and
+  launches are in whole squares of groups (`Work.run`); the corner taps are left out, as on the CPU: 14 ms. About ten pixels in a million differ, by 1 of 255.
 
   Time of tracing on the RX 7900 GRE, 1920x1080, ROCm's clang 24, median of 2, in ms:
 

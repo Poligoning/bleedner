@@ -91,6 +91,23 @@ dark too, for the wrong reason, and for balls it comes nearer to the truth than 
 
 `tests/render/test_glass.py` tests what is mended.
 
+## Frosted glass spreads light, soft light, porcelain
+**Frosted glass** (`mat("glass", roughness=0.35)`, and anything else rough that lets light through, as a lampshade) let the sun and lamps
+through as sharply as clear glass. Now a second ray goes to each light, in a direction spread as the glass may have spread it (`bent_way`), and
+`veil` works out how much comes from there. Clear glass and water are as before (roughness up to 0.03). Against paths that nothing helps the
+light is within 1 to 8 % (most where a lamp stands close to curved glass). A way through several rough panes is bent at the first one only.
+
+**`render(soft=0..1)`, `--soft [0..1]`** makes the sun and lamps larger with the light they had in all, for shadows with wide edges as on a hazy day.
+At 1 the sun is 100 degrees wide and lamps 50, seen from the middle of the scene; no lamp grows into what is near it. The sun in an HDRI is taken
+out of the picture and made a lamp. An overcast sky has none and stays, and so do things that glow: make them larger. `--fast` draws
+without it and says so; `view` shows it once the picture is traced.
+
+**Under the surface** (porcelain, marble, wax) the walk of light began in a direction that had nothing to do with the eye's and lost light at a slant; it ended
+at once where a pixel was coarser than a quarter of `sss_radius`, which left edges and grey patches on a cup; and with a radius for each
+colour red and blue were lost. Now it is within a few per cent of Cycles. Porcelain takes 1.2 times as long on the CPU and 1.7 times on a card,
+as more of it is scattered light.
+
+
 ## Rounded edges: how a face is cut into triangles does not show
 
 In `src/rims.blood`.
@@ -172,6 +189,41 @@ picture that is not stretched these are the same, in one of 6 to 1 it is six tim
 **What changes.** Pictures of parts that have a picture by their UVs which is not square, by the path tracer and by `--fast`, on the CPU and on a card.
 With a square picture nothing changes. The kernels are other ones, so their number is now 6: make `bleedner-gpu.kernels` again with the
 program. `tests/render/test_wide.py` tests it.
+
+## Edges of what is brighter than white are smooth
+
+A pixel's samples are averaged as light, and what is over white is cut off afterwards. So a pixel that a lamp five times as bright as
+white covers by a quarter was white too, and windows, lamps and glints had steps, no matter how many samples. To cut each sample
+instead, as some renderers do, makes smooth edges but takes the light of rare bright paths away: caustics get dark and lamps glow less.
+
+Now the light stays as it was, for the glow and the denoiser too. Each pixel also keeps the mean of its samples cut at white. When
+the picture becomes bytes, a pixel that shows something bright before something dark is taken apart into both, each goes through the
+tone curve by itself, and they are mixed by how much each covers. That it shows two things, albedo and normal tell, as they have no
+noise: they differ among its samples, but not in the dark pixel beside it. Everything else keeps its bytes, and no pixel gets brighter.
+
+| Edge pixels, off from samples cut at white (of 255, 256 samples) | before | now |
+|---|---|---|
+| window | 25.8 | 7.7 |
+| lamps | 42.3 | 2.4 |
+| thin bright lines | 62.0 | 1.8 |
+| lamps out of focus | 74.0 | 11.2 |
+| glints on metal | 30.8 | 14.5 |
+
+Two cases stay as they were: bright spots in noisy light, and a thin line that has the colour and the direction of what is behind it.
+`--fast` has steps too and is not changed: it does not know the exposure yet when it adds up a pixel. `tests/render/test_bright_edges.py`
+
+With the same work a picture without a drop in it, as of `rain(0.001)`, is no longer black.
+
+## Light under the surface where parts touch
+
+A walk of light under a surface ended at the first surface it met. Where another part lay on it or was sunk into it, that was the inside of the
+other part, where no light comes: lips on a face were black. This was so in 1.1 too, and Cycles has it as well. Now parts that both have
+`subsurface=` are as one body: two plates look as if cut from one piece (`inside_of` tells where the walk is really outside). What is solid hides in
+the material: as much comes back as if that went on there, so that no white eye shines through dark lids. In coloured material, as skin, that
+also goes for what lies within a quarter of `sss_radius`. Strands of `fur()` do not end a walk. `tests/render/test_skin.py`
+
+To pay for it, half of the steps in coloured material are led back to where the light came in (Krivanek and d'Eon 2014), and of walks longer than 32
+steps half end while the rest count double. Both leave the light as it is.
 
 ## Pictures made on a card
 

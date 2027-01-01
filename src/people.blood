@@ -1,0 +1,2834 @@
+// People: a body made from our own measures, with its skeleton, its weights and its UVs.
+//
+// The shape is a field of soft forms (`Form`), as a sculptor lays on clay. The mesh is a net of
+// four-sided faces planned by hand, with rings round the eyes, the mouth and each joint (`Net`). It is
+// refined by Catmull and Clark's rule and laid on the field again after each step, so that every
+// detail level stands on the same body.
+
+namespace bleedner.people
+
+/// What a person is like. All but `height` are measures without a unit.
+@derive(Copy)
+pub struct Who {
+    /// 0: nobody.
+    pub height: f64,
+    pub heads: f64,
+    /// 0 a man .. 1 a woman.
+    pub sex: f64,
+    /// -1 thin .. 1 heavy.
+    pub build: f64,
+    /// 0..1.
+    pub muscle: f64,
+    /// How large the eyes are: 1 as drawn here.
+    pub eyes: f64,
+    pub age: f64,
+}
+
+pub const NOBODY: Who = Who { height: 0.0, heads: 7.5, sex: 0.0, build: 0.0, muscle: 0.3, eyes: 1.0, age: 0.0 }
+
+// ------------------------------------------------------------------ forms
+
+/// A form of the field: 0 a limb, 1 an ellipsoid, 2 a bump, 3 the trunk.
+@derive(Copy)
+struct Form {
+    kind: u8,
+    /// Whether it is taken away rather than added.
+    cut: bool,
+    /// How softly it joins.
+    k: f64,
+    at: bleedner.math.V3,
+    ax: [bleedner.math.V3; 3],
+    r: [f64; 6],
+    len: f64,
+}
+
+/// The regions of the body, each with forms of its own.
+const TRUNK: u64 = 0
+const ARM: u64 = 1
+const LEG: u64 = 2
+const HEAD: u64 = 3
+const PALM: u64 = 4
+/// The thumb, and from it on the four fingers.
+const FINGER: u64 = 5
+const FOOT: u64 = 10
+const KINDS: u64 = 11
+
+struct Clay {
+    forms: Vec<Vec<Form>>,
+    /// The trunk: height, half width, depth before and behind.
+    rows: Vec<[f64; 4]>,
+    /// Without hollows and with softer joins: what cloth lies on.
+    plain: bool,
+    /// How long the pieces of a lock of hair are, in heads.
+    grain: f64,
+    /// Where the trunk ends and the neck goes on.
+    low: f64,
+}
+
+fn V(x: f64, y: f64, z: f64) -> bleedner.math.V3 {
+    bleedner.math.v3(x, y, z)
+}
+
+fn mix(a: f64, b: f64, k: f64) -> f64 {
+    a + (b - a) * k
+}
+
+fn step(a: f64, b: f64, x: f64) -> f64 {
+    bleedner.mesh.smooth_step(a, b, x)
+}
+
+/// Two directions across `d`, the first as near to `to` as can be.
+fn frame(d: bleedner.math.V3, to: bleedner.math.V3) -> [bleedner.math.V3; 3] {
+    let x = d.norm()
+    let y = to.sub(x.mul(to.dot(x))).norm()
+    [x, y, x.cross(y)]
+}
+
+fn join(a: f64, b: f64, k: f64) -> f64 {
+    let h = bleedner.math.fmax(k - (a - b).abs(), 0.0)
+    bleedner.math.fmin(a, b) - h * h / (4.0 * k)
+}
+
+/// The value at `t` (0..1) of a smooth curve through the six of `r`.
+fn along(r: [f64; 6], t: f64) -> f64 {
+    let x = bleedner.math.clamp(t, 0.0, 1.0) * 5.0
+    let i = std.num.min(x.floor().to_u64(), 4)
+    let s = x - i.to_f64()
+    let a = r[i]
+    let b = r[i + 1]
+    let da = if i > 0 { (b - r[i - 1]) * 0.5 } else { b - a }
+    let db = if i < 4 { (r[i + 2] - a) * 0.5 } else { b - a }
+    let s2 = s * s
+    let s3 = s2 * s
+    a * (2.0 * s3 - 3.0 * s2 + 1.0) + da * (s3 - 2.0 * s2 + s) + b * (3.0 * s2 - 2.0 * s3) + db * (s3 - s2)
+}
+
+/// Half width and depths of the trunk at the height `z`.
+fn Clay.row(c: Clay, z: f64) -> [f64; 3] {
+    let n = c.rows.len()
+    let i: u64 = 0
+    while i + 2 < n && c.rows[i + 1][0] < z {
+        i += 1
+    }
+    let a = c.rows[i]
+    let b = c.rows[i + 1]
+    let h = b[0] - a[0]
+    let s = bleedner.math.clamp((z - a[0]) / h, 0.0, 1.0)
+    let out: [f64; 3] = [0.0; 3]
+    for j in 0..3 {
+        let p = if i > 0 { (b[j + 1] - c.rows[i - 1][j + 1]) / (b[0] - c.rows[i - 1][0]) * h } else { b[j + 1] - a[j + 1] }
+        let q = if i + 2 < n { (c.rows[i + 2][j + 1] - a[j + 1]) / (c.rows[i + 2][0] - a[0]) * h } else { b[j + 1] - a[j + 1] }
+        let s2 = s * s
+        let s3 = s2 * s
+        out[j] = a[j + 1] * (2.0 * s3 - 3.0 * s2 + 1.0) + p * (s3 - 2.0 * s2 + s) + b[j + 1] * (3.0 * s2 - 2.0 * s3) + q * (s3 - s2)
+    }
+    out
+}
+
+/// How far `p` is from the surface of the region, about: below 0 inside. Both sides are alike.
+fn Clay.one(c: Clay, g: u64, p: bleedner.math.V3, d0: f64) -> f64 {
+    let d = d0
+    for f in c.forms[g] {
+        let q = p.sub(f.at)
+        let u = q.dot(f.ax[0])
+        let v = q.dot(f.ax[1])
+        let w = q.dot(f.ax[2])
+        if f.kind == 2 {
+            // Cloth spans the hollows and lies on what stands out.
+            if c.plain && f.len < 0.0 {
+                continue
+            }
+            let a = u / f.r[0]
+            let b = v / f.r[1]
+            let e = w / f.r[2]
+            let s = 1.0 - a * a - b * b - e * e
+            if s > 0.0 {
+                d -= f.len * s * s * (3.0 - 2.0 * s)
+            }
+            continue
+        }
+        let e = if f.kind == 1 {
+            let a = u / f.r[0]
+            let b = v / f.r[1]
+            let w2 = w / f.r[2]
+            let k0 = (a * a + b * b + w2 * w2).sqrt()
+            let a2 = a / f.r[0]
+            let b2 = b / f.r[1]
+            let w3 = w2 / f.r[2]
+            let k1 = (a2 * a2 + b2 * b2 + w3 * w3).sqrt()
+            if k1 > 1e-9 { k0 * (k0 - 1.0) / k1 } else { -bleedner.math.fmin(f.r[0], bleedner.math.fmin(f.r[1], f.r[2])) }
+        } else if f.kind == 3 {
+            let r = c.row(p.z)
+            let x = p.x.abs() / r[0]
+            let y = if p.y < 0.0 { -p.y / r[1] } else { p.y / r[2] }
+            let s = (x * x * (x * 0.4 + 0.6) + y * y * (y * 0.4 + 0.6)).sqrt()
+            let side = (s - 1.0) * bleedner.math.fmin(r[0], if p.y < 0.0 { r[1] } else { r[2] })
+            // Its ends are round.
+            let over = bleedner.math.fmax(c.rows[1][0] - p.z, p.z - c.rows[c.rows.len() - 1][0])
+            if over > 0.0 {
+                let h = side + 0.06
+                (if h > 0.0 { (h * h + over * over).sqrt() } else { over }) - 0.06
+            } else {
+                side
+            }
+        } else {
+            let t = u / f.len
+            let over = u - bleedner.math.clamp(t, 0.0, 1.0) * f.len
+            (v * v + w * w + over * over).sqrt() - along(f.r, t)
+        }
+        let k = if c.plain { f.k * 1.25 } else { f.k }
+        d = if f.cut { if c.plain { d } else { -join(-d, e, k) } } else { join(d, e, k) }
+    }
+    d
+}
+
+/// The field of region `g` and of those it meets.
+fn Clay.at(c: Clay, g: u64, p0: bleedner.math.V3) -> f64 {
+    let p = V(p0.x.abs(), p0.y, p0.z)
+    let far = 1e3
+    if g == TRUNK {
+        let d = c.chest(p)
+        if p.z > c.low - 0.1 {
+            d = join(d, c.one(HEAD, p, far), 0.03)
+        }
+        d = c.one(ARM, p, d)
+        return c.one(LEG, p, d)
+    }
+    if g == ARM {
+        return c.one(ARM, p, c.chest(p))
+    }
+    if g == LEG {
+        return c.one(LEG, p, c.chest(p))
+    }
+    if g == HEAD {
+        let d = c.one(HEAD, p, far)
+        return if p.z < c.low + 0.1 { join(d, c.chest(p), 0.03) } else { d }
+    }
+    if g == PALM {
+        return c.one(FINGER, p, c.one(PALM, p, c.one(ARM, p, far)))
+    }
+    if g == FOOT {
+        return c.one(FOOT, p, c.one(LEG, p, far))
+    }
+    c.one(g, p, c.one(PALM, p, far))
+}
+
+/// The trunk, which gives way to the neck from `low` up, so that both agree where they meet.
+fn Clay.chest(c: Clay, p: bleedner.math.V3) -> f64 {
+    c.one(TRUNK, p, 1e3) + bleedner.math.fmax(p.z - c.low, 0.0) * 1.2
+}
+
+/// Which way the field grows at `p`, and how fast.
+fn Clay.slope(c: Clay, g: u64, p: bleedner.math.V3, d: f64, h: f64) -> bleedner.math.V3 {
+    V(c.at(g, V(p.x + h, p.y, p.z)) - d, c.at(g, V(p.x, p.y + h, p.z)) - d, c.at(g, V(p.x, p.y, p.z + h)) - d).mul(1.0 / h)
+}
+
+/// `p`, laid on the surface.
+fn Clay.lay(c: Clay, g: u64, p: bleedner.math.V3, off: f64) -> bleedner.math.V3 {
+    let o = p
+    let middle = p.x == 0.0
+    for i in 0..4 {
+        let d = c.at(g, o) - off
+        if d.abs() < 2e-5 {
+            break
+        }
+        let s = c.slope(g, o, d + off, 1e-4)
+        let m = s.mul(bleedner.math.clamp(d / bleedner.math.fmax(s.len2(), 0.05), -0.03, 0.03))
+        o = V(if middle { 0.0 } else { o.x - m.x }, o.y - m.y, o.z - m.z)
+    }
+    o
+}
+
+/// Where the way from `p` along `d` meets the surface.
+fn Clay.cast(c: Clay, g: u64, p: bleedner.math.V3, d: bleedner.math.V3) -> bleedner.math.V3 {
+    let o = p
+    for i in 0..60 {
+        let e = c.at(g, o)
+        if e < 1e-5 {
+            break
+        }
+        o = o.add(d.mul(e * 0.7))
+    }
+    o
+}
+
+fn Clay.ball(mut c: Clay, g: u64, at: bleedner.math.V3, r: bleedner.math.V3, k: f64, cut: bool) {
+    c.forms[g].push(Form { kind: 1, cut, k, at, ax: bleedner.math.AXES, r: [r.x, r.y, r.z, 0.0, 0.0, 0.0], len: 0.0 })
+}
+
+fn Clay.bump(mut c: Clay, g: u64, at: bleedner.math.V3, r: bleedner.math.V3, high: f64) {
+    c.forms[g].push(Form { kind: 2, cut: false, k: 0.0, at, ax: bleedner.math.AXES, r: [r.x, r.y, r.z, 0.0, 0.0, 0.0], len: high })
+}
+
+/// A bump that is longest along `d`.
+fn Clay.ridge(mut c: Clay, g: u64, at: bleedner.math.V3, d: bleedner.math.V3, r: bleedner.math.V3, high: f64) {
+    c.forms[g].push(Form { kind: 2, cut: false, k: 0.0, at, ax: frame(d, V(0.0, -1.0, 0.0)), r: [r.x, r.y, r.z, 0.0, 0.0, 0.0], len: high })
+}
+
+/// A limb from `a` to `b` with six radii, `flat` times as wide across `to`.
+fn Clay.limb(mut c: Clay, g: u64, a: bleedner.math.V3, b: bleedner.math.V3, to: bleedner.math.V3, r: [f64; 6], flat: f64, k: f64) {
+    let d = b.sub(a)
+    let ax = frame(d, to)
+    // Across its third axis it is measured with a longer ruler.
+    ax[2] = ax[2].mul(1.0 / flat)
+    c.forms[g].push(Form { kind: 0, cut: false, k, at: a, ax, r, len: d.len() })
+}
+
+// ------------------------------------------------------------------ measures
+
+/// The bones of a person after those in the middle, each on both sides.
+pub const MIDDLE: str = "hips spine chest neck head jaw"
+pub const SIDED: str = "shoulder arm forearm hand fingers fingers2 thumb thigh shin foot toes eye lid"
+const BONES: u64 = 32
+
+/// Where the joints are, and the sizes that the rest goes by.
+@derive(Copy)
+pub struct Plan {
+    pub who: Who,
+    /// What a metre of the drawing, 1.75 m tall with a head of 1 in 7.5, is here: below the chin.
+    pub k: f64,
+    /// The height of the head, and where its chin is.
+    pub hh: f64,
+    pub chin: bleedner.math.V3,
+    /// The joints on the left: shoulder arm forearm hand fingers fingers2 thumb thigh shin foot toes eye, then their ends.
+    pub j: [bleedner.math.V3; 13],
+    /// Along the hand, out of its palm, and to its front.
+    pub hand: [bleedner.math.V3; 3],
+    /// The middle of the eyeball and its radius.
+    pub eye: bleedner.math.V3,
+    pub er: f64,
+}
+
+/// How much of a child's face it has: fewer heads, more of it.
+fn Who.young(w: Who) -> f64 {
+    step(6.8, 4.0, w.heads)
+}
+
+/// A point of the drawing below the chin.
+pub fn Plan.b(p: Plan, x: f64, y: f64, z: f64) -> bleedner.math.V3 {
+    V(x * p.k, y * p.k, z * p.k)
+}
+
+/// A point of the head: 1 is its height, 0 the chin.
+pub fn Plan.h(p: Plan, x: f64, y: f64, z: f64) -> bleedner.math.V3 {
+    V(p.chin.x + x * p.hh, p.chin.y + y * p.hh, p.chin.z + z * p.hh)
+}
+
+fn Plan.hs(p: Plan, x: f64, y: f64, z: f64) -> bleedner.math.V3 {
+    V(x * p.hh, y * p.hh, z * p.hh)
+}
+
+pub fn plan(w: Who) -> Plan {
+    let hh = w.height / w.heads
+    let k = (w.height - hh) / 1.51667
+    let s = w.sex
+    let z = bleedner.math.V3.zero()
+    let p = Plan { who: w, k, hh, chin: V(0.0, -0.008 * k, w.height - hh), j: [z; 13], hand: [z; 3], eye: z, er: 0.0 }
+    // Flesh makes the shoulders broader too.
+    let broad: f64 = (if w.build > 0.0 { 0.030 } else { 0.006 }) * w.build + 0.014 * bleedner.math.fmax(w.muscle - 0.3, 0.0)
+    let arm = p.b(mix(0.184, 0.158, s) + broad, mix(0.006, 0.004, s), mix(1.404, 1.396, s))
+    let fore = p.b(mix(0.394, 0.362, s) + broad, 0.014, mix(1.166, 1.162, s))
+    let hand = p.b(mix(0.548, 0.508, s) + broad, -0.012, mix(0.966, 0.968, s))
+    let a = hand.sub(fore).norm()
+    let n = V(-0.80, 0.10, -0.60)
+    let f = frame(a, n)
+    // The third one points to the front.
+    let front = if f[2].y < 0.0 { f[2] } else { f[2].neg() }
+    p.hand = [a, f[1], front]
+    let hk = k * mix(1.0, 0.90, s)
+    let fingers = hand.add(a.mul(0.094 * hk))
+    let thumb = hand.add(a.mul(0.024 * hk)).add(front.mul(0.022 * hk)).add(f[1].mul(0.006 * hk))
+    p.j = [
+        p.b(0.035, 0.0, 1.400), arm, fore, hand, fingers, fingers.add(a.mul(0.036 * hk)).add(f[1].mul(0.010 * hk)), thumb,
+        p.b(mix(0.0875, 0.090, s), 0.004, 0.915), p.b(mix(0.093, 0.085, s), -0.006, 0.499), p.b(mix(0.0985, 0.086, s), 0.012, 0.079), p.b(mix(0.102, 0.089, s), -0.125, 0.0245),
+        z, z,
+    ]
+    let big = w.eyes * (1.0 + 0.22 * w.young())
+    p.er = 0.072 * hh * big
+    p.eye = p.h(0.140 + 0.10 * (big - 1.0) * 0.3, -0.281 + 0.055 * (big - 1.0), 0.470)
+    p.j[11] = p.eye
+    p
+}
+
+/// The forms of a body.
+fn clay(p: Plan) -> Clay {
+    let w = p.who
+    let (s, b, m, k) = (w.sex, w.build, w.muscle, p.k)
+    let c = Clay { forms: Vec.new(), rows: Vec.new(), plain: false, grain: 0.11, low: 1.455 * k }
+    for i in 0..KINDS {
+        c.forms.push(Vec.new())
+    }
+    // Height, half width, depth before and behind: a man, then a woman.
+    let rows: [[f64; 7]; 13] = [
+        [0.80, 0.136, 0.070, 0.080, 0.158, 0.068, 0.085],
+        [0.86, 0.146, 0.082, 0.100, 0.150, 0.078, 0.104],
+        [0.92, 0.154, 0.094, 0.104, 0.156, 0.088, 0.110],
+        [0.98, 0.152, 0.100, 0.092, 0.152, 0.094, 0.094],
+        [1.04, 0.146, 0.099, 0.078, 0.134, 0.091, 0.074],
+        [1.10, 0.138, 0.097, 0.073, 0.117, 0.084, 0.066],
+        [1.17, 0.141, 0.101, 0.080, 0.118, 0.086, 0.070],
+        [1.24, 0.156, 0.110, 0.096, 0.128, 0.094, 0.083],
+        [1.31, 0.166, 0.113, 0.108, 0.136, 0.095, 0.094],
+        [1.37, 0.162, 0.101, 0.110, 0.131, 0.083, 0.096],
+        [1.42, 0.126, 0.076, 0.098, 0.108, 0.064, 0.086],
+        [1.46, 0.078, 0.052, 0.080, 0.066, 0.046, 0.070],
+        [1.50, 0.052, 0.040, 0.066, 0.044, 0.036, 0.056],
+    ]
+    for r in rows {
+        // Weight sits on the belly and the hips first.
+        let belly = bleedner.math.fmax(1.0 - ((r[0] - 1.05) / 0.25) * ((r[0] - 1.05) / 0.25), 0.0)
+        let most: f64 = if b > 0.0 { b * (0.016 + 0.040 * belly) } else { b * (0.008 + 0.008 * belly) }
+        let chest = m * 0.012 * step(1.10, 1.30, r[0]) * (1.0 - s)
+        c.rows.push([
+            r[0] * k, (mix(r[1], r[4], s) + most + chest) * k,
+            (mix(r[2], r[5], s) + most * (1.0 + belly)) * k, (mix(r[3], r[6], s) + most * 0.5 + chest * 0.5) * k,
+        ])
+    }
+    c.forms[TRUNK].push(Form { kind: 3, cut: false, k: 0.01 * k, at: V(0.0, 0.0, 0.0), ax: bleedner.math.AXES, r: [0.0; 6], len: 0.0 })
+    let thick = 1.0 + 0.16 * b + 0.10 * m * (1.0 - 0.5 * s)
+    // Neck, and the slope from it to the shoulder.
+    let nr: f64 = mix(0.0525, 0.0435, s) * (1.0 + 0.12 * b + 0.14 * m * (1.0 - s)) * k * bleedner.math.clamp(p.hh / (0.2333 * k), 0.9, 1.5)
+    for g in [HEAD] {
+        c.limb(g, p.b(0.0, 0.040, 1.39), p.h(0.0, 0.060, 0.24), V(1.0, 0.0, 0.0), [nr * 1.10, nr * 1.04, nr, nr * 0.98, nr * 0.98, nr], 1.0, 0.035 * k)
+    }
+    let tr: f64 = mix(0.030, 0.021, s) * thick * k
+    c.limb(TRUNK, p.b(0.030, 0.032, 1.478), p.j[1].add(p.b(-0.035, 0.012, 0.010)), V(0.0, 0.0, 1.0), [tr * 0.8, tr * 0.9, tr, tr, tr, tr], 1.3, 0.10 * k)
+    // Arm.
+    let ar: f64 = mix(1.05, 0.83, s) * thick * k
+    let a = p.j[1]
+    let e = p.j[2]
+    let h = p.j[3]
+    let out = V(0.76, 0.0, 0.64)
+    c.limb(ARM, a, e, V(0.0, -1.0, 0.0), [0.0465 * ar, 0.0480 * ar, 0.0455 * ar, 0.0425 * ar, 0.0385 * ar, 0.0375 * ar], 0.94, 0.045 * k)
+    c.limb(ARM, e, h, out, [0.0375 * ar, 0.0415 * ar, 0.0385 * ar, 0.0315 * ar, 0.0240 * ar, 0.0215 * ar], 1.16, 0.018 * k)
+    let ad = e.sub(a)
+    let fd = h.sub(e)
+    let bulk = (0.3 + m) * (1.0 - 0.45 * s) * k
+    c.ridge(ARM, a.add(ad.mul(0.16)).add(out.mul(0.040 * ar)), ad, V(0.095, 0.060, 0.060).mul(k), 0.011 * bulk)
+    c.ridge(ARM, a.add(ad.mul(0.56)).add(V(0.0, -0.040 * ar, 0.0)), ad, V(0.085, 0.040, 0.045).mul(k), 0.012 * bulk)
+    c.ridge(ARM, a.add(ad.mul(0.48)).add(V(0.0, 0.042 * ar, 0.0)), ad, V(0.100, 0.045, 0.045).mul(k), 0.010 * bulk)
+    c.ridge(ARM, e.add(fd.mul(0.20)).add(V(0.020, -0.028, 0.012).mul(ar)), fd, V(0.095, 0.035, 0.035).mul(k), 0.008 * bulk)
+    c.ridge(ARM, e.add(V(0.0, 0.034 * ar, 0.0)), ad, V(0.030, 0.022, 0.022).mul(k), 0.005 * k)
+    // Leg.
+    let lr = (1.0 + 0.17 * b + 0.07 * m * (1.0 - s) + 0.015 * s) * k
+    let t = p.j[7]
+    let n = p.j[8]
+    let f = p.j[9]
+    c.limb(LEG, t, n, V(0.0, -1.0, 0.0), [0.0840 * lr, 0.0830 * lr, 0.0765 * lr, 0.0675 * lr, 0.0580 * lr, 0.0520 * lr], 0.98, 0.045 * k)
+    c.limb(LEG, n, f, V(0.0, -1.0, 0.0), [0.0510 * lr, 0.0500 * lr, 0.0480 * lr, 0.0405 * lr, 0.0325 * lr, 0.0300 * lr], 0.96, 0.025 * k)
+    c.ball(LEG, p.b(mix(0.072, 0.076, s), 0.050, mix(0.905, 0.900, s)), V(0.074, 0.070, 0.084).mul(lr), 0.035 * k, false)
+    let td = n.sub(t)
+    let sd = f.sub(n)
+    c.ridge(LEG, t.add(td.mul(0.50)).add(V(0.012, -0.070, 0.0).mul(lr)), td, V(0.190, 0.060, 0.070).mul(k), 0.012 * bulk)
+    c.ridge(LEG, t.add(td.mul(0.84)).add(V(-0.030, -0.042, 0.0).mul(lr)), td, V(0.060, 0.036, 0.034).mul(k), 0.010 * bulk)
+    c.ridge(LEG, t.add(td.mul(0.55)).add(V(0.0, 0.066, 0.0).mul(lr)), td, V(0.170, 0.050, 0.070).mul(k), 0.010 * bulk)
+    c.ridge(LEG, n.add(sd.mul(0.25)).add(V(-0.008, 0.045, 0.0).mul(lr)), sd, V(0.125, 0.055, 0.060).mul(k), (0.011 + 0.010 * m) * k)
+    c.ridge(LEG, n.add(V(0.0, -0.050, 0.004).mul(lr)), sd, V(0.038, 0.030, 0.034).mul(k), 0.006 * k)
+    c.ridge(LEG, n.add(V(0.0, 0.054, 0.0).mul(lr)), sd, V(0.050, 0.030, 0.034).mul(k), -0.006 * k)
+    // Foot.
+    let fw: f64 = mix(1.0, 0.88, s) * k
+    let at = V(f.x, 0.0, 0.0)
+    c.limb(FOOT, at.add(V(0.0, 0.016, 0.066).mul(fw)), at.add(V(0.004, -0.115, 0.026).mul(fw)), V(0.0, 0.0, 1.0), [0.0350 * fw, 0.0350 * fw, 0.0330 * fw, 0.0300 * fw, 0.0270 * fw, 0.0230 * fw], 1.18, 0.03 * k)
+    c.ball(FOOT, at.add(V(-0.002, 0.040, 0.030).mul(fw)), V(0.0315, 0.038, 0.036).mul(fw), 0.02 * k, false)
+    c.ball(FOOT, at.add(V(0.004, -0.112, 0.022).mul(fw)), V(0.0470, 0.056, 0.0240).mul(fw), 0.02 * k, false)
+    c.ball(FOOT, at.add(V(-0.014, -0.155, 0.016).mul(fw)), V(0.0200, 0.040, 0.0165).mul(fw), 0.015 * k, false)
+    c.ball(FOOT, at.add(V(0.014, -0.143, 0.013).mul(fw)), V(0.0310, 0.040, 0.0130).mul(fw), 0.015 * k, false)
+    c.ridge(FOOT, at.add(V(0.034, 0.014, 0.078).mul(fw)), V(0.0, 0.0, 1.0), V(0.016, 0.016, 0.016).mul(k), 0.006 * k)
+    c.ridge(FOOT, at.add(V(-0.034, 0.006, 0.084).mul(fw)), V(0.0, 0.0, 1.0), V(0.016, 0.016, 0.016).mul(k), 0.006 * k)
+    c.ball(FOOT, at.add(V(-0.040, -0.040, 0.006).mul(fw)), V(0.020, 0.040, 0.014).mul(fw), 0.02 * k, true)
+    // What shows of the muscles of somebody who trains: edges rather than mass.
+    let hard = bleedner.math.fmax(m - 0.3, 0.0) / 0.7 * k
+    let soft_ = 1.0 - 0.55 * s
+    if hard > 0.0 {
+        c.ridge(TRUNK, p.b(0.088, -0.122, 1.335), V(1.0, 0.0, 0.18), V(0.088, 0.075, 0.062).mul(k), 0.024 * hard * (1.0 - s))
+        c.ridge(TRUNK, p.b(0.085, -0.125, 1.262), V(1.0, 0.0, 0.12), V(0.085, 0.060, 0.022).mul(k), -0.010 * hard * (1.0 - s))
+        c.ridge(TRUNK, p.b(0.0, -0.125, 1.335), V(0.0, 0.0, 1.0), V(0.085, 0.060, 0.016).mul(k), -0.012 * hard * (1.0 - s))
+        c.ridge(TRUNK, p.b(0.072, -0.095, 1.120), V(-0.12, 0.0, 1.0), V(0.130, 0.060, 0.016).mul(k), -0.008 * hard * soft_)
+        c.ridge(TRUNK, p.b(0.100, 0.100, 1.33), V(0.35, 0.0, 1.0), V(0.110, 0.060, 0.060).mul(k), 0.016 * hard * soft_)
+        c.ridge(ARM, a.add(ad.mul(0.20)).add(out.mul(0.040 * ar)), ad, V(0.090, 0.064, 0.064).mul(k), 0.015 * hard * soft_)
+        c.ridge(ARM, a.add(ad.mul(0.46)).add(out.mul(0.040 * ar)), ad, V(0.030, 0.050, 0.050).mul(k), -0.005 * hard * soft_)
+        c.ridge(ARM, a.add(ad.mul(0.62)).add(V(0.0, -0.040 * ar, 0.0)), ad, V(0.075, 0.042, 0.045).mul(k), 0.013 * hard * soft_)
+        c.ridge(ARM, a.add(ad.mul(0.50)).add(V(0.0, 0.042 * ar, 0.0)), ad, V(0.095, 0.048, 0.050).mul(k), 0.012 * hard * soft_)
+        c.ridge(ARM, e.add(fd.mul(0.25)), fd, V(0.100, 0.060, 0.060).mul(k), 0.006 * hard * soft_)
+    }
+    // Trunk: what lies on the ribs.
+    c.ridge(TRUNK, p.b(0.082, -0.108, 1.335), V(1.0, 0.0, 0.25), V(0.100, 0.070, 0.072).mul(k), 0.018 * bulk * (1.0 - s))
+    if s > 0.0 {
+        let r = (0.050 + 0.008 * b) * s.sqrt()
+        c.ball(TRUNK, p.b(0.070, -0.074 - 0.014 * s, 1.272), V(r * 1.12, r * 1.05, r * 1.06).mul(k), 0.045 * k, false)
+    }
+    c.ridge(TRUNK, p.b(0.088, -0.066, 1.446), V(1.0, 0.22, 0.10), V(0.085, 0.022, 0.014).mul(k), 0.0045 * k)
+    c.ridge(TRUNK, p.b(0.0, -0.078, 1.432), V(1.0, 0.0, 0.0), V(0.020, 0.030, 0.022).mul(k), -0.007 * k)
+    c.ridge(TRUNK, p.b(0.0, 0.100, 1.18), V(0.0, 0.0, 1.0), V(0.260, 0.060, 0.030).mul(k), -0.008 * k)
+    c.ridge(TRUNK, p.b(0.085, 0.108, 1.32), V(0.2, 0.0, 1.0), V(0.100, 0.040, 0.060).mul(k), 0.010 * bulk)
+    c.ridge(TRUNK, p.b(0.145, 0.045, 1.25), V(0.25, 0.0, 1.0), V(0.130, 0.060, 0.045).mul(k), 0.012 * bulk * (1.0 - s))
+    c.ridge(TRUNK, p.b(0.0, -0.100, 1.13), V(0.0, 0.0, 1.0), V(0.150, 0.050, 0.022).mul(k), -0.007 * bulk)
+    for z in [1.205f64, 1.150, 1.095] {
+        c.ridge(TRUNK, p.b(0.034, -0.100, z), V(1.0, 0.0, 0.0), V(0.036, 0.040, 0.030).mul(k), 0.020 * bleedner.math.fmax(m - 0.3, 0.0) * (1.0 - 0.6 * s) * k)
+    }
+    c.ridge(TRUNK, p.b(0.0, -0.096, 1.055), V(0.0, 0.0, 1.0), V(0.013, 0.030, 0.010).mul(k), -0.008 * k)
+    c.ridge(TRUNK, p.b(0.036, -0.030, 1.485), V(0.35, 0.75, 1.0), V(0.070, 0.016, 0.014).mul(k), 0.005 * k)
+    // Hand.
+    let hk = k * mix(1.0, 0.90, s) * (1.0 + 0.05 * b)
+    let (x, y, z) = (p.hand[0], p.hand[1], p.hand[2])
+    c.limb(PALM, h.add(x.mul(0.004 * hk)), h.add(x.mul(0.088 * hk)), y, [0.0180 * hk, 0.0165 * hk, 0.0155 * hk, 0.0145 * hk, 0.0130 * hk, 0.0110 * hk], 2.45, 0.014 * k)
+    c.ridge(PALM, h.add(x.mul(0.036 * hk)).add(y.mul(0.012 * hk)).add(z.mul(0.024 * hk)), x, V(0.042, 0.022, 0.024).mul(hk), 0.010 * hk)
+    c.ridge(PALM, h.add(x.mul(0.050 * hk)).add(y.mul(0.014 * hk)).add(z.mul(-0.028 * hk)), x, V(0.046, 0.020, 0.018).mul(hk), 0.006 * hk)
+    c.ridge(PALM, h.add(x.mul(0.058 * hk)).add(y.mul(0.018 * hk)), x, V(0.030, 0.018, 0.018).mul(hk), -0.005 * hk)
+    for i in 0..5 {
+        let q = finger(p, i)
+        let r = q[4].x
+        let first: [f64; 6] = if i == 0 { [1.45, 1.35, 1.18, 1.04, 0.98, 0.98] } else { [1.08, 1.04, 1.00, 0.97, 0.96, 0.97] }
+        for l in 0..3 {
+            let g: [f64; 6] = if l == 0 { first } else if l == 1 { [0.97, 0.94, 0.91, 0.90, 0.89, 0.89] } else { [0.89, 0.88, 0.88, 0.86, 0.80, 0.68] }
+            for o in 0..6 {
+                g[o] = g[o] * r
+            }
+            c.limb(FINGER + i, q[l], q[l + 1], y, g, if l == 2 { 1.10 } else { 1.04 }, if i == 0 && l == 0 { 0.018 * hk } else { 0.0015 * hk })
+        }
+    }
+    face(mut c, p)
+    c
+}
+
+/// The three bones of a finger, 0 being the thumb: four points, and its radius in the first of the fifth.
+fn finger(p: Plan, i: u64) -> [bleedner.math.V3; 5] {
+    let w = p.who
+    let hk = p.k * mix(1.0, 0.90, w.sex)
+    let (x, y, z) = (p.hand[0], p.hand[1], p.hand[2])
+    // Where it starts along and across the hand, how long it is, how thick, and how it spreads.
+    let t: [[f64; 5]; 5] = [
+        [0.024, 0.022, 0.108, 0.0112, 0.0], [0.090, 0.0300, 0.074, 0.0092, 0.09], [0.095, 0.0095, 0.082, 0.0094, 0.015],
+        [0.090, -0.0110, 0.076, 0.0090, -0.055], [0.080, -0.0300, 0.060, 0.0080, -0.14],
+    ]
+    let q = t[i]
+    let r = q[3] * hk * (1.0 + 0.10 * w.build) * mix(1.0, 0.94, w.sex)
+    let o = p.j[3].add(x.mul(q[0] * hk)).add(z.mul(q[1] * hk))
+    let d = x.add(z.mul(q[4]))
+    let (b0, b1, b2) = (0.16f64, 0.42f64, 0.62f64)
+    let share: [f64; 3] = [0.45, 0.30, 0.25]
+    if i == 0 {
+        o = o.add(y.mul(0.006 * hk))
+        d = x.mul(0.80).add(z.mul(0.66)).add(y.mul(0.16))
+        b0 = 0.0
+        b1 = 0.02
+        b2 = 0.10
+        d = d.norm()
+        share = [0.42, 0.31, 0.27]
+    }
+    let p1 = o.add(d.add(y.mul(b0)).norm().mul(q[2] * share[0] * hk))
+    let d1 = if i == 0 { x.mul(0.93).add(z.mul(0.42)).add(y.mul(0.16)) } else { d }
+    let p2 = p1.add(d1.add(y.mul(b1)).norm().mul(q[2] * share[1] * hk))
+    let p3 = p2.add(d1.add(y.mul(b2)).norm().mul(q[2] * share[2] * hk - r * 0.6))
+    [o, p1, p2, p3, V(r, 0.0, 0.0)]
+}
+
+/// The forms of the head, in heights of it.
+fn face(mut c: Clay, p: Plan) {
+    let w = p.who
+    let (s, b, m, hh) = (w.sex, w.build, w.muscle, p.hh)
+    let young = w.young()
+    let big = w.eyes * (1.0 + 0.22 * young)
+    let g = HEAD
+    let man = 1.0 - s
+    // Skull, face, jaw.
+    c.ball(g, p.h(0.0, 0.015, 0.635), p.hs(0.302, 0.395, 0.365), 0.09 * hh, false)
+    c.ball(g, p.h(0.0, -0.120, 0.340), p.hs(0.238 + 0.02 * b, 0.262, 0.320), 0.10 * hh, false)
+    let jr: f64 = mix(0.054, 0.046, s) * hh
+    c.limb(g, p.h(mix(0.168, 0.150, s) + 0.02 * b, 0.020, mix(0.215, 0.235, s)), p.h(mix(0.050, 0.030, s), mix(-0.285, -0.275, s), mix(0.062, 0.070, s)), V(1.0, 0.0, 0.0), [jr, jr, jr, jr, jr, jr], 1.0, 0.09 * hh)
+    c.ball(g, p.h(0.0, mix(-0.300, -0.290, s), mix(0.065, 0.075, s)), p.hs(mix(0.085, 0.062, s), 0.072, 0.060), 0.06 * hh, false)
+    // Cheekbones, brow, the hollow of the eyes and the temples.
+    c.bump(g, p.h(0.195, -0.255, 0.385), p.hs(0.120, 0.130, 0.095), mix(0.022, 0.026, s) * (1.0 - 0.5 * young) * hh)
+    c.bump(g, p.h(0.125, -0.310, 0.215), p.hs(0.110, 0.120, 0.110), (-0.005 + 0.012 * b + 0.011 * s + 0.020 * young) * hh)
+    c.ridge(g, p.h(0.125, -0.375, 0.585), V(1.0, 0.35, 0.0), p.hs(0.160, 0.090, 0.050), mix(0.024, 0.008, s) * (1.0 - 0.8 * young) * hh)
+    c.bump(g, p.h(0.0, -0.390, 0.560), p.hs(0.060, 0.080, 0.060), mix(0.010, 0.002, s) * hh)
+    c.bump(g, p.h(0.305, -0.120, 0.600), p.hs(0.090, 0.170, 0.140), -0.014 * hh)
+    c.bump(g, p.h(0.0, -0.330, 0.760), p.hs(0.240, 0.140, 0.160), 0.010 * s * hh)
+    let e = p.eye
+    c.ball(g, V(e.x, e.y - 0.105 * hh, e.z + 0.004 * hh), p.hs(0.108 * big, 0.080, 0.064 * big), 0.05 * hh, true)
+    c.ball(g, e, V(p.er, p.er, p.er).mul(1.07), 0.026 * hh, false)
+    // Nose: the bridge, the tip, the wings, the nostrils.
+    let nr: f64 = mix(1.0, 0.86, s) * (1.0 - 0.18 * young) * hh
+    let back: f64 = 0.040 * young
+    c.limb(g, p.h(0.0, -0.345 + back * 0.6, 0.500), p.h(0.0, mix(-0.442, -0.430, s) + back, mix(0.318, 0.330, s)), V(0.0, -1.0, 0.0), [0.030 * nr, 0.029 * nr, 0.030 * nr, 0.030 * nr, 0.032 * nr, 0.034 * nr], 0.95, 0.045 * hh)
+    c.ball(g, p.h(0.0, mix(-0.449, -0.438, s) + back, mix(0.310, 0.324, s)), V(0.036, 0.034, 0.032).mul(nr), 0.045 * hh, false)
+    c.ball(g, p.h(mix(0.048, 0.041, s), -0.418, 0.296), V(0.027, 0.040, 0.027).mul(nr), 0.036 * hh, false)
+    c.bump(g, p.h(0.022, -0.445, 0.268), V(0.018, 0.026, 0.018).mul(nr), -0.012 * hh)
+    // Lips and what is round them.
+    c.bump(g, p.h(0.0, -0.370, 0.200), p.hs(0.150, 0.120, 0.110), 0.014 * hh)
+    let full: f64 = mix(0.8, 1.15, s)
+    c.ridge(g, p.h(0.034, -0.405, 0.212), V(1.0, 0.30, -0.22), p.hs(0.088, 0.060, 0.026), 0.014 * full * hh)
+    c.ridge(g, p.h(0.0, -0.402, 0.155), V(1.0, 0.0, 0.0), p.hs(0.088, 0.070, 0.030), 0.016 * full * hh)
+    c.ridge(g, p.h(0.0, -0.385, 0.184), V(1.0, 0.0, 0.0), p.hs(0.125, 0.060, 0.012), -0.008 * hh)
+    c.ridge(g, p.h(0.0, -0.375, 0.118), V(1.0, 0.0, 0.0), p.hs(0.100, 0.070, 0.030), -0.008 * hh)
+    c.ridge(g, p.h(0.0, -0.410, 0.246), V(0.0, 0.0, 1.0), p.hs(0.030, 0.050, 0.014), -0.006 * hh)
+    c.bump(g, p.h(0.128, -0.350, 0.184), p.hs(0.030, 0.050, 0.030), -0.007 * hh)
+    // The hollow below the ear and under the jaw.
+    c.ball(g, p.h(0.0, -0.140, -0.065), p.hs(0.160, 0.170, 0.075), 0.06 * hh, true)
+    if m > 0.5 {
+        c.bump(g, p.h(0.215, -0.030, 0.250), p.hs(0.060, 0.130, 0.120), 0.014 * (m - 0.5) * man * hh)
+    }
+}
+
+// ------------------------------------------------------------------ the net
+
+/// How a point finds its place after a step of refinement.
+const FREE: u8 = 0
+/// On the field of its region.
+const LAID: u8 = 1
+/// At so many radii from the middle of the eye.
+const LID: u8 = 2
+
+@derive(Copy)
+struct Spot {
+    how: u8,
+    g: u8,
+    /// Radii of the eye, or how far off the field.
+    off: f64,
+}
+
+@derive(Copy)
+struct Cell {
+    v: [u32; 4],
+    uv: [[f64; 2]; 4],
+    /// The region, and how far along it from the body's middle: what clothes are cut by.
+    g: u8,
+    row: u8,
+}
+
+/// The mesh in the making: its points with the shares of the bones in each, and its faces.
+struct Net {
+    p: Vec<bleedner.math.V3>,
+    spot: Vec<Spot>,
+    w: Vec<[f32; 32]>,
+    q: Vec<Cell>,
+}
+
+fn Net.add(mut n: Net, p: bleedner.math.V3, how: u8, g: u64, off: f64) -> u32 {
+    n.p.push(p)
+    n.spot.push(Spot { how, g: g.to_u8(), off })
+    (n.p.len() - 1).to_u32()
+}
+
+fn Net.cell(mut n: Net, v: [u32; 4], uv: [[f64; 2]; 4], g: u64, row: u64) {
+    if g == LEG || g == FOOT {
+        // Their rings go round the other way.
+        n.q.push(Cell { v: [v[3], v[2], v[1], v[0]], uv: [uv[3], uv[2], uv[1], uv[0]], g: g.to_u8(), row: row.to_u8() })
+        return
+    }
+    n.q.push(Cell { v, uv, g: g.to_u8(), row: row.to_u8() })
+}
+
+/// Faces between two rings of as many points, each with its UVs. `open`: the last is not joined to the first.
+fn Net.band(mut n: Net, a: Vec<u32>, b: Vec<u32>, ua: Vec<[f64; 2]>, ub: Vec<[f64; 2]>, open: bool, g: u64, row: u64) {
+    let c = a.len()
+    let m = if open { c - 1 } else { c }
+    for i in 0..m {
+        let j = (i + 1) % c
+        // A ring has one UV more than points: it ends where it began, on the other side of the picture.
+        n.cell([a[i], a[j], b[j], b[i]], [ua[i], ua[i + 1], ub[i + 1], ub[i]], g, row)
+    }
+}
+
+/// UVs of a ring in a strip from `u0` to `u1` at the height `v`.
+fn strip(c: u64, u0: f64, u1: f64, v: f64) -> Vec<[f64; 2]> {
+    let out: Vec<[f64; 2]> = Vec.new()
+    for i in 0..c + 1 {
+        out.push([mix(u0, u1, i.to_f64() / c.to_f64()), v])
+    }
+    out
+}
+
+const PI: f64 = 3.141592653589793
+
+fn cosd(a: f64) -> f64 {
+    bleedner.elementary.cos(a * PI / 180.0)
+}
+
+fn sind(a: f64) -> f64 {
+    bleedner.elementary.sin(a * PI / 180.0)
+}
+
+/// Where the edge of the lids is, in the direction `a` (0 outward, 90 up) and `far` times as far from its
+/// middle: a point `r` radii from the middle of the eye.
+fn lid(p: Plan, a: f64, far: f64, r: f64) -> bleedner.math.V3 {
+    let w = p.who
+    let c = cosd(a)
+    let s = sind(a)
+    // Sideways and up, in degrees about the eyeball. The outer corner is the higher one.
+    let side = 2.0 + 47.0 * far * c
+    let up: f64 = mix(18.0, 22.0, w.sex)
+    let el: f64 = (if s > 0.0 { up * s } else { 13.5 * s }) * far + 3.5 * c - 1.0 + (if s > 0.0 { -3.0 * c * s } else { 0.0 })
+    let ce = cosd(el)
+    p.eye.add(V(sind(side) * ce, -cosd(side) * ce, sind(el)).mul(p.er * r))
+}
+
+/// The left half of the body, with the middle.
+fn half(p: Plan, c: Clay) -> Net {
+    let n = Net { p: Vec.new(), spot: Vec.new(), w: Vec.new(), q: Vec.new() }
+    // ---- Trunk: rows of ten points from the middle of the front round the side to that of the back.
+    let none: u32 = std.u32.MAX
+    // Height in front, at the side, behind.
+    let rows: [[f64; 3]; 10] = [
+        [0.846, 0.955, 0.845], [0.915, 1.000, 0.930], [0.985, 1.045, 1.000], [1.055, 1.090, 1.065], [1.125, 1.145, 1.130],
+        [1.195, 1.210, 1.205], [1.275, 1.300, 1.290], [1.345, 1.385, 1.370], [1.405, 1.450, 1.430], [1.432, 1.478, 1.470],
+    ]
+    let az: [f64; 10] = [0.0, 20.0, 41.0, 62.0, 80.0, 100.0, 119.0, 139.0, 160.0, 180.0]
+    let t: Vec<Vec<u32>> = Vec.new()
+    for r in 0..10 {
+        let row: Vec<u32> = Vec.new()
+        for i in 0..10 {
+            let (si, co) = (sind(az[i]), cosd(az[i]))
+            let q = rows[r]
+            let z = (if co > 0.0 { mix(q[1], q[0], co * co) } else { mix(q[1], q[2], co * co) }) * p.k
+            if r == 7 && (i == 4 || i == 5) {
+                row.push(none)
+                continue
+            }
+            let d = c.row(z)
+            let x = d[0] * si
+            let y = if co > 0.0 { -d[1] * co } else { -d[2] * co }
+            if r == 9 {
+                x = x * 0.93
+            }
+            // The rim of the arm.
+            if r == 8 && i >= 3 && i <= 6 {
+                let f = (i.to_f64() - 4.5) / 1.5
+                x = p.j[1].x - 0.034 * p.k
+                y = p.j[1].y + 0.050 * f * p.k
+                z = p.j[1].z + (0.045 - 0.012 * f * f) * p.k
+            }
+            if r == 7 && (i == 3 || i == 6) {
+                let f: f64 = if i == 3 { -1.0 } else { 1.0 }
+                x = p.j[1].x - 0.040 * p.k
+                y = p.j[1].y + 0.072 * f * p.k
+                z = p.j[1].z - 0.030 * p.k
+            }
+            if r == 6 && i >= 3 && i <= 6 {
+                let f = (i.to_f64() - 4.5) / 1.5
+                x = p.j[1].x - 0.030 * p.k
+                y = p.j[1].y + 0.058 * f * p.k
+                z = p.j[1].z - (0.108 + 0.018 * bleedner.math.fmax(p.who.build, 0.0) + 0.008 * p.who.muscle - 0.012 * f * f) * p.k
+            }
+            let m = i == 0 || i == 9
+            let at = V(if m { 0.0 } else { x }, y, z)
+            // From outside, as the nearest place is not the one in front where much lies on the ribs.
+            let out = V(if m { 0.0 } else { si }, -co, 0.0)
+            let rim = r == 8 && i >= 3 && i <= 6 || (r == 7 || r == 6) && i >= 3 && i <= 6
+            row.push(n.add(if rim || r == 9 { c.lay(TRUNK, at, 0.0) } else { c.cast(TRUNK, at.add(out.mul(0.12 * p.k)), out.neg()) }, LAID, TRUNK, 0.0))
+        }
+        t.push(row)
+    }
+    // The picture of UVs: the trunk below left, the head above it, the limbs at the right.
+    for r in 0..9 {
+        let a = strip(9, 0.25, 0.01, mix(0.02, 0.44, r.to_f64() / 9.0))
+        let b = strip(9, 0.25, 0.01, mix(0.02, 0.44, (r + 1).to_f64() / 9.0))
+        for i in 0..9 {
+            if (r == 6 || r == 7) && i >= 3 && i <= 5 {
+                continue
+            }
+            n.cell([t[r][i], t[r][i + 1], t[r + 1][i + 1], t[r + 1][i]], [a[i], a[i + 1], b[i + 1], b[i]], TRUNK, r)
+        }
+    }
+    // ---- Arm.
+    let ring: Vec<u32> = [t[6][3], t[6][4], t[6][5], t[6][6], t[7][6], t[8][6], t[8][5], t[8][4], t[8][3], t[7][3]].to_vec()
+    let (a, e, h) = (p.j[1], p.j[2], p.j[3])
+    let down = V(-0.76, 0.0, -0.64)
+    let at: [[f64; 2]; 9] = [[0.0, 0.17], [0.0, 0.45], [0.0, 0.74], [0.0, 0.92], [1.0, 0.00], [1.0, 0.10], [1.0, 0.36], [1.0, 0.66], [1.0, 0.94]]
+    let v0: f64 = 0.02
+    for i in 0..9 {
+        let low = at[i][0] > 0.5
+        let o = if low { e.lerp(h, at[i][1]) } else { a.lerp(e, at[i][1]) }
+        let dir = if i == 4 { h.sub(e).norm().add(e.sub(a).norm()) } else if low { h.sub(e) } else { e.sub(a) }
+        // The first ring is between the rim, which stands upright, and the arm.
+        if i == 0 {
+            dir = dir.norm().add(V(0.9, 0.0, 0.0))
+        }
+        let f = frame(dir, down)
+        // To the back.
+        let back = if f[2].y > 0.0 { f[2] } else { f[2].neg() }
+        let r: f64 = if low { 0.036 } else { 0.05 }
+        let turn: f64 = if low { 18.0 * at[i][1] } else { 0.0 }
+        let next: Vec<u32> = Vec.new()
+        for j in 0..10 {
+            let q = -54.0 + 36.0 * j.to_f64() + turn
+            let d = f[1].mul(cosd(q)).add(back.mul(sind(q)))
+            next.push(n.add(c.lay(ARM, o.add(d.mul(r * p.k)), 0.0), LAID, ARM, 0.0))
+        }
+        let v1: f64 = mix(0.02, 0.60, (i + 1).to_f64() / 9.0)
+        n.band(ring, next, strip(10, 0.52, 0.70, v0), strip(10, 0.52, 0.70, v1), false, ARM, i)
+        ring = next
+        v0 = v1
+    }
+    hand(mut n, p, c, ring)
+    // ---- Leg: the rim is the lowest row of the trunk and two points between the legs.
+    let low: Vec<u32> = t[0].clone()
+    for y in [0.035f64, -0.022] {
+        low.push(n.add(c.lay(LEG, V(0.0, y * p.k, 0.800 * p.k), 0.0), LAID, TRUNK, 0.0))
+    }
+    let (th, kn, an) = (p.j[7], p.j[8], p.j[9])
+    let lt: [[f64; 2]; 11] = [[0.0, 0.16], [0.0, 0.34], [0.0, 0.58], [0.0, 0.80], [0.0, 0.92], [1.0, 0.00], [1.0, 0.09], [1.0, 0.24], [1.0, 0.48], [1.0, 0.74], [1.0, 0.94]]
+    v0 = 0.02
+    for i in 0..11 {
+        let under = lt[i][0] > 0.5
+        let o = if under { kn.lerp(an, lt[i][1]) } else { th.lerp(kn, lt[i][1]) }
+        let r: f64 = if under { 0.045 } else if i < 2 { 0.085 } else { 0.065 }
+        let next: Vec<u32> = Vec.new()
+        for j in 0..12 {
+            let q = -45.0 + 30.0 * j.to_f64()
+            let x = o.x + sind(q) * r * p.k
+            let y = o.y - cosd(q) * r * p.k
+            // The first rings still lean as the rim does: higher outside.
+            let tilt: f64 = if i == 0 { 0.55 } else if i == 1 { 0.20 } else { 0.0 }
+            let z = o.z + (x - o.x) * tilt - (if i == 0 { 0.02 * p.k } else { 0.0 })
+            next.push(n.add(c.lay(LEG, V(bleedner.math.fmax(x, 0.004 * p.k), y, z), 0.0), LAID, LEG, 0.0))
+        }
+        let v1: f64 = mix(0.02, 0.70, (i + 1).to_f64() / 11.0)
+        n.band(low, next, strip(12, 0.72, 0.98, v0), strip(12, 0.72, 0.98, v1), false, LEG, i)
+        low = next
+        v0 = v1
+    }
+    // Foot: the rings turn about the instep, from level to upright.
+    let fw = p.k * mix(1.0, 0.88, p.who.sex)
+    // Where the ring's top is and its bottom, and half its width.
+    let ft: [[f64; 5]; 5] = [
+        [-0.034, 0.082, 0.062, 0.030, 0.032], [-0.058, 0.066, 0.020, 0.002, 0.036], [-0.090, 0.050, -0.058, 0.002, 0.042],
+        [-0.125, 0.036, -0.112, 0.001, 0.046], [-0.158, 0.028, -0.160, 0.002, 0.040],
+    ]
+    for i in 0..5 {
+        let q = ft[i]
+        let next: Vec<u32> = Vec.new()
+        for j in 0..12 {
+            let g = -45.0 + 30.0 * j.to_f64()
+            let u = 0.5 - 0.5 * cosd(g)
+            let at = V(an.x + sind(g) * q[4] * fw, mix(q[0], q[2], u) * fw, mix(q[1], q[3], u) * fw)
+            next.push(n.add(ground(c.lay(FOOT, at, 0.0)), LAID, FOOT, 0.0))
+        }
+        let v1 = 0.70 + 0.14 * (i + 1).to_f64() / 5.0
+        n.band(low, next, strip(12, 0.72, 0.98, v0), strip(12, 0.72, 0.98, v1), false, FOOT, i)
+        low = next
+        v0 = v1
+    }
+    // The toes: nine faces.
+    let tip: Vec<u32> = Vec.new()
+    for i in 0..4 {
+        let (x, z) = ([-0.010f64, 0.014f64, -0.010f64, 0.014f64][i], [0.020f64, 0.018f64, 0.006f64, 0.005f64][i])
+        tip.push(n.add(ground(c.lay(FOOT, V(an.x + x * fw, -0.198 * fw, z * fw), 0.0)), LAID, FOOT, 0.0))
+    }
+    grid3(mut n, low, tip, [0.85, 0.85], 0.04, FOOT, 5)
+    head(mut n, p, c, t[9])
+    n
+}
+
+/// Not below the ground.
+fn ground(p: bleedner.math.V3) -> bleedner.math.V3 {
+    V(p.x, p.y, bleedner.math.fmax(p.z, 0.0))
+}
+
+/// Closes a ring of twelve, which starts at a corner, by three by three faces with four points within.
+fn grid3(mut n: Net, r: Vec<u32>, t: Vec<u32>, uv: [f64; 2], size: f64, g: u64, row: u64) {
+    let m: [[u32; 4]; 4] = [
+        [r[0], r[1], r[2], r[3]], [r[11], t[0], t[1], r[4]], [r[10], t[2], t[3], r[5]], [r[9], r[8], r[7], r[6]],
+    ]
+    for i in 0..3 {
+        for j in 0..3 {
+            let a = [uv[0] + size * (j.to_f64() - 1.5), uv[1] + size * 0.5 * i.to_f64()]
+            let (x, y) = (a[0] + size, a[1] + size * 0.5f64)
+            n.cell([m[i][j], m[i][j + 1], m[i + 1][j + 1], m[i + 1][j]], [a, [x, a[1]], [x, y], [a[0], y]], g, row)
+        }
+    }
+}
+
+/// The hand on the wrist `w`, whose ten points begin at the front of its palm side.
+fn hand(mut n: Net, p: Plan, c: Clay, w: Vec<u32>) {
+    let (x, y, z) = (p.hand[0], p.hand[1], p.hand[2])
+    let hk = p.k * mix(1.0, 0.90, p.who.sex)
+    let o = p.j[3]
+    // Five points of the palm from front to back, then five of the back of the hand from back to front.
+    let ring: Vec<u32> = [w[9], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8]].to_vec()
+    let at: [[f64; 2]; 4] = [[0.016, 0.030], [0.040, 0.037], [0.066, 0.041], [0.092, 0.041]]
+    let v0: f64 = 0.60
+    let gate: [u32; 4] = [0u32; 4]
+    for i in 0..4 {
+        let next: Vec<u32> = Vec.new()
+        for j in 0..10 {
+            let side: f64 = if j < 5 { 1.0 } else { -1.0 }
+            let f: f64 = if j < 5 { 1.0 - j.to_f64() * 0.5 } else { j.to_f64() * 0.5 - 3.5 }
+            let d = o.add(x.mul((at[i][0] - (if i == 3 { 0.010 * f * f + 0.004 * (1.0 - f) } else { 0.0 })) * hk)).add(z.mul(f * at[i][1] * hk)).add(y.mul(side * (if f.abs() > 0.9 { 0.006 } else { 0.013 }) * hk))
+            next.push(n.add(c.lay(PALM, d, 0.0), LAID, PALM, 0.0))
+        }
+        let v1 = 0.60 + 0.03 * (i + 1).to_f64()
+        let (a, b) = (strip(10, 0.52f64, 0.70f64, v0), strip(10, 0.52f64, 0.70f64, v1))
+        for j in 0..10 {
+            let l = (j + 1) % 10
+            if i == 1 && j == 9 {
+                // The thumb grows here.
+                gate = [ring[9], ring[0], next[0], next[9]]
+                continue
+            }
+            n.cell([ring[j], ring[l], next[l], next[j]], [a[j], a[j + 1], b[j + 1], b[j]], PALM, i)
+        }
+        ring = next
+        v0 = v1
+    }
+    for i in 0..5 {
+        let q = finger(p, i)
+        let r = q[4].x
+        // Root: back of the hand, palm, each with the nearer and the farther point.
+        let root: Vec<u32> = if i == 0 { [gate[0], gate[1], gate[2], gate[3]].to_vec() } else { [ring[10 - i], ring[i - 1], ring[i], ring[9 - i]].to_vec() }
+        let u0 = 0.515 + 0.037 * i.to_f64()
+        let past: f64 = 0.73
+        // Along the finger: bone, share.
+        let s: [[f64; 2]; 8] = [[0.0, if i == 0 { 0.55 } else { 0.50 }], [0.0, 0.84], [1.0, 0.0], [1.0, 0.24], [1.0, 0.82], [2.0, 0.14], [2.0, 0.76], [2.0, 1.06]]
+        for l in 0..8 {
+            let b = s[l][0].to_u64()
+            let m = q[b].lerp(q[b + 1], s[l][1])
+            let size: f64 = if l == 7 { 0.5 } else { 0.72 }
+            let d = q[b + 1].sub(q[b]).norm()
+            if b > 0 && s[l][1] == 0.0 {
+                d = d.add(q[b].sub(q[b - 1]).norm())
+            }
+            // For a finger across the hand; the thumb lies with its nail to the front.
+            let f = frame(d, if i == 0 { z.mul(0.55).sub(y.mul(0.83)) } else { y.neg() })
+            let across = if i == 0 { if f[2].dot(x) < 0.0 { f[2] } else { f[2].neg() } } else if f[2].dot(z) > 0.0 { f[2] } else { f[2].neg() }
+            let nail = f[1]
+            let next: Vec<u32> = Vec.new()
+            for j in 0..4 {
+                let (u, v) = ([1.0f64, 1.0f64, -1.0f64, -1.0f64][j], [1.0f64, -1.0f64, -1.0f64, 1.0f64][j])
+                let g = m.add(across.mul(u * r * size)).add(nail.mul(v * r * size))
+                next.push(n.add(c.lay(FINGER + i, g, 0.0), LAID, FINGER + i, 0.0))
+            }
+            let v1 = 0.73 + 0.23 * (l + 1).to_f64() / 8.0
+            n.band(root, next, strip(4, u0, u0 + 0.034, past), strip(4, u0, u0 + 0.034, v1), false, FINGER + i, l)
+            root = next
+            past = v1
+        }
+        let e: f64 = 0.008
+        n.cell([root[0], root[1], root[2], root[3]], [[u0, 0.965], [u0 + e, 0.965], [u0 + e, 0.965 + e], [u0, 0.965 + e]], FINGER + i, 8)
+    }
+}
+
+/// A point of a picture of the head, unrolled: `a` round it from 0 in front to 1 behind, and its height.
+fn pic(a: f64, v: f64) -> [f64; 2] {
+    [0.25 - 0.24 * a, 0.47 + 0.50 * v]
+}
+
+fn mid2(a: [f64; 2], b: [f64; 2], k: f64) -> [f64; 2] {
+    [mix(a[0], b[0], k), mix(a[1], b[1], k)]
+}
+
+/// The head on the last row `base` of the trunk.
+fn head(mut n: Net, p: Plan, c: Clay, base: Vec<u32>) {
+    let none: u32 = std.u32.MAX
+    let s = p.who.sex
+    let hh = p.hh
+    // Height in front, at the ear and behind of rows 3 to 13; rows 0 to 2 are the neck.
+    let rows: [[f64; 3]; 12] = [
+        [0.055, 0.155, 0.290], [0.118, 0.205, 0.335], [0.186, 0.255, 0.380], [0.240, 0.295, 0.415], [0.274, 0.330, 0.440], [0.322, 0.362, 0.470],
+        [0.392, 0.415, 0.510], [0.472, 0.490, 0.560], [0.560, 0.575, 0.625], [0.665, 0.670, 0.700], [0.790, 0.775, 0.785], [0.905, 0.885, 0.880],
+    ]
+    // How far to the side the points of the face are, then round the head.
+    let xs: [f64; 4] = [0.0, 0.052, 0.140, 0.228]
+    let az: [f64; 10] = [0.0, 9.0, 22.0, 39.0, 62.0, 84.0, 108.0, 133.0, 157.0, 180.0]
+    let g: Vec<Vec<u32>> = Vec.new()
+    let uvs: Vec<Vec<[f64; 2]>> = Vec.new()
+    g.push(base.clone())
+    let au: [f64; 10] = [0.0, 0.07, 0.18, 0.31, 0.43, 0.53, 0.64, 0.76, 0.88, 1.0]
+    for r in 0..15 {
+        let u: Vec<[f64; 2]> = Vec.new()
+        for i in 0..10 {
+            u.push(pic(au[i], r.to_f64() / 17.0))
+        }
+        uvs.push(u)
+    }
+    // Neck: two rings, and one under the chin.
+    for r in 1..3 {
+        let row: Vec<u32> = Vec.new()
+        for i in 0..10 {
+            let (si, co) = (sind(az[i] * 0.9f64 + 18.0f64 * az[i] / 180.0f64), cosd(az[i]))
+            let side = 1.0 - co.abs()
+            let (zf, zs, zb) = if r == 1 { (-0.215f64, -0.120f64, 0.000f64) } else { (-0.055f64, 0.060f64, 0.170f64) }
+            let z = if co > 0.0 { mix(zs, zf, 1.0 - side) } else { mix(zs, zb, 1.0 - side) }
+            let o = p.h(0.0, 0.09, 0.0)
+            let q = V(0.245 * si * hh, o.y - 0.25 * co * hh, p.chin.z + z * hh)
+            let m = i == 0 || i == 9
+            row.push(n.add(c.lay(HEAD, V(if m { 0.0 } else { q.x }, q.y, q.z), 0.0), LAID, HEAD, 0.0))
+        }
+        g.push(row)
+    }
+    // Under the jaw: the row that the chin stands on.
+    let row3: Vec<u32> = Vec.new()
+    for i in 0..10 {
+        let t: [[f64; 3]; 10] = [
+            [0.0, -0.215, 0.000], [0.052, -0.205, 0.004], [0.110, -0.160, 0.020], [0.155, -0.090, 0.055], [0.195, -0.010, 0.115],
+            [0.215, 0.070, 0.165], [0.215, 0.180, 0.200], [0.165, 0.290, 0.225], [0.085, 0.345, 0.240], [0.0, 0.360, 0.245],
+        ]
+        let q = t[i]
+        row3.push(n.add(c.lay(HEAD, p.h(q[0], q[1], q[2]), 0.0), LAID, HEAD, 0.0))
+    }
+    g.push(row3)
+    for r in 0..12 {
+        let row: Vec<u32> = Vec.new()
+        for i in 0..10 {
+            if r == 2 && i < 2 || r == 7 && i == 2 {
+                row.push(none)
+                continue
+            }
+            let (si, co) = (sind(az[i]), cosd(az[i]))
+            let q = rows[r]
+            let z: f64 = if co > 0.0 { mix(q[1], q[0], step(0.15, 0.95, co)) } else { mix(q[1], q[2], step(0.1, 0.95, -co)) }
+            let narrow: f64 = if r == 0 { 0.62 } else if r == 1 { 0.80 } else if r == 11 { 0.72 } else { 1.0 }
+            let at = V(0.0, 0.0, 0.0)
+            if r == 4 && i < 2 {
+                // Under the nose.
+                at = c.lay(HEAD, p.h(xs[i] * 1.1, -0.425 + 0.35 * xs[i], 0.266), 0.0)
+            } else if i < 4 && r < 11 {
+                at = c.cast(HEAD, p.h(xs[i] * (if r == 5 && i == 1 { 0.75f64 } else { narrow }), -0.75, z), V(0.0, 1.0, 0.0))
+            }
+            // Where a narrow face is not so wide, and all round the head.
+            if !(r == 4 && i < 2) && (i > 3 || r == 11 || at.y > p.chin.y - 0.05 * hh) {
+                let y0: f64 = if r == 0 { -0.04 } else { 0.02 }
+                at = c.cast(HEAD, p.h(si * 0.75, y0 - co * 0.75, z), V(-si, co, 0.0))
+            }
+            row.push(n.add(V(if i == 0 || i == 9 { 0.0 } else { at.x }, at.y, at.z), LAID, HEAD, 0.0))
+        }
+        g.push(row)
+    }
+    // Rows 5 to 7 hold the mouth, 10 to 12 the eye, 9 to 11 the ear.
+    for r in 0..14 {
+        for i in 0..9 {
+            if (r == 5 || r == 6) && i < 2 || (r == 10 || r == 11) && (i == 1 || i == 2) || (r == 9 || r == 10) && i == 5 {
+                continue
+            }
+            n.cell([g[r][i], g[r][i + 1], g[r + 1][i + 1], g[r + 1][i]], [uvs[r][i], uvs[r][i + 1], uvs[r + 1][i + 1], uvs[r + 1][i]], HEAD, r)
+        }
+    }
+    // ---- Crown: across, two and a half faces of half the head by five.
+    let top = g[14].clone()
+    let uc = uvs[14].clone()
+    let m: Vec<Vec<u32>> = Vec.new()
+    m.push([top[0], top[1], top[2]].to_vec())
+    for r in 1..5 {
+        let y: f64 = mix(-0.20, 0.25, r.to_f64() / 5.0)
+        let a = n.add(c.cast(HEAD, p.h(0.0, y, 1.3), V(0.0, 0.0, -1.0)), LAID, HEAD, 0.0)
+        let b = n.add(c.cast(HEAD, p.h(0.085, y, 1.3), V(0.0, 0.0, -1.0)), LAID, HEAD, 0.0)
+        m.push([a, b, top[r + 2]].to_vec())
+    }
+    m.push([top[9], top[8], top[7]].to_vec())
+    for r in 0..5 {
+        for i in 0..2 {
+            let (u0, v0) = (uc[0][0] - 0.05f64 * i.to_f64(), uc[0][1] + 0.014f64 * r.to_f64())
+            n.cell([m[r][i], m[r][i + 1], m[r + 1][i + 1], m[r + 1][i]], [[u0, v0], [u0 - 0.05, v0], [u0 - 0.05, v0 + 0.014], [u0, v0 + 0.014]], HEAD, 13)
+        }
+    }
+    // ---- Eye: round the lids, over their edge, and behind the eyeball.
+    let ang: [f64; 8] = [225.0, 270.0, 315.0, 0.0, 45.0, 90.0, 135.0, 180.0]
+    let ring: Vec<u32> = [g[10][1], g[10][2], g[10][3], g[11][3], g[12][3], g[12][2], g[12][1], g[11][1]].to_vec()
+    let ru: Vec<[f64; 2]> = [uvs[10][1], uvs[10][2], uvs[10][3], uvs[11][3], uvs[12][3], uvs[12][2], uvs[12][1], uvs[11][1], uvs[10][1]].to_vec()
+    let mid = uvs[11][2]
+    // How far from the middle of the opening, how many radii from that of the eye.
+    let er: [[f64; 2]; 6] = [[1.42, 1.09], [1.06, 1.085], [0.98, 1.03], [1.10, 1.012], [1.75, 1.02], [2.6, 1.02]]
+    for l in 0..6 {
+        let next: Vec<u32> = Vec.new()
+        for j in 0..8 {
+            let at = lid(p, ang[j], er[l][0], er[l][1])
+            if l == 0 {
+                at = c.cast(HEAD, V(at.x, at.y - 0.3 * hh, at.z), V(0.0, 1.0, 0.0))
+            }
+            next.push(n.add(at, if l == 0 { LAID } else { LID }, HEAD, if l == 0 { 0.0 } else { er[l][1] }))
+        }
+        let nu: Vec<[f64; 2]> = Vec.new()
+        for q in 0..9 {
+            nu.push(mid2(ru[q], mid, 0.16))
+        }
+        n.band(ring, next, ru, nu, false, HEAD, 20 + l)
+        ring = next
+        ru = nu
+    }
+    let back = n.add(p.eye.add(V(0.0, p.er * 1.02, 0.0)), LID, HEAD, 1.02)
+    for j in 0..4 {
+        let a = j * 2
+        let b = (a + 7) % 8
+        n.cell([ring[b], ring[a], ring[a + 1], back], [ru[b], ru[a], ru[a + 1], mid], HEAD, 26)
+    }
+    mouth(mut n, p, c, [g[5][0], g[5][1], g[5][2], g[6][2], g[7][2], g[7][1], g[7][0]].to_vec(), [uvs[5][0], uvs[5][1], uvs[5][2], uvs[6][2], uvs[7][2], uvs[7][1], uvs[7][0]].to_vec())
+    ear(mut n, p, c, [g[9][5], g[9][6], g[10][6], g[11][6], g[11][5], g[10][5]].to_vec(), [uvs[9][5], uvs[9][6], uvs[10][6], uvs[11][6], uvs[11][5], uvs[10][5], uvs[9][5]].to_vec())
+}
+
+/// Half a mouth in the seven points of its rim, from the middle below to that above.
+fn mouth(mut n: Net, p: Plan, c: Clay, move rim: Vec<u32>, move ru: Vec<[f64; 2]>) {
+    let s = p.who.sex
+    let wide: f64 = mix(0.120, 0.110, s)
+    let full: f64 = mix(0.85, 1.12, s)
+    // For each ring: x of the seven points, then z from the line between the lips, and how deep.
+    let line: f64 = 0.184
+    let x: [f64; 7] = [0.0, 0.46, 0.84, 1.0, 0.80, 0.36, 0.0]
+    let z: [[f64; 7]; 5] = [
+        [-0.042, -0.038, -0.020, 0.0, 0.018, 0.035, 0.030],
+        [-0.024, -0.022, -0.012, 0.0, 0.011, 0.019, 0.017],
+        [0.0040, 0.0050, 0.0050, 0.001, -0.0010, -0.0025, -0.0030],
+        [-0.012, -0.011, -0.006, 0.0, 0.006, 0.010, 0.010],
+        [-0.055, -0.050, -0.025, 0.0, 0.025, 0.040, 0.045],
+    ]
+    let w: [f64; 5] = [1.07, 1.0, 0.965, 0.99, 0.95]
+    let deep: [f64; 5] = [0.0, 0.0, 0.010, 0.040, 0.120]
+    for l in 0..5 {
+        let next: Vec<u32> = Vec.new()
+        for j in 0..7 {
+            let h = z[l][j] * (if l < 2 { full } else { 1.0 })
+            let at = p.h(x[j] * wide * w[l], -0.75, line + h)
+            let q = c.cast(HEAD, at, V(0.0, 1.0, 0.0))
+            let d = deep[l] * (if j == 3 && l < 3 { 0.4 } else { 1.0 })
+            next.push(n.add(V(q.x, q.y + d * p.hh, q.z), if l < 2 { LAID } else { FREE }, HEAD, if l < 2 { 0.0 } else { [1.0f64, 1.0, 1.0, 0.5, 0.0, 0.0, 0.0][j] }))
+        }
+        let nu: Vec<[f64; 2]> = Vec.new()
+        for j in 0..7 {
+            nu.push([mix(ru[j][0], 0.25, if j == 0 || j == 6 { 0.0 } else { 0.16 }), mix(ru[j][1], ru[3][1], 0.2)])
+        }
+        n.band(rim, next, ru, nu, true, HEAD, 30 + l)
+        rim = next
+        ru = nu
+    }
+    // The back of it: two faces over two.
+    let a = n.add(p.h(0.0, -0.16, line), FREE, HEAD, 0.0)
+    let b = n.add(p.h(0.05, -0.16, line), FREE, HEAD, 0.0)
+    let (ua, ub) = (mid2(ru[0], ru[6], 0.5f64), mid2(ru[1], ru[5], 0.5f64))
+    n.cell([rim[0], rim[1], b, a], [ru[0], ru[1], ub, ua], HEAD, 35)
+    n.cell([rim[1], rim[2], rim[3], b], [ru[1], ru[2], ru[3], ub], HEAD, 35)
+    n.cell([a, b, rim[5], rim[6]], [ua, ub, ru[5], ru[6]], HEAD, 35)
+    n.cell([b, rim[3], rim[4], rim[5]], [ub, ru[3], ru[4], ru[5]], HEAD, 35)
+}
+
+/// An ear on the six points of its rim: the lobe in front, the lobe behind, back, above behind, above in front, front.
+fn ear(mut n: Net, p: Plan, c: Clay, move rim: Vec<u32>, move ru: Vec<[f64; 2]>) {
+    // Back and up, and out, for each ring.
+    let u: [f64; 6] = [-0.032, 0.022, 0.088, 0.082, 0.004, -0.040]
+    let v: [f64; 6] = [-0.150, -0.160, -0.010, 0.128, 0.160, 0.020]
+    let t: [[f64; 3]; 6] = [
+        // size, out at the front, out at the back
+        [0.82, 0.000, 0.012], [0.98, 0.002, 0.042], [1.08, 0.006, 0.062], [0.94, 0.008, 0.066], [0.74, 0.000, 0.034], [0.50, -0.010, 0.006],
+    ]
+    let mid: [f64; 2] = [0.0, 0.0]
+    for j in 0..6 {
+        mid = [mid[0] + ru[j][0] / 6.0, mid[1] + ru[j][1] / 6.0]
+    }
+    let o = p.h(0.0, 0.055, 0.425)
+    let big = 1.0 - 0.06 * p.who.sex
+    for l in 0..6 {
+        let next: Vec<u32> = Vec.new()
+        for j in 0..6 {
+            let back = step(-0.04, 0.085, u[j])
+            let out = mix(t[l][1], t[l][2], back)
+            let front = j == 0 || j > 3
+            // The lobe keeps near the head.
+            if front {
+                out = if j == 0 { [0.0f64, 0.006, 0.010, 0.008, 0.0, -0.006][l] } else { [0.0f64, 0.001, 0.003, 0.003, -0.006, -0.012][l] }
+            }
+            // It does not overhang in front, where it grows out of the cheek.
+            let size: f64 = if front { 1.0 - 0.09 * l.to_f64() } else { t[l][0] }
+            let a = u[j] * size
+            let b = v[j] * size + (if l > 3 { 0.012 } else { 0.0 })
+            let (y, z) = (o.y + (a + 0.14f64 * b) * p.hh * big, o.z + b * p.hh * big)
+            let on = c.cast(HEAD, V(0.75 * p.hh, y, z), V(-1.0, 0.0, 0.0))
+            next.push(n.add(V(on.x + (out - 0.003) * p.hh * big, y, z), FREE, HEAD, 0.0))
+        }
+        let nu: Vec<[f64; 2]> = Vec.new()
+        for j in 0..7 {
+            nu.push(mid2(ru[j], mid, 0.15))
+        }
+        n.band(rim, next, ru, nu, false, HEAD, 40 + l)
+        rim = next
+        ru = nu
+    }
+    n.cell([rim[0], rim[1], rim[2], rim[5]], [ru[0], ru[1], ru[2], ru[5]], HEAD, 46)
+    n.cell([rim[5], rim[2], rim[3], rim[4]], [ru[5], ru[2], ru[3], ru[4]], HEAD, 46)
+}
+
+// ------------------------------------------------------------------ weights
+
+/// How far a bone has taken over at `p` from the one before, from `a` on along `d`, within `wide` on both sides.
+fn over(p: bleedner.math.V3, a: bleedner.math.V3, d: bleedner.math.V3, wide: f64) -> f64 {
+    step(-wide, wide, p.sub(a).dot(d))
+}
+
+/// The number of the left one of a pair of bones.
+fn side(b: u64) -> u64 {
+    6 + 2 * b
+}
+
+/// The shares of the bones at `p`, a point of the left half or the middle of region `g`.
+fn shares(p: Plan, g: u64, at: bleedner.math.V3) -> [f32; 32] {
+    let w: [f64; 32] = [0.0; 32]
+    let k = p.k
+    if g == HEAD {
+        let z = (at.z - p.chin.z) / p.hh - (at.y - p.chin.y) / p.hh * 0.45
+        let h = step(-0.06, 0.16, z)
+        w[3] = 1.0 - h
+        w[4] = h
+    } else {
+        let low = step(0.94, 1.06, at.z / k)
+        let mid = step(1.10, 1.24, at.z / k)
+        let up = step(1.415, 1.475, (at.z + at.y * 0.35) / k)
+        w[0] = 1.0 - low
+        w[1] = low * (1.0 - mid)
+        w[2] = mid * (1.0 - up)
+        w[3] = mid * up
+        let x = at.x / k
+        let sh = step(0.03, 0.15, x) * step(1.30, 1.42, at.z / k) * 0.85
+        for i in 0..4 {
+            w[i] = w[i] * (1.0 - sh)
+        }
+        w[side(0)] = sh
+        let (a, e, h) = (p.j[1], p.j[2], p.j[3])
+        let ad = e.sub(a).norm()
+        let fd = h.sub(e).norm()
+        if g == ARM || g >= PALM && g < FOOT || g == TRUNK && at.z > 1.2 * k {
+            let arm: f64 = if g == TRUNK || g == ARM { step(-0.055 * k, 0.065 * k, at.sub(a).dot(V(0.90, 0.0, -0.44))) * (if g == TRUNK { step(1.25, 1.37, at.z / k) } else { 1.0 }) } else { 1.0 }
+            for i in 0..4 {
+                w[i] = w[i] * (1.0 - arm)
+            }
+            w[side(0)] = w[side(0)] * (1.0 - arm)
+            let fo = over(at, e, ad.add(fd).norm(), 0.042 * k)
+            let ha = if g >= PALM { bleedner.math.fmax(over(at, h, fd, 0.024 * k), 0.0) } else { over(at, h, fd, 0.024 * k) }
+            w[side(1)] = arm * (1.0 - fo)
+            w[side(2)] = arm * fo * (1.0 - ha)
+            w[side(3)] = arm * fo * ha
+            if g > FINGER {
+                let q = finger(p, g - FINGER)
+                let f1 = over(at, q[0], q[1].sub(q[0]).norm(), 0.010 * k)
+                let f2 = over(at, q[1], q[2].sub(q[0]).norm(), 0.007 * k)
+                let x = w[side(3)]
+                w[side(3)] = x * (1.0 - f1)
+                w[side(4)] = x * f1 * (1.0 - f2)
+                w[side(5)] = x * f1 * f2
+            } else if g == PALM {
+                let x = w[side(3)]
+                let f1 = over(at, p.j[4], p.hand[0], 0.014 * k) * 0.7
+                w[side(3)] = x * (1.0 - f1)
+                w[side(4)] = x * f1
+            } else if g == FINGER {
+                let q = finger(p, 0)
+                let t = over(at, q[0].lerp(q[1], 0.35), q[1].sub(q[0]).norm(), 0.016 * k)
+                let x = w[side(3)]
+                w[side(3)] = x * (1.0 - t)
+                w[side(6)] = x * t
+            }
+        }
+        if g == LEG || g == FOOT || g == TRUNK && at.z < 1.1 * k {
+            // The fold of the hip rises outward; behind it is softer.
+            let back = step(-0.02, 0.07, at.y / k)
+            let line = (0.885 + 0.38 * (x - 0.07)) * k
+            let wide: f64 = mix(0.045, 0.075, back) * k
+            let th = step(-wide, wide, line - 0.015 * back * k - at.z)
+            let (td, sd) = (p.j[8].sub(p.j[7]).norm(), p.j[9].sub(p.j[8]).norm())
+            let sh = over(at, p.j[8], td, 0.048 * k)
+            let fo = step(-0.030 * k, 0.034 * k, at.sub(p.j[9]).dot(V(0.0, -0.45, -0.9)))
+            let to: f64 = if g == FOOT { step(-0.018 * k, 0.018 * k, p.j[10].y - at.y) } else { 0.0 }
+            for i in 0..4 {
+                w[i] = w[i] * (1.0 - th)
+            }
+            // In the middle both legs have half of it.
+            let own = 0.5 + 0.5 * step(-0.03, 0.03, at.x / k) * 2.0 - 0.5
+            w[side(7)] = th * (1.0 - sh) * own
+            w[side(7) + 1] = th * (1.0 - sh) * (1.0 - own)
+            w[side(8)] = th * sh * (1.0 - fo)
+            w[side(9)] = th * sh * fo * (1.0 - to)
+            w[side(10)] = th * sh * fo * to
+        }
+    }
+    let out: [f32; 32] = [0.0f32; 32]
+    for i in 0..32 {
+        out[i] = w[i].to_f32()
+    }
+    out
+}
+
+/// The upper lid, the jaw: shares by the place in the net, as the field does not tell them.
+fn face_shares(p: Plan, mut n: Net) {
+    let lid: Vec<u32> = Vec.new()
+    for q in n.q {
+        if q.g.to_u64() != HEAD {
+            continue
+        }
+        let r = q.row.to_u64()
+        for v in q.v {
+            let i = v.to_u64()
+            let at = n.p[i]
+            let x = at.x / p.hh
+            let z = (at.z - p.chin.z) / p.hh
+            let y = (at.y - p.chin.y) / p.hh
+            if r >= 21 && r <= 24 {
+                // Only what lies on the front half of the eyeball turns with the lid.
+                let up = (at.z - p.eye.z) / p.er
+                let front = (p.eye.y - at.y) / p.er
+                let s = step(-0.02, 0.10, up - 0.03) * step(0.1, 0.5, front)
+                n.w[i] = [0.0f32; 32]
+                n.w[i][4] = (1.0 - s).to_f32()
+                n.w[i][30] = s.to_f32()
+            } else if r >= 30 && r < 36 {
+                // Within the mouth the net tells the lower lip from the upper one, as they touch.
+                let s: f64 = if n.spot[i].how == FREE { n.spot[i].off } else { step(0.196, 0.172, z) }
+                let c = step(0.125, 0.085, x)
+                let j = s * mix(0.5, 1.0, c)
+                n.w[i] = [0.0f32; 32]
+                n.w[i][4] = (1.0 - j).to_f32()
+                n.w[i][5] = j.to_f32()
+            } else if r < 8 && r > 1 {
+                // The jaw turns about a point by the ear: less toward it, and less toward the neck.
+                let j = step(0.26, 0.14, z + 0.45 * bleedner.math.fmax(y + 0.30, 0.0)) * step(0.05, -0.14, y)
+                let h = n.w[i][4].to_f64() + n.w[i][5].to_f64()
+                n.w[i][4] = (h * (1.0 - j)).to_f32()
+                n.w[i][5] = (h * j).to_f32()
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ whole and finer
+
+/// The half and its mirror image.
+fn whole(h: Net) -> Net {
+    let n = h.clone()
+    let twin: Vec<u32> = Vec.new()
+    for i in 0..h.p.len() {
+        let p = h.p[i]
+        if p.x == 0.0 {
+            twin.push(i.to_u32())
+            continue
+        }
+        twin.push(n.add(V(-p.x, p.y, p.z), h.spot[i].how, h.spot[i].g.to_u64(), h.spot[i].off))
+        let w = h.w[i]
+        let k: u64 = 6
+        while k < 32 {
+            let a = w[k]
+            w[k] = w[k + 1]
+            w[k + 1] = a
+            k += 2
+        }
+        n.w.push(w)
+    }
+    for q in h.q {
+        let c = q
+        let d = q
+        for i in 0..4 {
+            c.v[i] = twin[q.v[3 - i].to_u64()]
+            let u = d.uv[3 - i]
+            // The right half has its own place in the picture of the trunk and the head; the limbs share theirs.
+            c.uv[i] = if u[0] < 0.2501 { [0.5 - u[0], u[1]] } else { u }
+        }
+        n.q.push(c)
+    }
+    n
+}
+
+/// One step of Catmull and Clark. Open rims stay on their line.
+fn finer(n: Net) -> Net {
+    let (np, nq) = (n.p.len(), n.q.len())
+    let keys: Vec<u64> = bleedner.math.room(nq * 4)
+    for q in n.q {
+        for i in 0..4 {
+            keys.push(bleedner.math.ekey(q.v[i], q.v[(i + 1) & 3]))
+        }
+    }
+    bleedner.math.sort_dedup(mut keys)
+    let ne = keys.len()
+    let m = Net { p: n.p.clone(), spot: n.spot.clone(), w: n.w.clone(), q: bleedner.math.room(nq * 4) }
+    let z = bleedner.math.V3.zero()
+    let (faces, edges): (Vec<bleedner.math.V3>, Vec<bleedner.math.V3>) = (bleedner.math.filled(np, z), bleedner.math.filled(np, z))
+    let (nf, nb) = (bleedner.math.filled32(np, 0), bleedner.math.filled32(np, 0))
+    let rims: Vec<bleedner.math.V3> = bleedner.math.filled(np, z)
+    // The two ends of each edge, the middle of its faces and how many there are.
+    let sum: Vec<bleedner.math.V3> = bleedner.math.filled(ne, z)
+    let cnt = bleedner.math.filled32(ne, 0)
+    let ends: Vec<[u32; 2]> = bleedner.math.filled(ne, [0u32, 0u32])
+    let of: Vec<[u32; 4]> = bleedner.math.room(nq)
+    let fp: Vec<bleedner.math.V3> = bleedner.math.room(nq)
+    for q in n.q {
+        let c = z
+        for v in q.v {
+            c = c.add(n.p[v.to_u64()])
+        }
+        c = c.mul(0.25)
+        fp.push(c)
+        let e4: [u32; 4] = [0u32; 4]
+        for i in 0..4 {
+            let (a, b) = (q.v[i], q.v[(i + 1) & 3])
+            let e = find(keys, bleedner.math.ekey(a, b))
+            e4[i] = e.to_u32()
+            sum[e] = sum[e].add(c)
+            cnt[e] += 1u32
+            ends[e] = [a, b]
+            faces[a.to_u64()] = faces[a.to_u64()].add(c)
+            nf[a.to_u64()] += 1u32
+        }
+        of.push(e4)
+    }
+    for e in 0..ne {
+        let (a, b) = (ends[e][0].to_u64(), ends[e][1].to_u64())
+        let mid = n.p[a].add(n.p[b]).mul(0.5)
+        edges[a] = edges[a].add(mid)
+        edges[b] = edges[b].add(mid)
+        let rim = cnt[e] != 2
+        if rim {
+            nb[a] += 1u32
+            nb[b] += 1u32
+            rims[a] = rims[a].add(n.p[b])
+            rims[b] = rims[b].add(n.p[a])
+        }
+        m.p.push(if rim { mid } else { n.p[a].add(n.p[b]).add(sum[e]).mul(0.25) })
+        m.spot.push(between(n.spot[a], n.spot[b]))
+        m.w.push(blend(n.w[a], n.w[b]))
+    }
+    for i in 0..np {
+        let k = nf[i].to_f64()
+        if nf[i] == 0 {
+            continue
+        }
+        m.p[i] = if nb[i] > 0 {
+            n.p[i].mul(0.75).add(rims[i].mul(0.125))
+        } else {
+            faces[i].mul(1.0 / k).add(edges[i].mul(2.0 / k)).add(n.p[i].mul(k - 3.0)).mul(1.0 / k)
+        }
+    }
+    for i in 0..nq {
+        let q = n.q[i]
+        let c = (m.p.len()).to_u32()
+        m.p.push(fp[i])
+        let (s, t) = (between(n.spot[q.v[0].to_u64()], n.spot[q.v[1].to_u64()]), between(n.spot[q.v[2].to_u64()], n.spot[q.v[3].to_u64()]))
+        m.spot.push(between(s, t))
+        m.w.push(blend(blend(n.w[q.v[0].to_u64()], n.w[q.v[1].to_u64()]), blend(n.w[q.v[2].to_u64()], n.w[q.v[3].to_u64()])))
+        let uc = mid2(mid2(q.uv[0], q.uv[1], 0.5), mid2(q.uv[2], q.uv[3], 0.5), 0.5)
+        for j in 0..4 {
+            let h = (j + 3) & 3
+            m.q.push(Cell {
+                v: [q.v[j], np.to_u32() + of[i][j], c, np.to_u32() + of[i][h]],
+                uv: [q.uv[j], mid2(q.uv[j], q.uv[(j + 1) & 3], 0.5), uc, mid2(q.uv[h], q.uv[j], 0.5)],
+                g: q.g, row: q.row,
+            })
+        }
+    }
+    m
+}
+
+fn find(keys: Vec<u64>, k: u64) -> u64 {
+    let (lo, hi) = (0u64, keys.len())
+    while lo + 1 < hi {
+        let m = (lo + hi) / 2
+        if keys[m] <= k { lo = m } else { hi = m }
+    }
+    lo
+}
+
+fn between(a: Spot, b: Spot) -> Spot {
+    if a.how == b.how {
+        return Spot { how: a.how, g: if a.g > b.g { a.g } else { b.g }, off: (a.off + b.off) * 0.5 }
+    }
+    if a.how == LAID {
+        return a
+    }
+    if b.how == LAID {
+        return b
+    }
+    Spot { how: FREE, g: a.g, off: 0.0 }
+}
+
+fn blend(a: [f32; 32], b: [f32; 32]) -> [f32; 32] {
+    let o = a
+    for i in 0..32 {
+        o[i] = (a[i] + b[i]) * 0.5f32
+    }
+    o
+}
+
+/// Lays the points on the field again. Both halves come out alike, as the field looks at |x|.
+/// With `near`, only the points that it names: the others stay where they are.
+fn settle(mut n: Net, p: Plan, c: Clay, near: Vec<bool>) needs { std.tasks.Tasks } {
+    let some: Vec<u64> = Vec.new()
+    for i in 0..n.p.len() {
+        if n.spot[i].how != FREE && (near.is_empty() || near[i]) {
+            some.push(i)
+        }
+    }
+    // Each point goes by itself, so threads share them.
+    let workers = std.num.min(std.tasks.Tasks.width(), some.len() / 256)
+    if workers < 2 {
+        for i in some {
+            n.p[i] = settled(n, p, c, i)
+        }
+        return
+    }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let parts = std.tasks.run_workers(workers) { _: u64 =>
+        let out: Vec<(u64, bleedner.math.V3)> = Vec.new()
+        loop {
+            let from = next.fetch_add(64u64, std.sync.Ordering.Relaxed)
+            if from >= some.len() {
+                break
+            }
+            for k in from..std.num.min(from + 64, some.len()) {
+                out.push((some[k], settled(n, p, c, some[k])))
+            }
+        }
+        out
+    }
+    for l in parts {
+        for (i, at) in l {
+            n.p[i] = at
+        }
+    }
+}
+
+/// Where point `i` comes to lie.
+fn settled(n: Net, p: Plan, c: Clay, i: u64) -> bleedner.math.V3 {
+    let s = n.spot[i]
+    let at = n.p[i]
+    if s.how == LAID {
+        let o = c.lay(s.g.to_u64(), V(at.x.abs(), at.y, at.z), s.off)
+        return V(if at.x < 0.0 { -o.x } else { o.x }, o.y, if s.g.to_u64() == FOOT { bleedner.math.fmax(o.z, 0.0) } else { o.z })
+    }
+    if s.how == LID {
+        let e = V(if at.x < 0.0 { -p.eye.x } else { p.eye.x }, p.eye.y, p.eye.z)
+        return e.add(at.sub(e).norm().mul(p.er * s.off))
+    }
+    at
+}
+
+/// Moves each point on the field toward the middle of those round it, so that none crowd. They are laid on it again after.
+fn even(mut n: Net) {
+    let sum: Vec<bleedner.math.V3> = bleedner.math.filled(n.p.len(), bleedner.math.V3.zero())
+    let cnt = bleedner.math.filled32(n.p.len(), 0)
+    for q in n.q {
+        for i in 0..4 {
+            let (a, b) = (q.v[i].to_u64(), q.v[(i + 1) & 3].to_u64())
+            sum[a] = sum[a].add(n.p[b])
+            sum[b] = sum[b].add(n.p[a])
+            cnt[a] += 1u32
+            cnt[b] += 1u32
+        }
+    }
+    for i in 0..n.p.len() {
+        if n.spot[i].how == LAID && cnt[i] > 0 {
+            n.p[i] = n.p[i].lerp(sum[i].mul(1.0 / cnt[i].to_f64()), 0.5)
+        }
+    }
+}
+
+/// The net of the person that was made last, which the skin, each garment, the lips and the hair all start from.
+pub struct Mold { who: Who, net: Net }
+
+pub fn Mold.new() -> Mold {
+    Mold { who: NOBODY, net: Net { p: Vec.new(), spot: Vec.new(), w: Vec.new(), q: Vec.new() } }
+}
+
+/// The net of a person with its weights, before it is refined; `c` is `clay(p)` as that gives it.
+fn rough(mut mold: Mold, p: Plan, c: Clay) -> Net {
+    if mold.net.p.is_empty() || !mold.who.same(p.who) {
+        mold.net = cast_of(p, c)
+        mold.who = p.who
+    }
+    mold.net.clone()
+}
+
+fn Who.same(a: Who, b: Who) -> bool {
+    a.height == b.height && a.heads == b.heads && a.sex == b.sex && a.build == b.build && a.muscle == b.muscle && a.eyes == b.eyes && a.age == b.age
+}
+
+fn cast_of(p: Plan, c: Clay) -> Net {
+    let h = half(p, c)
+    for i in 0..h.p.len() {
+        h.w.push(shares(p, h.spot[i].g.to_u64(), h.p[i]))
+    }
+    face_shares(p, mut h)
+    whole(h)
+}
+
+/// `n`, `detail` steps finer.
+fn refined(move n: Net, p: Plan, c: Clay, detail: u64) -> Net needs { std.tasks.Tasks } {
+    refined_at(move n, p, c, detail, ALL)
+}
+
+/// What is wanted of a net: all of it, the lips with the mouth, or where hair grows.
+const ALL: u64 = 0
+const LIPS: u64 = 1
+const SCALP: u64 = 2
+
+/// The same where only a place of the head is wanted: what is far from it is not laid on the field.
+fn refined_at(move n: Net, p: Plan, c: Clay, detail: u64, of: u64) -> Net needs { std.tasks.Tasks } {
+    let n = n
+    for i in 0..detail {
+        n = finer(n)
+        // A point goes by those one face off in each round of even(), and in finer().
+        let near = if of == ALL { Vec.new() } else { around(n, p, of, if i + 1 == detail { 4 } else { 8 }) }
+        settle(mut n, p, c, near)
+        for k in 0..3 {
+            even(mut n)
+            settle(mut n, p, c, near)
+        }
+    }
+    n
+}
+
+/// The points of the faces there, and those up to `far` faces off.
+fn around(n: Net, p: Plan, of: u64, far: u64) -> Vec<bool> {
+    let on: Vec<bool> = bleedner.math.filled(n.p.len(), false)
+    for q in n.q {
+        let in_ = if q.g.to_u64() != HEAD {
+            false
+        } else if of == LIPS {
+            q.row >= 30u8 && q.row < 36u8
+        } else {
+            // Some way below the line that cap() cuts along, as the points still move a little.
+            let m = bleedner.math.V3.zero()
+            for v in q.v {
+                m = m.add(n.p[v.to_u64()].mul(0.25))
+            }
+            let (a, z) = round_head(p, m)
+            q.row < 20u8 && z > bleedner.math.fmin(hairline(a, 0.0), bleedner.math.fmin(hairline(a - 8.0, 0.0), hairline(a + 8.0, 0.0))) - 0.08
+        }
+        if in_ {
+            for v in q.v {
+                on[v.to_u64()] = true
+            }
+        }
+    }
+    for k in 0..far {
+        let was = on.clone()
+        for q in n.q {
+            if was[q.v[0].to_u64()] || was[q.v[1].to_u64()] || was[q.v[2].to_u64()] || was[q.v[3].to_u64()] {
+                for v in q.v {
+                    on[v.to_u64()] = true
+                }
+            }
+        }
+    }
+    on
+}
+
+fn mesh_of(n: Net) -> bleedner.mesh.Mesh {
+    let m = bleedner.mesh.Mesh.new()
+    m.verts = n.p.clone()
+    let vt: Vec<bleedner.math.V3> = bleedner.math.room(n.q.len() * 4)
+    for q in n.q {
+        // A face with a corner taken twice is a triangle.
+        m.faces.push(if q.v[1] == q.v[2] { [q.v[0], q.v[1], q.v[3]].to_vec() } else { [q.v[0], q.v[1], q.v[2], q.v[3]].to_vec() })
+        for u in q.uv {
+            vt.push(V(u[0], u[1], 1.0))
+        }
+    }
+    let uv: Vec<bleedner.math.V3> = Vec.new()
+    for i in 0..n.q.len() {
+        let a = (i * 4).to_u32()
+        bleedner.uv.face(m, m.faces[i], if m.faces[i].len() == 3 { [a, a + 1, a + 3].to_vec() } else { [a, a + 1, a + 2, a + 3].to_vec() }, vt, mut uv)
+    }
+    let mat = m.mat.view_of_mut()
+    mat[0].set(.None, uv)
+    m.smooth = 80.0
+    m
+}
+
+// ------------------------------------------------------------------ eyes
+
+/// Both eyeballs, or with `cap` (degrees) the iris or the pupil on them, `r` radii out.
+pub fn eyes(p: Plan, cap: f64, r: f64, coarse: bool) -> bleedner.mesh.Mesh {
+    let m = bleedner.mesh.Mesh.new()
+    let vt: Vec<bleedner.math.V3> = Vec.new()
+    let segs: u64 = if coarse { 12 } else { 24 }
+    let rings: u64 = (if cap > 0.0 { 4u64 } else { 12u64 }) / (if coarse { 2u64 } else { 1u64 })
+    for s in [1.0f64, -1.0] {
+        let e = V(p.eye.x * s, p.eye.y, p.eye.z)
+        // The eyes look a little outward, as the lids do.
+        let f = frame(V(0.03 * s, -1.0, 0.0), V(1.0, 0.0, 0.0))
+        let up = V(0.0, 0.0, 1.0)
+        let base = m.verts.len().to_u32()
+        let most: f64 = if cap > 0.0 { cap } else { 180.0 }
+        m.verts.push(e.add(f[0].mul(p.er * r)))
+        vt.push(V(0.5, 0.5, 1.0))
+        for i in 1..rings + 1 {
+            let a = most * i.to_f64() / rings.to_f64()
+            if a >= 180.0 {
+                break
+            }
+            for j in 0..segs {
+                let b = 360.0 * j.to_f64() / segs.to_f64()
+                let d = f[0].mul(cosd(a)).add(f[1].mul(sind(a) * cosd(b))).add(up.mul(sind(a) * sind(b)))
+                m.verts.push(e.add(d.mul(p.er * r)))
+                vt.push(V(0.5 + a / 360.0 * cosd(b), 0.5 + a / 360.0 * sind(b), 1.0))
+            }
+        }
+        let n = segs.to_u32()
+        for j in 0..n {
+            let k = (j + 1) % n
+            m.tri(base, base + 1 + j, base + 1 + k)
+        }
+        let whole = ((m.verts.len().to_u32() - base - 1) / n)
+        for i in 0..whole - 1 {
+            for j in 0..n {
+                let k = (j + 1) % n
+                let (a, b) = (base + 1 + i * n, base + 1 + (i + 1) * n)
+                m.quad(a + j, b + j, b + k, a + k)
+            }
+        }
+        // Closed behind: a ball, or a lens that ends within the eye.
+        let last = base + 1 + (whole - 1) * n
+        let end = m.add_vert(if cap > 0.0 { e.add(f[0].mul(p.er * r * cosd(cap) * 0.96)) } else { e.sub(f[0].mul(p.er * r)) })
+        vt.push(V(0.5, 1.0, 1.0))
+        for j in 0..n {
+            m.tri(end, last + (j + 1) % n, last + j)
+        }
+    }
+    let uv: Vec<bleedner.math.V3> = Vec.new()
+    for f in m.faces {
+        bleedner.uv.face(m, f, f, vt, mut uv)
+    }
+    let mat = m.mat.view_of_mut()
+    mat[0].set(.None, uv)
+    m.smooth = 50.0
+    m
+}
+
+// ------------------------------------------------------------------ the skeleton
+
+fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    loop {
+        let w = bleedner.text.word(s, mut i)
+        if w.is_empty() {
+            return out
+        }
+        out.push(w)
+    }
+    out
+}
+
+/// Gives `r` the bones of a person.
+pub fn bones(p: Plan, mut r: bleedner.rig.Rig) {
+    let first = r.bones.len()
+    let all = words(MIDDLE)
+    for w in words(SIDED) {
+        all.push(bleedner.text.cat2(w.clone(), "_l"))
+        all.push(bleedner.text.cat2(w.clone(), "_r"))
+    }
+    for w in all {
+        r.names = if r.names.is_empty() { w.clone() } else { bleedner.text.cat3(r.names.clone(), " ", w.clone()) }
+    }
+    let h = p.j
+    let up = bleedner.rig.ROOT
+    let neck = p.b(0.0, 0.021, 1.440)
+    let skull = p.h(0.0, 0.070, 0.060)
+    let mid: [[bleedner.math.V3; 2]; 6] = [
+        [p.b(0.0, 0.0, 0.915), p.b(0.0, 0.0, 1.020)], [p.b(0.0, 0.0, 1.020), p.b(0.0, 0.0, 1.172)], [p.b(0.0, 0.0, 1.172), neck],
+        [neck, skull], [skull, p.h(0.0, 0.050, 1.0)], [p.h(0.0, -0.010, 0.270), p.h(0.0, -0.330, 0.040)],
+    ]
+    let ups: [u64; 6] = [up, 0, 1, 2, 3, 4]
+    for i in 0..6 {
+        r.set(up, mid[i][0], mid[i][1], if ups[i] == up { up } else { first + ups[i] })
+    }
+    let toe = V(h[10].x, h[10].y - 0.070 * p.k, 0.012 * p.k)
+    let q = finger(p, 2)
+    let t = finger(p, 0)
+    let look = V(0.0, -p.er * 1.3, 0.0)
+    // Heads, tails, and the parent: below 100 in the middle, from 100 on the same side.
+    let side: [(bleedner.math.V3, bleedner.math.V3, u64); 13] = [
+        (h[0], h[1], 2), (h[1], h[2], 100), (h[2], h[3], 101), (h[3], h[4], 102), (h[4], h[5], 103), (h[5], q[3], 104), (t[0].lerp(t[1], 0.3), t[3], 103),
+        (h[7], h[8], 0), (h[8], h[9], 107), (h[9], h[10], 108), (h[10], toe, 109), (p.eye, p.eye.add(look), 4), (p.eye, p.eye.add(look), 4),
+    ]
+    for i in 0..13 {
+        for k in 0..2 {
+            let (a, b, u) = side[i]
+            r.set(up, if k == 0 { a } else { V(-a.x, a.y, a.z) }, if k == 0 { b } else { V(-b.x, b.y, b.z) }, if u < 100 { first + u } else { first + 6 + (u - 100) * 2 + k })
+        }
+    }
+    r.who = p.who
+}
+
+// ------------------------------------------------------------------ parts
+
+/// A part at rest with the shares of the bones in each point.
+pub struct Part {
+    pub m: bleedner.mesh.Mesh,
+    pub w: Vec<[f32; 32]>,
+}
+
+fn part_of(n: Net) -> Part {
+    Part { m: mesh_of(n), w: n.w.clone() }
+}
+
+/// What the parts are called.
+pub const PARTS: str = "skin eyes iris pupil brows hair beard shirt trousers shoes soles gloves skirt dress coat robe lips mouth teeth"
+
+/// How a part is wanted: -1 what is usual for it.
+@derive(Copy)
+pub struct Want {
+    pub detail: u64,
+    pub loose: f64,
+    pub length: f64,
+    /// Which of STYLES.
+    pub style: u64,
+    /// Of PARTS, a bit for each: what is worn over the skin.
+    pub under: u64,
+    /// -1 sad .. 1 a smile, and -1 a frown .. 1 raised brows.
+    pub smile: f64,
+    pub brows: f64,
+}
+
+pub const STYLES: str = "short chin long ponytail bun spiky curly buzz"
+
+pub fn part(mut mold: Mold, p: Plan, what: u64, w: Want) -> Part needs { std.tasks.Tasks } {
+    let o = calm(mut mold, p, what, w)
+    if (w.smile != 0.0 || w.brows != 0.0) && (what == 0 || what == 4 || what == 6 || what >= 16) {
+        for v in mut o.m.verts {
+            v = moved(p, v, w.smile, w.brows)
+        }
+    }
+    o
+}
+
+/// Where a point of the face goes with a smile and with raised brows. It moves points only, so that faces can be blended.
+fn moved(p: Plan, v: bleedner.math.V3, smile: f64, brows: f64) -> bleedner.math.V3 {
+    let q = V(v.x.abs(), v.y - p.chin.y, v.z - p.chin.z).mul(1.0 / p.hh)
+    if q.y > -0.15 || q.z < 0.0 || q.z > 0.9 {
+        return v
+    }
+    let side = if v.x < 0.0 { -1.0 } else { 1.0 }
+    let (x, y, z): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    // The corners of the mouth go up and out, the cheeks up, the middle of the lips back a little.
+    let c = soft(q, 0.118, 0.186, 0.085)
+    let u = soft(q, 0.185, 0.345, 0.110)
+    x += 0.020 * smile * c
+    z += 0.034 * smile * c + 0.014 * bleedner.math.fmax(smile, 0.0) * u
+    y += 0.014 * bleedner.math.fmax(smile, 0.0) * c - 0.014 * bleedner.math.fmax(smile, 0.0) * u
+    // Brows: all of them up, or their inner ends down and together.
+    let b = soft(q, 0.140, 0.590, 0.130)
+    let n = soft(q, 0.060, 0.575, 0.080)
+    z += 0.030 * bleedner.math.fmax(brows, 0.0) * b + 0.026 * bleedner.math.fmin(brows, 0.0) * n
+    x += 0.012 * bleedner.math.fmin(brows, 0.0) * n
+    V(if v.x == 0.0 { 0.0 } else { v.x + side * x * p.hh }, v.y + y * p.hh, v.z + z * p.hh)
+}
+
+/// 1 at (x, z) of the face, 0 from `r` on.
+fn soft(q: bleedner.math.V3, x: f64, z: f64, r: f64) -> f64 {
+    let d = ((q.x - x) * (q.x - x) + (q.z - z) * (q.z - z)) / (r * r)
+    if d < 1.0 { (1.0 - d) * (1.0 - d) } else { 0.0 }
+}
+
+fn calm(mut mold: Mold, p: Plan, what: u64, w: Want) -> Part needs { std.tasks.Tasks } {
+    if what == 0 {
+        return skin(mut mold, p, w)
+    }
+    if what < 4 {
+        let m = if what == 1 { eyes(p, 0.0, 1.0, w.detail == 0) } else if what == 2 { eyes(p, 26.0, 1.012, w.detail == 0) } else { eyes(p, 11.5, 1.022, w.detail == 0) }
+        let ws: Vec<[f32; 32]> = Vec.new()
+        for v in m.verts {
+            let a: [f32; 32] = [0.0f32; 32]
+            a[if v.x > 0.0 { 28u64 } else { 29u64 }] = 1.0f32
+            ws.push(a)
+        }
+        return Part { m, w: ws }
+    }
+    if what == 4 {
+        return brows(p)
+    }
+    if what == 5 {
+        return hair(mut mold, p, w)
+    }
+    if what == 6 {
+        return beard(p, w)
+    }
+    if what == 10 {
+        return soles(p)
+    }
+    if what == 16 || what == 17 {
+        return lips(mut mold, p, w, what == 17)
+    }
+    if what == 18 {
+        return teeth(p)
+    }
+    cloth(mut mold, p, what, w)
+}
+
+fn skin(mut mold: Mold, p: Plan, w: Want) -> Part needs { std.tasks.Tasks } {
+    let c = clay(p)
+    let n = rough(mut mold, p, c)
+    if w.under != 0 {
+        // What is covered sinks in a little, but not at the hems.
+        let hid = bleedner.math.filled(n.p.len(), true)
+        for q in n.q {
+            let on = false
+            for k in 7..16 {
+                if (w.under >> k.to_u32()) & 1 != 0 && (covers(k, q.g.to_u64(), q.row.to_u64(), -1.0) || k > 11 && (q.g.to_u64() == TRUNK && q.row < 3u8 || q.g.to_u64() == LEG && q.row < 3u8)) {
+                    on = true
+                }
+            }
+            if !on {
+                for v in q.v {
+                    hid[v.to_u64()] = false
+                }
+            }
+        }
+        for i in 0..n.p.len() {
+            if hid[i] && n.spot[i].how == LAID {
+                n.spot[i].off = -0.006 * p.k
+            }
+        }
+        settle(mut n, p, c, Vec.new())
+    }
+    part_of(refined(move n, p, c, w.detail))
+}
+
+// ------------------------------------------------------------------ clothes
+
+/// Whether the garment `k` of PARTS covers row `r` of region `g`. `long` is how far it reaches, 0..1, or below 0: as usual.
+fn covers(k: u64, g: u64, r: u64, long: f64) -> bool {
+    let f = r.to_f64()
+    if k == 7 || k >= 13 {
+        // Shirt; the upper part of dress, coat and robe.
+        let l: f64 = if long >= 0.0 && k == 7 { long } else if k == 7 || k == 13 { 0.3 } else { 1.0 }
+        return g == TRUNK && r >= (if k == 7 { 1u64 } else { 2u64 }) || g == ARM && f < l * 8.0 + 0.5
+    }
+    if k == 8 {
+        let l: f64 = if long >= 0.0 { long } else { 1.0 }
+        return g == TRUNK && r < 3 || g == LEG && f < 1.5 + l * 9.0
+    }
+    if k == 12 {
+        return false
+    }
+    if k == 9 {
+        let l: f64 = if long >= 0.0 { long } else { 0.0 }
+        return g == FOOT || g == LEG && f > 9.5 - l * 5.0
+    }
+    if k == 11 {
+        return g >= PALM && g < FOOT || g == ARM && r == 8
+    }
+    false
+}
+
+/// The faces of `n` that `keep` tells, with their points.
+fn cut_out(n: Net, keep: Vec<bool>) -> Net {
+    let o = Net { p: Vec.new(), spot: Vec.new(), w: Vec.new(), q: Vec.new() }
+    let to = bleedner.math.filled32(n.p.len(), std.u32.MAX)
+    for i in 0..n.q.len() {
+        if !keep[i] {
+            continue
+        }
+        let q = n.q[i]
+        for j in 0..4 {
+            let v = q.v[j].to_u64()
+            if to[v] == std.u32.MAX {
+                to[v] = o.p.len().to_u32()
+                o.p.push(n.p[v])
+                o.spot.push(n.spot[v])
+                o.w.push(n.w[v])
+            }
+            q.v[j] = to[v]
+        }
+        o.q.push(q)
+    }
+    o
+}
+
+/// Drops faces that hang on by one or two sides only, so that the rim is even and nothing is apart.
+fn even_rim(n: Net, mut keep: Vec<bool>) {
+    for round in 0..6 {
+        let keys: Vec<u64> = Vec.new()
+        for i in 0..n.q.len() {
+            if keep[i] {
+                for j in 0..4 {
+                    keys.push(bleedner.math.pkey(n.q[i].v[j], n.q[i].v[(j + 1) & 3]))
+                }
+            }
+        }
+        if keys.is_empty() {
+            return
+        }
+        bleedner.math.sort_dedup(mut keys)
+        let less = false
+        for i in 0..n.q.len() {
+            if keep[i] {
+                let held: u64 = 0
+                for j in 0..4 {
+                    let k = bleedner.math.pkey(n.q[i].v[(j + 1) & 3], n.q[i].v[j])
+                    held += if keys[find(keys, k)] == k { 1u64 } else { 0u64 }
+                }
+                if held < 2 {
+                    keep[i] = false
+                    less = true
+                }
+            }
+        }
+        if !less {
+            return
+        }
+    }
+}
+
+/// Takes in the faces round each point where the rim of what is kept would touch itself.
+fn untie(n: Net, mut keep: Vec<bool>) {
+    for round in 0..8 {
+        // At each point, how many kept edges go out that no kept face goes back along.
+        let keys: Vec<u64> = Vec.new()
+        for i in 0..n.q.len() {
+            if keep[i] {
+                for j in 0..4 {
+                    keys.push(bleedner.math.pkey(n.q[i].v[j], n.q[i].v[(j + 1) & 3]))
+                }
+            }
+        }
+        if keys.is_empty() {
+            return
+        }
+        bleedner.math.sort_dedup(mut keys)
+        let open = bleedner.math.filled32(n.p.len(), 0)
+        for i in 0..n.q.len() {
+            if keep[i] {
+                for j in 0..4 {
+                    let (a, b) = (n.q[i].v[j], n.q[i].v[(j + 1) & 3])
+                    let k = bleedner.math.pkey(b, a)
+                    if keys[find(keys, k)] != k {
+                        open[a.to_u64()] += 1u32
+                    }
+                }
+            }
+        }
+        let more = false
+        for i in 0..n.q.len() {
+            if !keep[i] {
+                for v in n.q[i].v {
+                    if open[v.to_u64()] > 1u32 {
+                        keep[i] = true
+                        more = true
+                    }
+                }
+            }
+        }
+        if !more {
+            return
+        }
+    }
+}
+
+/// The open rims of `n`: loops of points, each with the faces on its left as they go round them.
+fn rims(n: Net) -> Vec<Vec<u32>> {
+    let keys: Vec<u64> = Vec.new()
+    for q in n.q {
+        for i in 0..4 {
+            keys.push(bleedner.math.pkey(q.v[i], q.v[(i + 1) & 3]))
+        }
+    }
+    bleedner.math.sort_dedup(mut keys)
+    let next = bleedner.math.filled32(n.p.len(), std.u32.MAX)
+    for q in n.q {
+        for i in 0..4 {
+            let (a, b) = (q.v[i], q.v[(i + 1) & 3])
+            let k = bleedner.math.pkey(b, a)
+            if keys[find(keys, k)] != k {
+                next[a.to_u64()] = b
+            }
+        }
+    }
+    let out: Vec<Vec<u32>> = Vec.new()
+    for i in 0..n.p.len() {
+        if next[i] == std.u32.MAX {
+            continue
+        }
+        let l: Vec<u32> = Vec.new()
+        let at = i.to_u32()
+        while at != std.u32.MAX {
+            l.push(at)
+            let to = next[at.to_u64()]
+            next[at.to_u64()] = std.u32.MAX
+            at = to
+        }
+        // The walk ends on the point that it began with.
+        if l.len() > 3 {
+            let _ = l.try_pop()
+            out.push(l)
+        }
+    }
+    out
+}
+
+fn normals(n: Net) -> Vec<bleedner.math.V3> {
+    let out: Vec<bleedner.math.V3> = bleedner.math.filled(n.p.len(), bleedner.math.V3.zero())
+    for q in n.q {
+        let a = n.p[q.v[2].to_u64()].sub(n.p[q.v[0].to_u64()]).cross(n.p[q.v[3].to_u64()].sub(n.p[q.v[1].to_u64()]))
+        for v in q.v {
+            out[v.to_u64()] = out[v.to_u64()].add(a)
+        }
+    }
+    for v in mut out {
+        v = if v.len2() > 0.0 { v.norm() } else { V(0.0, 0.0, 1.0) }
+    }
+    out
+}
+
+/// Closes each opening: over the hem, `deep` in, and a lid within, where the body fills it.
+fn hem(mut n: Net, thick: f64, deep: f64) {
+    let ns = normals(n)
+    for l in rims(n) {
+        let m = l.len()
+        let mid = bleedner.math.V3.zero()
+        for v in l {
+            mid = mid.add(n.p[v.to_u64()])
+        }
+        mid = mid.mul(1.0 / m.to_f64())
+        // Into the garment: across the rim, away from its opening.
+        let a = bleedner.math.V3.zero()
+        for i in 0..m {
+            a = a.add(n.p[l[i].to_u64()].sub(mid).cross(n.p[l[(i + 1) % m].to_u64()].sub(mid)))
+        }
+        let way = a.norm()
+        let last: Vec<u32> = l.clone()
+        for s in [[1.0f64, 0.0], [1.3, 1.0], [0.0, 1.0]] {
+            let row: Vec<u32> = Vec.new()
+            for v in l {
+                let i = v.to_u64()
+                let o = n.p[i].sub(ns[i].mul(thick * s[0])).add(way.mul(deep * s[1]))
+                if s[0] == 0.0 {
+                    o = n.p[i].lerp(mid, 0.55).add(way.mul(deep))
+                }
+                row.push(n.add(o, FREE, 0, 0.0))
+                n.w.push(n.w[i])
+            }
+            for i in 0..m {
+                let j = (i + 1) % m
+                n.cell([last[j], last[i], row[i], row[j]], [[0.99, 0.99]; 4], TRUNK, 99)
+            }
+            last = row
+        }
+        let c = n.add(mid.add(way.mul(deep)), FREE, 0, 0.0)
+        let w: [f32; 32] = [0.0f32; 32]
+        for v in l {
+            for k in 0..32 {
+                w[k] = w[k] + n.w[v.to_u64()][k] / m.to_f64().to_f32()
+            }
+        }
+        n.w.push(w)
+        for i in 0..m {
+            n.cell([last[(i + 1) % m], last[i], last[i], c], [[0.99, 0.99]; 4], TRUNK, 99)
+        }
+    }
+}
+
+fn cloth(mut mold: Mold, p: Plan, what: u64, w: Want) -> Part needs { std.tasks.Tasks } {
+    let c = clay(p)
+    let body = rough(mut mold, p, c)
+    c.plain = true
+    let loose: f64 = if w.loose >= 0.0 { w.loose } else if what == 7 { 0.3 } else if what == 8 { 0.3 } else if what == 14 { 0.6 } else if what == 15 { 0.9 } else { 0.1 }
+    let level = w.detail
+    let all: Option<Part> = .None
+    if what != 12 {
+        let keep: Vec<bool> = Vec.new()
+        for q in body.q {
+            keep.push(covers(what, q.g.to_u64(), q.row.to_u64(), w.length))
+        }
+        let n = cut_out(body, keep)
+        for i in 0..n.p.len() {
+            if n.spot[i].how == LAID {
+                let q = n.p[i]
+                let g = n.spot[i].g.to_u64()
+                // Snug at the shoulders, wider further down a sleeve, a leg or the belly.
+                let far: f64 = if g == ARM { step(0.0, 0.35, q.sub(p.j[1]).len() / p.k) } else if g == LEG { 0.3 + 0.7 * step(0.85, 0.35, q.z / p.k) } else if g == TRUNK && what == 7 { step(1.42, 1.05, q.z / p.k) } else { 0.15 }
+                let base: f64 = if what == 9 { 0.007 } else if what == 11 { 0.003 } else if what == 8 { 0.006 } else if what == 14 { 0.016 } else { 0.0085 }
+                // Where a skirt is joined on, it is snug.
+                let in_ = if what > 12 && g == TRUNK { step(1.20, 1.10, q.z / p.k) } else { 0.0 }
+                n.spot[i].off = mix(base + 0.036 * loose * far, 0.006, in_) * p.k
+            }
+        }
+        settle(mut n, p, c, Vec.new())
+        n = refined(move n, p, c, level)
+        if what != 9 && what != 11 {
+            folds(mut n, p, what, loose)
+        }
+        hem(mut n, 0.004 * p.k, (if what == 9 { 0.012 } else { 0.02 }) * p.k)
+        all = .Some(part_of(n))
+    }
+    if what >= 12 {
+        let s = skirt(p, c, what, w, loose, level)
+        all = match move all {
+            .Some(a) => {
+                let b = a
+                both(mut b, s)
+                .Some(b)
+            }
+            .None => .Some(s),
+        }
+    }
+    all ?? Part { m: bleedner.mesh.Mesh.new(), w: Vec.new() }
+}
+
+/// Two rows of teeth behind the lips; the lower one goes with the jaw.
+fn teeth(p: Plan) -> Part {
+    let n = Net { p: Vec.new(), spot: Vec.new(), w: Vec.new(), q: Vec.new() }
+    for s in 0..2 {
+        let low = s == 1
+        let w: [f32; 32] = [0.0f32; 32]
+        w[if low { 5u64 } else { 4u64 }] = 1.0f32
+        let base = n.p.len().to_u32()
+        for i in 0..13 {
+            let a = -78.0 + 13.0 * i.to_f64()
+            for j in 0..4 {
+                let r = if j < 2 { 1.0 } else { 0.86 }
+                let z: f64 = if low { if j == 0 || j == 3 { 0.150 } else { 0.1795 } } else { if j == 0 || j == 3 { 0.1805 } else { 0.214 } }
+                n.p.push(p.h(0.074 * sind(a) * r, -0.222 - (if low { 0.094 } else { 0.102 }) * cosd(a) * r, z))
+                n.spot.push(Spot { how: FREE, g: 0u8, off: 0.0 })
+                n.w.push(w)
+            }
+        }
+        for i in 0..12u32 {
+            for j in 0..4u32 {
+                let k = (j + 1) % 4
+                let o = base + i * 4
+                n.cell([o + j, o + 4 + j, o + 4 + k, o + k], [[0.5, 0.5]; 4], TRUNK, 99)
+            }
+        }
+        n.cell([base, base + 1, base + 2, base + 3], [[0.5, 0.5]; 4], TRUNK, 99)
+        n.cell([base + 51, base + 50, base + 49, base + 48], [[0.5, 0.5]; 4], TRUNK, 99)
+    }
+    let o = part_of(n)
+    o.m.orient()
+    o
+}
+
+/// The red of the lips, a hair's breadth over the skin, or the inside of the mouth.
+fn lips(mut mold: Mold, p: Plan, w: Want, inside: bool) -> Part needs { std.tasks.Tasks } {
+    let c = clay(p)
+    let n = refined_at(rough(mut mold, p, c), p, c, std.num.max(w.detail, 1), LIPS)
+    let keep: Vec<bool> = Vec.new()
+    for q in n.q {
+        keep.push(if inside { q.row > 32u8 && q.row < 36u8 } else { q.row == 31u8 || q.row == 32u8 })
+    }
+    let o = cut_out(n, keep)
+    let ns = normals(o)
+    for i in 0..o.p.len() {
+        o.p[i] = o.p[i].add(ns[i].mul((if inside { 0.004 } else { 0.0016 }) * p.hh))
+    }
+    if inside {
+        // A bag with a skin of its own, open in front.
+        let m = o.p.len()
+        let r = rims(o)
+        for i in 0..m {
+            let _ = o.add(o.p[i].sub(ns[i].mul(0.006 * p.hh)), FREE, 0, 0.0)
+            o.w.push(o.w[i])
+        }
+        let to = m.to_u32()
+        for i in 0..o.q.len() {
+            let q = o.q[i]
+            o.q.push(Cell { v: [q.v[3] + to, q.v[2] + to, q.v[1] + to, q.v[0] + to], uv: [q.uv[3], q.uv[2], q.uv[1], q.uv[0]], g: 0u8, row: 99u8 })
+        }
+        for l in r {
+            for i in 0..l.len() {
+                let (a, b) = (l[i], l[(i + 1) % l.len()])
+                o.cell([b, a, a + to, b + to], [[0.99, 0.99]; 4], TRUNK, 99)
+            }
+        }
+    } else {
+        hem(mut o, 0.006 * p.hh, 0.0)
+    }
+    part_of(o)
+}
+
+/// Puts `b` to the part `a`, each with its UVs.
+fn both(mut a: Part, b: Part) {
+    let uv = a.m.mat.view().uv()
+    for u in b.m.mat.view().uv() {
+        uv.push(u)
+    }
+    a.m.append(b.m)
+    for w in b.w {
+        a.w.push(w)
+    }
+    let mat = a.m.mat.view_of_mut()
+    mat[0].set(.None, uv)
+}
+
+/// Folds: across the bend of elbow, knee and waist, and slack ones between.
+fn folds(mut n: Net, p: Plan, what: u64, loose: f64) {
+    let ns = normals(n)
+    let k = p.k
+    let amp = (0.0016 + 0.0075 * loose) * k
+    for i in 0..n.p.len() {
+        if n.spot[i].how != LAID {
+            continue
+        }
+        let q = n.p[i]
+        let o = V(q.x.abs(), q.y, q.z)
+        let g = n.spot[i].g.to_u64()
+        let (at, d, wide) = if g == ARM { (p.j[2], p.j[2].sub(p.j[1]).norm(), 0.13 * k) } else if g == LEG { (p.j[8], V(0.0, 0.0, -1.0), 0.17 * k) } else { (p.b(0.0, 0.0, 1.06), V(0.0, 0.0, -1.0), 0.15 * k) }
+        let u = o.sub(at).dot(d)
+        let near = bleedner.math.fmax(1.0 - (u / wide) * (u / wide), 0.0)
+        // Slanting waves that differ on both sides.
+        let a = q.x * 31.0 / k + q.y * 23.0 / k + bleedner.elementary.sin(q.z * 17.0 / k + q.x * 9.0 / k) * 1.6
+        let b = bleedner.elementary.sin(u * 105.0 / k + a) * near + 0.35 * bleedner.elementary.sin(u * 48.0 / k - a * 1.4 + 1.0)
+        let top: f64 = if g == TRUNK { step(1.34, 1.12, q.z / k) * (if what > 12 { step(1.12, 1.24, q.z / k) } else { 1.0 }) } else { 1.0 }
+        n.p[i] = q.add(ns[i].mul(amp * b * top))
+    }
+}
+
+/// The number of a point of a skirt: its side, row and place round it.
+fn hung(n: [u64; 2], s: u64, r: u64, j: u64) -> u32 {
+    (s * (n[0] + 1) * n[1] + r * n[1] + j % n[1]).to_u32()
+}
+
+/// A face, or one seen from the other side.
+fn turned(t: bool, v: [u32; 4]) -> [u32; 4] {
+    if t { [v[3], v[2], v[1], v[0]] } else { v }
+}
+
+/// A skirt: rings about the hips that fall from the waist, with an inside. A coat is open in front.
+fn skirt(p: Plan, c: Clay, what: u64, w: Want, loose: f64, level: u64) -> Part needs { std.tasks.Tasks } {
+    let k = p.k
+    let n = Net { p: Vec.new(), spot: Vec.new(), w: Vec.new(), q: Vec.new() }
+    let coat = what == 14
+    let long: f64 = if w.length >= 0.0 { w.length } else if what == 12 { 0.45 } else if what == 13 { 0.5 } else if coat { 0.5 } else { 0.96 }
+    let m: u64 = if level > 1 { 72 } else { 40 }
+    let rows: u64 = if level > 1 { 18 } else { 9 }
+    let top: f64 = (if what == 12 { 1.055 } else { 1.10 }) * k
+    let low: f64 = mix(0.86 * k, 0.015 * k, long)
+    let flare: f64 = if what == 12 || what == 13 { 0.30 } else if coat { 0.16 } else { 0.20 }
+    let off: f64 = (if coat { 0.024 } else if what == 12 { 0.0115 } else { 0.0135 }) * k
+    let waves: f64 = if coat { 5.0 } else { 8.0 }
+    let sides: [f64; 2] = [0.0, -0.005 * k]
+    // From behind round to behind; a coat begins and ends in front.
+    let count = if coat { m + 1 } else { m }
+    for s in 0..2 {
+        // How wide it has been so far: it never comes in again below the hips.
+        let wide: Vec<f64> = bleedner.math.filled(count, 0.0)
+        for r in 0..rows + 1 {
+            let z = mix(top, low, r.to_f64() / rows.to_f64())
+            for j in 0..count {
+                let a: f64 = if coat { -174.0 + 348.0 * j.to_f64() / m.to_f64() } else { 360.0 * j.to_f64() / m.to_f64() }
+                // 0 is behind.
+                let d = V(sind(a), cosd(a), 0.0)
+                if coat {
+                    d = V(-sind(a), cosd(a), 0.0)
+                    // Its halves lie over each other a little.
+                }
+                let y0 = 0.010 * k
+                let reach: f64 = 0.0
+                if z > 0.80 * k {
+                    let on = c.cast(LEG, V(d.x * 0.4 * k, y0 + d.y * 0.4 * k, z), d.neg())
+                    reach = V(on.x, on.y - y0, 0.0).len() + off
+                }
+                let fall = bleedner.math.fmax(0.93 * k - z, 0.0)
+                let grown = wide[j] + (if z < 0.93 * k { flare * (top - low) / rows.to_f64() * (0.6 + loose) } else { 0.0 })
+                let rr = if r == 0 { reach } else { bleedner.math.fmax(reach, if z < 0.93 * k { grown } else { wide[j] * 0.0 }) }
+                wide[j] = rr
+                let wave = bleedner.elementary.sin(a * PI / 180.0 * waves + 0.6 * bleedner.elementary.sin(a * PI / 60.0)) * 0.085 * fall * (0.5 + loose)
+                let q = rr + wave + sides[s]
+                let at = V(d.x * q, y0 + d.y * q, z)
+                n.p.push(at)
+                n.spot.push(Spot { how: FREE, g: 0u8, off: 0.0 })
+                n.w.push(hang(p, at))
+            }
+        }
+    }
+    let lay: [u64; 2] = [rows, count]
+    let edge = if coat { m } else { count }
+    for j in 0..edge {
+        let (u0, u1) = (j.to_f64() / m.to_f64(), (j + 1).to_f64() / m.to_f64())
+        for r in 0..rows {
+            let (v0, v1) = (1.0 - r.to_f64() / rows.to_f64(), 1.0 - (r + 1).to_f64() / rows.to_f64())
+            n.cell([hung(lay, 0, r, j), hung(lay, 0, r + 1, j), hung(lay, 0, r + 1, j + 1), hung(lay, 0, r, j + 1)], [[u0, v0], [u0, v1], [u1, v1], [u1, v0]], TRUNK, 99)
+            n.cell([hung(lay, 1, r, j + 1), hung(lay, 1, r + 1, j + 1), hung(lay, 1, r + 1, j), hung(lay, 1, r, j)], [[u1, v0], [u1, v1], [u0, v1], [u0, v0]], TRUNK, 99)
+        }
+        n.cell([hung(lay, 0, 0, j + 1), hung(lay, 1, 0, j + 1), hung(lay, 1, 0, j), hung(lay, 0, 0, j)], [[u1, 1.0], [u1, 1.0], [u0, 1.0], [u0, 1.0]], TRUNK, 99)
+        n.cell([hung(lay, 0, rows, j), hung(lay, 1, rows, j), hung(lay, 1, rows, j + 1), hung(lay, 0, rows, j + 1)], [[u0, 0.0], [u0, 0.0], [u1, 0.0], [u1, 0.0]], TRUNK, 99)
+    }
+    if coat {
+        for r in 0..rows {
+            let v: [[f64; 2]; 4] = [[0.0, 0.5]; 4]
+            n.cell([hung(lay, 0, r, 0), hung(lay, 1, r, 0), hung(lay, 1, r + 1, 0), hung(lay, 0, r + 1, 0)], v, TRUNK, 99)
+            n.cell([hung(lay, 0, r + 1, m), hung(lay, 1, r + 1, m), hung(lay, 1, r, m), hung(lay, 0, r, m)], v, TRUNK, 99)
+        }
+    }
+    let o = part_of(n)
+    o.m.orient()
+    o
+}
+
+/// The shares of cloth that hangs from the hips at `at`.
+fn hang(p: Plan, at: bleedner.math.V3) -> [f32; 32] {
+    let z = at.z / p.k
+    let s = step(0.97, 0.79, z) * 0.95
+    let low = step(0.55, 0.20, z) * 0.45
+    let l = step(-0.13, 0.13, at.x / p.k)
+    let w: [f32; 32] = [0.0f32; 32]
+    let up = step(0.98, 1.08, z)
+    w[0] = ((1.0 - s) * (1.0 - up)).to_f32()
+    w[1] = ((1.0 - s) * up).to_f32()
+    w[20] = (s * l * (1.0 - low)).to_f32()
+    w[21] = (s * (1.0 - l) * (1.0 - low)).to_f32()
+    w[22] = (s * l * low).to_f32()
+    w[23] = (s * (1.0 - l) * low).to_f32()
+    w
+}
+
+/// Soles under the shoes.
+fn soles(p: Plan) -> Part {
+    let fw = p.k * mix(1.0, 0.88, p.who.sex)
+    let n = Net { p: Vec.new(), spot: Vec.new(), w: Vec.new(), q: Vec.new() }
+    let an = p.j[9]
+    // From heel to toe: along, inner and outer half width.
+    let t: [[f64; 3]; 8] = [[0.088, 0.016, 0.016], [0.076, 0.034, 0.033], [0.040, 0.041, 0.040], [-0.020, 0.034, 0.041], [-0.080, 0.044, 0.049], [-0.130, 0.047, 0.050], [-0.166, 0.032, 0.030], [-0.190, 0.012, 0.008]]
+    for s in [1.0f64, -1.0] {
+        let base = n.p.len().to_u32()
+        for l in 0..4 {
+            let z = [0.0f64, 0.004, 0.017, 0.020][l] * p.k
+            let g = [-0.003f64, 0.0, 0.0, -0.003][l]
+            for j in 0..16 {
+                let i = if j < 8 { j } else { 15 - j }
+                let x = if j < 8 { t[i][2] + g } else { -t[i][1] - g }
+                let q = V((an.x + (x + 0.004) * fw) * s, t[i][0] * fw, z)
+                n.p.push(q)
+                n.spot.push(Spot { how: FREE, g: 0u8, off: 0.0 })
+                let to = step(-0.018, 0.018, (p.j[10].y - q.y) / p.k)
+                let w: [f32; 32] = [0.0f32; 32]
+                let o: u64 = if s > 0.0 { 0 } else { 1 }
+                w[24 + o] = (1.0 - to).to_f32()
+                w[26 + o] = to.to_f32()
+                n.w.push(w)
+            }
+        }
+        let turn = s < 0.0
+        for l in 0..3u32 {
+            for j in 0..16u32 {
+                let k = (j + 1) % 16
+                n.cell(turned(turn, [base + l * 16 + k, base + l * 16 + j, base + l * 16 + 16 + j, base + l * 16 + 16 + k]), [[0.5, 0.5]; 4], TRUNK, 99)
+            }
+        }
+        for j in 0..7u32 {
+            n.cell(turned(turn, [base + j, base + j + 1, base + 14 - j, base + 15 - j]), [[0.5, 0.5]; 4], TRUNK, 99)
+            n.cell(turned(turn, [base + 48 + 15 - j, base + 48 + 14 - j, base + 48 + j + 1, base + 48 + j]), [[0.5, 0.5]; 4], TRUNK, 99)
+        }
+    }
+    let o = part_of(n)
+    o.m.orient()
+    o
+}
+
+// ------------------------------------------------------------------ hair
+
+/// Adds a lock: flat rings along `path`, whose outside is `out` at each point, with half widths.
+fn lock(mut n: Net, path: Vec<bleedner.math.V3>, out: Vec<bleedner.math.V3>, wide: Vec<f64>, flat: f64, w: [f32; 32], id: f64) {
+    let m = path.len()
+    let base = n.p.len().to_u32()
+    for i in 0..m {
+        let a = path[if i > 0 { i - 1 } else { 0 }]
+        let b = path[if i + 1 < m { i + 1 } else { i }]
+        let f = frame(b.sub(a), out[i])
+        let r = wide[i]
+        // Across and out: thick in the middle, thin at both edges.
+        let t: [[f64; 2]; 6] = [[-1.0, 0.0], [-0.45, -0.7], [0.45, -0.7], [1.0, 0.0], [0.42, 0.85], [-0.42, 0.85]]
+        for q in t {
+            n.p.push(path[i].add(f[2].mul(q[0] * r)).add(f[1].mul(q[1] * r * flat)))
+            n.spot.push(Spot { how: FREE, g: 0u8, off: 0.0 })
+            n.w.push(w)
+        }
+    }
+    for i in 0..(m - 1).to_u32() {
+        let (v0, v1) = (i.to_f64() / m.to_f64(), (i + 1).to_f64() / m.to_f64())
+        for j in 0..6u32 {
+            let k = (j + 1) % 6
+            let o = base + i * 6
+            n.cell([o + 6 + j, o + 6 + k, o + k, o + j], [[id, v1], [id, v1], [id, v0], [id, v0]], TRUNK, 99)
+        }
+    }
+    let e = base + (m - 1).to_u32() * 6
+    for o in [[base + 3, base + 4, base + 5, base], [base, base + 1, base + 2, base + 3], [e + 3, e + 2, e + 1, e], [e, e + 5, e + 4, e + 3]] {
+        n.cell(o, [[id, 0.0]; 4], TRUNK, 99)
+    }
+}
+
+/// Where the hair begins: the least height at the turn `a` (0 in front .. 180 behind) round the head.
+fn hairline(a: f64, man: f64) -> f64 {
+    let t: [[f64; 2]; 8] = [[0.0, 0.800], [28.0, 0.790], [48.0, 0.700], [64.0, 0.600], [76.0, 0.600], [110.0, 0.600], [126.0, 0.230], [180.0, 0.130]]
+    let i: u64 = 0
+    while i < 6 && t[i + 1][0] < a {
+        i += 1
+    }
+    mix(t[i][1], t[i + 1][1], step(0.0, 1.0, (a - t[i][0]) / (t[i + 1][0] - t[i][0]))) + (if a < 60.0 { 0.012 * man } else { 0.0 })
+}
+
+/// The turn round the head of `q`, and its height there.
+fn round_head(p: Plan, q: bleedner.math.V3) -> (f64, f64) {
+    let x = (q.x / p.hh).abs()
+    let y = (q.y - p.chin.y) / p.hh - 0.02
+    (bleedner.elementary.atan2(x, -y) * 180.0 / PI, (q.z - p.chin.z) / p.hh)
+}
+
+/// A close cap of hair on the skull, which the locks lie on.
+fn cap(mut mold: Mold, p: Plan, c: Clay, level: u64, high: f64) -> Net needs { std.tasks.Tasks } {
+    let n = refined_at(rough(mut mold, p, c), p, c, level, SCALP)
+    let keep: Vec<bool> = Vec.new()
+    for q in n.q {
+        let m = bleedner.math.V3.zero()
+        for v in q.v {
+            m = m.add(n.p[v.to_u64()].mul(0.25))
+        }
+        let (a, z) = round_head(p, m)
+        // Clear of the ears, so that it has one rim.
+        let (ey, ez) = ((m.y - p.chin.y) / p.hh - 0.055, z - 0.425)
+        let ear = (ey * ey + ez * ez).sqrt() < 0.205
+        keep.push(q.g.to_u64() == HEAD && q.row < 20u8 && !ear && z > hairline(a, 1.0 - p.who.sex))
+    }
+    even_rim(n, mut keep)
+    untie(n, mut keep)
+    let o = cut_out(n, keep)
+    let rim: Vec<bool> = bleedner.math.filled(o.p.len(), false)
+    for l in rims(o) {
+        for v in l {
+            rim[v.to_u64()] = true
+        }
+    }
+    let ns = normals(o)
+    for i in 0..o.p.len() {
+        // It rises from the skin within a finger's breadth of its rim.
+        let (a, z) = round_head(p, o.p[i])
+        let in_ = step(0.0, 0.10, z - hairline(a, 1.0 - p.who.sex))
+        o.p[i] = o.p[i].add(ns[i].mul(if rim[i] { -0.003 * p.k } else { (0.004 + high * in_) * p.hh }))
+    }
+    // Closed by a point within the head.
+    for l in rims(o) {
+        let m = l.len()
+        let t = o.add(p.h(0.0, 0.03, 0.60), FREE, 0, 0.0)
+        o.w.push(o.w[l[0].to_u64()])
+        for i in 0..m {
+            // Triangles: a corner taken twice.
+            o.cell([l[(i + 1) % m], l[i], l[i], t], [[0.5, 0.5]; 4], TRUNK, 99)
+        }
+    }
+    o
+}
+
+/// How far `q` is from the skin of the head, the neck and the shoulders.
+fn away(c: Clay, q: bleedner.math.V3, low: f64) -> f64 {
+    let p = V(q.x.abs(), q.y, q.z)
+    let d = c.one(HEAD, p, 1e3)
+    if q.z < low { bleedner.math.fmin(d, c.one(ARM, p, c.chest(p))) } else { d }
+}
+
+/// Combs a lock: from `at`, first along `d`, falling as `heavy` says, no nearer than `lift` to the skin.
+fn comb(p: Plan, c: Clay, at: bleedner.math.V3, d: bleedner.math.V3, long: f64, heavy: f64, lift: f64, curl: f64, seed: f64, mut path: Vec<bleedner.math.V3>, mut out: Vec<bleedner.math.V3>) {
+    let steps: u64 = std.num.max((long / (c.grain * p.hh)).ceil().to_u64(), 4)
+    let ds = long / steps.to_f64()
+    let q = at
+    let dir = d.norm()
+    let low = p.chin.z + 0.2 * p.hh
+    for i in 0..steps + 1 {
+        let h = 2e-4
+        let e = away(c, q, low)
+        let g = V(away(c, V(q.x + h, q.y, q.z), low) - e, away(c, V(q.x, q.y + h, q.z), low) - e, away(c, V(q.x, q.y, q.z + h), low) - e).norm()
+        let want = lift * step(-1.0, 2.0, i.to_f64())
+        if e < want && q.z < low && q.x.abs() > 0.25 * p.hh {
+            // Over the shoulders it hangs before or behind them.
+            q = V(q.x, q.y + (if q.y > 0.03 * p.k { 1.0 } else { -1.0 }) * bleedner.math.fmin(want - e, 0.03 * p.k) * 1.5, q.z)
+        } else if e < want {
+            q = q.add(g.mul(want - e))
+        } else if e > want && q.z > p.chin.z + 0.38 * p.hh && heavy > 0.0 {
+            // On the skull it lies close.
+            q = q.sub(g.mul((e - want) * 0.7))
+        }
+        path.push(q)
+        out.push(g)
+        // Along the skin while near it, and down.
+        let t = i.to_f64() / steps.to_f64()
+        dir = dir.add(V(0.0, 0.0, -1.0).mul(heavy)).norm()
+        if heavy > 0.25 {
+            // Long hair keeps out of the face.
+            let (turn, z) = round_head(p, q)
+            let open = step(62.0, 46.0, turn) * step(0.77, 0.63, z) * step(0.28, 0.40, z)
+            dir = dir.add(V(if q.x > 0.0 { 1.0 } else { -1.0 }, 0.5, 0.0).mul(1.2 * open)).norm()
+        }
+        let near = if i == 0 { 1.25 } else { step(lift * 2.5, lift, e) }
+        dir = dir.sub(g.mul(dir.dot(g) * (if dir.dot(g) < 0.0 { 1.0 } else { near * 0.8 }))).norm()
+        if q.z < low {
+            dir = V(dir.x * 0.3, dir.y * 0.6, dir.z - 0.3).norm()
+        }
+        let side = dir.cross(g)
+        q = q.add(dir.mul(ds)).add(side.mul(curl * ds * bleedner.elementary.sin(t * 15.0 + seed * 6.28)))
+    }
+}
+
+fn head_share() -> [f32; 32] {
+    let w: [f32; 32] = [0.0f32; 32]
+    w[4] = 1.0f32
+    w
+}
+
+fn hair(mut mold: Mold, p: Plan, w: Want) -> Part needs { std.tasks.Tasks } {
+    let c = clay(p)
+    let hh = p.hh
+    let s = w.style
+    // short chin long ponytail bun spiky curly buzz
+    let long = (if w.length >= 0.0 { w.length } else { [0.42f64, 0.95, 1.9, 1.7, 0.5, 0.42, 0.55, 0.0][s] }) * hh
+    let bound = s == 3 || s == 4
+    let n = cap(mut mold, p, c, if w.detail == 0 { 1 } else { 2 }, [0.045f64, 0.036, 0.036, 0.024, 0.024, 0.040, 0.070, 0.006][s])
+    if s == 7 {
+        return part_of(n)
+    }
+    let tie = p.h(0.0, if s == 4 { 0.44 } else { 0.47 }, if s == 4 { 0.80 } else { 0.68 })
+    // Roots, evenly over the skull, from the lowest up, so that the upper ones lie on top.
+    let coarse = w.detail == 0
+    if coarse {
+        c.grain = 0.22
+    }
+    let count: u64 = [150u64, 180, 180, 110, 110, 90, 170, 0][s] * (if coarse { 6u64 } else { 10u64 }) / 10
+    let path: Vec<bleedner.math.V3> = Vec.new()
+    let out: Vec<bleedner.math.V3> = Vec.new()
+    for i in 0..count {
+        let t = (i.to_f64() + 0.5) / count.to_f64()
+        let r0 = bleedner.lang.rand(i.to_f64(), 11.0)
+        let r1 = bleedner.lang.rand(i.to_f64(), 12.0)
+        let r2 = bleedner.lang.rand(i.to_f64(), 13.0)
+        // Height over the middle of the skull, and the golden angle.
+        let up: f64 = mix(-0.75, 0.995, t)
+        let a = i.to_f64() * 137.50776 + 20.0 * r0
+        let f = (1.0 - up * up).sqrt()
+        let dir = V(f * sind(a), -f * cosd(a), up)
+        let o = p.h(0.0, 0.02, 0.62)
+        let at = c.cast(HEAD, o.add(dir.mul(0.7 * hh)), dir.neg())
+        let (turn, z) = round_head(p, at)
+        if z < hairline(turn, 1.0 - p.who.sex) + 0.012 {
+            continue
+        }
+        let high = step(0.45, 1.0, z)
+        let x = at.x / hh
+        // Which way it is combed: from a parting on its left.
+        let part_at: f64 = 0.10
+        let sgn: f64 = if x > part_at { 1.0 } else { -1.0 }
+        let front = step(75.0, 20.0, turn)
+        let d = V(sgn * (0.9 - 0.3 * front), mix(0.45, -0.25, front), mix(-2.0, 0.15, high))
+        let heavy: f64 = 0.30
+        let lift: f64 = (0.030 + 0.045 * high + 0.02 * r1) * hh
+        let l = long * mix(0.85, 1.12, r1)
+        let curl: f64 = 0.10
+        let wide: f64 = 0.074 * mix(0.8, 1.2, r2) * (if coarse { 1.25 } else { 1.0 }) * hh
+        if s == 0 {
+            // Forward and aside in front, down at the sides and behind.
+            d = V(sgn * (0.55 + 0.5 * (1.0 - front)), mix(0.8, -0.75, front), 0.25 * high)
+            l = long * mix(0.55, 1.1, high) * mix(0.85, 1.1, r1)
+            heavy = 0.22
+            lift = (0.030 + 0.055 * high + 0.02 * r1) * hh
+        } else if s == 5 {
+            d = V(dir.x * 0.9, dir.y * 0.7 + 0.1, 0.9 + 0.2 * r1)
+            heavy = -0.02
+            curl = 0.0
+            wide = 0.085 * hh
+        } else if s == 6 {
+            curl = 0.9
+            heavy = 0.12
+            d = V(dir.x + r0 - 0.5, dir.y + r1 - 0.5, 0.4)
+            lift = (0.05 + 0.09 * r2) * hh
+        } else if bound {
+            d = tie.sub(at)
+            l = d.len() * 1.12
+            heavy = 0.0
+            curl = 0.0
+            lift = (0.032 + 0.015 * r1) * hh
+        } else if front > 0.3 && high < 0.75 {
+            // Away from the face.
+            d = V(sgn * 1.0, 0.15, -0.15)
+        }
+        path.clear()
+        out.clear()
+        if bound {
+            // Over the skull to the tie.
+            let m: u64 = 7
+            for j in 0..m + 1 {
+                let u = j.to_f64() / m.to_f64()
+                let q = at.lerp(tie, u)
+                let o2 = p.h(0.0, 0.02, 0.60)
+                let e = q.sub(o2).norm()
+                let on = c.cast(HEAD, o2.add(e.mul(0.7 * hh)), e.neg())
+                path.push(on.add(e.mul(lift * step(-0.1, 0.25, u) + 0.02 * u * hh)))
+                out.push(e)
+            }
+        } else {
+            comb(p, c, at, d, l, heavy, lift, curl, r0, mut path, mut out)
+        }
+        let ws: Vec<f64> = Vec.new()
+        let m = path.len()
+        for j in 0..m {
+            let u = j.to_f64() / (m - 1).to_f64()
+            // Full soon after the root, a point at its end.
+            ws.push(wide * (if bound { mix(0.9, 0.55, u) } else { bleedner.math.fmax((0.55 + 0.45 * step(0.0, 0.25, u)) * (1.0 - step(0.55, 1.03, u)), 0.04) }))
+        }
+        lock(mut n, path, out, ws, if s == 6 { 0.6 } else { 0.38 }, head_share(), t)
+    }
+    if bound {
+        for i in 0..(if s == 3 { 22u64 } else { 16u64 }) {
+            let (r0, r1) = (bleedner.lang.rand(i.to_f64(), 21.0), bleedner.lang.rand(i.to_f64(), 22.0))
+            let a = i.to_f64() * 137.50776
+            let ws: Vec<f64> = Vec.new()
+            path.clear()
+            out.clear()
+            let r = (0.02 + 0.055 * (i.to_f64() / 22.0).sqrt()) * hh
+            if s == 3 {
+                for j in 0..11 {
+                    let u = j.to_f64() / 10.0
+                    let l = long * mix(0.8, 1.05, r1)
+                    // A bow up and back, then down.
+                    let y = tie.y + hh * (0.02 + 0.34 * step(0.0, 0.55, u) - 0.10 * u)
+                    let z = tie.z + hh * 0.10 * bleedner.elementary.sin(u * 2.2) - l * u * u * 0.75 - l * u * 0.12
+                    let fat = r * (0.5 + 1.25 * bleedner.elementary.sin(PI * bleedner.math.fmin(u * 0.8 + 0.12, 1.0)))
+                    path.push(V(fat * cosd(a + 30.0 * u), y + fat * sind(a + 30.0 * u) * 0.8, z))
+                    out.push(V(cosd(a), sind(a) + 0.3, 0.1).norm())
+                    ws.push(0.050 * hh * mix(0.8, 1.2, r0) * bleedner.math.fmax(1.0 - step(0.65, 1.02, u), 0.04))
+                }
+            } else {
+                // Coils round a ball.
+                let o = tie.add(V(0.0, 0.085, 0.045).mul(hh))
+                let b = frame(V(r0 - 0.5, 0.8, r1 - 0.2), V(0.0, 0.0, 1.0))
+                for j in 0..11 {
+                    let u = j.to_f64() * 30.0 + a
+                    let t: f64 = mix(0.35, 0.95, r1)
+                    let e = b[1].mul(cosd(u) * t).add(b[2].mul(sind(u) * t)).add(b[0].mul((1.0 - t * t).sqrt()))
+                    path.push(o.add(e.mul(0.118 * hh)))
+                    out.push(e)
+                    ws.push(0.045 * hh * bleedner.math.fmax(bleedner.elementary.sin(PI * (j.to_f64() + 0.6) / 11.2), 0.1))
+                }
+            }
+            lock(mut n, path, out, ws, 0.5, head_share(), i.to_f64() / 22.0)
+        }
+        if s == 4 {
+            let o = tie.add(V(0.0, 0.085, 0.045).mul(hh))
+            sphere(mut n, o, 0.112 * hh, head_share())
+        }
+    }
+    let o = part_of(n)
+    o.m.smooth = 60.0
+    o
+}
+
+/// A ball of four-sided faces.
+fn sphere(mut n: Net, at: bleedner.math.V3, r: f64, w: [f32; 32]) {
+    let g: u64 = 6
+    let first = n.p.len()
+    for f in 0..6 {
+        let of: Vec<u32> = Vec.new()
+        for i in 0..g + 1 {
+            for j in 0..g + 1 {
+                let (u, v) = (i.to_f64() / 3.0 - 1.0, j.to_f64() / 3.0 - 1.0)
+                let d = [V(1.0, u, v), V(-1.0, v, u), V(v, 1.0, u), V(u, -1.0, v), V(u, v, 1.0), V(v, u, -1.0)][f]
+                let o = at.add(d.norm().mul(r))
+                let k = first
+                while k < n.p.len() && n.p[k].sub(o).len() > r * 1e-6 {
+                    k += 1
+                }
+                if k == n.p.len() {
+                    let _ = n.add(o, FREE, 0, 0.0)
+                    n.w.push(w)
+                }
+                of.push(k.to_u32())
+            }
+        }
+        for i in 0..6 {
+            for j in 0..6 {
+                let o = i * 7 + j
+                n.cell([of[o], of[o + 7], of[o + 8], of[o + 1]], [[0.5, 0.5]; 4], TRUNK, 99)
+            }
+        }
+    }
+}
+
+fn brows(p: Plan) -> Part {
+    let c = clay(p)
+    let hh = p.hh
+    let man = 1.0 - p.who.sex
+    let n = Net { p: Vec.new(), spot: Vec.new(), w: Vec.new(), q: Vec.new() }
+    for s in [1.0f64, -1.0] {
+        let (path, out, ws): (Vec<bleedner.math.V3>, Vec<bleedner.math.V3>, Vec<f64>) = (Vec.new(), Vec.new(), Vec.new())
+        for i in 0..9 {
+            let u = i.to_f64() / 8.0
+            let x: f64 = mix(0.055, 0.225, u)
+            let z: f64 = mix(0.562, 0.575, p.who.sex) + 0.024 * bleedner.elementary.sin(PI * bleedner.math.fmin(u * 0.85 + 0.05, 1.0)) - 0.012 * u + 0.020 * p.who.young() * (1.0 - u)
+            let q = c.cast(HEAD, p.h(x, -0.75, z), V(0.0, 1.0, 0.0))
+            path.push(V(q.x * s, q.y - 0.001 * hh, q.z))
+            out.push(V(0.55 * s * u, -1.0, 0.25).norm())
+            ws.push(mix(0.011, 0.0165, man) * hh * (0.75 + 0.35 * bleedner.elementary.sin(PI * u)) * (1.0 - 0.8 * step(0.55, 1.0, u)))
+        }
+        lock(mut n, path, out, ws, 0.55, head_share(), 0.5)
+        // Lashes: a dark line on the edge of the upper lid, that turns with it.
+        path.clear()
+        out.clear()
+        ws.clear()
+        let w: [f32; 32] = [0.0f32; 32]
+        w[if s > 0.0 { 30u64 } else { 31u64 }] = 1.0f32
+        for i in 0..11 {
+            let u = i.to_f64() / 10.0
+            let a: f64 = mix(168.0, 4.0, u)
+            let far: f64 = mix(0.03, 0.10, p.who.sex) * step(0.1, 0.9, u) + 0.02
+            let q = lid(p, a, 1.02, 1.075 + far)
+            path.push(V(q.x * s, q.y, q.z))
+            let e = lid(p, a, 1.02, 1.0).sub(p.eye).norm()
+            out.push(V(e.x * s, e.y, e.z))
+            ws.push(p.er * mix(0.040, 0.065, p.who.sex) * (0.35 + 0.65 * bleedner.elementary.sin(PI * bleedner.math.fmin(u * 0.9 + 0.06, 1.0))))
+        }
+        lock(mut n, path, out, ws, 0.9, w, 0.5)
+    }
+    let o = part_of(n)
+    o.m.orient()
+    o.m.smooth = 60.0
+    o
+}
+
+fn beard(p: Plan, w: Want) -> Part {
+    let c = clay(p)
+    let hh = p.hh
+    let long: f64 = (if w.length >= 0.0 { w.length } else { 0.25 }) * hh
+    let n = Net { p: Vec.new(), spot: Vec.new(), w: Vec.new(), q: Vec.new() }
+    let (path, out, ws): (Vec<bleedner.math.V3>, Vec<bleedner.math.V3>, Vec<f64>) = (Vec.new(), Vec.new(), Vec.new())
+    let count: u64 = 120
+    for i in 0..count {
+        let t = (i.to_f64() + 0.5) / count.to_f64()
+        let (r0, r1) = (bleedner.lang.rand(i.to_f64(), 31.0), bleedner.lang.rand(i.to_f64(), 32.0))
+        // Over the jaw from ear to ear, the lowest first.
+        let a = -86.0 + 172.0 * (i.to_f64() * 0.618034 - (i.to_f64() * 0.618034).floor())
+        let edge: f64 = mix(0.115, 0.40, step(18.0, 86.0, a.abs()))
+        let z: f64 = mix(-0.02, edge, t)
+        let d = V(sind(a), -cosd(a), 0.0)
+        let at = c.cast(HEAD, p.h(d.x * 0.75, -0.02 + d.y * 0.75, bleedner.math.fmax(z, 0.03)), d.neg())
+        path.clear()
+        out.clear()
+        ws.clear()
+        let mid = cosd(a)
+        let l = long * (0.35 + 0.65 * mid * mid) * mix(0.85, 1.1, r1) + 0.06 * hh
+        comb(p, c, at, V(-0.25 * sind(a), -0.35 * mid, -1.0), l, 0.3, (0.020 + 0.03 * t) * hh, 0.15, r0, mut path, mut out)
+        for j in 0..path.len() {
+            let u = j.to_f64() / (path.len() - 1).to_f64()
+            ws.push(0.042 * hh * bleedner.math.fmax((0.6 + 0.4 * step(0.0, 0.3, u)) * (1.0 - step(0.5, 1.03, u)), 0.04))
+        }
+        // It opens with the jaw.
+        let h = head_share()
+        h[5] = (0.9 * step(70.0, 35.0, a.abs())).to_f32()
+        h[4] = 1.0f32 - h[5]
+        lock(mut n, path, out, ws, 0.45, h, t)
+    }
+    for s in [1.0f64, -1.0] {
+        for i in 0..4 {
+            path.clear()
+            out.clear()
+            ws.clear()
+            for j in 0..8 {
+                let u = j.to_f64() / 7.0
+                let q = c.cast(HEAD, p.h(0.008 + 0.150 * u, -0.75, 0.240 - 0.008 * i.to_f64() - (0.075 + 0.5 * long / hh * 0.3) * u * u), V(0.0, 1.0, 0.0))
+                path.push(V(q.x * s, q.y - (0.010 + 0.004 * i.to_f64()) * hh, q.z))
+                out.push(V(0.6 * u * s, -1.0, 0.1).norm())
+                ws.push(0.024 * hh * bleedner.math.fmax((0.7 + 0.3 * step(0.0, 0.3, u)) * (1.0 - step(0.5, 1.03, u)), 0.05))
+            }
+            lock(mut n, path, out, ws, 0.6, head_share(), 0.5)
+        }
+    }
+    let o = part_of(n)
+    o.m.smooth = 60.0
+    o
+}
+
+/// The name of bone `i` of those that the shares are for.
+pub fn bone(i: u64) -> str {
+    if i < 6 {
+        return bleedner.text.nth(MIDDLE, i)
+    }
+    bleedner.text.cat2(bleedner.text.nth(SIDED, (i - 6) / 2), if i % 2 == 0 { "_l" } else { "_r" })
+}

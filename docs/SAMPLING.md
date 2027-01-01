@@ -59,6 +59,8 @@ Times are medians of 7 runs, and still uncertain by up to 10 %: a gain of less t
 - `--fast` draws without samples; a warning says so.
 - The light on snowflakes and raindrops is sampled in the usual way; the scene behind them is not.
 
+Intel's denoiser in place of ours: [DENOISER.md](DENOISER.md).
+
 ## The denoiser: an idea for later
 
 Most of the noise that the denoiser leaves is on edges and in fine texture. At night much of it is around lit windows: the
@@ -156,3 +158,10 @@ RX 7900 GRE at 1920x1080, two seeds):
 
 The mean brightness stays within 0.1 of 255 of what it was, but for the things that glow (0.2 darker with 16 samples) and the room with the sun
 (0.2 darker with 48): where noise is left, the denoiser takes the brightest specks away. Nothing of this has run on another card.
+
+# The shape of a pixel
+
+Samples are spread evenly over a pixel. Blender spreads them like a Blackman-Harris filter 1.5 pixels wide. We tried that by drawing
+the place of each sample from it, which costs nothing: it is narrower than an even pixel, not wider. Textures and edges get 4 to 8 %
+harder, but thin bright lines turn into beads, edges of bright things have fewer tones in between, and the denoiser is further off
+at edges (thin lines 3.54 of 255 in place of 2.83, 64 samples). So it stays even.

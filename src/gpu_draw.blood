@@ -23,6 +23,8 @@ pub struct Plan {
     pub gets: Vec<(u64, u64)>,
     /// Whether it begins a picture, and whether it ends it. In between, what the lane has on the card stays there.
     pub first: bool,
+    /// Whether its materials are for the kernels that know rich.blood.
+    pub looks: bool,
     pub last: bool,
 }
 
@@ -90,6 +92,8 @@ struct Sheet {
 /// The kernels of the drawing on a card, and for each lane its places.
 struct Easel {
     kernels: [u64; 19],
+    /// The same, of the set that knows the patterns and layers of rich.blood; 0 until a scene has some.
+    looks: [u64; 19],
     job: u64,
     sheets: Vec<Vec<Sheet>>,
     /// Which lanes are in the middle of a picture.
@@ -98,7 +102,7 @@ struct Easel {
     turns: u64,
 }
 
-fn Easel.new() -> Easel { Easel { kernels: [0u64; 19], job: 0, sheets: Vec.new(), open: Vec.new(), turns: 0 } }
+fn Easel.new() -> Easel { Easel { kernels: [0u64; 19], looks: [0u64; 19], job: 0, sheets: Vec.new(), open: Vec.new(), turns: 0 } }
 
 /// The error of a card that is full only as long as other pictures are being drawn: after a `Gpu.rest` it may have room.
 pub const BUSY: str = "the card is full of other pictures"
@@ -107,8 +111,8 @@ pub const BUSY: str = "the card is full of other pictures"
 pub const LOST: str = "the card no longer has the scene"
 
 /// The kernels of the drawing.
-priv fn Driver.load_draws(d: Driver, id: i32, e: Settings) -> Result<[u64; 19], str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
-    let (module, _) = d.module(id, "draw", e)?
+priv fn Driver.load_draws(d: Driver, id: i32, set: str, e: Settings) -> Result<[u64; 19], str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    let (module, _) = d.module(id, set, e)?
     let found: [u64; 19] = [0u64; 19]
     for i in 0..DRAWS.len() {
         let f = 0u64
@@ -231,7 +235,7 @@ fn Loaded.set_up(mut g: Loaded, e: Settings) -> Result<(), str> needs { C, Card,
         }
     }
     if g.easel.kernels[0] == 0 {
-        g.easel.kernels = d.load_draws(g.card.id, e)?
+        g.easel.kernels = d.load_draws(g.card.id, "draw", e)?
         if e.told {
             tell("kernels draw ready", start)
         }
@@ -262,6 +266,9 @@ priv fn Loaded.draw(mut g: Loaded, move p: Plan, lane: u64, e: Settings) -> Resu
     g.set_up(e)?
     let start = std.perf.now_ns()
     let d = g.card.driver
+    if p.looks && g.easel.looks[0] == 0 {
+        g.easel.looks = d.load_draws(g.card.id, "drawlook", e)?
+    }
     while g.easel.sheets.len() <= lane {
         g.easel.sheets.push(Vec.new())
         g.easel.open.push(false)
@@ -348,7 +355,8 @@ priv fn Loaded.draw(mut g: Loaded, move p: Plan, lane: u64, e: Settings) -> Resu
         let _ = C.fill_words(g.easel.job, j, size(DRAW_JOB * 4))
         let args: [u64; 1] = [g.easel.job]
         let t = std.perf.now_ns()
-        d.ok(Card.launch(d.launch, g.easel.kernels[r.kernel], r.x.to_u32(), r.y.to_u32(), 1, 64, 1, 1, 0, 0, args, 0), DRAWS[r.kernel])?
+        let code = if p.looks { g.easel.looks[r.kernel] } else { g.easel.kernels[r.kernel] }
+        d.ok(Card.launch(d.launch, code, r.x.to_u32(), r.y.to_u32(), 1, 64, 1, 1, 0, 0, args, 0), DRAWS[r.kernel])?
         if e.told {
             g.finished(DRAWS[r.kernel])?
             std.sys.Stdio.eprintln(bleedner.text.cat8("gpu: ", DRAWS[r.kernel].clone(), " ", r.x, " x ", r.y, " groups: ", bleedner.text.cat2(bleedner.text.fixed(ms(t), 3), " ms")))
@@ -651,8 +659,8 @@ fn Easel.enough(mut kept: Easel, b: [u8]) -> Result<bool, str> {
     .Ok(false)
 }
 
-fn new_plan(config: Vec<u32>) -> bleedner.gpu.Plan {
-    bleedner.gpu.Plan { config: config.clone(), puts: Vec.new(), known: Vec.new(), maps: .None, rooms: Vec.new(), runs: Vec.new(), gets: Vec.new(), first: false, last: false }
+fn new_plan(config: Vec<u32>, looks: bool) -> bleedner.gpu.Plan {
+    bleedner.gpu.Plan { config: config.clone(), puts: Vec.new(), known: Vec.new(), maps: .None, rooms: Vec.new(), runs: Vec.new(), gets: Vec.new(), first: false, looks, last: false }
 }
 
 /// From how many pixels on a single picture is drawn sooner with a card, its start included. Measured with a Radeon RX 7900
@@ -690,6 +698,7 @@ fn gpu_sketch_once(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h
     // What is on the card by this number is not even packed.
     let bare = number != 0 && kept.sent == number
     let packed = gpu_pack(c, cam, rs, w, h, 8, 1.0, 0.0, bare)?
+    let looks = packed.looks
     let ntris = c.bvh.tris.len()
     kept.setups = std.num.max(kept.setups, ntris * 2)
     kept.nodes = std.num.max(kept.nodes, ntris * 8)
@@ -746,7 +755,7 @@ fn gpu_sketch_once(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h
     let turn = 0u64
     let sent = false
     loop {
-        let p = new_plan(config)
+        let p = new_plan(config, looks)
         p.first = true
         if !sent {
             for q in [(0u64, PACK_CORNERS), (1u64, PACK_NORMALS), (2u64, PACK_EDGES), (3u64, PACK_MATERIALS), (5u64, PACK_IMAGES), (6u64, PACK_PIXELS)] {
@@ -806,7 +815,7 @@ fn gpu_sketch_once(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h
     let known: Vec<u32> = Vec.new()
     let room = 0u64
     loop {
-        let p = new_plan(config)
+        let p = new_plan(config, looks)
         p.puts.push((G_VIEWS, first.clone()))
         p.rooms.push((G_MAPS, at * 4))
         sorting(kept, 1, 6, tiles, at, ntris, mut p)
@@ -886,7 +895,7 @@ fn gpu_sketch_once(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h
     }
     turn = 0
     loop {
-        let p = new_plan(config)
+        let p = new_plan(config, looks)
         // Not before all are drawn is it known what the maps have.
         p.maps = .Some(Vec.new())
         p.puts.push((G_VIEWS, first.clone()))
@@ -938,7 +947,7 @@ fn gpu_sketch_once(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h
     }
 
     // The picture: what is solid, and then the two nearest layers of what is seen through, the farther first.
-    let p = new_plan(config)
+    let p = new_plan(config, looks)
     p.maps = .Some(laid.told(base))
     p.puts.push((G_STAGE, put_stage(st, 7, kinds)))
     let across = w / 4 + 5
@@ -1026,7 +1035,7 @@ fn gpu_print(s: Sketch, rs: bleedner.lang.RenderSettings, w: u64, h: u64, exposu
     let glow = if s.clear || !(bloom > 0.0) { 0.0 } else { bleedner.math.fmin(bloom, 1.0) }
     let lens = if s.clear { 0.0 } else { rs.lens }
     let set: [u32; 4] = [word(exposure), word(rs.tonemap.to_f64()), word(glow), word(lens)]
-    let p = new_plan(s.config)
+    let p = new_plan(s.config, false)
     let x = (w + 7) / 8
     let y = (h + 7) / 8
     let runs: Vec<(u64, u64)> = Vec.new()

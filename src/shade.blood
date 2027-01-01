@@ -613,10 +613,17 @@ fn look_at<L: Lattice>(mut l: L, m: bleedner.mesh.Material, pw: bleedner.math.V3
         base = pr.0
         rough = pr.1
         nn = pr.2
+        // A bump or a normal map can turn the normal away from the viewer, which shades black: as render.blood does before
+        // it, tilt it back just past perpendicular. The kernels do the same.
+        let cv = -nn.dot(d)
+        if cv < 0.02 {
+            nn = nn.sub(d.mul(0.02 - cv)).norm()
+        }
         coat = pr.3
     }
     let bt = if m.brush == 1u8 {
-        bleedner.math.v3(pw.x - tex.0.x, pw.y - tex.0.y, 0.0)
+        // Across the grooves, which go round: told by them, as the way out from the axis has no part along the surface where a ball is widest.
+        bleedner.math.v3(tex.0.y - pw.y, pw.x - tex.0.x, 0.0).cross(nn)
     } else if m.brush == 2u8 {
         bleedner.math.vf(0.0, 0.0, 1.0).cross(bleedner.math.v3(pw.x - tex.0.x, pw.y - tex.0.y, 0.0))
     } else {
@@ -812,7 +819,9 @@ fn photo(m: bleedner.mesh.Material, imgs: Vec<bleedner.mesh.Img>, p: bleedner.ma
         r_coat = tri(imgs, p, n, ts, uv, m.ti[3].to_u64(), bleedner.math.V3.zero()).lum()
     }
     let k = if m.ti[4] > 0u8 { 4u64 } else { 2u64 }
-    if m.ti[k] > 0u8 {
+    if k == 4 && uv[0].z <= 0.0 {
+        r_n = n.sub(boxed_slope(imgs[m.ti[4].to_u64() - 1], p, n, ts, uv).mul(if m.bump > 0.0 { m.bump } else { 1.0 })).norm()
+    } else if m.ti[k] > 0u8 {
         let t12 = if uv[0].z > 0.0 { (uv[1], uv[2]) } else { onb(n) }
         let t1 = t12.0
         let t2 = t12.1
@@ -827,6 +836,29 @@ fn photo(m: bleedner.mesh.Material, imgs: Vec<bleedner.mesh.Img>, p: bleedner.ma
         r_n = n.sub(t1.mul(g.x).add(t2.mul(g.y)).mul(g.z)).norm()
     }
     (r_base, r_rough, r_n, r_coat)
+}
+
+/// How steep the surface is that a normal map boxed on it shows: of each of the three sides the slopes along its own two axes, as much
+/// as the surface faces there.
+@inline(never)
+fn boxed_slope(im: bleedner.mesh.Img, p: bleedner.math.V3, n: bleedner.math.V3, s: f64, uv: [bleedner.math.V3; 4]) -> bleedner.math.V3 {
+    let p0 = p.mul(1.0 / if s < 0.0 { 1.0 } else { s })
+    let q = p0.mul(31.0)
+    let p1 = if uv[0].z < 0.0 { bleedner.math.v3(q.x.floor(), q.y.floor(), q.z.floor()).mul(1.0 / 31.0) } else { p0 }
+    let a0 = n.hadamard(n)
+    let a = a0.hadamard(a0)
+    let g = bleedner.math.V3.zero()
+    for k in 0..3 {
+        let w = a.axis(k)
+        if w > 1e-3 {
+            let c = texel(im, p1.axis(if k == 0 { 1 } else { 0 }), p1.axis(if k == 2 { 1 } else { 2 }))
+            let z = w / bleedner.math.fmax(c.z - 0.5, 1e-3)
+            let (u, v) = ((0.5 - c.x) * z, (0.5 - c.y) * z)
+            g = g.add(if k == 0 { bleedner.math.v3(0.0, u, v) } else if k == 1 { bleedner.math.v3(u, 0.0, v) } else { bleedner.math.v3(u, v, 0.0) })
+        }
+    }
+    let g = g.mul(1.0 / (a.x + a.y + a.z))
+    g.sub(n.mul(g.dot(n)))
 }
 
 /// Triplanar (box) lookup of picture i (1-based) at world point p moved by `off` texels: one

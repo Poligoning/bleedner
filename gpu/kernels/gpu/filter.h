@@ -3,6 +3,8 @@
 // 3 by 3 of neighbours are nearly the same, so here a group works out each distance once, for its pixels and a rim of one,
 // and keeps them in its own memory: 25 times 100 for 64 pixels, 39 for each. What is added up is the same, in the same
 // order; only the last bit may differ, as a sum is no longer rounded together with its last product.
+// Where the 3 by 3 are `gap` pixels apart, so are the pixels of a group: gap by gap groups lie within each other, in a square
+// of 8 * gap pixels, and the distances that a group needs are as many as ever. Work.run in src/gpu.blood launches whole squares.
 #ifdef BLEEDNER_CARD
 __attribute__((shared, loader_uninitialized)) static float apart_[25][100];
 
@@ -17,37 +19,40 @@ FN void group_wait() {
 }
 
 FN void filter_group(const Config &cfg, const Output *pixels, const float4 *src, float4 *dst, const float4 *guides,
-                     uint spacing, uint more, uint2 first, uint lane) {
+                     uint spacing, uint more, uint2 group, uint lane) {
     const uint2 size = cfg.frame.xy;
-    // The distances: of cell (x, y) of 10 by 10, whose pixel is `first` - 1 + (x, y).
+    const uint gap = patch_gap(spacing);
+    const bool allow = (more & 1u) != 0u, late = (more & LATE) != 0u;
+    const uint2 first = uint2(group.x / gap * gap * 8u + group.x % gap, group.y / gap * gap * 8u + group.y % gap);
+    // The distances: of cell (x, y) of 10 by 10, whose pixel is `first` + gap * (x - 1, y - 1).
     for (uint k = lane; k < 100u; k += 64u) {
-        const uint2 a = uint2(first.x + k % 10u - 1u, first.y + k / 10u - 1u);  // below 0 is far above the size
+        const uint2 a = uint2(first.x + gap * (k % 10u) - gap, first.y + gap * (k / 10u) - gap);  // below 0 is far above the size
         if (any(a >= size)) continue;
         const uint ai = a.y * size.x + a.x;
         float4 u = src[ai];
-        if (more != 0u) u.w *= guides[ai].z;
-        const float uu = dot(u.xyz, u.xyz);
-        for (uint t = 0; t < 25u; ++t) {
+        if (allow) u.w *= guides[ai].z;
+        const float known = guides[ai].z;
+        for (uint t = 1; t < 24u; ++t) {
+            if (no_tap(t) || t == 12u) continue;
             const uint2 b = uint2(a.x + uint((int(t % 5u) - 2) * int(spacing)), a.y + uint((int(t / 5u) - 2) * int(spacing)));
             if (any(b >= size)) continue;
             const uint bi = b.y * size.x + b.x;
             float4 v = src[bi];
-            if (more != 0u) v.w *= guides[bi].z;
-            const float3 e = u.xyz - v.xyz;
-            apart_[t][k] = (dot(e, e) - u.w - min(u.w, v.w)) / (0.5f * (u.w + v.w) + 2e-4f * (uu + dot(v.xyz, v.xyz)) + 3e-6f);
+            if (allow) v.w *= guides[bi].z;
+            apart_[t][k] = light_apart(u, v, known, late);
         }
     }
     group_wait();
-    const uint2 xy = first + uint2(lane & 7u, lane >> 3);
+    const uint2 xy = first + gap * uint2(lane & 7u, lane >> 3);
     if (any(xy >= size)) return;
     const uint i = xy.y * size.x + xy.x, cell = ((lane >> 3) + 1u) * 10u + (lane & 7u) + 1u;
     const float inv = pixels[i].albedo.w;
     const float4 own = guides[i];
-    const float allowed = more != 0u ? own.z : 1.0f;
+    const float allowed = allow ? own.z : 1.0f;
     const float4 p = src[i] * float4(1.0f, 1.0f, 1.0f, allowed);
     const float3 pa = pixels[i].albedo.xyz * inv, pn = pixels[i].normal.xyz * inv;
     const float level = 1e-4f + dot(p.xyz, p.xyz);
-    const float strict = (level + 2.0f * p.w) / (level + 5.0f * p.w);
+    const float strict = (level + 2.0f * p.w) / (level + 5.0f * p.w) * (late ? own.w : 1.0f);
     const float taps[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
     float3 sum = 0.0f;
     float weightSum = 0.0f, variance = 0.0f;
@@ -55,12 +60,21 @@ FN void filter_group(const Config &cfg, const Output *pixels, const float4 *src,
         for (int tx = -2; tx <= 2; ++tx) {
             const int2 shift = int2(tx, ty) * int(spacing);
             const uint2 at = uint2(int2(xy) + shift);
-            if (any(at >= size)) continue;
-            const uint j = at.y * size.x + at.x, t = uint((ty + 2) * 5 + tx + 2);
+            const uint t = uint((ty + 2) * 5 + tx + 2);
+            if (any(at >= size) || no_tap(t)) continue;
+            const uint j = at.y * size.x + at.x;
             float d = 0.0f, count = 0.0f;
+            if (t == 12u) {
+                // The pixel itself is as like itself as can be.
+                const float g = taps[2] * taps[2];
+                sum += g * src[i].xyz;
+                variance += g * g * p.w;
+                weightSum += g;
+                continue;
+            }
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
-                    const uint2 a = uint2(int2(xy) + int2(dx, dy)), b = uint2(int2(a) + shift);
+                    const uint2 a = uint2(int2(xy) + int2(dx, dy) * int(gap)), b = uint2(int2(a) + shift);
                     if (any(a >= size) || any(b >= size)) continue;
                     d += apart_[t][uint(int(cell) + dy * 10 + dx)];
                     count += 1.0f;
@@ -73,7 +87,7 @@ FN void filter_group(const Config &cfg, const Output *pixels, const float4 *src,
             g *= g;
             g *= g * taps[tx + 2] * taps[ty + 2];
             sum += g * q.xyz;
-            variance += g * g * q.w * (more != 0u ? there.z : 1.0f);
+            variance += g * g * q.w * (allow ? there.z : 1.0f);
             weightSum += g;
         }
     }

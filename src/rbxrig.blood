@@ -1,0 +1,1060 @@
+// Characters for Roblox: the bones of a skinned GLB, and clips as the script for Studio gets them.
+//
+// The GLB has the bones at rest and no clips: Studio's importer would upload those. The clips go into the .luau as turns of
+// our bones from rest, and the script there makes KeyframeSequences of them for the bones that it finds.
+// How a turn becomes one of Roblox's is derived in docs/ROBLOX.md, "How the turns are worked out".
+
+namespace bleedner.rbxrig
+
+/// The parts that move with one skeleton, as `export` has them, and the clips.
+pub struct Cast {
+    /// One for each part that is written, in their order.
+    pub takes: Vec<bleedner.export.Take>,
+    pub spans: Vec<bleedner.lang.Clip>,
+    pub fps: u64,
+}
+
+/// The skeleton of take `t` in frame `f`.
+fn posed(t: bleedner.export.Take, f: u64) -> bleedner.rig.Rig {
+    match t.poses[f] {
+        bleedner.lang.Value.Rig(r) => r.view().to_owned(),
+        _ => bleedner.rig.Rig { names: "", who: bleedner.people.NOBODY, like: 0, bones: Vec.new() },
+    }
+}
+
+/// Which of `takes` belong to the character: those that move as the largest does. The others are false.
+pub fn together(takes: Vec<bleedner.export.Take>) -> Vec<bool> {
+    let most = 0u64
+    let key = 0u64
+    for t in takes {
+        if !t.poses.is_empty() && t.rest.verts.len() > most {
+            most = t.rest.verts.len()
+            key = t.key
+        }
+    }
+    let out: Vec<bool> = Vec.new()
+    for t in takes {
+        out.push(most > 0 && !t.poses.is_empty() && t.key == key)
+    }
+    out
+}
+
+/// The shares of the vertices of `t` at rest.
+pub fn shares(t: bleedner.export.Take) -> Vec<bleedner.rig.Share> {
+    let out: Vec<bleedner.rig.Share> = Vec.new()
+    if bleedner.mesh.Material.bind(t.rest.mat.view()) is .Some(b) {
+        for r in b.rest {
+            out.push(r.s)
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ bones of the file
+
+/// A joint of the file: its name, its place in studs with Y up, and the one above it, NONE for the root.
+struct Joint {
+    name: str,
+    at: bleedner.math.V3,
+    up: u64,
+}
+
+const NONE: u64 = std.u64.MAX
+
+/// The bones of the file, the root first, and the joint of each bone and half bone of the skeleton.
+pub struct Bones {
+    pub joints: Vec<Joint>,
+    /// From the bone count up those of half bones. NONE: it moves nothing and is left out.
+    pub slot: Vec<u64>,
+    /// Lines for the script: every bone of the skeleton.
+    pub lines: str,
+}
+
+/// Those of the skeleton of `t` that move a vertex by `all`, and what they hang on. `k`: studs in a unit.
+pub fn bones(t: bleedner.export.Take, all: Vec<Vec<bleedner.rig.Share>>, k: f64) -> Bones {
+    let rig = posed(t, 0)
+    let n = rig.bones.len()
+    let used: Vec<bool> = bleedner.math.filled(n * 2, false)
+    for some in all {
+        for s in some {
+            let j = 0u64
+            while j < 4 {
+                let b = s.b[j].to_u64()
+                if s.w[j] > 0.0 && b < n * 2 {
+                    used[b] = true
+                }
+                j += 1
+            }
+        }
+    }
+    let half: Vec<bool> = bleedner.math.filled(n, false)
+    // A socket, and any other end that moves nothing: a place to hold things by.
+    let place: Vec<bool> = bleedner.math.filled(n, true)
+    for b in rig.bones {
+        if b.up < n {
+            place[b.up] = false
+        }
+    }
+    // Parents come first, so from the last on all that hangs on a bone is known.
+    let i = n
+    while i > 0 {
+        i -= 1
+        half[i] = used[n + i]
+        let b = rig.get(i)
+        place[i] = place[i] && !used[i] && !half[i] && i > 0
+        used[i] = used[i] || place[i]
+        if (used[i] || half[i]) && b.up < n {
+            used[b.up] = true
+        }
+    }
+    let out = Bones { joints: Vec.new(), slot: bleedner.math.filled(n * 2, NONE), lines: "" }
+    // Roblox wants a root at the origin that moves no vertex.
+    let own = rig.base() == 0
+    out.joints.push(Joint { name: if own { rig.alias(0) } else { free("root", rig) }, at: bleedner.math.V3.zero(), up: NONE })
+    i = 0
+    while i < n * 2 {
+        let b = rig.get(i % n)
+        if i == 0 && own {
+            out.slot[0] = 0
+        } else if used[i] {
+            let up = if b.up < n && out.slot[b.up] != NONE { out.slot[b.up] } else { 0u64 }
+            out.slot[i] = out.joints.len()
+            out.joints.push(Joint { name: bleedner.text.cat2(rig.alias(i % n), if i < n { "" } else { "_half" }), at: bleedner.export.yup(b.head.mul(k)), up })
+        }
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let b = rig.get(i)
+        let what = if half[i] { "h" } else if place[i] { "s" } else { "-" }
+        bleedner.text.put6(mut out.lines, "J ", word(rig.alias(i)), " ", if b.up < n { b.up + 1 } else { 0u64 }, " ", what)
+        bleedner.text.put3(mut out.lines, " ", bleedner.roblox.Nums { p: bleedner.export.yup(b.head.mul(k)) }, ";\n")
+        i += 1
+    }
+    out
+}
+
+/// The names that the bones of `t` have in the file, half bones too.
+pub fn called(t: bleedner.export.Take) -> Vec<str> {
+    let rig = posed(t, 0)
+    let out: Vec<str> = ["root", "Armature", "HumanoidRootPart"]
+    let i = 0u64
+    while i < rig.bones.len() {
+        out.push(rig.alias(i))
+        out.push(bleedner.text.cat2(rig.alias(i), "_half"))
+        i += 1
+    }
+    out
+}
+
+/// A name that no bone of `rig` has.
+fn free(want: str, rig: bleedner.rig.Rig) -> str {
+    let out = want.clone()
+    let i = 0u64
+    while i < rig.bones.len() {
+        if bleedner.text.lower(rig.alias(i)) == bleedner.text.lower(out) {
+            out.push("_0")
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// `s` as one word of the script's data.
+fn word(s: str) -> str {
+    s.replace(";", "_").replace("]", "_").replace(" ", "_")
+}
+
+/// The nodes of the bones, the first of them number `from`, each after a comma; and the joints of the skin.
+pub fn nodes(b: Bones, from: u64) -> (str, str) {
+    let out = bleedner.text.cat3(",{\"name\":\"Armature\",\"children\":[", from + 1, "]}")
+    let list = ""
+    let i = 0u64
+    while i < b.joints.len() {
+        let j: view Joint = b.joints[i]
+        let at = if j.up == NONE { j.at } else { j.at.sub(b.joints[j.up].at) }
+        bleedner.text.put3(mut out, ",{\"name\":", bleedner.text.quoted(j.name, true), bleedner.roblox.Shift { p: at })
+        let kids = ""
+        let c = i + 1
+        while c < b.joints.len() {
+            if b.joints[c].up == i {
+                bleedner.text.put2(mut kids, bleedner.text.sep(), from + 1 + c)
+            }
+            c += 1
+        }
+        if !kids.is_empty() {
+            bleedner.text.put3(mut out, ",\"children\":[", kids, "]")
+        }
+        out.push("}")
+        bleedner.text.put2(mut list, bleedner.text.sep(), from + 1 + i)
+        i += 1
+    }
+    (out, list)
+}
+
+/// The inverse bind matrices: all joints rest with the axes of the file, so each only moves its joint to the origin.
+pub fn binds(b: Bones, mut bin: Vec<u8>) {
+    for j in b.joints {
+        for x in [1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0 - j.at.x, 0.0 - j.at.y, 0.0 - j.at.z, 1.0] {
+            bin.push_u32_le((x + 0.0).to_f32().to_bits())
+        }
+    }
+}
+
+// ------------------------------------------------------------------ clips
+
+/// How a joint stands in a frame: a turn and a shift from rest.
+@derive(Copy)
+struct Stand {
+    q: bleedner.rig.Quat,
+    v: bleedner.math.V3,
+}
+
+/// Which clips stand in for what: of what priority one is, by its name and whether it repeats.
+fn priority(c: bleedner.lang.Clip, loops: bool) -> str {
+    let w = bleedner.text.lower(c.name)
+    let stem = w.clone()
+    let i = 0u64
+    while i < w.len() {
+        if w.byte(i) == 95u8 || w.byte(i) == 32u8 {
+            stem = w[0..i].clone()
+            break
+        }
+        i += 1
+    }
+    if stem == "idle" || stem == "sit" {
+        return "Idle"
+    }
+    if bleedner.text.among(stem, " walk run crouch climb swim fall jump turn flap glide fly ") || loops && c.speed > 0.0 {
+        return "Movement"
+    }
+    "Action"
+}
+
+/// The most that the two stand apart: of the turn by its four numbers, and of the shift in studs.
+fn apart(a: Stand, b: Stand) -> (f64, f64) {
+    let s = if a.q.w * b.q.w + a.q.v.dot(b.q.v) < 0.0 { -1.0 } else { 1.0 }
+    let d = a.q.v.sub(b.q.v.mul(s))
+    (bleedner.math.fmax(bleedner.math.fmax(d.x.abs(), d.y.abs()), bleedner.math.fmax(d.z.abs(), (a.q.w - b.q.w * s).abs())), a.v.sub(b.v).len())
+}
+
+/// The turns may be this far off between two keys, 0.1 degrees, and the shifts 0.004 studs.
+const TURN: f64 = 0.001
+const SHIFT: f64 = 0.004
+
+/// The frames of `all` that are kept as keys: between those the others lie on the way.
+fn keys(all: Vec<Vec<Stand>>) -> Vec<u64> {
+    let out: Vec<u64> = [0u64]
+    let n = all.len()
+    let f = 1u64
+    while f < n {
+        let k = out[out.len() - 1]
+        let ok = f + 1 < n && f + 1 - k < 16
+        let m = k + 1
+        while ok && m <= f {
+            let x = (m - k).to_f64() / (f + 1 - k).to_f64()
+            let j = 0u64
+            while ok && j < all[m].len() {
+                let a = all[k][j]
+                let b = all[f + 1][j]
+                let (t, s) = apart(Stand { q: a.q.toward(b.q, x), v: a.v.lerp(b.v, x) }, all[m][j])
+                ok = t < TURN && s < SHIFT
+                j += 1
+            }
+            m += 1
+        }
+        if !ok {
+            out.push(f)
+        }
+        f += 1
+    }
+    out
+}
+
+/// A number from -1 to 1 as two digits; 0 is one of those that they can say.
+fn two(x: f64, mut out: str) {
+    let n = ((bleedner.math.clamp(x, -1.0, 1.0) + 1.0) * 2047.0).round().to_u64()
+    out.push(bleedner.roblox.DIGITS[n / 64..n / 64 + 1])
+    out.push(bleedner.roblox.DIGITS[n % 64..n % 64 + 1])
+}
+
+/// A turn as seven digits: which of x, y, z, w is the largest, and the other three as parts of the square root of 1/2.
+fn seven(q: bleedner.rig.Quat, mut out: str) {
+    let c: [f64; 4] = [q.v.x, q.v.y, q.v.z, q.w]
+    let big = 0u64
+    let i = 1u64
+    while i < 4 {
+        if c[i].abs() > c[big].abs() {
+            big = i
+        }
+        i += 1
+    }
+    bleedner.text.put1(mut out, big)
+    let s = if c[big] < 0.0 { -1.4142135623730951 } else { 1.4142135623730951 }
+    i = 0
+    while i < 4 {
+        if i != big {
+            two(c[i] * s, mut out)
+        }
+        i += 1
+    }
+}
+
+/// The numbers of the joints that `some` names, from 1 on, or "-".
+fn listed(some: Vec<u64>) -> str {
+    let out = ""
+    for j in some {
+        bleedner.text.put2(mut out, if out.is_empty() { "" } else { "," }, j + 1)
+    }
+    if out.is_empty() { "-" } else { out }
+}
+
+/// What is said of a clip that was written.
+struct Told {
+    line: str,
+    warn: Vec<str>,
+}
+
+/// Writes a clip, whose joints stand as `all` says in its frames, for the script:
+/// K name loop priority speed hold reach turning shifting; and for each key F seconds digits;
+/// `speed` is in studs a second. `all` ends on the frame where a repeat starts over.
+fn clip(c: bleedner.lang.Clip, name: str, mut all: Vec<Vec<Stand>>, speed: f64, fps: f64, named: bool, mut out: str) -> Told {
+    let told = Told { line: "", warn: Vec.new() }
+    let end = all.len() - 1
+    let open: (f64, f64) = (0.0, 0.0)
+    let j = 0u64
+    while j < all[0].len() {
+        let d = apart(all[0][j], all[end][j])
+        open = (bleedner.math.fmax(open.0, d.0), bleedner.math.fmax(open.1, d.1))
+        j += 1
+    }
+    let same = open.0 < 0.004 && open.1 < 0.02
+    let loops = if named { c.loops } else { same && end > 0 }
+    if loops && same {
+        let first = all[0].clone()
+        all[end] = first
+    } else if loops {
+        told.warn.push(bleedner.text.cat5("roblox: clip ", name.clone(), " does not end as it starts, so it jumps when it repeats: end it on its first pose, or tell clips(once=[\"", name.clone(), "\"])"))
+    } else if !named && end > 1 {
+        // The frame after the last may be past the end of the script's motion.
+        all.truncate(end)
+        end -= 1
+    }
+    // What only swings on a little, as a scarf, does not count.
+    let hold = !loops && end > 0 && (open.0 > 0.2 || open.1 > 0.5)
+    let turning: Vec<u64> = Vec.new()
+    let shifting: Vec<u64> = Vec.new()
+    let reach = 0.0
+    j = 0
+    while j < all[0].len() {
+        let t = 0.0
+        let s = 0.0
+        for f in all {
+            t = bleedner.math.fmax(t, f[j].q.v.len())
+            s = bleedner.math.fmax(s, f[j].v.len())
+        }
+        if t > 0.0003 {
+            turning.push(j)
+        }
+        if s > 0.0005 {
+            shifting.push(j)
+            reach = bleedner.math.fmax(reach, s)
+        }
+        j += 1
+    }
+    let prio = priority(c, loops)
+    bleedner.text.put8(mut out, "K ", word(name), if loops { " 1 " } else { " 0 " }, prio.clone(), " ", bleedner.roblox.short(speed, 3), if hold { " 1 " } else { " 0 " }, bleedner.roblox.short(reach + 0.001, 4))
+    bleedner.text.put5(mut out, " ", listed(turning), " ", listed(shifting), ";\n")
+    // The script rounds the reach as it is written here.
+    let wide = std.num.parse_f64(bleedner.roblox.short(reach + 0.001, 4)) ?? (reach + 0.001)
+    let some = keys(all)
+    for f in some {
+        bleedner.text.put3(mut out, "F ", bleedner.roblox.short(f.to_f64() / fps, 4), " ")
+        for j in turning {
+            seven(all[f][j].q, mut out)
+        }
+        for j in shifting {
+            let v = all[f][j].v.mul(1.0 / wide)
+            two(v.x, mut out)
+            two(v.y, mut out)
+            two(v.z, mut out)
+        }
+        out.push(";\n")
+    }
+    bleedner.text.put6(mut told.line, name.clone(), " ", bleedner.roblox.short(end.to_f64() / fps, 2), if loops { " s repeats, " } else if hold { " s and stays, " } else { " s once, " }, prio, if speed > 0.0 { bleedner.text.cat3(", ", bleedner.roblox.short(speed, 1), " studs/s") } else { "" })
+    told
+}
+
+/// The clips of the skeleton of `cast` for a custom character. Gives what to tell, and what is wrong.
+pub fn own(cast: Cast, which: u64, k: f64, title: str, mut out: str) -> (str, Vec<str>) {
+    let line = ""
+    let warn: Vec<str> = Vec.new()
+    for c in cast.spans {
+        let named = !c.name.is_empty()
+        let name = if named { c.name.clone() } else { title.clone() }
+        let all: Vec<Vec<Stand>> = Vec.new()
+        let f = 0u64
+        while f < c.n {
+            let rig = posed(cast.takes[which], c.at + f)
+            let some: Vec<Stand> = Vec.new()
+            for b in rig.bones {
+                some.push(Stand { q: bleedner.rig.Quat { w: b.q.w, v: bleedner.export.yup(b.q.v) }, v: bleedner.export.yup(b.mv.mul(k)) })
+            }
+            all.push(some)
+            f += 1
+        }
+        let away = 0.0
+        for s in all[0..all.len()] {
+            away = bleedner.math.fmax(away, bleedner.math.v3(s[0].v.x, 0.0, s[0].v.z).len())
+        }
+        let t = clip(c, name, mut all, c.speed * k, cast.fps.to_f64(), named, mut out)
+        bleedner.text.put2(mut line, if line.is_empty() { "" } else { "; " }, t.line)
+        for w in t.warn {
+            warn.push(w.clone())
+        }
+        if away > 3.0 {
+            warn.push(bleedner.text.cat5("roblox: clip ", name.clone(), " walks ", bleedner.roblox.short(away, 1), " studs away from where the model stands. In a game a script moves the model: leave out path= and travel="))
+        }
+    }
+    (line, warn)
+}
+
+// ------------------------------------------------------------------ R15
+
+/// The parts of Roblox's R15, each with the number of the one it hangs on (from 1 on) and the bone of ours that it follows.
+const PARTS: [(str, u64, str); 15] = [
+    ("LowerTorso", 0, "hips"), ("UpperTorso", 1, "chest"), ("Head", 2, "head"),
+    ("LeftUpperArm", 2, "arm_l"), ("LeftLowerArm", 4, "forearm_l"), ("LeftHand", 5, "hand_l"),
+    ("RightUpperArm", 2, "arm_r"), ("RightLowerArm", 7, "forearm_r"), ("RightHand", 8, "hand_r"),
+    ("LeftUpperLeg", 1, "thigh_l"), ("LeftLowerLeg", 10, "shin_l"), ("LeftFoot", 11, "foot_l"),
+    ("RightUpperLeg", 1, "thigh_r"), ("RightLowerLeg", 13, "shin_r"), ("RightFoot", 14, "foot_r"),
+]
+/// Studs from the hip to the knee and from there to the ankle in Roblox's blocky R15 reference character.
+const THIGH: f64 = 0.845
+const SHIN: f64 = 0.953
+
+/// Our axes (left +x, front -y, up +z) as those of a Roblox character (right +x, up +y, front -z).
+fn rbx(p: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(0.0 - p.x, p.z, p.y)
+}
+
+/// The shortest turn from straight down to the way `d`: R15 rests with its arms and legs hanging, ours do not quite.
+fn from_down(d: bleedner.math.V3) -> bleedner.rig.Quat {
+    let u = d.norm()
+    // down x u, and 1 + down . u
+    let q = bleedner.rig.Quat { w: 1.0 - u.z, v: bleedner.math.v3(u.y, 0.0 - u.x, 0.0) }
+    if q.w < 1e-6 { bleedner.rig.Quat { w: 0.0, v: bleedner.math.v3(0.0, 1.0, 0.0) } } else { q.unit() }
+}
+
+/// Where the pose of `rig` takes each bone: its turn from rest, and its joint.
+fn stands(rig: bleedner.rig.Rig) -> Vec<Stand> {
+    let out: Vec<Stand> = Vec.new()
+    for b in rig.bones {
+        let up = if b.up < out.len() { out[b.up] } else { Stand { q: bleedner.rig.Quat.one(), v: bleedner.math.V3.zero() } }
+        let from = if b.up < out.len() { rig.bones[b.up].head } else { bleedner.math.V3.zero() }
+        out.push(Stand { q: up.q.mul(b.q), v: up.v.add(up.q.turn(b.head.sub(from).add(b.mv))) })
+    }
+    out
+}
+
+/// The clips of a biped for the R15 of players, as the whole .luau for `title`. Gives what to tell and what is wrong too.
+pub fn r15(cast: Cast, which: u64, title: str) -> Result<(str, str, Vec<str>), str> {
+    let first = posed(cast.takes[which], 0)
+    let of: [u64; 15] = [0; 15]
+    let i = 0u64
+    while i < 15 {
+        match first.find(PARTS[i].2, false) {
+            .Some(b) => { of[i] = b },
+            .None => return .Err(bleedner.text.cat3("--r15 needs the bones of skeleton(\"biped\"), and this skeleton has no ", PARTS[i].2.clone(), ": a body of another build goes to Studio as a character of its own, with --roblox")),
+        }
+        i += 1
+    }
+    // How each of our bones lies at rest, from R15's rest.
+    let lies: Vec<bleedner.rig.Quat> = Vec.new()
+    i = 0
+    while i < 15 {
+        let b = first.get(of[i])
+        let to = b.tail
+        if (i >= 3 && i % 3 != 2) && i + 1 < 15 {
+            to = first.get(of[i + 1]).head
+        } else if first.find(bleedner.text.cat2("fingers_", if i == 5 { "l" } else { "r" }), false) is .Some(g) {
+            to = first.get(g).head
+        }
+        // Torso, head and feet rest alike in both.
+        lies.push(if i < 3 || i == 11 || i == 14 { bleedner.rig.Quat.one() } else { from_down(to.sub(b.head)) })
+        i += 1
+    }
+    let hips = first.get(of[0]).head
+    let leg = hips.z - (first.get(of[11]).head.z + first.get(of[14]).head.z) * 0.5
+    let back = first.get(of[1]).head.sub(hips)
+    if back.z < back.len() * 0.7 {
+        return .Err("--r15 needs the bones of skeleton(\"biped\") and a back that stands upright at rest: a body of another build goes to Studio as a character of its own, with --roblox")
+    }
+    if !(leg > 1e-9) {
+        return .Err("--r15 needs a biped that stands: its feet are not below its hips")
+    }
+    let scale = (THIGH + SHIN) / leg
+    let out = bleedner.text.cat3("--[[ ", title.clone(), R15_HEAD.clone())
+    i = 0
+    while i < 15 {
+        bleedner.text.put5(mut out, "J ", PARTS[i].0.clone(), " ", PARTS[i].1, " - 0 0 0;\n")
+        i += 1
+    }
+    let line = ""
+    let warn: Vec<str> = Vec.new()
+    for c in cast.spans {
+        let named = !c.name.is_empty()
+        let name = if named { c.name.clone() } else { title.clone() }
+        // Only what is above the waist, so that the legs go on walking.
+        let upper = bleedner.text.ends(bleedner.text.lower(name), "_upper")
+        let all: Vec<Vec<Stand>> = Vec.new()
+        let away = 0.0
+        let f = 0u64
+        while f < c.n {
+            let rig = posed(cast.takes[which], c.at + f)
+            let w = stands(rig)
+            // The turn of each part from R15's rest, in our axes.
+            let g: Vec<bleedner.rig.Quat> = Vec.new()
+            i = 0
+            while i < 15 {
+                g.push(if upper && (i == 0 || i > 8) { bleedner.rig.Quat.one() } else { w[of[i]].q.mul(lies[i]) })
+                i += 1
+            }
+            let move_ = if upper { bleedner.math.V3.zero() } else { w[of[0]].v.sub(hips).mul(scale) }
+            if !upper {
+                // R15's legs are not divided as ours: the lower foot is as high over the ground as ours is.
+                let ours = 1e300
+                let theirs = 1e300
+                for s in [9u64, 12u64] {
+                    let low = first.get(of[s + 2]).head.z
+                    ours = bleedner.math.fmin(ours, (w[of[s + 2]].v.z - low) * scale)
+                    let down = bleedner.math.v3(0.0, 0.0, -1.0)
+                    theirs = bleedner.math.fmin(theirs, g[s].turn(down).z * THIGH + g[s + 1].turn(down).z * SHIN + THIGH + SHIN)
+                }
+                move_.z = ours - theirs
+            }
+            away = bleedner.math.fmax(away, bleedner.math.v3(move_.x, move_.y, 0.0).len())
+            let some: Vec<Stand> = Vec.new()
+            i = 0
+            while i < 15 {
+                let q = if PARTS[i].1 == 0 { g[i] } else { g[PARTS[i].1 - 1].inv().mul(g[i]) }
+                some.push(Stand { q: bleedner.rig.Quat { w: q.w, v: rbx(q.v) }, v: if i == 0 { rbx(move_) } else { bleedner.math.V3.zero() } })
+                i += 1
+            }
+            all.push(some)
+            f += 1
+        }
+        let t = clip(c, name, mut all, c.speed * scale, cast.fps.to_f64(), named, mut out)
+        bleedner.text.put2(mut line, if line.is_empty() { "" } else { "; " }, t.line)
+        for w in t.warn {
+            warn.push(w.clone())
+        }
+        if away > 3.0 {
+            warn.push(bleedner.text.cat5("roblox: clip ", name.clone(), " takes the body ", bleedner.roblox.short(away, 1), " studs away from where the player stands. In a game the player moves it: leave out path= and travel="))
+        }
+    }
+    out.push("]]\n")
+    out.push(R15_LUAU.replace("@READ@", READ).replace("@EMOTES@", EMOTES.replace("@PLAY@", PLAY)).replace("@KEYS@", KEYS))
+    .Ok((out.replace("@NAME@", title), line, warn))
+}
+
+// ------------------------------------------------------------------ the scripts for Studio
+
+/// Reads the lines J, K and F of DATA. Like all of the script it has no line comments and no lines that depend on their end.
+const READ: str = r#"local joints, clips, value = {}, {}, {}
+local letters = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_."
+for i = 1, #letters do value[string.sub(letters, i, i)] = i - 1 end
+local function numbers(list)
+	local out = {}
+	for n in string.gmatch(list, "%d+") do table.insert(out, tonumber(n)) end
+	return out
+end
+for line in string.gmatch(DATA, "[^;]+") do
+	local f = {}
+	for word in string.gmatch(line, "%S+") do table.insert(f, word) end
+	if f[1] == "J" then
+		table.insert(joints, { name = f[2], up = tonumber(f[3]), kind = f[4], at = Vector3.new(tonumber(f[5]), tonumber(f[6]), tonumber(f[7])) })
+	elseif f[1] == "K" then
+		table.insert(clips, { name = f[2], loop = f[3] == "1", priority = f[4], speed = tonumber(f[5]), hold = f[6] == "1", reach = tonumber(f[7]), turns = numbers(f[8]), shifts = numbers(f[9]), keys = {} })
+	elseif f[1] == "F" then
+		table.insert(clips[#clips].keys, { at = tonumber(f[2]), text = f[3] or "" })
+	end
+end
+--[[ The turn (x, y, z, w) and the shift of each joint in a key. Those that are not named do not move in the clip. ]]
+local function read(clip, key)
+	local turns, shifts, at = {}, {}, 1
+	local function two()
+		local n = value[string.sub(key.text, at, at)] * 64 + value[string.sub(key.text, at + 1, at + 1)]
+		at = at + 2
+		return n / 2047 - 1
+	end
+	for _, j in ipairs(clip.turns) do
+		local big, q, sum = tonumber(string.sub(key.text, at, at)) + 1, {}, 0
+		at = at + 1
+		for i = 1, 4 do
+			if i ~= big then
+				q[i] = two() * math.sqrt(0.5)
+				sum = sum + q[i] * q[i]
+			end
+		end
+		q[big] = math.sqrt(math.max(0, 1 - sum))
+		turns[j] = q
+	end
+	for _, j in ipairs(clip.shifts) do
+		local x, y, z = two(), two(), two()
+		shifts[j] = Vector3.new(x, y, z) * clip.reach
+	end
+	return turns, shifts
+end
+--[[ A KeyframeSequence of a clip: fill(keyframe, key) puts the poses in. One that stays at its end has a last key a second later, and a marker for the script that plays it. ]]
+local function sequence(clip, id, fill)
+	local s = Instance.new("KeyframeSequence")
+	s.Name = clip.name
+	s.Loop = clip.loop
+	s.Priority = Enum.AnimationPriority[clip.priority]
+	s:SetAttribute("AnimationId", id or "")
+	s:SetAttribute("StudsPerSecond", clip.speed)
+	s:SetAttribute("Stays", clip.hold)
+	local function add(key, at, mark)
+		local k = Instance.new("Keyframe")
+		k.Time = at
+		fill(k, key)
+		if mark then
+			local m = Instance.new("KeyframeMarker")
+			m.Name = "Stay"
+			m.Parent = k
+		end
+		k.Parent = s
+	end
+	for i, key in ipairs(clip.keys) do add(key, key.at, clip.hold and i == #clip.keys) end
+	if clip.hold then add(clip.keys[#clip.keys], clip.keys[#clip.keys].at + 1, false) end
+	return s
+end
+local function pose(name, at, parent)
+	local p = Instance.new("Pose")
+	p.Name = name
+	p.CFrame = at
+	p.EasingStyle = Enum.PoseEasingStyle.Linear
+	p.Parent = parent
+	return p
+end
+"#
+
+/// What both scripts for a game do to play a clip.
+const PLAY: str = r#"local Provider = game:GetService("AnimationClipProvider")
+local RunService = game:GetService("RunService")
+local function load(animator, clip)
+	local id = tostring(clip:GetAttribute("AnimationId") or "")
+	if id == "" then
+		if not RunService:IsStudio() then
+			error("The clip " .. clip.Name .. " plays only in Studio so far. Publish it to Roblox and write its number into its attribute AnimationId.", 0)
+		end
+		id = Provider:RegisterAnimationClip(clip)
+	elseif tonumber(id) then
+		id = "rbxassetid://" .. id
+	end
+	local animation = Instance.new("Animation")
+	animation.AnimationId = id
+	local track = animator:LoadAnimation(animation)
+	track.Looped = clip.Loop
+	track.Priority = clip.Priority
+	track:GetMarkerReachedSignal("Stay"):Connect(function() track:AdjustSpeed(0) end)
+	return track
+end
+"#
+
+/// The module in a character, which plays its clips, and the script that picks them by how fast it moves.
+const ANIMATIONS: str = r#"--[[ local Animations = require(model.Animations); Animations.play("attack")
+A clip that repeats takes the place of the one before; one that does not plays over it once. One that ends elsewhere, such as die, stays so until the next clip.
+Each player's own machine plays the clips. Called on the server, play() tells them by the attribute Play of the model. ]]
+local model = script.Parent
+local clips = model:WaitForChild("Clips")
+local body = model:FindFirstChildWhichIsA("Humanoid") or model:FindFirstChildWhichIsA("AnimationController")
+local animator = body:WaitForChild("Animator")
+@PLAY@
+local tracks, now, held = {}, nil, nil
+local Animations = {}
+function Animations.has(name) return clips:FindFirstChild(name) ~= nil end
+function Animations.play(name, fade, speed)
+	local clip = clips:FindFirstChild(name) or error("no clip " .. name)
+	if RunService:IsServer() then
+		model:SetAttribute("Play", name)
+		return nil
+	end
+	local track = tracks[name]
+	if not track then
+		track = load(animator, clip)
+		tracks[name] = track
+	end
+	if track.Looped then
+		if now and now ~= track then now:Stop(fade or 0.2) end
+		if now == track and track.IsPlaying then return track end
+		now = track
+	end
+	if held and held ~= track then held:Stop(fade or 0.2) end
+	held = clip:GetAttribute("Stays") and track or nil
+	track:Play(fade or 0.2, 1, speed or 1)
+	return track
+end
+function Animations.stop(name, fade)
+	local track = tracks[name]
+	if track then track:Stop(fade or 0.2) end
+	if now == track then now = nil end
+end
+return Animations
+"#
+const ANIMATE: str = r#"--[[ Plays idle, walk or run by how fast the character moves, and any clip whose name is written into the attribute Play.
+From another script: model:SetAttribute("Play", "attack") ]]
+local model = script.Parent
+local Animations = require(model:WaitForChild("Animations"))
+local root = model:WaitForChild("HumanoidRootPart")
+local clips = model:WaitForChild("Clips")
+local function pace(name)
+	local clip = clips:FindFirstChild(name)
+	return clip and clip:GetAttribute("StudsPerSecond") or 0
+end
+local first = Animations.has("idle") and "idle" or clips:GetChildren()[1].Name
+model:GetAttributeChangedSignal("Play"):Connect(function()
+	local name = model:GetAttribute("Play")
+	if name and name ~= "" then
+		if Animations.has(name) then Animations.play(name) else warn(model.Name .. " has no clip " .. name) end
+	end
+end)
+local last = root.Position
+while model.Parent do
+	local dt = task.wait(0.1)
+	local way = (root.Position - last) * Vector3.new(1, 0, 1)
+	last = root.Position
+	local speed = way.Magnitude / dt
+	local gait = first
+	if speed > 0.5 then
+		local walk, run = Animations.has("walk"), Animations.has("run")
+		if run and (not walk or speed > (pace("walk") + pace("run")) / 2) then gait = "run" elseif walk then gait = "walk" end
+	end
+	local track = Animations.play(gait)
+	if gait ~= first and pace(gait) > 0 then track:AdjustSpeed(math.clamp(speed / pace(gait), 0.5, 2)) end
+end
+"#
+
+/// On the server: takes the name out of Play again, so that the same clip can be asked for twice.
+const ONCE: str = r#"local model = script.Parent
+model:GetAttributeChangedSignal("Play"):Connect(function()
+	if model:GetAttribute("Play") ~= "" then
+		task.wait(0.3)
+		model:SetAttribute("Play", "")
+	end
+end)
+"#
+
+/// What goes into the script of a character after all else: joins its parts, and makes its clips.
+const CHARACTER: str = r#"	@READ@
+	local made, ids = {}, {}
+	for _, d in ipairs(model:GetDescendants()) do
+		local id = d:GetAttribute("AnimationId")
+		if id and id ~= "" then ids[d.Name] = id end
+		if d:GetAttribute("BleednerMade") then table.insert(made, d) end
+	end
+	for _, d in ipairs(made) do d.Parent = nil end
+	local function make(class, name, parent)
+		local d = Instance.new(class)
+		d.Name = name
+		d:SetAttribute("BleednerMade", true)
+		if parent then d.Parent = parent end
+		return d
+	end
+	--[[ A .glb comes as a Model in the Model for each mesh, and a mesh finds only bones of its own Model. ]]
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("BasePart") and d.Parent ~= model and d.Parent:IsA("Model") then d.Parent = model end
+	end
+	for _, d in ipairs(model:GetDescendants()) do
+		if d:IsA("Model") and #d:GetChildren() == 0 then d.Parent = nil end
+	end
+	local file = place(biggest)
+	local known, holders, bones = {}, {}, {}
+	for i, j in ipairs(joints) do
+		known[norm(j.name)] = { i = i, half = false }
+		if j.kind == "h" then known[norm(j.name .. "_half")] = { i = i, half = true } end
+	end
+	local function look()
+		holders, bones = {}, {}
+		for _, d in ipairs(model:GetDescendants()) do
+			if d:IsA("Bone") then
+				local up = d.Parent
+				while up and not up:IsA("BasePart") do up = up.Parent end
+				if up and not table.find(holders, up) then table.insert(holders, up) end
+				bones[d] = known[norm(d.Name)] or false
+			end
+		end
+	end
+	look()
+	if #holders == 0 then
+		error("@NAME@: the meshes came without bones. Import the file again, with Rig Type set to Custom in the Importer.", 0)
+	end
+	local function above(bone)
+		local up = bone.Parent
+		while up and up:IsA("Bone") and not bones[up] do up = up.Parent end
+		return up and up:IsA("Bone") and bones[up] or nil
+	end
+	local off, there = 0, {}
+	for bone, b in pairs(bones) do
+		if b then
+			if not b.half then there[b.i] = bone end
+			off = math.max(off, (bone.WorldCFrame.Position - file * joints[b.i].at).Magnitude)
+		end
+	end
+	if off > 0.05 then table.insert(notes, string.format("bones are up to %.2f studs from where the file has them: tell this to whoever made the file", off)) end
+	--[[ The importer drops bones that move nothing. Places to hold things by are wanted all the same. ]]
+	for i, j in ipairs(joints) do
+		if j.kind == "s" and not there[i] then
+			local up = j.up
+			while up > 0 and not there[up] do up = joints[up].up end
+			local parent = up > 0 and there[up] or holders[1]
+			local bone = make("Bone", j.name)
+			bone.CFrame = (parent:IsA("Bone") and parent.WorldCFrame or parent.CFrame):Inverse() * file * CFrame.new(j.at)
+			bone.Parent = parent
+			there[i] = bone
+		end
+	end
+	look()
+
+	local low, high = Vector3.new(math.huge, math.huge, math.huge), Vector3.new(-math.huge, -math.huge, -math.huge)
+	for i in pairs(found) do
+		local a, b = parts[i].center - parts[i].size / 2, parts[i].center + parts[i].size / 2
+		low = Vector3.new(math.min(low.X, a.X), math.min(low.Y, a.Y), math.min(low.Z, a.Z))
+		high = Vector3.new(math.max(high.X, b.X), math.max(high.Y, b.Y), math.max(high.Z, b.Z))
+	end
+	local function across(a, b)
+		if a < 0 and b > 0 then return 0, 2 * math.min(-a, b) end
+		return (a + b) / 2, b - a
+	end
+	local x, wide = across(low.X, high.X)
+	local z, deep = across(low.Z, high.Z)
+	wide, deep = math.max(0.5, math.min(wide, deep * 1.5)), math.max(0.5, math.min(deep, wide * 3))
+	local tall = high.Y - low.Y
+	local lift = HUMANOID and tall * 0.4 or 0
+	local root = make("Part", "HumanoidRootPart")
+	root.Size = Vector3.new(wide, tall - lift, deep)
+	root.Transparency = 1
+	root.CastShadow = false
+	root.Anchored = true
+	root.CFrame = file * CFrame.new(x, (low.Y + lift + high.Y) / 2, z) * CFrame.Angles(0, math.pi, 0)
+	root.Parent = model
+	model.PrimaryPart = root
+	local function join(class, part)
+		local j = make(class, part.Name)
+		j.Part0 = root
+		j.Part1 = part
+		j.C0 = root.CFrame:Inverse() * part.CFrame
+		j.Parent = root
+	end
+	for _, part in ipairs(holders) do join("Motor6D", part) end
+	for _, part in ipairs(model:GetDescendants()) do
+		if part:IsA("BasePart") and part ~= root then
+			if not table.find(root:GetConnectedParts(true), part) then join("Weld", part) end
+			part.CanCollide = false
+			part.Massless = true
+			part.Anchored = false
+		end
+	end
+	root.Anchored = not HUMANOID
+
+	local body = model:FindFirstChildWhichIsA("AnimationController")
+	if HUMANOID then
+		if body then body.Parent = nil end
+		body = model:FindFirstChildWhichIsA("Humanoid") or make("Humanoid", "Humanoid")
+		body.RigType = Enum.HumanoidRigType.R15
+		body.AutomaticScalingEnabled = false
+		body.RequiresNeck = false
+		body.HipHeight = lift
+		body.Parent = model
+	elseif not body then
+		body = make("AnimationController", "AnimationController", model)
+	end
+	if not body:FindFirstChildWhichIsA("Animator") then make("Animator", "Animator", body) end
+
+	local folder = make("Folder", "Clips")
+	local names = {}
+	for _, clip in ipairs(clips) do
+		table.insert(names, clip.name)
+		sequence(clip, ids[clip.name], function(frame, key)
+			local turns, shifts = read(clip, key)
+			--[[ How each bone is moved from rest, in the space of the file: the one above it, then its turn about its joint. ]]
+			local whole, half = {}, {}
+			for i, j in ipairs(joints) do
+				local up = whole[j.up] or CFrame.new(0, 0, 0)
+				local q, at = turns[i] or { 0, 0, 0, 1 }, j.at + (shifts[i] or Vector3.new(0, 0, 0))
+				whole[i] = up * CFrame.new(at.X, at.Y, at.Z, q[1], q[2], q[3], q[4]) * CFrame.new(-j.at)
+				if j.kind == "h" then
+					local w = (q[4] < 0 and -1 or 1)
+					local x, y, z, c = q[1] * w, q[2] * w, q[3] * w, q[4] * w + 1
+					local l = math.sqrt(x * x + y * y + z * z + c * c)
+					half[i] = up * CFrame.new(at.X, at.Y, at.Z, x / l, y / l, z / l, c / l) * CFrame.new(-j.at)
+				end
+			end
+			local top = pose(root.Name, CFrame.new(0, 0, 0), frame)
+			local function under(parent, to)
+				for _, bone in ipairs(parent:GetChildren()) do
+					if bone:IsA("Bone") then
+						local b, at = bones[bone], CFrame.new(0, 0, 0)
+						if b then
+							local up, own = above(bone), bone.WorldCFrame:Inverse() * file
+							local moved = b.half and half[b.i] or whole[b.i]
+							if up then moved = (up.half and half[up.i] or whole[up.i]):Inverse() * moved end
+							at = own * moved * own:Inverse()
+						end
+						under(bone, pose(bone.Name, at, to))
+					end
+				end
+			end
+			for _, part in ipairs(holders) do under(part, pose(part.Name, CFrame.new(0, 0, 0), top)) end
+		end).Parent = folder
+	end
+	folder.Parent = model
+	local saves = make("ObjectValue", "AnimSaves")
+	saves.Value = folder
+	saves.Parent = model
+	local module = make("ModuleScript", "Animations")
+	module.Source = [==[
+@ANIMATIONS@]==]
+	module.Parent = model
+	local animate = make("Script", "Animate")
+	animate.Source = [==[
+@ANIMATE@]==]
+	animate.RunContext = Enum.RunContext.Client
+	animate.Parent = model
+	local once = make("Script", "PlayOnce")
+	once.Source = [==[
+@ONCE@]==]
+	once.RunContext = Enum.RunContext.Server
+	once.Parent = model
+	model:SetAttribute("Play", "")
+	local count = 0
+	for _, b in pairs(bones) do if b then count = count + 1 end end
+	print(string.format("@NAME@: a character with %d bones. Its clips, in the folder Clips: %s", count, table.concat(names, ", ")))
+"#
+
+pub fn character() -> str {
+    CHARACTER.replace("@READ@", READ).replace("@ANIMATIONS@", ANIMATIONS.replace("@PLAY@", PLAY)).replace("@ANIMATE@", ANIMATE).replace("@ONCE@", ONCE)
+}
+
+/// The module that plays clips on a player's character, and a script to try them by keys.
+const EMOTES: str = r#"--[[ In a LocalScript, for the own character:
+local Emotes = require(game:GetService("ReplicatedStorage").BleednerEmotes.Emotes); Emotes.play(character, "wave") ]]
+local clips = script.Parent:WaitForChild("Clips")
+@PLAY@
+local all = setmetatable({}, { __mode = "k" })
+local Emotes = {}
+function Emotes.play(character, name, fade, speed)
+	local animator = character:WaitForChild("Humanoid"):WaitForChild("Animator")
+	local clip = clips:FindFirstChild(name) or error("no clip " .. name)
+	local tracks = all[animator] or {}
+	all[animator] = tracks
+	for other, track in pairs(tracks) do
+		if other ~= name and track.IsPlaying then track:Stop(fade or 0.2) end
+	end
+	if not tracks[name] then tracks[name] = load(animator, clip) end
+	tracks[name]:Play(fade or 0.2, 1, speed or 1)
+	return tracks[name]
+end
+function Emotes.stop(character, fade)
+	local humanoid = character:FindFirstChild("Humanoid")
+	local animator = humanoid and humanoid:FindFirstChild("Animator")
+	for _, track in pairs(animator and all[animator] or {}) do
+		if track.IsPlaying then track:Stop(fade or 0.2) end
+	end
+end
+return Emotes
+"#
+const KEYS: str = r#"--[[ To try the clips: 1, 2, 3 ... play them in the order of their names, 0 stops. Delete this script when you have your own. ]]
+local home = game:GetService("ReplicatedStorage"):WaitForChild("BleednerEmotes")
+local Emotes = require(home:WaitForChild("Emotes"))
+local player = game:GetService("Players").LocalPlayer
+local digits = { Zero = 0, One = 1, Two = 2, Three = 3, Four = 4, Five = 5, Six = 6, Seven = 7, Eight = 8, Nine = 9 }
+local names = {}
+for _, clip in ipairs(home:WaitForChild("Clips"):GetChildren()) do table.insert(names, clip.Name) end
+table.sort(names)
+for i, name in ipairs(names) do print("key " .. i .. ": " .. name) end
+game:GetService("UserInputService").InputBegan:Connect(function(input, busy)
+	local n = digits[input.KeyCode.Name]
+	local character = player.Character
+	if busy or not n or not character then return end
+	if n == 0 then Emotes.stop(character) elseif names[n] then Emotes.play(character, names[n]) end
+end)
+"#
+
+const R15_HEAD: str = r#" from bleedner: animations for the R15 characters of players. Paste all of this into Studio's command bar.
+It makes ReplicatedStorage.BleednerEmotes with the clips and a module that plays them, and a script with which the keys 1, 2, 3 ... try them in a playtest.
+Running it again, or for another file, replaces the clips of the same names and keeps the others.
+If the command bar does not take all of it: paste it into a ModuleScript named @NAME@ in ServerStorage, and run this line in the command bar:
+local s = game:GetService("ServerStorage")["@NAME@"]; local ok, f = pcall(loadstring, s.Source); if ok and f then f() else require(s:Clone()) end ]]
+local DATA = [[
+"#
+const R15_LUAU: str = r#"local History = game:GetService("ChangeHistoryService")
+@READ@
+local function fix()
+	local storage = game:GetService("ReplicatedStorage")
+	local home = storage:FindFirstChild("BleednerEmotes")
+	if not home then
+		home = Instance.new("Folder")
+		home.Name = "BleednerEmotes"
+		home.Parent = storage
+	end
+	local folder = home:FindFirstChild("Clips")
+	if not folder then
+		folder = Instance.new("Folder")
+		folder.Name = "Clips"
+		folder.Parent = home
+	end
+	local names, plain = {}, false
+	for _, clip in ipairs(clips) do
+		local old, id = folder:FindFirstChild(clip.name), nil
+		if old then
+			id = old:GetAttribute("AnimationId")
+			old.Parent = nil
+		end
+		local moves = {}
+		for _, j in ipairs(clip.turns) do moves[j] = true end
+		for _, j in ipairs(clip.shifts) do moves[j] = true end
+		local upper = string.sub(string.lower(clip.name), -6) == "_upper"
+		local s = sequence(clip, id, function(frame, key)
+			local turns, shifts = read(clip, key)
+			local poses = { [0] = pose("HumanoidRootPart", CFrame.new(0, 0, 0), frame) }
+			for i, j in ipairs(joints) do
+				local q, v = turns[i] or { 0, 0, 0, 1 }, shifts[i] or Vector3.new(0, 0, 0)
+				if not upper or i < 10 then poses[i] = pose(j.name, CFrame.new(v.X, v.Y, v.Z, q[1], q[2], q[3], q[4]), poses[j.up]) end
+				if upper and i == 1 then poses[i].Weight = 0 end
+			end
+		end)
+		if not pcall(function() s.AuthoredHipHeight = 2 end) then plain = true end
+		s.Parent = folder
+		table.insert(names, clip.name)
+	end
+	local function code(class, name, parent, source)
+		local d = parent:FindFirstChild(name)
+		if not d then
+			d = Instance.new(class)
+			d.Name = name
+		end
+		d.Source = source
+		d.Parent = parent
+	end
+	code("ModuleScript", "Emotes", home, [==[
+@EMOTES@]==])
+	code("LocalScript", "BleednerEmoteKeys", game:GetService("StarterPlayer"):WaitForChild("StarterPlayerScripts"), [==[
+@KEYS@]==])
+	print("@NAME@: made in ReplicatedStorage.BleednerEmotes.Clips: " .. table.concat(names, ", ") .. ". Press Play, then the keys 1, 2, 3 ...")
+	if plain then warn("@NAME@: AuthoredHipHeight could not be set: see whether crouching clips reach the ground") end
+end
+if game:GetService("RunService"):IsRunning() then error("@NAME@: stop the playtest first, then run this again.", 0) end
+local step = History:TryBeginRecording("bleedner @NAME@", "Animations of @NAME@ from bleedner")
+local ok, message = pcall(fix)
+if step then
+	History:FinishRecording(step, ok and Enum.FinishRecordingOperation.Commit or Enum.FinishRecordingOperation.Cancel)
+elseif not History:IsRecordingInProgress() then
+	History:SetWaypoint("Animations of @NAME@ from bleedner")
+end
+if not ok then error(message, 0) end
+return true
+"#

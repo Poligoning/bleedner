@@ -1,0 +1,11 @@
+# An old wizard: a robe, a beard, and a hat and a staff of his own that go with his bones.
+render(size=(400,560), spp=48)
+rig = skeleton("person", 1.75, build=-0.3)
+p = pose(rig, spine=8, chest=6, neck=-8, arm_r=(0,25,0), forearm_r=65, fingers_r=65, fingers2_r=70)
+person(p, wear=["robe","shoes"], hair="long", beard=1.6, hair_color=(0.85,0.85,0.83), eye_color=(0.3,0.45,0.6), brows=-0.3)
+_hat = revolve([(0,1.70),(0.25,1.675),(0.255,1.685),(0.135,1.715),(0.10,1.84),(0.055,1.98),(0,2.12)], segs=48) | rot(-8,0,0, origin=(0,0,1.7)) | move(0,0.01,0)
+hat = _hat | bind(p, "head") | smooth(50) | mat("felt", color=(0.20,0.22,0.45), roughness=0.9)
+h = bone(p, "fingers_r")
+staff = tube([(h[0],h[1]-0.01,0),(h[0]-0.01,h[1]-0.01,h[2]),(h[0],h[1]-0.01,1.75)], [0.018,0.016,0.024]) | mat("oak")
+gem = icosphere(0.045, 2, at=(h[0],h[1]-0.01,1.80)) | mat("gem", color=(0.3,0.7,1), emissive=(0.3,0.7,1), emission=1.5)
+camera((1.6,-4.6,1.5), (0,0,1.05), fov=28)

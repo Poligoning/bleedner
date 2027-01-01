@@ -1,0 +1,513 @@
+// Movement read from files: BVH, and the clips of GLB and glTF (read.blood has those), and how a skeleton of ours takes
+// it on. A file may be broken or made to do harm: what it can ask for is limited, and what is missing is at rest.
+//
+// The joints of the file are known by their names, in the ways of the programs in use. Each bone then turns as the joint
+// does, seen from the world, after it was laid along the joint's bone at rest: so it does not matter how the two rest.
+// The hips move by the ratio of the legs, and the feet go where those of the file are, by that ratio too, so that a foot
+// that stands in the file stands here.
+
+namespace bleedner.motion
+
+/// The most joints of a file, and the most joints of all frames of its clips.
+pub const JOINTS: u64 = 1024
+pub const MOST: u64 = 4194304
+
+/// A joint: its name, the one it hangs on, and how it is turned and where it is at rest, in the world of the file.
+pub struct Joint {
+    pub name: str,
+    pub up: u64,
+    pub q: bleedner.rig.Quat,
+    pub p: bleedner.math.V3,
+}
+
+/// A clip: for each frame, one after the other, how all joints are turned and where they are.
+pub struct Clip {
+    pub name: str,
+    pub step: f64,
+    pub frames: u64,
+    pub at: Vec<(bleedner.rig.Quat, bleedner.math.V3)>,
+}
+
+pub struct Film {
+    pub joints: Vec<Joint>,
+    pub clips: Vec<Clip>,
+}
+
+/// How long a clip takes, in seconds.
+pub fn Clip.secs(c: Clip) -> f64 {
+    (std.num.max(c.frames, 2) - 1).to_f64() * c.step
+}
+
+/// Whether all joints are turned and in places that one can work with, at rest and in the last clip: huge numbers end as none at all.
+pub fn Film.sane(f: Film) -> bool {
+    for j in f.joints {
+        if !(j.p.len2() < 1e24) { return false }
+    }
+    if f.clips.len() > 0 {
+        let c: view Clip = f.clips[f.clips.len() - 1]
+        for (q, p) in c.at {
+            if !(p.len2() < 1e24 && q.w * q.w + q.v.len2() < 2.0) { return false }
+        }
+    }
+    true
+}
+
+/// How the names of a bone may read, by words and in lower case, without what says the side. The first that a file has
+/// counts: where there is an upper arm, the shoulder is the collar bone.
+const BONES: str = "hips spine chest neck head shoulder arm forearm hand thigh shin foot toes jaw eye"
+const WORDS: [str; 15] = [
+    "hips pelvis hip torso1 root cog", "", "", "neck neck1 neck01 upperneck lowerneck", "head neck2",
+    "clavicle collar collarbone shoulder", "upperarm uparm arm shldr shoulder arm1", "forearm lowerarm lowarm elbow arm2", "hand wrist arm3",
+    "thigh upleg upperleg hip leg leg1", "shin calf lowerleg lowleg knee leg leg2", "foot ankle leg3", "toes toe toebase ball leg5", "jaw", "eye",
+]
+/// Words in names that say nothing.
+const IDLE: str = " mixamorig bip bip01 bip001 valvebiped j jnt joint joints bone def org b c cc base bind rig skl character character1 armature actor skeleton "
+
+/// A name of a file as [0 its words without the side, 1 the side: l, r or nothing].
+@inline(never)
+pub fn plain(name: str) -> (str, str) {
+    let b: [u8] = name
+    let words: Vec<str> = Vec.new()
+    let w = ""
+    for i in 0..b.len() {
+        let c = b[i]
+        let big = c >= 65u8 && c <= 90u8
+        let letter = big || (c >= 97u8 && c <= 122u8)
+        let digit = c >= 48u8 && c <= 57u8
+        // A capital starts a word after a small letter or a digit, and as the last of some before a small one.
+        let after = i > 0 && !(b[i - 1] >= 65u8 && b[i - 1] <= 90u8)
+        let before = i + 1 < b.len() && b[i + 1] >= 97u8 && b[i + 1] <= 122u8
+        if (!letter && !digit) || (big && (after || before)) {
+            if !w.is_empty() {
+                words.push(std.mem.take(mut w))
+            }
+        }
+        if letter || digit {
+            let k = if big { c + 32u8 } else { c }
+            std.text.push_scalar(mut w, k.to_u32())
+        }
+    }
+    if !w.is_empty() {
+        words.push(w)
+    }
+    let side = ""
+    let out = ""
+    for w in words {
+        if side.is_empty() && bleedner.text.among(w, " l left ") {
+            side = "l"
+        } else if side.is_empty() && bleedner.text.among(w, " r right ") {
+            side = "r"
+        } else if words.len() == 1 || !bleedner.text.among(w, IDLE) {
+            out.push(w)
+        }
+    }
+    // lThigh comes apart as it should, lthigh and leftupleg do not.
+    if side.is_empty() {
+        for (s, k) in [("left", "l"), ("right", "r")] {
+            if out.len() > s.len() && bleedner.text.starts(out, s) {
+                side = k.clone()
+                out = out[s.len()..].clone()
+            }
+        }
+    }
+    (out, side)
+}
+
+/// Which joint of the file each bone of `r` goes by, `ROOT` none.
+@inline(never)
+pub fn Film.match(f: Film, r: bleedner.rig.Rig) -> Vec<u64> {
+    let names: Vec<(str, str)> = Vec.new()
+    for j in f.joints {
+        names.push(plain(j.name))
+    }
+    let out: Vec<u64> = bleedner.math.filled(r.bones.len(), bleedner.rig.ROOT)
+    // A file of Bleedner's has our names, or those that skeleton(names=) gave.
+    let own = 0u64
+    for i in 0..r.bones.len() {
+        for j in 0..f.joints.len() {
+            if f.joints[j].name == r.name(i) || f.joints[j].name == r.alias(i) {
+                out[i] = j
+                own += 1
+                break
+            }
+        }
+    }
+    if own * 4 > r.bones.len() * 3 {
+        return out
+    }
+    for i in 0..r.bones.len() {
+        out[i] = bleedner.rig.ROOT
+        let n = r.name(i)
+        let side = if bleedner.text.ends(n, "_l") { "l" } else if bleedner.text.ends(n, "_r") { "r" } else { "" }
+        let stem: str = if side.is_empty() { n.clone() } else { n[0..n.len() - 2].clone() }
+        let k = bleedner.text.which(stem, BONES)
+        if k < WORDS.len() {
+            out[i] = find(names, WORDS[k], side)
+        } else {
+            out[i] = find(names, stem, side)
+        }
+    }
+    // The back is one bone to a file and six to the next: the first above the hips, and the one that has the neck or the arms.
+    let (.Some(hips), .Some(spine), .Some(chest)) = (r.find("hips", false), r.find("spine", false), r.find("chest", false)) else { return out }
+    let top = bleedner.rig.ROOT
+    for w in ["neck", "head", "shoulder_l", "arm_l"] {
+        if r.find(w, false) is .Some(b) && top == bleedner.rig.ROOT {
+            top = out[b]
+        }
+    }
+    let chain: Vec<u64> = Vec.new()
+    while top < f.joints.len() && f.joints[top].up < f.joints.len() && f.joints[top].up != out[hips] {
+        top = f.joints[top].up
+        // Parts that turn with the hips and have no name for it are not the back.
+        if names[top].1.is_empty() {
+            chain.push(top)
+        }
+    }
+    if chain.len() > 0 && out[hips] < f.joints.len() {
+        out[spine] = chain[chain.len() - 1]
+        out[chest] = chain[0]
+    }
+    // A name that both have is the one further out.
+    for (a, b) in [("arm_l", "shoulder_l"), ("arm_r", "shoulder_r"), ("shin_l", "thigh_l"), ("shin_r", "thigh_r")] {
+        let (ka, kb) = (r.find(a, false), r.find(b, false))
+        if ka is .Some(a) {
+            if kb is .Some(b) && out[a] == out[b] {
+                out[b] = bleedner.rig.ROOT
+            }
+        }
+    }
+    out
+}
+
+/// The joint called `w`, `ROOT` if there is none.
+pub fn Film.named(f: Film, w: str) -> u64 {
+    for i in 0..f.joints.len() {
+        if f.joints[i].name == w { return i }
+    }
+    bleedner.rig.ROOT
+}
+
+/// The joint with the first of these words as its name on that side, `ROOT` if there is none.
+@inline(never)
+fn find(names: Vec<(str, str)>, words: str, side: str) -> u64 {
+    for k in 0..16 {
+        let w = bleedner.text.nth(words, k)
+        if w.is_empty() {
+            break
+        }
+        for j in 0..names.len() {
+            if names[j].0 == w && names[j].1 == side {
+                return j
+            }
+        }
+    }
+    bleedner.rig.ROOT
+}
+
+/// How a file stands: the turn that puts its left at +x, its front at -y and its head up, and what was found of it.
+fn Film.stance(f: Film, by: Vec<u64>, r: bleedner.rig.Rig) -> bleedner.rig.Quat {
+    let at = place_of(f, by, r, "thigh_l")
+    let to = place_of(f, by, r, "thigh_r")
+    let head = place_of(f, by, r, "head")
+    let foot = place_of(f, by, r, "foot_l")
+    let up = bleedner.math.vf(0.0, 1.0, 0.0)
+    if head.is_some() && foot.is_some() {
+        // The axis that the body is longest along.
+        let d = (head ?? up).sub(foot ?? up)
+        let (x, y, z) = (d.x.abs(), d.y.abs(), d.z.abs())
+        up = if z > y && z > x { bleedner.math.v3(0.0, 0.0, if d.z < 0.0 { -1.0 } else { 1.0 }) } else if x > y { bleedner.math.v3(if d.x < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0) } else { bleedner.math.v3(0.0, if d.y < 0.0 { -1.0 } else { 1.0 }, 0.0) }
+    }
+    let left = if at.is_some() && to.is_some() { (at ?? up).sub(to ?? up) } else { bleedner.math.vf(1.0, 0.0, 0.0) }
+    left = left.sub(up.mul(left.dot(up)))
+    if !(left.len() > 1e-9) {
+        left = bleedner.math.perp(up)
+    }
+    left = left.norm()
+    let front = left.cross(up)
+    // The turn with these three as its rows.
+    let back = front.neg()
+    let q = bleedner.export.quat_of(bleedner.math.v3(left.x, back.x, up.x), bleedner.math.v3(left.y, back.y, up.y), bleedner.math.v3(left.z, back.z, up.z))
+    bleedner.rig.Quat { w: q[3], v: bleedner.math.v3(q[0], q[1], q[2]) }
+}
+
+fn place_of(f: Film, by: Vec<u64>, r: bleedner.rig.Rig, w: str) -> Option<bleedner.math.V3> {
+    if r.find(w, false) is .Some(i) && by[i] < f.joints.len() { .Some(f.joints[by[i]].p) } else { .None }
+}
+
+/// The place and turn of joint `j` at the time `t` of a clip, in the world of the file.
+fn Clip.at(c: Clip, joints: u64, j: u64, t: f64) -> (bleedner.rig.Quat, bleedner.math.V3) {
+    let x = bleedner.math.clamp(t / c.step, 0.0, (c.frames - 1).to_f64())
+    let i = x.floor().to_u64()
+    let (qa, pa) = c.at[i * joints + j]
+    let (qb, pb) = c.at[std.num.min(i + 1, c.frames - 1) * joints + j]
+    (qa.toward(qb, x - x.floor()), pa.lerp(pb, x - x.floor()))
+}
+
+/// Puts `r`, at rest, into the pose of clip `k` at the time `t`. Without `travel` it stays on the spot: the way from its
+/// first place to its last one is taken out. With `close` its last part goes over into its start. Gives how many bones
+/// were found.
+@inline(never)
+pub fn Film.pose(f: Film, k: u64, t: f64, travel: bool, close: bool, mut r: bleedner.rig.Rig, by: Vec<u64>) -> u64 {
+    let n = f.joints.len()
+    let c: view Clip = f.clips[k]
+    let secs = c.secs()
+    let stand = f.stance(by, r)
+    let found = 0u64
+    let full: Vec<bleedner.rig.Quat> = Vec.new()
+    for i in 0..r.bones.len() {
+        let up = r.bones[i].up
+        let j = by[i]
+        let q = if up == bleedner.rig.ROOT { bleedner.rig.Quat.one() } else { full[up] }
+        if j < n {
+            found += 1
+            let d = c.at(n, j, t).0.mul(f.joints[j].q.inv())
+            let d = stand.mul(d).mul(stand.inv())
+            q = d.mul(f.along(r, by, i, stand)).unit()
+        }
+        full.push(q)
+        r.bones[i].q = if up == bleedner.rig.ROOT { q } else { full[up].inv().mul(q).unit() }
+    }
+    let _ = r.settle(0)
+    let (.Some(hips), .Some(thigh), .Some(foot)) = (r.find("hips", false), r.find("thigh_l", false), r.find("foot_l", false)) else { return found }
+    if by[hips] >= n {
+        return found
+    }
+    // Lengths by the legs.
+    let legs: [f64; 2] = [0.0, 0.0]
+    let (jt, jf) = (by[thigh], by[foot])
+    let rate = 1.0
+    if jt < n && jf < n {
+        let knee = if r.find("shin_l", false) is .Some(s) && by[s] < n { f.joints[by[s]].p } else { f.joints[jt].p }
+        legs[0] = f.joints[jt].p.sub(knee).len() + knee.sub(f.joints[jf].p).len()
+        legs[1] = r.limb(foot)
+        // A file whose legs have no length says nothing of its size.
+        rate = if legs[0] > 1e-9 { legs[1] / legs[0] } else { 1.0 }
+    } else {
+        rate = r.bones[hips].head.z / bleedner.math.fmax(stand.turn(f.joints[by[hips]].p).z.abs(), 1e-9)
+    }
+    let feet: Vec<(u64, u64)> = Vec.new()
+    for w in ["foot_l", "foot_r"] {
+        if r.find(w, false) is .Some(i) && by[i] < n && r.limb(i) > 0.0 {
+            feet.push((i, by[i]))
+        }
+    }
+    // The ground is where the feet are lowest, and the middle of the way where the hips are at first.
+    let low = std.f64.INFINITY
+    let jump = std.num.max(c.frames / 400, 1)
+    let fr = 0u64
+    while fr < c.frames {
+        for (_, j) in feet {
+            low = bleedner.math.fmin(low, stand.turn(c.at[fr * n + j].1).z)
+        }
+        fr += jump
+    }
+    let at0 = stand.turn(c.at[by[hips]].1)
+    let at1 = stand.turn(c.at[(c.frames - 1) * n + by[hips]].1)
+    let way = bleedner.math.v3(at1.x - at0.x, at1.y - at0.y, 0.0).mul(if travel { 0.0 } else { bleedner.math.clamp(t / bleedner.math.fmax(secs, 1e-9), 0.0, 1.0) })
+    let ankle = r.bones[foot].head.z
+    let base = if low.is_finite() { low } else { at0.z - r.bones[hips].head.z / rate + ankle / rate }
+    let zero = bleedner.math.v3(at0.x, at0.y, base)
+    let place = stand.turn(c.at(n, by[hips], t).1).sub(zero).sub(way).mul(rate).add(bleedner.math.v3(0.0, r.bones[hips].head.y, ankle))
+    // Hips that sit lower or higher in the file's body than in this one: as high above the legs as here.
+    if jt < n {
+        let theirs = stand.turn(f.joints[by[hips]].p.sub(f.joints[jt].p)).z
+        let ours = r.bones[hips].head.z - r.bones[thigh].head.z
+        place = place.add(r.bones[hips].q.turn(bleedner.math.v3(0.0, 0.0, ours - theirs * rate)))
+    }
+    let up = r.bones[hips].up
+    if up == bleedner.rig.ROOT || r.bones[up].head.len() == 0.0 {
+        r.bones[hips].mv = place.sub(r.bones[hips].head)
+    }
+    let _ = r.settle(0)
+    for (i, j) in feet {
+        let to = stand.turn(c.at(n, j, t).1).sub(zero).sub(way).mul(rate).add(bleedner.math.v3(0.0, r.bones[hips].head.y, ankle))
+        let turn = r.bones[i].q
+        let was = full[i]
+        let none = bleedner.math.V3.splat(std.f64.INFINITY)
+        let _ = r.reach(i, [to, none, none])
+        let _ = r.settle(0)
+        // The foot as it was turned, seen from the world.
+        r.bones[i].q = r.turned(r.bones[i].up).inv().mul(was).unit()
+        let _ = turn
+        let _ = r.settle(0)
+    }
+    if close && secs > 0.0 {
+        let w = bleedner.math.fmin(0.3, secs * 0.3)
+        let x = (t - secs + w) / w
+        if x > 0.0 {
+            let o = r.clone()
+            for b in mut o.bones {
+                b.q = bleedner.rig.Quat.one()
+                b.mv = bleedner.math.V3.zero()
+            }
+            let _ = f.pose(k, 0.0, travel, false, mut o, by)
+            if travel {
+                o.shift(bleedner.math.v3(at1.x - at0.x, at1.y - at0.y, 0.0).mul(rate))
+            }
+            r.toward(o, bleedner.math.clamp(x * x * (3.0 - x * 2.0), 0.0, 1.0))
+        }
+    }
+    found
+}
+
+/// The turn that lays bone `i` of `r` along the bone of its joint at rest. A hand goes by the bone
+/// before it. The back, the head and the feet, which are flat on the ground, stay as they are.
+@inline(never)
+fn Film.along(f: Film, r: bleedner.rig.Rig, by: Vec<u64>, i: u64, stand: bleedner.rig.Quat) -> bleedner.rig.Quat {
+    let n = r.name(i)
+    let stem: str = if bleedner.text.ends(n, "_l") || bleedner.text.ends(n, "_r") { n[0..n.len() - 2].clone() } else { return bleedner.rig.Quat.one() }
+    let b = r.bones[i]
+    let next = bleedner.rig.ROOT
+    let limb = bleedner.text.among(stem, " arm forearm thigh shin ")
+    if limb {
+        for c in 0..r.bones.len() {
+            if r.bones[c].up == i && by[c] < f.joints.len() && by[c] != by[i] && next == bleedner.rig.ROOT {
+                next = c
+            }
+        }
+    }
+    if next == bleedner.rig.ROOT {
+        return if bleedner.text.among(stem, " hand fingers ") && b.up < r.bones.len() { f.along(r, by, b.up, stand) } else { bleedner.rig.Quat.one() }
+    }
+    let d = stand.turn(f.joints[by[next]].p.sub(f.joints[by[i]].p))
+    let o = r.bones[next].head.sub(b.head)
+    if !(d.len() > 1e-9 && o.len() > 1e-9) {
+        return bleedner.rig.Quat.one()
+    }
+    bleedner.rig.Quat.between(o, d)
+}
+
+// ------------------------------------------------------------------ BVH
+
+/// A joint of a BVH file: where its numbers start in a frame, and which they are: 0..2 places along x, y and z, 3..5 turns.
+struct Chan {
+    from: u64,
+    kinds: Vec<u64>,
+    off: bleedner.math.V3,
+}
+
+/// Reads a BVH file. Gives what is wrong with it, if something is.
+@inline(never)
+pub fn bvh(b: [u8], name: str, mut film: Film) -> str {
+    let r = bleedner.read.Numbers.of(b)
+    // Three bytes that some programs on Windows put before a text.
+    if bleedner.uv.be(b, 0) >> 8 == 0xefbbbf {
+        r.skip(3)
+    }
+    let chans: Vec<Chan> = Vec.new()
+    let open: Vec<u64> = Vec.new()
+    let total = 0u64
+    let last = bleedner.rig.ROOT
+    let ends = false
+    if r.word() != "HIERARCHY" {
+        return ": not a BVH file"
+    }
+    loop {
+        let w = r.word()
+        if w.is_empty() {
+            return ": the file is cut short"
+        } else if w == "ROOT" || w == "JOINT" {
+            if film.joints.len() >= JOINTS {
+                return ": too many joints"
+            }
+            // The rest of the line, as a name may have blanks.
+            let name = r.rest()
+            last = film.joints.len()
+            let up = if open.is_empty() { bleedner.rig.ROOT } else { open[open.len() - 1] }
+            film.joints.push(Joint { name, up, q: bleedner.rig.Quat.one(), p: bleedner.math.V3.zero() })
+            chans.push(Chan { from: total, kinds: Vec.new(), off: bleedner.math.V3.zero() })
+            ends = false
+        } else if w == "End" {
+            let _ = r.rest()
+            ends = true
+        } else if w == "{" {
+            open.push(if ends { bleedner.rig.ROOT } else { last })
+        } else if w == "}" {
+            let _ = open.try_pop()
+            ends = false
+        } else if w == "OFFSET" {
+            let p = bleedner.math.v3(r.next(6), r.next(6), r.next(6))
+            if !ends && last < chans.len() {
+                chans[last].off = p
+                let up = film.joints[last].up
+                film.joints[last].p = if up < film.joints.len() { film.joints[up].p.add(p) } else { p }
+            }
+        } else if w == "CHANNELS" {
+            let n = r.next(6)
+            if !(n >= 0.0 && n <= 6.0) || last >= chans.len() || !chans[last].kinds.is_empty() {
+                return ": its channels make no sense"
+            }
+            chans[last].from = total
+            for _ in 0..n.to_u64() {
+                chans[last].kinds.push(bleedner.text.which(r.word(), "Xposition Yposition Zposition Xrotation Yrotation Zrotation"))
+            }
+            total += n.to_u64()
+        } else if w == "MOTION" {
+            break
+        }
+        if r.bad {
+            return ": a number in it can not be read"
+        }
+    }
+    let n = film.joints.len()
+    let _ = r.word()
+    let count = r.next(6)
+    let _ = r.word()
+    let _ = r.word()
+    let step = r.next(6)
+    if r.bad || n == 0 || !(count >= 1.0) || !(step > 1e-5 && step < 10.0) {
+        return ": it has no frames"
+    }
+    if count * n.to_f64() > MOST.to_f64() || count * total.to_f64() > b.len().to_f64() {
+        return if count * n.to_f64() > MOST.to_f64() { ": too many frames" } else { ": the file is cut short" }
+    }
+    let frames = count.to_u64()
+    let at: Vec<(bleedner.rig.Quat, bleedner.math.V3)> = bleedner.math.room(frames * n)
+    let row: Vec<f64> = bleedner.math.filled(total, 0.0)
+    for fr in 0..frames {
+        for i in 0..total {
+            row[i] = r.next(6)
+        }
+        if r.bad {
+            return ": the file is cut short"
+        }
+        for j in 0..n {
+            let c: view Chan = chans[j]
+            let q = bleedner.rig.Quat.one()
+            let p = c.off
+            for k in 0..c.kinds.len() {
+                let x = row[c.from + k]
+                match c.kinds[k] {
+                    0 => { p.x = x }
+                    1 => { p.y = x }
+                    2 => { p.z = x }
+                    3 => { q = q.mul(bleedner.rig.Quat.about(bleedner.math.vf(1.0, 0.0, 0.0), x)) }
+                    4 => { q = q.mul(bleedner.rig.Quat.about(bleedner.math.vf(0.0, 1.0, 0.0), x)) }
+                    5 => { q = q.mul(bleedner.rig.Quat.about(bleedner.math.vf(0.0, 0.0, 1.0), x)) }
+                    _ => {}
+                }
+            }
+            let up = film.joints[j].up
+            if up < j {
+                let (qu, pu) = at[fr * n + up]
+                at.push((qu.mul(q).unit(), pu.add(qu.turn(p))))
+            } else {
+                at.push((q.unit(), p))
+            }
+        }
+    }
+    // Some files start with a frame of the figure with its arms out, which is no movement: all jumps from there to the next.
+    if frames > 3 && step < 0.06 {
+        let (first, next): (f64, f64) = (0.0, 0.0)
+        for j in 0..n {
+            first = bleedner.math.fmax(first, at[j].0.apart(at[n + j].0))
+            next = bleedner.math.fmax(next, at[n + j].0.apart(at[n * 2 + j].0))
+        }
+        if first > 25.0 && first > next * 6.0 {
+            at = at[n..at.len()].to_vec()
+            frames -= 1
+        }
+    }
+    film.clips.push(Clip { name: bleedner.text.st(name), step, frames, at })
+    if film.sane() { "" } else { ": it has numbers far too large" }
+}

@@ -1,0 +1,40 @@
+# Animations for the players' own R15 characters: an emote, and an attack for the upper half, so that the legs go on walking.
+# bleedner eval --r15 --out moves.luau emote.pipe    (then docs/ROBLOX.md, "Animations for players")
+# The body here is only to look at; the clips come from the skeleton.
+units("stud")
+clips(cheer=2, slash_upper=0.7, once=["slash_upper"])
+render(size=(640,640), spp=48)
+rig = skeleton("biped", 5.2)
+
+def beat(k) = sin(2*pi*(t+k))
+def up(a) = abs(sin(pi*a))
+# Two hops a second with both arms thrown up in turn.
+hop = up(2*t)
+left = 0.5+0.5*beat(0)
+cheer = pose(rig, hips=(0,6*beat(0),0), chest=(-4,-4*beat(0),10*beat(0)), head=(-8,6*beat(0),0),
+  arm_l=(0,-95-25*left,0), forearm_l=(0,-25-20*hop,0), arm_r=(0,95+25*(1-left),0), forearm_r=(0,25+20*hop,0), move=(0,0,0.55*hop-0.25*(1-hop)))
+cheer = reach(cheer, "foot_l", (0.3,0.03,0.23+0.5*hop), bend=(0.2,-1,0), turn=(25*hop,0,8))
+cheer = reach(cheer, "foot_r", (-0.3,0.03,0.23+0.5*hop), bend=(-0.2,-1,0), turn=(25*hop,0,-8))
+# Back with the right arm, then across.
+k = keys(t, [(0,0),(0.25,-1,"out"),(0.42,1.3,"in"),(0.7,0)])
+back = max(-k,0)
+on = max(k,0)
+slash = pose(rig, chest=(6*on,0,-38*back+40*on), head=(0,0,24*back-24*on), arm_r=(-20*back+75*on,-36+110*back+42*on,-30*back+45*on), forearm_r=(15+60*back,0,0), arm_l=(20*on,36-40*back,0), forearm_l=35)
+p = cheer if clip=="cheer" else slash
+
+def both(m) = m | mirror(x)
+def limb(a, b, r0, r1) = tube([a,b], [r0,r1], segs=24)
+_half = [limb((0.55,0,4.25),(1.17,0.02,3.52),0.25,0.22), limb((1.17,0.02,3.52),(1.63,-0.05,2.9),0.22,0.18), sphere(0.21, at=(1.69,-0.06,2.79)),
+  limb((0.27,0,2.7),(0.27,-0.02,1.48),0.31,0.25), limb((0.27,-0.02,1.48),(0.28,0.03,0.25),0.25,0.2)]
+shirt = join(box(1.15,0.62,1.35,at=(0,0,3.72)) | bevel(all,0.2,segs=4), both(_half[0])) | remesh(0.06) | bind(p) | mat("cloth", color=(0.15,0.45,0.78))
+arms = both(join(_half[1],_half[2])) | remesh(0.05) | bind(p) | mat("plastic", color=(0.96,0.76,0.55))
+trousers = join(box(1.02,0.58,0.55,at=(0,0,2.82)) | bevel(all,0.15,segs=4), both(_half[3]), both(_half[4])) | remesh(0.06) | bind(p) | mat("cloth", color=(0.17,0.19,0.27))
+shoes = both(box(0.44,0.86,0.3,at=(0.29,-0.17,0.15)) | bevel(all,0.1,segs=3)) | bind(p, ["foot_l","foot_r"]) | mat("plastic", color=(0.9,0.9,0.92))
+head = join(cyl(0.42,0.98) | bevel(rim,0.16,segs=5) | move(0,-0.02,4.98), cyl(0.2,0.5) | move(0,0,4.45)) | smooth(50) | bind(p, "head") | mat("plastic", color=(0.96,0.76,0.55))
+eyes = both(sphere(0.07) | scale(1,0.5,1.3) | move(0.17,-0.41,5.05)) | bind(p, "head") | mat("gloss", color=(0.05,0.04,0.05))
+smile = tube(spline([(-0.2,-0.4,4.83),(0,-0.445,4.75),(0.2,-0.4,4.83)],5), 0.03, segs=8) | bind(p, "head") | mat("plastic", color=(0.3,0.1,0.08))
+
+ground(color=(0.45,0.56,0.40), roughness=0.95)
+world(top=(0.45,0.62,0.85), horizon=(0.93,0.90,0.80), strength=0.9)
+sun(dir=(0.5,0.8,-1), strength=3)
+camera((3.6,-12,4.6), (0,0,3.0), fov=32)

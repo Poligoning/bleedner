@@ -36,12 +36,16 @@ pub struct Loaded {
     pub lost: bool,
     /// Its splats, in place of parts, if that is what it has.
     pub cloud: Option<bleedner.splat.Cloud>,
+    /// How its joints move, if it was asked for that.
+    pub film: Option<bleedner.motion.Film>,
+    /// Its letters, if it is a font.
+    pub font: Option<bleedner.font.Font>,
 }
 
 /// A file with nothing in it.
 @inline(never)
 pub fn Loaded.new(path: str) -> Loaded {
-    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false, cloud: .None }
+    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false, cloud: .None, film: .None, font: .None }
 }
 
 /// Nothing: an index that is missing.
@@ -1218,6 +1222,293 @@ pub fn gltf(j: Json, files: Vec<(str, Vec<u8>)>, b: [u8], bin: [u8], mut got: Lo
     }
 }
 
+/// The numbers of accessor `a0`, `n` to an item, one after the other; none if they are not all there.
+@inline(never)
+fn Gltf.floats(g: Gltf, a0: u64, n: u64) -> Vec<f64> {
+    let j = g.j
+    let out: Vec<f64> = Vec.new()
+    let a = g.item(0, a0)
+    let v = g.to(a, "bufferView", 1)
+    let k = j.int(v, "buffer")
+    let fx: [u8] = if k < g.files.len() { g.files[k].1.view_of() } else { g.bin[0..0] }
+    let b: [u8] = if k == 0 && fx.is_empty() { g.bin } else { fx }
+    let t = j.int(a, "componentType").wrapping_sub(5120)
+    let size = SIZES[t & 7].to_u64()
+    let count = std.num.min(j.real(a, "count", 0.0).to_u64(), 1u64 << 40)
+    let stride = std.num.min(j.real(v, "byteStride", 0.0).to_u64(), 1u64 << 40)
+    let step = if stride == 0 { size * n } else { stride }
+    let from = std.num.min(j.real(v, "byteOffset", 0.0).to_u64(), 1u64 << 40) + std.num.min(j.real(a, "byteOffset", 0.0).to_u64(), 1u64 << 40)
+    let norm = t < 4 && bleedner.text.is(j.text(j.get(a, "normalized")), "true")
+    let top: f64 = if !norm { 1.0 } else { ((if size == 1 { 255u64 } else { 65535u64 }) >> (1u32 - (t & 1).to_u32())).to_f64() }
+    // Items that lie over each other would make far more numbers than the file has.
+    if v == NO || t > 6 || count == 0 || count > b.len() || step < size * n || from.saturating_add(step.saturating_mul(count - 1)).saturating_add(size * n) > b.len() {
+        return out
+    }
+    out.reserve(count * n)
+    for i in 0..count {
+        for c in 0..n {
+            let x = number(b, from + i * step + c * size, t, false) / top
+            out.push(if x.is_finite() { x } else { 0.0 })
+        }
+    }
+    out
+}
+
+/// How a joint is moved, turned and scaled from the one above it, as a matrix.
+fn local(t: bleedner.math.V3, q: bleedner.rig.Quat, s: bleedner.math.V3) -> bleedner.math.Mat {
+    let at = bleedner.math.Mat.translate(t)
+    for c in 0..3 {
+        let x = q.turn(bleedner.math.AXES[c]).mul(s.axis(c))
+        at.m[c] = x.x
+        at.m[4 + c] = x.y
+        at.m[8 + c] = x.z
+    }
+    at
+}
+
+/// The turn and the place in a matrix.
+fn turn_of(a: bleedner.math.Mat) -> (bleedner.rig.Quat, bleedner.math.V3) {
+    let c = [bleedner.math.v3(a.m[0], a.m[4], a.m[8]).norm(), bleedner.math.v3(a.m[1], a.m[5], a.m[9]).norm(), bleedner.math.v3(a.m[2], a.m[6], a.m[10]).norm()]
+    let q = bleedner.export.quat_of(c[0], c[1], c[2])
+    let q = bleedner.rig.Quat { w: q[3], v: bleedner.math.v3(q[0], q[1], q[2]) }
+    let l = q.w * q.w + q.v.len2()
+    (if l > 0.5 && l < 2.0 { q.unit() } else { bleedner.rig.Quat.one() }, bleedner.math.v3(a.m[3], a.m[7], a.m[11]))
+}
+
+/// What undoes `a`, or nothing if it flattens.
+fn undone(a: bleedner.math.Mat) -> bleedner.math.Mat {
+    let (x, y, z) = (bleedner.math.v3(a.m[0], a.m[1], a.m[2]), bleedner.math.v3(a.m[4], a.m[5], a.m[6]), bleedner.math.v3(a.m[8], a.m[9], a.m[10]))
+    let d = x.cross(y).dot(z)
+    if !(d.abs() > 1e-30) {
+        return bleedner.math.Mat.ident()
+    }
+    let (p, q, r) = (y.cross(z).mul(1.0 / d), z.cross(x).mul(1.0 / d), x.cross(y).mul(1.0 / d))
+    let t = bleedner.math.v3(a.m[3], a.m[7], a.m[11])
+    let o = bleedner.math.Mat.ident()
+    let rows = [bleedner.math.v3(p.x, q.x, r.x), bleedner.math.v3(p.y, q.y, r.y), bleedner.math.v3(p.z, q.z, r.z)]
+    for i in 0..3 {
+        o.m[i * 4] = rows[i].x
+        o.m[i * 4 + 1] = rows[i].y
+        o.m[i * 4 + 2] = rows[i].z
+        o.m[i * 4 + 3] = -rows[i].dot(t)
+    }
+    o
+}
+
+/// The frames a second that the clips of a glTF are taken apart into.
+const FILM: f64 = 30.0
+
+/// The joints of a glTF file, which are its nodes, and its clips.
+@inline(never)
+pub fn film(j: Json, files: Vec<(str, Vec<u8>)>, bin: [u8], mut got: Loaded) {
+    let lists: Vec<Vec<u64>> = Vec.new()
+    for k in LISTS {
+        lists.push(j.list(0, k))
+    }
+    let g = Gltf { j: j, files: files, bin: bin, at: [0, 0], lists: lists }
+    got.bad = j.bad
+    let n = g.lists[2].len()
+    if n > bleedner.motion.JOINTS * 4 {
+        got.why = ": too many joints"
+        return
+    }
+    // The nodes from the top down; those in a circle are in none.
+    let up: Vec<u64> = bleedner.math.filled(n, NO)
+    for i in 0..n {
+        for c in j.list(g.lists[2][i], "children") {
+            let c = j.num(c, -1.0)
+            if c >= 0.0 && c < n.to_f64() && up[c.to_u64()] == NO {
+                up[c.to_u64()] = i
+            }
+        }
+    }
+    let order: Vec<u64> = Vec.new()
+    let place: Vec<u64> = bleedner.math.filled(n, NO)
+    for i in 0..n {
+        if up[i] == NO {
+            place[i] = order.len()
+            order.push(i)
+        }
+    }
+    let k = 0u64
+    while k < order.len() {
+        for c in j.list(g.lists[2][order[k]], "children") {
+            let c = j.num(c, -1.0)
+            if c >= 0.0 && c < n.to_f64() && up[c.to_u64()] == order[k] && place[c.to_u64()] == NO {
+                place[c.to_u64()] = order.len()
+                order.push(c.to_u64())
+            }
+        }
+        k += 1
+    }
+    // At rest a joint is to the one above it as the matrices of the skin say, or else the node.
+    let bound: Vec<Option<bleedner.math.Mat>> = bleedner.math.filled(n, Option<bleedner.math.Mat>.None)
+    for s in j.list(0, "skins") {
+        let ms = g.floats(j.int(s, "inverseBindMatrices"), 16)
+        if !got.go(ms.len() * 8) {
+            got.why = ": its skins have too many joints"
+            return
+        }
+        let k = 0u64
+        for x in j.list(s, "joints") {
+            let x = j.num(x, -1.0)
+            if x >= 0.0 && x < n.to_f64() && (k + 1) * 16 <= ms.len() && bound[x.to_u64()].is_none() {
+                let a = bleedner.math.Mat.ident()
+                for i in 0..12 {
+                    a.m[i] = ms[k * 16 + (i & 3) * 4 + i / 4]
+                }
+                bound[x.to_u64()] = .Some(a)
+            }
+            k += 1
+        }
+    }
+    let out = bleedner.motion.Film { joints: Vec.new(), clips: Vec.new() }
+    let rest: Vec<bleedner.math.Mat> = Vec.new()
+    let home: Vec<(bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)> = Vec.new()
+    for i in order {
+        let o = g.lists[2][i]
+        let own = g.place(o)
+        let (q, t) = turn_of(own)
+        let s = bleedner.math.v3(bleedner.math.v3(own.m[0], own.m[4], own.m[8]).len(), bleedner.math.v3(own.m[1], own.m[5], own.m[9]).len(), bleedner.math.v3(own.m[2], own.m[6], own.m[10]).len())
+        home.push((t, q, s))
+        let u = if up[i] == NO { NO } else { place[up[i]] }
+        let at = own
+        if u != NO {
+            if bound[i] is .Some(a) {
+                if bound[up[i]] is .Some(b) {
+                    at = b.mul(undone(a))
+                }
+            }
+            at = rest[u].mul(at)
+        }
+        rest.push(at)
+        let (q, p) = turn_of(at)
+        out.joints.push(bleedner.motion.Joint { name: j.name(o, "name"), up: if u == NO { bleedner.rig.ROOT } else { u }, q, p })
+    }
+    let n = order.len()
+    let room = bleedner.motion.MOST
+    for a in j.items(j.get(0, "animations"), 512) {
+        let samplers = j.list(a, "samplers")
+        let times: Vec<Vec<f64>> = Vec.new()
+        let secs = 0.0
+        for s in samplers {
+            let t = g.floats(j.int(s, "input"), 1)
+            // Many may name the same list of times, and each keeps its own.
+            if !got.go(t.len() * 32) {
+                got.why = ": its clips have too many keys"
+                return
+            }
+            if t.len() > 0 {
+                secs = bleedner.math.fmax(secs, t[t.len() - 1])
+            }
+            times.push(t)
+        }
+        if !(secs <= 3600.0) || n == 0 || !got.go(1 << 10) {
+            break
+        }
+        let frames = std.num.max((secs * FILM).round().to_u64(), 1) + 1
+        if frames * n > room {
+            got.why = ": its clips have too many frames"
+            return
+        }
+        room -= frames * n
+        let step = bleedner.math.fmax(secs, 1e-3) / (frames - 1).to_f64()
+        let all: Vec<(bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)> = bleedner.math.room(frames * n)
+        for _ in 0..frames {
+            for h in home {
+                all.push(h)
+            }
+        }
+        for c in j.list(a, "channels") {
+            let to = j.get(c, "target")
+            let node = j.int(to, "node")
+            let what = bleedner.text.which(j.text(j.get(to, "path")), "translation rotation scale")
+            let si = j.int(c, "sampler")
+            if node >= place.len() || place[node] == NO || what > 2 || si >= samplers.len() {
+                continue
+            }
+            let wide = if what == 1 { 4u64 } else { 3u64 }
+            let t: view Vec<f64> = times[si]
+            let v = g.floats(j.int(samplers[si], "output"), wide)
+            // A frame takes about as long as eight numbers.
+            if !got.go(frames * 8 + v.len()) {
+                got.why = ": its clips have too many keys"
+                return
+            }
+            let how = bleedner.text.which(j.text(j.get(samplers[si], "interpolation")), "STEP CUBICSPLINE")
+            // A curve has the speed into and out of each key beside it.
+            let per = if how == 1 { wide * 3 } else { wide }
+            if t.is_empty() || v.len() < t.len() * per {
+                continue
+            }
+            let i = 0u64
+            for f in 0..frames {
+                let now = f.to_f64() * step
+                while i + 1 < t.len() && t[i + 1] <= now {
+                    i += 1
+                }
+                let e = std.num.min(i + 1, t.len() - 1)
+                let h = t[e] - t[i]
+                let x = if h > 0.0 { bleedner.math.clamp((now - t[i]) / h, 0.0, 1.0) } else { 0.0 }
+                let r: [f64; 4] = [0.0; 4]
+                let sign: f64 = 1.0
+                if wide == 4 && how != 1 {
+                    let d: f64 = 0.0
+                    for k in 0..4 {
+                        d += v[i * 4 + k] * v[e * 4 + k]
+                    }
+                    sign = if d < 0.0 { -1.0 } else { 1.0 }
+                }
+                for k in 0..wide {
+                    r[k] = if how == 0 {
+                        v[i * per + k]
+                    } else if how == 1 {
+                        let (p0, p1) = (v[i * per + wide + k], v[e * per + wide + k])
+                        let (m0, m1) = (v[i * per + wide * 2 + k] * h, v[e * per + k] * h)
+                        let y = 1.0 - x
+                        p0 + x * x * (3.0 - x * 2.0) * (p1 - p0) + x * y * (y * m0 - x * m1)
+                    } else {
+                        v[i * per + k] * (1.0 - x) + v[e * per + k] * sign * x
+                    }
+                }
+                let at = f * n + place[node]
+                match what {
+                    0 => { all[at].0 = bleedner.math.v3(r[0], r[1], r[2]) }
+                    1 => {
+                        let l = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]
+                        if l > 1e-12 {
+                            all[at].1 = bleedner.rig.Quat { w: r[3], v: bleedner.math.v3(r[0], r[1], r[2]) }.unit()
+                        }
+                    }
+                    _ => { all[at].2 = bleedner.math.v3(r[0], r[1], r[2]) }
+                }
+            }
+        }
+        let at: Vec<(bleedner.rig.Quat, bleedner.math.V3)> = bleedner.math.room(frames * n)
+        let world: Vec<bleedner.math.Mat> = Vec.new()
+        for f in 0..frames {
+            world.clear()
+            for i in 0..n {
+                let (t, q, s) = all[f * n + i]
+                let m = local(t, q, s)
+                let u = out.joints[i].up
+                let m = if u < i { world[u].mul(m) } else { m }
+                world.push(m)
+                at.push(turn_of(m))
+            }
+        }
+        out.clips.push(bleedner.motion.Clip { name: j.name(a, "name"), step, frames, at })
+        if !out.sane() {
+            got.why = ": it has numbers far too large"
+            return
+        }
+    }
+    if out.clips.is_empty() && got.why.is_empty() {
+        got.why = ": the file has no clips"
+    }
+    got.film = .Some(out)
+}
+
 // ------------------------------------------------------------------ zip and XML
 
 /// The low 16 bits of the number of four bytes at `i`.
@@ -1878,11 +2169,36 @@ pub fn mf3(b: [u8], mut got: Loaded) {
 // ------------------------------------------------------------------ PLY and OFF
 
 /// The numbers of a file one after the other: as text, or (1) little or (2) big endian.
-struct Numbers {
+pub struct Numbers {
     b: [u8],
     i: u64,
     kind: u64,
-    bad: bool,
+    pub bad: bool,
+}
+
+/// The numbers of a text.
+pub fn Numbers.of(b: [u8]) -> Numbers from { b } {
+    Numbers { b, i: 0, kind: 0, bad: false }
+}
+
+/// Goes on by `n` bytes.
+pub fn Numbers.skip(mut r: Numbers, n: u64) {
+    r.i += n
+}
+
+/// The rest of the line, without the blanks around it.
+@inline(never)
+pub fn Numbers.rest(mut r: Numbers) -> str {
+    while r.i < r.b.len() && (r.b[r.i] == 32u8 || r.b[r.i] == 9u8) {
+        r.i += 1
+    }
+    let from = r.i
+    r.line()
+    let end = r.i
+    while end > from && r.b[end - 1] <= 32u8 {
+        end -= 1
+    }
+    text_of(r.b, from, end - from)
 }
 
 /// The types of numbers in a PLY file: each by its two names.
@@ -1898,7 +2214,7 @@ fn Numbers.line(mut r: Numbers) {
 
 /// The next word of the text, "" at the end. What follows a `#` is not read.
 @inline(never)
-fn Numbers.word(mut r: Numbers) -> str {
+pub fn Numbers.word(mut r: Numbers) -> str {
     while r.i < r.b.len() && bleedner.uv.byte(r.b, r.i) <= 35 {
         if bleedner.uv.byte(r.b, r.i) == 35 {
             r.line()
@@ -1914,7 +2230,7 @@ fn Numbers.word(mut r: Numbers) -> str {
 
 /// The next number, of type `t`.
 @inline(never)
-fn Numbers.next(mut r: Numbers, t: u64) -> f64 {
+pub fn Numbers.next(mut r: Numbers, t: u64) -> f64 {
     let x: f64 = if r.kind == 0 {
         while r.i < r.b.len() && r.b[r.i] <= 32u8 {
             r.i += 1

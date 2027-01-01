@@ -26,6 +26,60 @@ enum class geometry_type { triangle };
 enum class forced_opacity { opaque };
 enum class intersection_type { none, triangle };
 
+#ifdef BLEEDNER_OPTIX
+#ifdef __NVPTX__
+#include "optix_words.h"
+#else
+#include <optix_on_cpu.h>  // the same words for the stand-in of the tests
+#endif
+// The trees are the driver's: Job::geometry.nodes and .strands are not addresses but what OptiX gave for them, and `corners` are those of
+// the triangles in their own order. What the Metal shaders do where two surfaces meet is done here too, as this has the same words as
+// Metal's own intersector: enter_first is not there.
+enum class triangle_cull_mode { none, back };
+// The card says which triangle a ray meets, but on one of kilometres its distance is off by more than small things are large, and a
+// surface then lies in its own shadow. So the distance is counted as on the other cards, from where the ray begins. False if the
+// triangle turns out to be outside of lo to hi. Along its plane it stays as the card has it.
+FN bool tree_true(const device float4 *v, float3 o, float3 d, float lo, float hi, thread float &at, thread float2 &uv) {
+    float3 a = v[0].xyz - o, b = v[1].xyz - o, c = v[2].xyz - o;
+    float3 ca = c - a, ab = a - b, bc = b - c, n = cross(ab, ca);
+    float u = dot(cross(ca, c + a), d), w = dot(cross(ab, a + b), d), sum = u + w + dot(cross(bc, b + c), d);
+    float t = dot(a, n) / dot(n, d);
+    if (!bleedner_isfinite(t) || sum == 0.0f) return true;
+    if (!(t > lo && t < hi)) return false;
+    at = t, uv = float2(saturate(u / sum), saturate(w / sum));
+    return true;
+}
+enum : uint { TREE_AGAIN = 4u };  // so many that were not there are passed by
+FN float tree_behind(float met, float lo) { return as_type<float>(as_type<uint>(max(met, lo)) + 1u); }
+FN float tree_before(float met) { return as_type<float>(as_type<uint>(met) - 1u); }  // met > 0
+template <class> struct intersector {
+    struct result {
+        intersection_type type;
+        uint primitive_id;
+        float2 triangle_barycentric_coord;
+        float distance;
+        bool triangle_front_facing;
+    };
+    uint flags = OPTIX_NO_ANYHIT | OPTIX_NO_CLOSEST;
+    FN void assume_geometry_type(geometry_type) {}
+    FN void force_opacity(forced_opacity) {}
+    FN void accept_any_intersection(bool v) { if (v) flags |= OPTIX_FIRST; }
+    FN void set_triangle_cull_mode(triangle_cull_mode m) { if (m == triangle_cull_mode::back) flags |= OPTIX_CULL_BACK; }
+    FN result intersect(ray r, primitive_acceleration_structure g) const {
+        float lo = r.lo;
+        for (uint i = 0; i < TREE_AGAIN && lo < r.hi; ++i) {
+            uint3 none = uint3(0u);
+            optix_walk((ulong)g.nodes, r.o, r.d, lo, r.hi, flags, OPTIX_TRIANGLES, none);
+            if (!optix_met()) break;
+            result h = {intersection_type::triangle, optix_met_number(), float2(optix_met_at(0), optix_met_at(1)), optix_met_far(), optix_met_side() == 0xfeu};
+            float met = h.distance;
+            if (tree_true(g.corners + 3u * h.primitive_id, r.o, r.d, lo, r.hi, h.distance, h.triangle_barycentric_coord)) return h;
+            lo = tree_behind(met, lo);
+        }
+        return {intersection_type::none, 0u, float2(0.0f), r.hi, false};
+    }
+};
+#else
 // The slabs of one box. The far side is moved out by the rounding of its own arithmetic.
 FN float tree_box(float3 lo, float3 hi, float3 o, float3 inv, float from, float to) {
     float3 a = (lo - o) * inv, b = (hi - o) * inv;
@@ -239,3 +293,4 @@ private:
         return true;
     }
 };
+#endif

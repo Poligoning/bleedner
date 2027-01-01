@@ -35,9 +35,10 @@ NVIDIA's. See [below](#windows).
 The program is not linked with anything of AMD or NVIDIA. It loads the driver when a picture asks for it, so it starts
 and renders on machines that have neither.
 
-On a Mac it needs a chip of Apple's (M1 or later) and macOS 13: see [Macs](#macs).
-
-NVIDIA cards go through CUDA with the same code, without their hardware for rays. An RTX 4070 Ti passed `devices --check` at a contributor's; no other has been tried.
+- An NVIDIA card and its driver. Cards with ray hardware (RTX) use it through OptiX, which comes with the driver from version
+  535 on, as `libnvoptix.so.1`. Some systems have that in a package of its own: on Ubuntu `libnvidia-gl-535` and later. Without it, and
+  on cards without ray hardware, the same path tracer goes through CUDA and looks for what a ray meets in software.
+- On a Mac it needs a chip of Apple's (M1 or later) and macOS 13: see [Macs](#macs).
 
 ## What is different from the CPU
 
@@ -78,20 +79,61 @@ Ryzen 9950X:
 
 From the finished scene to its pixels a frame takes 14 to 17.5 ms in the first three, and 28.5 in the valley.
 
-**These kernels have only run on that card** (gfx1100). For the other kinds they are only compiled, but for an RTX 4070 Ti that passed the check. What is not known there:
+**Of AMD's cards these kernels have only run on that one** (gfx1100). For the other kinds they are only compiled. What is not known there:
 
 - gfx1101, gfx1151, gfx1200 and gfx1201 have the path tracer as it is on gfx1100, with 192 of a card's registers for each path. Nobody has timed it.
 - gfx1010 to gfx1013, gfx1030 to gfx1036, gfx1102, gfx1103, gfx1150, gfx1152 and gfx1153 have fewer registers to share, so a path gets 128. That was only
   tried on gfx1100, held to as many paths side by side as those cards have, not with their caches and memory. Whether it gains anything is
   not measured. It takes 20 to 30 MB more memory on a large card.
 - gfx9 (Vega and most Instinct cards) works with 64 lanes at once in place of 32, about which gfx1100 says least. It has no such limit.
-- Of NVIDIA's cards only an RTX 4070 Ti has run this code. Pictures of many samples take longer there than in Blender, which uses the card's hardware for rays.
+- Of NVIDIA's cards an RTX 4070 Ti has run it all as it was before 1.2.0, with `bleedner devices --check` and `tests/gpu/check.py`. Nobody has tried one without ray
+  hardware, or an older one.
 
 If you have one of these cards, please put what `bleedner devices --check` prints into an issue, **passed or not**.
 
 A known gap: on gfx1100 the queues became 1.7 times as slow when a kernel used a multiple of 64 bytes of scratch memory a lane, so
 `spread` in `gpu/build.py` keeps every kernel off such sizes. It leaves out gfx9 (Vega and most Instinct cards), whose waves have
 64 lanes in place of 32. There are 28 such cases there, counting each kernel on each kind, and nobody has measured whether it costs anything.
+
+## NVIDIA's cards
+
+Scenes of 200,000 triangles and more are traced with the card's ray hardware, through OptiX, and in pieces: OptiX walks all rays of a round, CUDA
+shades what they met, and between the two the paths lie in the card's memory, up to 1 GB at 1920x1080 as with fur. Pictures of fewer than 900,000
+pixels are traced by OptiX in one go, from 400,000 triangles on. In smaller scenes, and with fur or weather, the kernels for CUDA were quicker, so
+they are used there (`gpu/kernels/README.md` has the times). The pictures are the same within the noise. `BLEEDNER_GPU_RAYS=0` or `1` decides about
+OptiX for all scenes, and `BLEEDNER_GPU_QUEUES=0` or `1` about the pieces. Scenes with frosted glass or the patterns of LOOKS.md always stay with CUDA.
+
+If OptiX fails in the middle of a picture, for example because its trees do not fit on the card, Bleedner says so once and CUDA makes the picture.
+
+- **The first large scene takes 2 to 6 seconds longer**, as the driver compiles the programs for OptiX. It keeps them, and from then on that takes
+  about 0.1 s.
+- **If no screen and no other program uses the card, every start takes about 1.5 s longer**, as the driver wakes the card each time. On such a machine let
+  `nvidia-persistenced` run, or `sudo nvidia-smi -pm 1` until the next restart: a small picture then took 0.26 in place of 1.73 s.
+
+These times are from before 1.2.0, by a contributor; nobody has run 1.2.0 on an NVIDIA card yet. Measured on an RTX 4070 Ti at 1920x1080 and 256 samples, without the denoiser, against Blender 5.3.1 (Cycles with OptiX) on the same card. Blender got
+the same triangles with the same camera, sun and number of bounces, but its own sky, and plain colours where Bleedner draws wood and brick. In
+seconds, from the finished scene to the picture, the middle of three runs; Blender's has the writing of the file in it, one run each:
+
+| Scene | Triangles | Bleedner 1.1.0 | now | Blender |
+|---|---|---|---|---|
+| `examples/roblox/house` | 1,320 | 1.58 | 1.44 | 3.1 |
+| `examples/roblox/crate` | 988 | 1.66 | 1.45 | 3.0 |
+| `examples/roblox/stair_tower` | 1,112 | 1.50 | 1.30 | 3.1 |
+| 900 clay balls and one of glass | 864,972 | 4.47 | 2.59 | 3.6 |
+| 3,600 of them | 3,456,972 | 5.46 | 2.84 | 3.9 |
+| a scene with pictures, 1800x1200 | 2,228,167 | 26.3 | 8.8 | 17.0 |
+
+So Bleedner is about twice as quick in small scenes and in that with pictures, and 1.4 times as quick in the balls.
+
+With the denoiser the samples go where the noise is from 48 on ([SAMPLING.md](SAMPLING.md)), which works on this card too. At 1920x1080, the
+middle of three runs, and how far each picture is from one of 2,048 samples:
+
+| Scene | 47 samples, even | 48 samples, where the noise is |
+|---|---|---|
+| house | 295 ms, 51.9 dB | 270 ms, 54.2 dB |
+| crate | 292 ms, 51.8 dB | 174 ms, 52.4 dB |
+| stair_tower | 270 ms, 46.4 dB | 187 ms, 47.8 dB |
+| 900 clay balls | 717 ms, 45.8 dB | 512 ms, 46.3 dB |
 
 ## Macs
 
@@ -155,6 +197,7 @@ with a note.
 | no amdhip64_7.dll, no nvcuda.dll on this machine | Windows: install the card's driver from its maker |
 | the kernels for the card are missing | put `bleedner-gpu.kernels` beside the program |
 | this kind of AMD card has no kernels | build them for it: `gpu/build.py --arch gfx1100` |
+| no ray hardware, because ... (with `BLEEDNER_GPU_TIMES=1`) | nothing is wrong with the picture, it only takes longer. Often `libnvoptix.so.1` is missing, see above |
 | the card is full of other pictures | a smaller picture; with several lanes this one could not wait any longer |
 | macOS does not take the kernels | put the file of this release beside the program; else an issue, please, with the version of macOS |
 | the system has not compiled the kernels in 180 s | try again: macOS may be busy |
@@ -187,15 +230,16 @@ fur the queues are still used from 900,000 pixels on, though they are a little s
 
 Without the card's ray hardware it gained as much as with it, before the usual way became quicker: with the plain kernels on the same
 card, fur at 1920x1080 and 16 samples took 1.6 in place of 3.3 seconds. They take up to 1 GB more of the card's memory at 1920x1080 with one or two lights, and works in smaller parts, or goes back
-to the usual way, if there is less. `BLEEDNER_GPU_QUEUES=0` turns it off, `1` turns it on for every size.
+to the usual way, if there is less. `BLEEDNER_GPU_QUEUES=0` turns it off, `1` turns it on for every size. On NVIDIA's cards large scenes without
+fur go through such queues too, see [above](#nvidias-cards).
 
 For looking closer: `BLEEDNER_GPU_TIMES=1` says how long each kernel ran,
-`BLEEDNER_GPU_PATIENCE=10` gives up on a card after 10 seconds. `BLEEDNER_GPU_LIB=FILE` with `BLEEDNER_GPU_API=hip` or `cuda` loads
+`BLEEDNER_GPU_RAYS=0` leaves an NVIDIA card's ray hardware alone and `1` uses it for every scene, `BLEEDNER_GPU_PATIENCE=10` gives up on a card after 10 seconds. `BLEEDNER_GPU_LIB=FILE` with `BLEEDNER_GPU_API=hip` or `cuda` loads
 another library in place of the driver, for the tests.
 
 ## Cards
 
-`bleedner devices` says of which kind a card is. All of these have code in `bleedner-gpu.kernels`. Only one kind has run it so far.
+`bleedner devices` says of which kind a card is. All of these have code in `bleedner-gpu.kernels`. Two have run it so far.
 
 | Kind | Cards, among others | Ray hardware | What is known |
 |---|---|---|---|
@@ -224,7 +268,7 @@ another library in place of the driver, for the tests.
 | gfx1153 | not named in either list | testers | only compiled |
 | gfx1200 | Radeon RX 9060, RX 9060 XT, RX 9050 | no | only compiled |
 | gfx1201 | Radeon RX 9070, RX 9070 XT, RX 9070 GRE, AI PRO R9700 | no | only compiled |
-| NVIDIA | from Maxwell (2014) on | no | an RTX 4070 Ti passed the check |
+| NVIDIA | from Maxwell (2014) on; with ray hardware from RTX 20 on | yes, by OptiX | **run** before 1.2.0: RTX 4070 Ti, Linux, driver 580 |
 | apple | M3 and later | yes | **run**: M4, macOS 26.2 |
 | apple | M1, M2 | no | not tried |
 
@@ -260,8 +304,9 @@ to turn it on for everybody, but it is what is missing.
 | File | What it does |
 |---|---|
 | `src/gpu.blood` | finds the driver, the cards and the kernels, and runs a picture |
-| `src/gpu_metal.blood` | the same for Macs: Metal's objects and messages. Only these two files have addresses in them |
-| `src/windows.blood` | what both need of Windows: loading libraries, memory, short waits |
+| `src/gpu_optix.blood` | NVIDIA's ray hardware: finds OptiX, hands it the programs, has the card build the trees |
+| `src/gpu_metal.blood` | the same for Macs: Metal's objects and messages. Only these three files have addresses in them |
+| `src/windows.blood` | what these need of Windows: loading libraries, memory, short waits |
 | `src/gpu_check.blood` | `bleedner devices --check` |
 | `src/gpu_pack.blood` | the scene as the lists that the kernels read |
 | `src/gpu_tree.blood` | the trees over triangles and strands |

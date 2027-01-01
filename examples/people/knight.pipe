@@ -1,0 +1,18 @@
+# A knight: the clothes of a person in steel, and plates that are bound to single bones.
+render(size=(400,560), spp=48)
+rig = skeleton("person", 1.82, muscle=0.6)
+p = cycle(rig, "walk", 0.1)
+person(p, wear=["shirt","trousers","shoes","gloves"], hair="short", brows=-0.4)
+def both(m) = m | mirror(x)
+# mail on arms and legs, plate over it
+shirt = body(p, "shirt", loose=0.1, length=1) | mat("steel", color=(0.38,0.39,0.41), roughness=0.55)
+trousers = body(p, "trousers", loose=0.05) | mat("steel", color=(0.38,0.39,0.41), roughness=0.55)
+shoes = body(p, "shoes", length=0.7) | mat("steel")
+gloves = body(p, "gloves", length=1) | mat("steel")
+def ring(z, a, f, b) = [(a*cos(2*pi*i/40), (f if sin(2*pi*i/40)<0 else b)*sin(2*pi*i/40), z) for i in range(40)]
+plate = loft([ring(1.08,0.172,0.135,0.110), ring(1.16,0.182,0.158,0.120), ring(1.30,0.207,0.192,0.155), ring(1.38,0.190,0.184,0.160), ring(1.415,0.165,0.162,0.155), ring(1.435,0.130,0.105,0.130)]) | bind(p, ["spine","chest"]) | smooth(50) | mat("steel")
+faulds = loft([ring(z,a,f,b) for z,a,f,b in [(0.84,0.225,0.175,0.185),(0.93,0.205,0.155,0.165),(0.932,0.215,0.165,0.175),(1.02,0.190,0.148,0.140),(1.022,0.198,0.155,0.147),(1.10,0.178,0.140,0.116)]]) | bind(p, "hips") | smooth(30) | mat("steel")
+a = bone(rig, "arm_l"); k = bone(rig, "shin_l"); e = bone(rig, "forearm_l")
+pauldrons = both(sphere(0.098, segs=40, rings=24) | scale(1,1.05,0.9) | move(a[0]+0.015,a[1],a[2]+0.005)) | bind(p, ["arm_l","arm_r"]) | mat("steel")
+cops = both(join(sphere(0.066, at=(k[0],k[1]-0.02,k[2])), sphere(0.056, at=e))) | bind(p, ["shin_l","shin_r","forearm_l","forearm_r"]) | mat("steel")
+camera((1.6,-4.6,1.5), (0,0,0.95), fov=27)

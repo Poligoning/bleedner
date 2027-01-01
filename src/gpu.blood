@@ -1978,7 +1978,7 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
         g.slots[S_CORNERS].used = true
     }
     put64(mut j, NODES, if extra.grown { g.rays.trees[0] } else { g.slots[S_NODES].p })
-    put64(mut j, CORNERS, g.slots[S_CORNERS].p)
+    put64(mut j, CORNERS, g.slots[if extra.grown { S_INPUTS } else { S_CORNERS }].p)
     if !p.blobs[9].is_empty() {
         if extra.grown {
             g.grow_strands(p.blobs[9].len() / 12, extra.hair.nodes)?

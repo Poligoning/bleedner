@@ -40,7 +40,14 @@ PROGRAM(__anyhit__light) {
     const Job &j = bleedner_job;
     Scene sc = {&j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters, j.info, j.pixels, j.geometry};
     float3 tr = float3(optix_word(0), optix_word(1), optix_word(2));
-    tr *= passes(sc, optix_number(), float3(optix_dx(), optix_dy(), optix_dz()), optix_far());
+    float3 o = float3(optix_ox(), optix_oy(), optix_oz()), d = float3(optix_dx(), optix_dy(), optix_dz());
+    float at = optix_far();
+    float2 uv;
+    if (!tree_true(j.vertices + 3u * optix_number(), o, d, optix_from(), __builtin_huge_valf(), at, uv)) {
+        optix_pass();
+        return;
+    }
+    tr *= passes(sc, optix_number(), d, at);
     if (max3(tr) < 1e-3f) return;  // it counts as met, and the first that is met ends the ray
     optix_put(0, tr.x), optix_put(1, tr.y), optix_put(2, tr.z);
     optix_pass();

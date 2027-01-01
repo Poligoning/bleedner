@@ -184,10 +184,18 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT)
     if (sc.cfg->counts.w == 0u) return PAST_FUR(1.0f);
 #ifdef BLEEDNER_OPTIX
     // One walk: the card ends it at the first opaque triangle, and passes() is asked about the others (gpu/optix.h).
-    uint3 words = as_type<uint>(1.0f);
-    optix_walk((ulong)sc.geometry.nodes, o, d, 1e-7f, maxT, OPTIX_FIRST | OPTIX_NO_CLOSEST, OPTIX_TRIANGLES, words);
-    if (optix_met()) return 0.0f;
-    float3 tr = optix_light(words);
+    float3 tr = 1.0f;
+    float lo = 1e-7f;
+    for (uint i = 0; i < TREE_AGAIN && lo < maxT; ++i) {
+        uint3 words = as_type<uint>(1.0f);
+        optix_walk((ulong)sc.geometry.nodes, o, d, lo, maxT, OPTIX_FIRST | OPTIX_NO_CLOSEST, OPTIX_TRIANGLES, words);
+        tr = optix_light(words);
+        if (!optix_met()) break;
+        float met = optix_met_far(), at = met;
+        float2 uv;
+        if (tree_true(sc.vertices + 3u * optix_met_number(), o, d, lo, maxT, at, uv)) return 0.0f;
+        lo = tree_behind(met, lo);  // what it came from, as a rule
+    }
 #elif !defined(BLEEDNER_FUR) && !defined(__METAL_VERSION__)  // Metal's walk takes no test of ours
     // One walk finds all that is on the way: something opaque ends it, and what lets light through takes its part of it, in
     // whatever order they come.

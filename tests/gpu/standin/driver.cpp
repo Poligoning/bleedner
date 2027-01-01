@@ -702,3 +702,21 @@ __attribute__((destructor)) static void finish() { enter(EXIT); }
 
 // Last in the file: the lists above are made in order, and would empty what was read before.
 static const bool started = (start(), true);
+
+// ---- OptiX, as far as Bleedner needs it to find out that it has to do without: BLEEDNER_STANDIN_OPTIX=units is one for a card that has
+// no ray hardware, =refuse one that does not take the programs. Without the variable it is that of a driver too old for it.
+static const char *optix_word(int) { return "standin"; }
+static int optix_context(Ptr, const void *, Ptr *out) { return *out = 1, 0; }
+static int optix_property(Ptr, int, unsigned *v, size_t) { return *v = strcmp(word("BLEEDNER_STANDIN_OPTIX", ""), "units") ? 30 : 0, 0; }
+static int optix_module(Ptr, const void *, const void *, const char *code, size_t size, char *log, size_t *room, Ptr *) {
+    // The text and its length have to fit together, as OptiX goes by the length.
+    return *room = snprintf(log, *room, strlen(code) == size ? "refused as it was told" : "the length is wrong"), 7200;
+}
+static int optix_other() { return 7001; }
+API optixQueryFunctionTable(int version, unsigned, const int *, const void **, void **table, size_t bytes) {
+    if (version != 87 || bytes != 48 * sizeof(void *)) return 7801;
+    if (!*word("BLEEDNER_STANDIN_OPTIX", "")) return 7801;
+    for (int i = 0; i < 48; ++i) table[i] = (void *)optix_other;
+    table[1] = (void *)optix_word, table[2] = (void *)optix_context, table[4] = (void *)optix_property, table[12] = (void *)optix_module;
+    return 0;
+}

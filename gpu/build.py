@@ -5,6 +5,7 @@ no ROCm, no CUDA, no card.
 
     python3 gpu/build.py                         every kind of card, to bleedner-gpu.kernels in the folder above
     python3 gpu/build.py --arch gfx1100 -o FILE  for some kinds only ("gfx1100 gfx1030 ptx")
+                                                 ptx is for NVIDIA cards, with the programs for OptiX
     python3 gpu/build.py --testers               bleedner-gpu-testers.kernels: the ray instruction for kinds where nobody has
                                                  run it yet, for BLEEDNER_GPU_KERNELS and their owners to try
     python3 gpu/build.py --check FILE            is this file whole, and is everything in it as it has to be?
@@ -98,7 +99,12 @@ APART = {("draw", "gfx904"): "gfx900"}
 BETTER = {"better": ["-DBLEEDNER_BETTER"]}
 INLINE = {"inline": ["-DBLEEDNER_INLINE"]}  # for NVIDIA only
 # Division and square root to the last bit cost several times more on a card, and no picture needs them.
-NVIDIA = ["-fgpu-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0", "--cuda-gpu-arch=sm_52"]
+NVIDIA = ["-fgpu-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0"]
+# What traces on NVIDIA's ray hardware: programs for OptiX (kernels/gpu/optix.h), which the driver compiles. All such cards are sm_75 or
+# later. `last` is what is left for CUDA then, in one set for all, so that no kernel is compiled that is not used.
+OPTIX = ["-DBLEEDNER_OPTIX"]
+OPTIXSETS = ["kernels", "better", "fur", "air"]
+LAST = {"last": ["-DBLEEDNER_LAST", "-DBLEEDNER_FUR", "-DBLEEDNER_AIR"]}
 NAMES = ["bleedner_trace", "bleedner_prepare", "bleedner_paint", "bleedner_filter", "bleedner_resolve", "bleedner_bloom_start", "bleedner_bloom_pass", "bleedner_finish", "bleedner_moment"]
 AIR = ["bleedner_flakes", "bleedner_strew", "bleedner_fall"]
 QUEUES = ["bleedner_stream_start", "bleedner_stream_near", "bleedner_stream_shade", "bleedner_stream_dark"]
@@ -111,8 +117,16 @@ PENS = ["draw_1_clear", "draw_2_sort", "draw_3_pixels", "draw_4_maps", "draw_5_s
 def names(which):
     if which == "draw":
         return set(PENS)
+    if which == "last":
+        return {*NAMES[1:], *AIR[1:]}
     trace = {"fur": "bleedner_trace_fur", "air": "bleedner_trace_air"}.get(which, "bleedner_trace")
     return {trace, *NAMES[1:], *(AIR if which == "air" else [])}
+
+
+def programs(which):
+    """What a set has for OptiX."""
+    return {"__raygen__trace", "__anyhit__light", *(["__intersection__strand", "__intersection__shade"] if which in ("fur", "air") else []),
+            *(["__raygen__flakes"] if which == "air" else [])}
 
 
 def rays(which, kind, form):
@@ -120,33 +134,37 @@ def rays(which, kind, form):
 
 
 def queues(which, kind, form):
-    return form > 1 and which in ("fur", "air")
+    return form > 1 and which in ("fur", "air") and kind != "optix"
 
 
 def near_of(which, kind, form):
     """The set and kind that this code is packed as the difference from, or None. That one is packed whole."""
+    if kind in ("ptx", "optix"):
+        return None
     near = dict(NEAR)
     if form > 1:  # there gfx1100 has other kernels than these two
         del near["gfx1102"]
         near["gfx1103"] = "gfx1102"
     if which == "better":  # nearer to the plain set than to its own of the near kind, which would have to be whole for that
-        return None if kind == "ptx" else ("kernels", near.get(kind, kind))
+        return "kernels", near.get(kind, kind)
     if kind in near:
         return which, near[kind]
     # The sets of a kind have much in common too, but others may need this one whole.
-    return ("kernels", kind) if which in ("fur", "air") and kind != "ptx" and kind not in near.values() else None
+    return ("kernels", kind) if which in ("fur", "air") and kind not in near.values() else None
 
 
 def compiled(folder, which, kind, out, form, extra=()):
     """The code of a set for a kind of card. PTX for sm_52 (2014) runs on every later card: the driver compiles it."""
     if kind == "ptx":
-        how = ["-x", "cuda", *FLAGS, *CARD, *NVIDIA, "-S"]
+        how = ["-x", "cuda", *FLAGS, *CARD, *NVIDIA, "--cuda-gpu-arch=sm_52", "-S"]
+    elif kind == "optix":
+        how = ["-x", "cuda", *FLAGS, *CARD, *NVIDIA, "--cuda-gpu-arch=sm_75", *OPTIX, "-S"]
     else:
         # Code object version 4 is read by ROCm 4.5 and everything after it.
         how = ["-x", "hip", *FLAGS, *CARD, f"--offload-arch={kind}", "-mcode-object-version=4",
                "-fno-hip-fp32-correctly-rounded-divide-sqrt", "--no-gpu-bundle-output"]
     clang = rays(which, kind, form) and os.environ.get("CLANG_RAYS") or os.environ.get("CLANG") or "clang++"
-    r = subprocess.run([clang, *how, *{**SETS, **INLINE, **DRAW, **BETTER}[which], *(RAYFLAGS if rays(which, kind, form) else []), *(RAYAIR if rays(which, kind, form) and which == "air" else []),
+    r = subprocess.run([clang, *how, *{**SETS, **INLINE, **DRAW, **BETTER, **LAST}[which], *(RAYFLAGS if rays(which, kind, form) else []), *(RAYAIR if rays(which, kind, form) and which == "air" else []),
            *(STREAM if queues(which, kind, form) else []), *extra, "draw.cpp" if which == "draw" else "kernels.cpp", "-o", out],
                        cwd=folder / ("draw" if which == "draw" else "gpu"), capture_output=True, text=True)
     if r.stderr:
@@ -154,7 +172,7 @@ def compiled(folder, which, kind, out, form, extra=()):
     if r.returncode:
         raise ValueError(f"{which} for {kind} does not compile")
     code = Path(out).read_bytes()
-    code = code + b"\0" if kind == "ptx" else spread(named(code, kind), kind)
+    code = code + b"\0" if kind in ("ptx", "optix") else spread(named(code, kind), kind)
     sound(which, kind, code)
     return code
 
@@ -250,6 +268,13 @@ def sound(which, kind, code):
     # A file may be from before the queues: the program does without them. But all or none.
     more = {f"{q}_{which}" for q in QUEUES} if which in ("fur", "air") else set()
     job = DRAWJOB if which == "draw" else JOB
+    if kind == "optix":
+        text = code[:-1].decode()
+        need(code[-1] == 0, "no 0 at the end")
+        need(set(re.findall(r"\.entry (\w+)\(\)", text)) == programs(which), "it has not the programs that it should")
+        need(re.search(rf"\.visible \.const \.align 16 \.b8 bleedner_job\[{job}\]", text), "it does not take its job")
+        need(".target sm_75" in text and not re.search(r"^\s*\.extern", text, re.M), "it needs something from outside")
+        return
     if kind == "ptx":
         text = code[:-1].decode()
         need(code[-1] == 0, "no 0 at the end")
@@ -329,7 +354,7 @@ def differing(runs, near):
 
 def renamed(code, kind, number):
     """The code of the first kind of a line for another one of it."""
-    if kind == "ptx":
+    if kind in ("ptx", "optix"):
         return code
     code = bytearray(code)
     code[48] = number
@@ -340,7 +365,7 @@ def renamed(code, kind, number):
 
 def bundle(codes, form):
     """The file. `codes` has for every set and first kind its code."""
-    lines = {next(iter(k)): k for k in AMD} | {"ptx": dict(ptx=0)}
+    lines = {next(iter(k)): k for k in AMD} | {"ptx": dict(ptx=0), "optix": dict(optix=0)}
     numbers = {k: n for line in AMD for k, n in line.items()}
     lines = {(s, k): {k: numbers[k]} if (s, k) in APART else {n: v for n, v in lines[k].items() if (s, n) not in APART} for s, k in codes}
     index, body = [], b""
@@ -393,7 +418,8 @@ def codes(file):
 def wanted(kinds, form):
     """Every set and kind that a file for these kinds has to have."""
     sets = [*SETS, *({**DRAW, **BETTER} if form > 1 else [])]
-    return [(s, k) for k in kinds for s in ([*sets, *INLINE] if k == "ptx" else sets)]
+    more = [*INLINE, *(LAST if form > 1 else [])]
+    return [(s, k) for k in kinds for s in ([*sets, *more] if k == "ptx" else sets)] + [(s, "optix") for s in OPTIXSETS if form > 1 and "ptx" in kinds]
 
 
 def build(folder, todo, jobs, form, extra=()):

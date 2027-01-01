@@ -174,7 +174,13 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT)
         if (gm.color.w >= 1.0f && (gm.pbr.z <= 0.0f || gm.pbr.x >= 1.0f)) return 0.0f;
     }
     if (sc.cfg->counts.w == 0u) return PAST_FUR(1.0f);
-#if !defined(BLEEDNER_FUR) && !defined(__NVPTX__)
+#ifdef BLEEDNER_OPTIX
+    // One walk: the card ends it at the first opaque triangle, and passes() is asked about the others (gpu/optix.h).
+    uint3 words = as_type<uint>(1.0f);
+    optix_walk((ulong)sc.geometry.nodes, o, d, 1e-7f, maxT, OPTIX_FIRST | OPTIX_NO_CLOSEST, OPTIX_TRIANGLES, words);
+    if (optix_met()) return 0.0f;
+    float3 tr = optix_light(words);
+#elif !defined(BLEEDNER_FUR)
     // One walk finds all that is on the way: something opaque ends it, and what lets light through takes its part of it, in
     // whatever order they come.
     bool opaque = sc.cfg->options.z != 0;
@@ -186,8 +192,7 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT)
     });
     if (max3(tr) < 1e-3f) return 0.0f;
 #else
-    // From surface to surface: with strands one walk was slower, and on AMD's cards also where the kernel has calls, as it has on
-    // NVIDIA's, where nobody has timed it.
+    // From surface to surface: with strands one walk was slower.
     bool opaque = sc.cfg->options.z != 0;
     intersector<triangle_data> isect;
     isect.assume_geometry_type(geometry_type::triangle);

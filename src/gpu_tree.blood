@@ -965,6 +965,34 @@ pub fn hair_tree(hair: [u32], threads: u64) -> Hair needs { std.tasks.Tasks } {
     Hair { nodes: nodes_of(parts, some), pieces: ordered(hair, parts, 0, 8, false, some), looks: ordered(hair, parts, 8, 4, false, some) }
 }
 
+/// The pieces of fur and their looks as they come, and in place of a tree a box for each: low corner, high corner.
+pub fn hair_boxes(hair: [u32], threads: u64) -> Hair needs { std.tasks.Tasks } {
+    let n = hair.len() / 12
+    let each = share(n, threads)
+    let nodes: Vec<u32> = std.Vec.filled<u32>(n * 6, 0u32)
+    std.tasks.par_for_chunks_mut(mut nodes, each * 6) { (c: u64, mut to: [u32]) -> () =>
+        for i in 0..to.len() / 6 {
+            let b = hair_box(hair, (c * each + i) * 12).to_array()
+            for k in 0..3 {
+                to[i * 6 + k] = std.f32.to_bits(b[k])
+                to[i * 6 + 3 + k] = std.f32.to_bits(-b[4 + k])
+            }
+        }
+    }
+    Hair { nodes, pieces: taken(hair, 0, 8, each), looks: taken(hair, 8, 4, each) }
+}
+
+/// Words `skip` to `skip + size` of every 12.
+fn taken(w: [u32], skip: u64, size: u64, each: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let out: Vec<u32> = std.Vec.filled<u32>(w.len() / 12 * size, 0u32)
+    std.tasks.par_for_chunks_mut(mut out, each * size) { (c: u64, mut to: [u32]) -> () =>
+        for i in 0..to.len() {
+            to[i] = w[(c * each + i / size) * 12 + skip + i % size]
+        }
+    }
+    out
+}
+
 /// Which of n tiles this place is in.
 fn tile(v: f32, n: u64) -> u64 { std.num.min((if v > 0.0f32 { v } else { 0.0f32 }).to_u64() / 8, n - 1) }
 

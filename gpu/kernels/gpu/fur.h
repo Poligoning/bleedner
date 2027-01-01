@@ -41,6 +41,13 @@ inline bool strand_hit(const thread Scene &sc, float3 o, float3 d, float minT, f
     if (!sc.geometry.strands) return false;
 #endif
     const device float4 *pieces = sc.geometry.pieces;
+#ifdef BLEEDNER_OPTIX
+    uint3 none = uint3(0u);
+    optix_walk((ulong)sc.geometry.strands, o, d, minT, maxT, OPTIX_NO_ANYHIT | OPTIX_NO_CLOSEST, OPTIX_STRANDS, none);
+    if (!optix_met()) return false;
+    uint found = optix_met_number();
+    float3 at = float3(optix_met_at(0), optix_met_at(1), optix_met_far());
+#else
     ray r(o, d, minT, maxT);
     uint found = TREE_NONE;
     float3 at = maxT;
@@ -49,6 +56,7 @@ inline bool strand_hit(const thread Scene &sc, float3 o, float3 d, float minT, f
         return false;
     });
     if (found == TREE_NONE) return false;
+#endif
     uint4 look = sc.geometry.looks[found];
     s.strand = true;
 #ifdef BLEEDNER_AIR
@@ -71,6 +79,11 @@ inline float3 strand_shadow(const thread Scene &sc, float3 o, float3 d, float ma
 #ifdef BLEEDNER_AIR
     if (!sc.geometry.strands) return tr;
 #endif
+#ifdef BLEEDNER_OPTIX
+    uint3 words = uint3(as_type<uint>(tr.x), as_type<uint>(tr.y), as_type<uint>(tr.z));
+    optix_walk((ulong)sc.geometry.strands, o, d, 0.0f, maxT, OPTIX_FIRST | OPTIX_NO_ANYHIT | OPTIX_NO_CLOSEST, OPTIX_SHADE, words);
+    return optix_met() ? float3(0.0f) : optix_light(words);
+#else
     const device float4 *pieces = sc.geometry.pieces;
     ray r(o, d, 0.0f, maxT);
     tree_walk(r, sc.geometry.strands, maxT, 1.0f, [&](uint i) {
@@ -82,6 +95,7 @@ inline float3 strand_shadow(const thread Scene &sc, float3 o, float3 d, float ma
         return true;
     });
     return tr;
+#endif
 }
 
 #ifdef BLEEDNER_AIR

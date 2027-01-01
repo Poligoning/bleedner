@@ -7,7 +7,9 @@
 #define noinline always_inline
 #endif
 
-#define BLEEDNER_ENTER_FIRST  // include/metal_raytracing has it, Metal has not
+#ifndef BLEEDNER_OPTIX  // NVIDIA's ray hardware, by programs for OptiX (optix.h)
+#define BLEEDNER_ENTER_FIRST  // include/metal_raytracing has it, Metal and OptiX have not
+#endif
 
 namespace {  // so that nothing is kept but the entries below
 
@@ -33,6 +35,13 @@ struct Hit;
 struct Rng;
 FN bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng);
 FN bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s, thread Rng &rng);
+#elif defined(BLEEDNER_OPTIX)
+// In a function that is called, the lanes meet again after each step. Copied into the loop they never did: that took 1.6 to 2 times
+// as long. To have the card sort the rays before they are shaded (optixReorder) was slower: 2.5 times in a small scene, 1.2 in a large one.
+struct Scene;
+struct Path;
+struct Rng;
+CALLED bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng);
 #endif
 #include "../metal/shaders/Random.metal"
 #include "../metal/shaders/BSDF.metal"
@@ -152,8 +161,10 @@ static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 2
 __attribute__((amdgpu_num_vgpr(TRACE_VGPRS)))
 #pragma clang diagnostic pop
 #endif
+#if !defined(BLEEDNER_OPTIX) && !defined(BLEEDNER_LAST)  // OptiX has programs in place of it, and the set `last` has all but what traces
 ENTRY(bleedner_trace) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
                                                j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, WEATHER p))
+#endif
 #ifdef BLEEDNER_AIR
 // a: the flakes, b: of every 8 by 8 pixels the first of c, the numbers of those flakes that lie there.
 FN void light_flakes(const Job &j, uint i) {
@@ -170,10 +181,19 @@ FN void add_fall(const Job &j, uint2 p) {
 FN void put_fall(const Job &j, uint i) {
     j.a[i] = fallen(j.a[i], j.d[i] / float(j.knobs.x), j.cfg.options.w != 0u, float(j.cfg.frame.z));
 }
+#ifdef BLEEDNER_OPTIX
+#include "optix.h"
+#else
+#ifndef BLEEDNER_LAST
 ENTRY(bleedner_flakes) EACH_ROW(light_flakes(j, p.y * j.size.x + p.x))
+#endif
 ENTRY(bleedner_strew) EACH_ROW(add_fall(j, p))
 ENTRY(bleedner_fall) EACH_ROW(put_fall(j, p.y * j.size.x + p.x))
 #endif
+#elif defined(BLEEDNER_OPTIX)
+#include "optix.h"
+#endif
+#ifndef BLEEDNER_OPTIX
 ENTRY(bleedner_moment) EACH_ROW(add_moment((Output *)j.a, j.outputs, j.knobs.x, j.knobs.y, p.y * j.size.x + p.x))
 ENTRY(bleedner_prepare) EACH_ROW(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
 ENTRY(bleedner_paint) EACH_ROW(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))
@@ -190,6 +210,7 @@ ENTRY(bleedner_resolve) EACH_ROW(resolve_color(j.cfg, j.settings, j.outputs, j.a
 ENTRY(bleedner_bloom_start) EACH_ROW(bloom_start(j.cfg, j.settings, j.a, j.b, p))
 ENTRY(bleedner_bloom_pass) EACH_ROW(bloom_pass(j.cfg, j.settings, j.a, j.b, j.c, j.knobs.x, p))
 ENTRY(bleedner_finish) EACH_ROW(finish_image(j.cfg, j.settings, j.a, (uchar4 *)j.out, p))
+#endif
 
 #ifdef BLEEDNER_STREAM
 #include "../stream/stream.cpp"

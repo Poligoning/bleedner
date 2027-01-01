@@ -8,6 +8,7 @@
 | `metal/shaders/` | the path tracer |
 | `stream/` | the path tracer in pieces, for the queues |
 | `draw/draw.cpp` | `--fast` of `src/draw.blood` for cards, with the shaders above |
+| `gpu/optix.h`, `gpu/include/optix_words.h` | the same path tracer as programs for OptiX, NVIDIA's ray hardware |
 
 MIT License, see [LICENSE](../../LICENSE). The trees and much of the way to walk them (`gpu/include/metal_raytracing`) come from
 Benjamin Hornung's renderer for ROCm.
@@ -68,6 +69,41 @@ As upstream's `tools/gpu/build.py` does it: the flags `FLAGS`, `CARD` and `NVIDI
   0 to 3 % faster. Not in the plain walk: there clang 24 made `room` 8 % faster by it and clang 23, which most kinds are compiled
   with, 9 % slower, by how the registers fall.
 
+- **NVIDIA's ray hardware** (`-DBLEEDNER_OPTIX`, in `gpu/optix.h` and `gpu/include/optix_words.h`): the same path tracer as programs
+  for OptiX, which has the trees and the walks. Everything else still runs by CUDA, from the set `last`. Nothing is from NVIDIA's
+  headers: what OptiX takes is written as words, by our own code, here and in `src/gpu_optix.blood`.
+
+  Time of tracing at 1920x1080 and 64 samples, in ms, on an RTX 4070 Ti that did nothing else. The grids are of clay balls with one
+  of glass, the large scene has pictures and is 1800x1200:
+
+  | Scene | Triangles | CUDA before | CUDA, shadow rays as one walk | OptiX |
+  |---|---|---|---|---|
+  | house | 1,320 | 400 | 390 | 783 |
+  | grid of 10 by 10 | 96,972 | 354 | 357 | 602 |
+  | grid of 30 by 30 | 864,972 | 1117 | 1117 | 941 |
+  | large scene | 2,228,167 | 6495 | 5490 | 4018 |
+  | grid of 60 by 60 | 3,456,972 | 1345 | 1335 | 1034 |
+
+  So Bleedner takes OptiX from 400,000 triangles on, somewhere between the second grid and the third. In small trees a walk costs next to
+  nothing (to walk every near ray twice took 2 % longer), and the time goes to lanes that wait for each other.
+
+  Not for fur and weather. At 1920x1080 and 32 samples (the last 64), in ms, one run each:
+
+  | Scene of `tests/gpu/scenes` | CUDA | CUDA with queues | OptiX |
+  |---|---|---|---|
+  | furnoise | 1312 | 821 | 868 |
+  | furfar | 2505 | 1456 | 1813 |
+  | furclear, 16 moments | 753 | 716 | 495 |
+  | furrain | 888 | 822 | 998 |
+  | fogair | 482 | 514 | 926 |
+  | the grid of 60 by 60 with a furry ball | | 1489 | 1838 |
+
+  And the driver takes about 10 s to compile the programs for fur and 45 s for those for weather, once, against 6 to 9 s for the
+  others. `BLEEDNER_GPU_RAYS=1` uses them all the same.
+
+  Tried and left out: the step of a path copied into the loop (1.6 to 2 times as long: the lanes never meet again), more functions that
+  are called (the same within 7 %), rays sorted before they are shaded (`optixReorder`; 2.5 times as long in the house, 1.2 in the large scene).
+
 - **Queues** (`-DBLEEDNER_STREAM`, with `-DBLEEDNER_RAYS` or without; `stream/`): the path tracer in pieces, for scenes with strands. One kernel walks
   all rays of a round, one shades what they met, one walks the ways to lights, and between them the paths lie in memory. In fur
   the lanes of `bleedner_trace` wait for each other (3 to 6 of 32 at work, 91 % of the time in walks); a kernel that only walks starts
@@ -99,7 +135,7 @@ As upstream's `tools/gpu/build.py` does it: the flags `FLAGS`, `CARD` and `NVIDI
 
   `check.py` passes with them too, and on the stand-in fur, snow and rain equal `bleedner_trace` in every pixel. The queues compile
   for every kind of AMD card in the list of `build.py`, in waves of 32 or 64 lanes, and as PTX for sm_52, where a group shares
-  out room in a list by a barrier and its own memory. They have run on gfx1100 only: neither on other AMD cards nor on NVIDIA.
+  out room in a list by a barrier and its own memory. They have run on gfx1100 and on an RTX 4070 Ti, on no other AMD card.
 
   **Waves of 64 lanes**, which Vega and Instinct cards (gfx9) have, were tested on RDNA 3, not on such a card: the plain kernels
   with queues, compiled with `-mwavefrontsize64`, ran on gfx1100. Fur and snow at 1920x1080 are the same to the byte as in waves

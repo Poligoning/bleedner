@@ -87,8 +87,8 @@ python3 gpu/build.py    # only for --gpu: bleedner-gpu.kernels
 
 [`release/build.sh`](release/README.md) makes a somewhat faster program from the same sources, on Linux.
 
-- **`--gpu`** needs an AMD card with the HIP runtime, or an NVIDIA card with its driver. It has run on one card so far, a
-  Radeon RX 7900 GRE; for all others the code is only compiled. `bleedner devices --check` tests yours in a few seconds
+- **`--gpu`** needs an AMD card with the HIP runtime, or an NVIDIA card with its driver. It has run on two cards so far, a
+  Radeon RX 7900 GRE and a GeForce RTX 4070 Ti; for all others the code is only compiled. `bleedner devices --check` tests yours in a few seconds
   and prints a report to put into an issue. Without a card, everything runs on the processor.
 - **`bleedner view`** needs SDL 3.
 

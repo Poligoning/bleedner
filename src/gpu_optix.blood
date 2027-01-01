@@ -1,0 +1,461 @@
+// NVIDIA's ray hardware, by OptiX: a part of gpu.blood in a file of its own. OptiX comes with NVIDIA's driver and is found as that is,
+// when a picture asks for it. Where it is missing or does not take the programs, the kernels for CUDA trace with trees of our own.
+//
+// The path tracer is the same (gpu/kernels/gpu/optix.h). OptiX starts it for every pixel, and finds what a ray meets with trees
+// that the card builds itself. All other kernels are still CUDA's, from the set `last`.
+//
+// Nothing here is from NVIDIA's headers, whose licence does not let them be passed on with this program. What OptiX takes is written
+// down as words, in the layout of version 87 of its interface (OptiX 8.0). A driver keeps old versions as they were.
+
+namespace bleedner.gpu
+
+/// The version of the interface, which drivers have from 535 on, and how many functions it has.
+priv const OPTIX_ABI: u64 = 87
+const OPTIX_CALLS: u64 = 48
+// Their places in its table.
+priv const O_WORDS: u64 = 1
+priv const O_CONTEXT: u64 = 2
+priv const O_PROPERTY: u64 = 4
+priv const O_MODULE: u64 = 12
+priv const O_GROUPS: u64 = 18
+priv const O_PIPELINE: u64 = 21
+priv const O_MEASURE: u64 = 24
+priv const O_BUILD: u64 = 25
+priv const O_RECORD: u64 = 38
+priv const O_LAUNCH: u64 = 39
+
+@derive(Copy)
+struct Optix {
+    calls: [u64; 48],
+    /// OptiX's own state for the card, or 0.
+    context: u64,
+}
+
+/// What OptiX has made of a set.
+@derive(Copy)
+struct Programs {
+    /// 0 if it is not loaded.
+    pipeline: u64,
+    /// C's memory with the tables of programs: that which starts with a path for each pixel, and that for flakes, or 0.
+    trace: u64,
+    flakes: u64,
+    /// Memory on the card for what a launch hands over.
+    job: u64,
+}
+
+const NO_PROGRAMS: Programs = Programs { pipeline: 0, trace: 0, flakes: 0, job: 0 }
+
+/// The ray hardware of the card in use.
+struct Rays {
+    optix: Optix,
+    /// By the places of `SETS`.
+    sets: [Programs; 5],
+    /// The kernels for all that does not trace.
+    last: Kernels,
+    /// Why it is not used, once that is known.
+    why: Option<str>,
+    /// What OptiX calls the trees in the slots S_NODES and S_HAIR.
+    trees: [u64; 2],
+}
+
+fn Rays.new() -> Rays { Rays { optix: Optix { calls: [0u64; 48], context: 0 }, sets: [NO_PROGRAMS; 5], last: NONE, why: .None, trees: [0u64; 2] } }
+
+// ---- Memory of C's for what OptiX reads and writes.
+
+priv const DESK: u64 = 0x1_0000
+
+/// A block that lists are laid down in one after the other, each at a multiple of 16 bytes.
+struct Desk { at: u64, used: u64 }
+
+priv fn Desk.new() -> Result<Desk, str> needs { C, Card } {
+    let at = room(64, DESK)
+    if at == 0 { .Err("no memory for the card's work") } else { .Ok(Desk { at, used: 0 }) }
+}
+
+priv fn Desk.put(mut d: Desk, words: [u32]) -> u64 needs { C } {
+    let p = d.at + d.used
+    let bytes = words.len() * 4
+    // All that is laid down here has a size that is known; 64 KB are far more.
+    if d.used + bytes + 16 > DESK {
+        return 0
+    }
+    let _ = C.fill_words(p, words, size(bytes))
+    d.used += (bytes + 15) / 16 * 16
+    p
+}
+
+/// Room for so many words, all 0.
+priv fn Desk.blank(mut d: Desk, words: u64) -> u64 needs { C } { d.put(bleedner.math.filled32(words, 0u32)) }
+
+priv fn Desk.text(mut d: Desk, s: str) -> u64 needs { C } {
+    let w: Vec<u32> = bleedner.math.filled32(s.len() / 4 + 1, 0u32)
+    for i in 0..s.len() {
+        w[i / 4] = w[i / 4] | (s.byte(i).to_u32() << (i % 4 * 8).to_u32())
+    }
+    d.put(w)
+}
+
+priv fn number_at(p: u64) -> u64 needs { C } {
+    let b: [u8; 8] = [0u8; 8]
+    let _ = C.fetch(mut b, p, size(8))
+    std.bytes.load_u64_le(b, 0)
+}
+
+/// Words with numbers of 64 bits at some places.
+priv fn with64(move w: Vec<u32>, some: [(u64, u64)]) -> Vec<u32> {
+    for s in some {
+        w[s.0] = (s.1 & 0xffff_ffff).to_u32()
+        w[s.0 + 1] = (s.1 >> 32).to_u32()
+    }
+    w
+}
+
+priv fn add(mut list: Vec<u32>, words: [u32]) {
+    for w in words {
+        list.push(w)
+    }
+}
+
+// ---- OptiX.
+
+/// Calls function `i`. All arguments go as 64 bits, and those that it does not have are 0.
+priv fn Optix.call(o: Optix, i: u64, a: [u64; 12], what: str) -> Result<(), str> needs { C, Card } {
+    let code = Card.twelve(o.calls[i], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11])
+    if code == 0 {
+        return .Ok(())
+    }
+    let word = if o.calls[O_WORDS] == 0 { "" } else { text_at(Card.word(o.calls[O_WORDS], code), 256) }
+    .Err("$what (OptiX error $code $word)")
+}
+
+/// Finds OptiX and starts it on a card. `other` is a library to look in, in place of NVIDIA's, or 0.
+priv fn Optix.open(mut k: Desk, d: Driver, id: i32, other: u64) -> Result<Optix, str> needs { C, Card } {
+    let lib = other
+    for n in ["libnvoptix.so.1", "/usr/lib/wsl/lib/libnvoptix.so.1"] {
+        if lib == 0 {
+            lib = open(n)
+        }
+    }
+    if lib == 0 {
+        return .Err("no libnvoptix.so.1 on this machine (it comes with NVIDIA's driver)")
+    }
+    let query = find(lib, "optixQueryFunctionTable")
+    if query == 0 {
+        return .Err("libnvoptix.so.1 has no optixQueryFunctionTable")
+    }
+    let o = Optix { calls: [0u64; 48], context: 0 }
+    let table = k.blank(OPTIX_CALLS * 2)
+    let code = Card.twelve(query, OPTIX_ABI, 0, 0, 0, table, OPTIX_CALLS * 8, 0, 0, 0, 0, 0, 0)
+    if code != 0 {
+        return .Err("the driver is too old for OptiX 8 (error $code)")
+    }
+    for i in 0..OPTIX_CALLS {
+        o.calls[i] = number_at(table + i * 8)
+    }
+    for i in [O_CONTEXT, O_PROPERTY, O_MODULE, O_GROUPS, O_PIPELINE, O_MEASURE, O_BUILD, O_RECORD, O_LAUNCH] {
+        if o.calls[i] == 0 {
+            return .Err("OptiX lacks a function")
+        }
+    }
+    d.select(id)?
+    let to = k.blank(2)
+    o.call(O_CONTEXT, [0, k.blank(6), to, 0, 0, 0, 0, 0, 0, 0, 0, 0], "OptiX did not start")?
+    o.context = number_at(to)
+    // OPTIX_DEVICE_PROPERTY_RTCORE_VERSION. Without such units OptiX walks in software too, and nobody has timed it against our kernels.
+    let units = k.blank(2)
+    o.call(O_PROPERTY, [o.context, 0x2005, units, 4, 0, 0, 0, 0, 0, 0, 0, 0], "OptiX does not know the card")?
+    if number_at(units) == 0 {
+        return .Err("the card has no ray hardware")
+    }
+    .Ok(o)
+}
+
+/// What OptiX had to say of a step that failed.
+priv fn logged(move r: Result<(), str>, log: u64) -> Result<(), str> needs { C, Card } {
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(bleedner.text.cat3(e.clone(), "\n", text_at(log, 4096))),
+    }
+}
+
+/// Has OptiX compile a set, which it keeps for the next time in a file of its own, and makes the tables of its programs.
+priv fn Loaded.programs(mut g: Loaded, set: u64, code: Vec<u8>, mut k: Desk) -> Result<Programs, str> needs { C, Card } {
+    let o = g.rays.optix
+    let d = g.card.driver
+    let fur = set == FUR || set == AIR
+    let log = k.blank(1024)
+    let long = k.blank(2)
+    let fresh: [u32; 2] = [4096u32, 0u32]
+    // How to compile: all optimizations, nothing for a debugger.
+    let how = k.put([0u32, 0x2343u32, 0x2350u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32])
+    // No motion; rays start in a tree of things, not of trees; three words go with a ray and two with a hit; no exceptions. Then the
+    // name of what a launch hands over, and which things there are: triangles, and strands that have programs of ours.
+    let name = k.text("bleedner_job")
+    let line = k.put(with64([0u32, 1u32, 3u32, 2u32, 0u32, 0u32, 0u32, 0u32, 0x8000_0000u32 | (if fur { 1u32 } else { 0u32 }), 0u32], [(6u64, name)]))
+    let at = room(4096, (code.len() + 4096) / 4096 * 4096)
+    if at == 0 {
+        return .Err("no memory for the programs")
+    }
+    let _ = C.fill(at, code, size(code.len()))
+    let to = k.blank(2)
+    let _ = C.fill_words(long, fresh, size(8))
+    let r = logged(o.call(O_MODULE, [o.context, how, line, at, code.len() - 1, log, long, to, 0, 0, 0, 0], "OptiX did not take the programs"), log)
+    C.free(at)
+    r?
+    let module = number_at(to)
+
+    // The programs: what starts, what is called on a miss (nothing), and what belongs to the places of optix_words.h.
+    let light = k.text("__anyhit__light")
+    let of_light: Vec<u32> = with64(bleedner.math.filled32(14, 0u32), [(6u64, module), (8u64, light)])
+    of_light[0] = 0x2424u32
+    let list: Vec<u32> = Vec.new()
+    let start = with64(bleedner.math.filled32(14, 0u32), [(2u64, module), (4u64, k.text("__raygen__trace"))])
+    start[0] = 0x2421u32
+    add(mut list, start)
+    let miss: Vec<u32> = bleedner.math.filled32(14, 0u32)
+    miss[0] = 0x2422u32
+    add(mut list, miss)
+    add(mut list, of_light)
+    add(mut list, of_light)
+    if fur {
+        for n in ["__intersection__strand", "__intersection__shade"] {
+            let strand = with64(bleedner.math.filled32(14, 0u32), [(10u64, module), (12u64, k.text(n))])
+            strand[0] = 0x2424u32
+            add(mut list, strand)
+        }
+    }
+    if set == AIR {
+        let flakes = with64(bleedner.math.filled32(14, 0u32), [(2u64, module), (4u64, k.text("__raygen__flakes"))])
+        flakes[0] = 0x2421u32
+        add(mut list, flakes)
+    }
+    let n = list.len() / 14
+    let groups = k.blank(n * 2)
+    let _ = C.fill_words(long, fresh, size(8))
+    logged(o.call(O_GROUPS, [o.context, k.put(list), n, k.blank(2), log, long, groups, 0, 0, 0, 0, 0], "OptiX did not make the programs"), log)?
+    let _ = C.fill_words(long, fresh, size(8))
+    let line_up = k.blank(2)
+    // No program sends a ray but those that start: one at a time.
+    logged(o.call(O_PIPELINE, [o.context, line, k.put([1u32]), groups, n, log, long, line_up, 0, 0, 0, 0], "OptiX did not link the programs"), log)?
+
+    // A record of 32 bytes for each, which OptiX fills in.
+    let records = k.blank(n * 8)
+    for i in 0..n {
+        o.call(O_RECORD, [number_at(groups + i * 8), records + i * 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "OptiX did not name a program")?
+    }
+    let there = d.room(n * 32, "the programs")?
+    d.ok(Card.upload_at(d.upload, there, records, size(n * 32)), "the programs")?
+    g.finished("the programs")?
+    let hits = if fur { 4u32 } else { 2u32 }
+    // That which starts, none for exceptions, one for a miss, those for what is met, and none that programs call themselves.
+    let table: Vec<u32> = bleedner.math.filled32(16, 0u32)
+    table[6] = 32u32
+    table[7] = 1u32
+    table[10] = 32u32
+    table[11] = hits
+    let tables = room(64, 128)
+    if tables == 0 {
+        return .Err("no memory for the programs")
+    }
+    let trace = with64(move table, [(0u64, there), (4u64, there + 32), (8u64, there + 64)])
+    let _ = C.fill_words(tables, trace, size(64))
+    let flakes = with64(move trace, [(0u64, there + (n - 1) * 32)])
+    let _ = C.fill_words(tables + 64, flakes, size(64))
+    .Ok(Programs { pipeline: number_at(line_up), trace: tables, flakes: if set == AIR { tables + 64 } else { 0u64 }, job: d.room(JOB * 4, "the programs")? })
+}
+
+/// Gets the ray hardware ready for a set. An error is no fault of the picture: the kernels for CUDA can trace it too.
+fn Loaded.rays_ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    if g.rays.sets[set].pipeline != 0 {
+        return .Ok(())
+    }
+    if g.rays.why is .Some(w) {
+        return .Err(w.clone())
+    }
+    let start = std.perf.now_ns()
+    let d = g.card.driver
+    let (code, _) = code_of(kernel_file(e)?, SETS[set], "optix")?
+    let k = Desk.new()?
+    if g.rays.optix.context == 0 {
+        match Optix.open(mut k, d, g.card.id, if e.library.is_some() { d.lib } else { 0u64 }) {
+            .Ok(o) => { g.rays.optix = o },
+            .Err(w) => {
+                C.free(k.at)
+                return .Err(w)
+            },
+        }
+        if e.told {
+            tell("OptiX ready", start)
+        }
+    } else if d.select(g.card.id) is .Err(w) {
+        C.free(k.at)
+        return .Err(w)
+    }
+    let made = g.programs(set, code, mut k)
+    C.free(k.at)
+    g.rays.sets[set] = made?
+    if g.rays.last.each[FINISH] == 0 {
+        g.rays.last = d.load(g.card.id, LAST, e)?
+    }
+    if e.told {
+        tell("programs ${SETS[set]} for OptiX ready", start)
+    }
+    .Ok(())
+}
+
+/// Whether the card in use, or the one that will be, finds the way of rays by OptiX for scenes that need this set.
+fn rays_for(mut s: State, set: u64) -> bool needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    let e = s.known()
+    // With queues it is the kernels for CUDA that were asked for.
+    if !(e.rays ?? true) || s.never || set == FUR && (e.queues ?? false) || set == AIR && (e.queues ?? false) {
+        return false
+    }
+    let fresh = s.gpu.is_none()
+    if fresh {
+        let .Ok(found) = pick(s.number, e) else { return false }
+        if !found[0].driver.cuda || s.refused is .Some(w) && w.0 == found[0].number {
+            return false
+        }
+        s.gpu = .Some(Loaded.new(found[0], e))
+    }
+    let .Some(g) = std.mem.replace(mut s.gpu, .None) else { return false }
+    let gpu = move g
+    if !gpu.card.driver.cuda || gpu.dead {
+        s.gpu = .Some(move gpu)
+        return false
+    }
+    let r = gpu.rays_ready(set, e)
+    if r is .Err(w) {
+        if gpu.rays.why.is_none() {
+            gpu.rays.why = .Some(w.clone())
+            if e.told {
+                std.sys.Stdio.eprintln("gpu: no ray hardware, because $w")
+            }
+        }
+    }
+    // A card that has nothing yet is chosen anew, with all others.
+    if r.is_ok() || !fresh {
+        s.gpu = .Some(move gpu)
+    }
+    r.is_ok()
+}
+
+/// From so many triangles on OptiX is quicker than the kernels for CUDA. In smaller trees a walk is so short that these gain more by
+/// keeping their lanes together: see docs/GPU.md. So do scenes with fur or weather of any size, with their queues.
+const GROWN_FROM: u64 = 400000
+
+/// The set that a picture needs, as OptiX has it: it has no other for simple scenes.
+fn rays_set(air: bool, fur: bool, better: bool) -> u64 { if air { AIR } else if fur { FUR } else if better { BETTER } else { PLAIN } }
+
+// ---- Trees.
+
+/// Has the card build a tree into slot `i`. `input` are the words of what it is over, and `tree` is where its name is kept.
+priv fn Loaded.grow(mut g: Loaded, i: u64, tree: u64, input: Vec<u32>, lists: [(u64, u64)], flags: [u32], flags_at: u64, what: str) -> Result<(), str> needs { C, Card } {
+    let k = Desk.new()?
+    let r = g.grow_on(mut k, i, tree, input, lists, flags, flags_at, what)
+    C.free(k.at)
+    r
+}
+
+priv fn Loaded.grow_on(mut g: Loaded, mut k: Desk, i: u64, tree: u64, input: Vec<u32>, lists: [(u64, u64)], flags: [u32], flags_at: u64, what: str) -> Result<(), str> needs { C, Card } {
+    let o = g.rays.optix
+    let d = g.card.driver
+    // The first of `lists` is asked for by the address of its address.
+    let first = k.put(with64([0u32, 0u32], [(0u64, lists[0].1)]))
+    let all: Vec<u32> = with64(input.clone(), [(lists[0].0, first), (flags_at, k.put(flags))])
+    for l in 1..lists.len() {
+        all = with64(move all, [lists[l]])
+    }
+    let input = k.put(all)
+    // For fast rays, built anew, without motion.
+    let how = k.put([4u32, 0x2161u32, 0u32, 0u32, 0u32])
+    let sizes = k.blank(6)
+    o.call(O_MEASURE, [o.context, how, input, 1, sizes, 0, 0, 0, 0, 0, 0, 0], what)?
+    let out = number_at(sizes)
+    let extra = number_at(sizes + 8)
+    let to = g.room(i, out, what)?
+    let aside = match d.room(extra, what) {
+        .Ok(p) => p,
+        .Err(e) => {
+            if !g.spare(LANES) {
+                return .Err(e)
+            }
+            d.room(extra, what)?
+        },
+    }
+    let name = k.blank(2)
+    let r = o.call(O_BUILD, [o.context, 0, how, input, 1, aside, extra, to, out, name, 0, 0], what)
+    // It is done when the card is, and `aside` is needed until then.
+    let w = g.finished(what)
+    if !g.dead {
+        let _ = Card.one(d.free, aside)
+    }
+    r?
+    w?
+    g.rays.trees[tree] = number_at(name)
+    .Ok(())
+}
+
+/// Which triangles let light through, a byte for each: 1 if a shadow has to ask passes() of Intersect.metal about it.
+fn clear_ones(attrs: [u32], materials: [u32], triangles: u64) -> Vec<u32> {
+    let clear: Vec<u32> = Vec.new()
+    let m = 0u64
+    while m + 56 <= materials.len() {
+        // The alpha, the glass and the metal of RawMat.
+        let alpha = part_of_1(materials[m + 3])
+        clear.push(if alpha >= 1.0f32 && alpha * part_of_1(materials[m + 14]) * (1.0f32 - part_of_1(materials[m + 12])) <= 0.0f32 { 0u32 } else { 1u32 })
+        m += 56
+    }
+    let out: Vec<u32> = bleedner.math.filled32((triangles + 3) / 4, 0u32)
+    for i in 0..triangles {
+        let which = attrs[i * 12 + 3].to_u64()
+        if which >= clear.len() || clear[which] != 0 {
+            out[i / 4] = out[i / 4] | (1u32 << (i % 4 * 8).to_u32())
+        }
+    }
+    out
+}
+
+/// A number by its bits, held to 0 to 1.
+priv fn part_of_1(bits: u32) -> f32 {
+    let v = std.f32.from_bits(bits)
+    if v > 0.0f32 { if v < 1.0f32 { v } else { 1.0f32 } } else { 0.0f32 }
+}
+
+/// The tree over the triangles in slot S_INPUTS. S_CORNERS has which of them are clear.
+fn Loaded.grow_triangles(mut g: Loaded, n: u64) -> Result<(), str> needs { C, Card } {
+    let input: Vec<u32> = bleedner.math.filled32(258, 0u32)
+    input[0] = 0x2141u32
+    input[4] = (n * 3).to_u32()
+    input[5] = 0x2121u32 // three floats, in steps of 16 bytes
+    input[6] = 16u32
+    input[18] = 2u32 // two kinds of triangles, by a byte each
+    input[22] = 1u32
+    input[23] = 1u32
+    // What is opaque is not asked about; what is clear once for each ray.
+    g.grow(S_NODES, 0, input, [(2u64, g.slots[S_INPUTS].p), (20u64, g.slots[S_CORNERS].p)], [1u32, 2u32], 16, "the tree of the card")
+}
+
+/// The tree over the boxes round the pieces of strands, which are in slot S_HAIR + 1 and after.
+fn Loaded.grow_strands(mut g: Loaded, n: u64, boxes: [u32]) -> Result<(), str> needs { C, Card } {
+    let d = g.card.driver
+    let at = d.room(boxes.len() * 4, "the boxes of the fur")?
+    let r = g.send(at, boxes, "the boxes of the fur")
+    let input: Vec<u32> = bleedner.math.filled32(258, 0u32)
+    input[0] = 0x2142u32
+    input[4] = n.to_u32()
+    input[5] = 24u32
+    input[8] = 1u32
+    let r = if r.is_err() { r } else { g.grow(S_HAIR, 1, input, [(2u64, at)], [2u32], 6, "the tree of the fur") }
+    if !g.dead {
+        let _ = Card.one(d.free, at)
+    }
+    r
+}
+
+/// Starts the programs of a set over so many pixels. The job is in C's memory at `at`.
+fn Work.start_rays(mut r: Work, table: u64, x: u64, y: u64, what: str) -> Result<(), str> needs { C, Card } {
+    let d = r.driver
+    d.ok(Card.upload_at(d.upload, r.programs.job, r.at, size(JOB * 4)), what)?
+    r.optix.call(O_LAUNCH, [r.programs.pipeline, 0, r.programs.job, JOB * 4, table, x, y, 1, 0, 0, 0, 0], what)
+}

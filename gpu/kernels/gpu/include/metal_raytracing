@@ -26,6 +26,33 @@ enum class geometry_type { triangle };
 enum class forced_opacity { opaque };
 enum class intersection_type { none, triangle };
 
+#ifdef BLEEDNER_OPTIX
+#include "optix_words.h"
+// The trees are the driver's: Job::geometry.nodes and .strands are not addresses but what OptiX gave for them, and `corners` is not used.
+// The hits are those of the card. What the Metal shaders do where two surfaces meet is done here too, as this has the same words as
+// Metal's own intersector: enter_first is not there.
+enum class triangle_cull_mode { none, back };
+template <class> struct intersector {
+    struct result {
+        intersection_type type;
+        uint primitive_id;
+        float2 triangle_barycentric_coord;
+        float distance;
+        bool triangle_front_facing;
+    };
+    uint flags = OPTIX_NO_ANYHIT | OPTIX_NO_CLOSEST;
+    FN void assume_geometry_type(geometry_type) {}
+    FN void force_opacity(forced_opacity) {}
+    FN void accept_any_intersection(bool v) { if (v) flags |= OPTIX_FIRST; }
+    FN void set_triangle_cull_mode(triangle_cull_mode m) { if (m == triangle_cull_mode::back) flags |= OPTIX_CULL_BACK; }
+    FN result intersect(ray r, primitive_acceleration_structure g) const {
+        uint3 none = uint3(0u);
+        optix_walk((ulong)g.nodes, r.o, r.d, r.lo, r.hi, flags, OPTIX_TRIANGLES, none);
+        if (!optix_met()) return {intersection_type::none, 0u, float2(0.0f), r.hi, false};
+        return {intersection_type::triangle, optix_met_number(), float2(optix_met_at(0), optix_met_at(1)), optix_met_far(), optix_met_side() == 0xfeu};
+    }
+};
+#else
 // The slabs of one box. The far side is moved out by the rounding of its own arithmetic.
 FN float tree_box(float3 lo, float3 hi, float3 o, float3 inv, float from, float to) {
     float3 a = (lo - o) * inv, b = (hi - o) * inv;
@@ -239,3 +266,4 @@ private:
         return true;
     }
 };
+#endif

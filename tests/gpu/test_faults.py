@@ -807,6 +807,19 @@ class Faults(unittest.TestCase):
             self.assertTrue(all(m in (a, b) for m, a, b in zip(mixed, cpu, card)))
             self.assertIn(True, [m == a for m, a in zip(mixed, cpu)])
 
+    def test_without_optix(self):
+        """Where OptiX is too old, has no units to work with or takes no programs, the kernels for CUDA trace, and say why if asked."""
+        for scene in ("clear", "fur", "rain"):
+            plain = self.render("cuda", "--gpu", scene=scene, BLEEDNER_GPU_RAYS=0)
+            self.assertEqual(plain.code, 0, plain.text)
+            for how, why in (("", "too old for OptiX"), ("units", "no ray hardware"), ("refuse", "refused as it was told")):
+                with self.subTest(scene=scene, how=how):
+                    r = self.render("cuda", "--gpu", scene=scene, BLEEDNER_STANDIN_OPTIX=how, BLEEDNER_GPU_RAYS=1, BLEEDNER_GPU_TIMES=1)
+                    self.sane(r)
+                    self.assertEqual(r.code, 0, r.text)
+                    self.assertIn(why, r.text)
+                    self.assertEqual(r.out.read_bytes(), plain.out.read_bytes())
+
     # ---- Drawing, --fast --gpu. Each test is there once more for cuda, see below the class.
     maker = "hip"
 

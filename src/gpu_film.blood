@@ -15,25 +15,29 @@ pub fn Kept.new() -> Kept {
 }
 
 /// What else the card needs of a packed scene. Empty lists if it has no fur, or nothing falls.
-pub struct Extra { hair: bleedner.gpu_tree.Hair, tiles: bleedner.gpu_tree.Tiles }
+/// `grown`: the card builds its own trees. Then `hair` has boxes in place of a tree, and there is none for the triangles.
+pub struct Extra { grown: bool, hair: bleedner.gpu_tree.Hair, tiles: bleedner.gpu_tree.Tiles }
 
 /// Builds the trees of a packed scene, before its lane waits for the card.
 @inline(never)
-pub fn ready(p: bleedner.render.Packed, threads: u64, mut kept: Kept) -> Result<Extra, str> needs { std.tasks.Tasks } {
+pub fn ready(p: bleedner.render.Packed, grown: bool, threads: u64, mut kept: Kept) -> Result<Extra, str> needs { std.tasks.Tasks } {
     let config = p.blobs[bleedner.render.PACK_CONFIG]
     if config.len() != 68 {
         return .Err(bleedner.text.st("invalid picture configuration"))
     }
     let corners = p.blobs[bleedner.render.PACK_CORNERS]
-    if kept.corners != corners || kept.tree.nodes.is_empty() {
+    if !grown && (kept.corners != corners || kept.tree.nodes.is_empty()) {
         kept.tree = bleedner.gpu_tree.triangle_tree(corners, threads)
         kept.corners = corners.clone()
     }
     let hair = p.blobs[bleedner.render.PACK_HAIR]
     let fall = p.blobs[bleedner.render.PACK_FALL]
     .Ok(Extra {
+        grown,
         hair: if hair.is_empty() {
             bleedner.gpu_tree.Hair { nodes: Vec.new<u32>(), pieces: Vec.new<u32>(), looks: Vec.new<u32>() }
+        } else if grown {
+            bleedner.gpu_tree.hair_boxes(hair, threads)
         } else {
             bleedner.gpu_tree.hair_tree(hair, threads)
         },

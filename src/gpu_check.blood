@@ -249,13 +249,20 @@ pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu,
         let draw = s.name == "draw"
         let truth = made(script, draw)
         let _ = bleedner.gpu.Gpu.choose(card)
-        // The picture is too small for the queues that scenes with fur have otherwise, so those get a turn of their own.
-        for queues in [false, true] {
-            if lost || queues && s.name != "fur" {
+        // The scenes are too small for the queues that fur has otherwise, and for the ray hardware of an NVIDIA card, so both
+        // get a turn of their own. There is none for a card that cannot do it.
+        for other in [false, true] {
+            let queues = other && s.name == "fur"
+            let rays = other && s.name == "glass"
+            if lost || other && !queues && !rays {
                 continue
             }
             bleedner.gpu.Gpu.queues(.Some(queues))
-            let what = if queues { "${s.what}, with queues" } else { s.what.clone() }
+            bleedner.gpu.Gpu.rays(.Some(rays))
+            if rays && !bleedner.gpu.Gpu.grows(false, false, false, 0) {
+                continue
+            }
+            let what = if queues { "${s.what}, with queues" } else if rays { "${s.what}, by OptiX" } else { s.what.clone() }
             let r = made(script, draw)
             let (good, say) = match truth {
                 .Err(e) => (false, "the CPU: $e"),
@@ -270,7 +277,8 @@ pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu,
                         if !c.0.stats.contains("backend=gpu") {
                             (false, "was left to the CPU")
                         } else {
-                            let (good, say) = judged(t.0, c.0, s.least, draw)
+                            // NVIDIA's ray hardware finds hits by its own arithmetic: an RTX 4070 Ti has 60.9 dB with it here.
+                            let (good, say) = judged(t.0, c.0, if rays { 55.0 } else { s.least }, draw)
                             (good, bleedner.text.cat6(say, "; card ", bleedner.text.fixed(c.1, 2), " s, cpu ", bleedner.text.fixed(t.1, 2), " s"))
                         }
                     },
@@ -279,6 +287,7 @@ pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu,
             if say.contains("has no room for") {
                 // Somebody else has the memory, or there is little: no fault of the card either.
                 bleedner.gpu.Gpu.queues(.None)
+                bleedner.gpu.Gpu.rays(.None)
                 if there {
                     try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => () }
                 }
@@ -294,6 +303,7 @@ pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu,
         }
     }
     bleedner.gpu.Gpu.queues(.None)
+    bleedner.gpu.Gpu.rays(.None)
     if there {
         try { std.sys.Fs.remove_tree(folder)? } catch { std.sys.IoError { .. } => () }
     }

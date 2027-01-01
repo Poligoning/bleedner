@@ -692,7 +692,7 @@ test "four points at once are to the last bit what one after another are" {
     let rng = bleedner.math.Rng.new(7, 0, 0)
     let imgs: Vec<bleedner.mesh.Img> = Vec.new()
     let zero = bleedner.math.V3.zero()
-    let none: [bleedner.math.V3; 3] = [zero, zero, zero]
+    let none: [bleedner.math.V3; 4] = [zero, zero, zero, zero]
     let cells = Cells4.none()
     let tex = (bleedner.math.vf(0.3, -0.2, 1.1), 1.7f64, bleedner.math.vf(0.0, 1.0, 0.0), bleedner.math.vf(0.0, 0.0, 1.0))
     let seen = 0u64

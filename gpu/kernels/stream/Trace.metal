@@ -15,6 +15,7 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
     uint rest = as_type<uint>(raw.sssRadius.w);
     Sheet sheet;
     sheet.at = sheet.u = sheet.v = 0.0f;
+    sheet.covers = 0.0f;
     if (rest == 0u && raw.pattern.w >= 0.0f) return eval_material(raw, p, n, d, fp, sc.info, sc.pixels, sheet);
     const device float4 *v = sc.vertices + 3u * tri;
     const device float4 *first = sc.edges + 3u * as_type<uint>(sc.attrs[tri].n1.w), *r = first + rest;
@@ -30,7 +31,8 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
             float turn = s1.x*s2.y - s2.x*s1.y;
             float3 u = e1*s2.y - e2*s1.y, v = e2*s1.x - e1*s2.x;
             sheet.at = at + s1*uv.x + s2*uv.y;
-            sheet.at.z = max(pix * abs(turn) / max(min(length(u), length(v)), 1e-30f), 1e-9f);
+            sheet.at.z = 1.0f;
+            sheet.covers = pix * abs(turn) / max(float2(length(u), length(v)), 1e-30f);
             // Where all of a triangle has one colour, turn is 0; match CPU V3::norm().
             sheet.u = unit_or_z(turn < 0.0f ? -u : u);
             sheet.v = unit_or_z(turn < 0.0f ? -v : v);

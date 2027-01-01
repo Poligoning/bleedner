@@ -70,7 +70,7 @@ pub fn Skin.at(s: Skin, mut near: Kept, imgs: Vec<bleedner.mesh.Img>, t: u64, u:
     let m = s.mats[k]
     let n = a.n0.mul(1.0 - u - v).add(a.n1.mul(u)).add(a.n2.mul(v)).norm_in()
     let zero = bleedner.math.V3.zero()
-    let none: [bleedner.math.V3; 3] = [zero, zero, zero]
+    let none: [bleedner.math.V3; 4] = [zero, zero, zero, zero]
     if m.rest == 0u32 {
         let r = look_at(mut near, m, q.p0.add(q.e1.mul(u)).add(q.e2.mul(v)), n, s.tex[k], n.neg(), fp, imgs, none)
         return Look { base: r.0.base, rough: r.0.rough, metal: r.0.metallic, emit: r.0.emit, n, bumped: r.1 }

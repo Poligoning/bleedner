@@ -885,8 +885,8 @@ priv fn once(x: f64, how: u64, n: f64) -> f64 {
 }
 
 /// Lookup of a repeating picture at `uv` (see `Ctx::uv`), v up, moved by `off` texels: between the two
-/// copies whose texels are about as big as what the ray covers.
-pub fn sheet(im: bleedner.mesh.Img, uv: [bleedner.math.V3; 3], off: bleedner.math.V3) -> bleedner.math.V3 {
+/// copies whose texels are about as big as what the ray covers, in the direction that has more of them.
+pub fn sheet(im: bleedner.mesh.Img, uv: [bleedner.math.V3; 4], off: bleedner.math.V3) -> bleedner.math.V3 {
     let w = im.w.to_f64()
     let h = im.h.to_f64()
     let u = uv[0].x + off.dot(uv[1]) / w
@@ -895,7 +895,7 @@ pub fn sheet(im: bleedner.mesh.Img, uv: [bleedner.math.V3; 3], off: bleedner.mat
         u = once(u, im.wrap & 3, w)
         v = once(v, im.wrap >> 2, h)
     }
-    let n = uv[0].z * bleedner.math.fmax(w, h)
+    let n = bleedner.math.fmax(uv[3].x * w, uv[3].y * h)
     let at: (u64, u64, u64) = (0, im.w, im.h)
     while n >= 2.0 && at.0 < im.len() {
         at = smaller(at)

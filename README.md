@@ -13,6 +13,7 @@ crate = box(1, 1, 1) | bevel(all, 0.04, segs=3) | mat("wood")
 
 - **Real modeling:** cuts, bevels, shells, sketches, lofts, gears, threads, text, terrain, skeletons and falling bodies.
 - **Real rendering:** path traced on the processor or the graphics card, or drawn in a few hundredths of a second.
+- **Gaussian splats:** `splats("room.ply")` shows a place rebuilt from photographs, with your parts in it.
 - **Live preview:** a window that follows your script each time you save it.
 - **Building pieces:** walls, floors, stairs, roofs, windows and fences that snap together.
 - **For AI agents:** a built-in [MCP server](docs/MCP.md), by which an agent reads the language, checks its scripts, looks at

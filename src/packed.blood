@@ -288,6 +288,8 @@ render(size=(w,h), spp=32, bounces=6 (12 with glass or water), denoise=true, exp
  Without exposure=, a far too bright picture is darkened. lens: vignetting, fringes, grain. transparent: RGBA PNG without ground or sky (sky still lights). ground(color=, roughness=, shader=...) is under the lowest part; ground=false if things hang
 photo(as render()): a photograph: the lens is focused on what look= is at (camera(aperture=0): all sharp), film tones, grain, spp=96, and by default a room lit by a window on the left instead of the studio
 terrain(sx,sy,height,res=128,seed=0,octaves=6,ridged=false,falloff=0..0.5,scale=feature size,flat=(x,y,r) lake basin): solid heightfield, flat ground at z=0
+splats("room.ply", at=, rot=, scale=1, yup=false): Gaussian splats, a place rebuilt from photographs, as the PLY file their trainers write. They go between the parts by how far off they are, in the colours they were photographed in: no light falls on them, they give none and throw no shadow
+ a picture with them has no ground and no sky of its own: black, or nothing with transparent=true. The lens, the shutter and fog leave them as they are, glass hides them. Without parts the camera looks at all of them. Only in pictures: not in `bleedner view`, nor in the files of models
 @anim
 render(frames=1, fps=30, shutter=0) reruns the script per frame with t (seconds), frame (0..frames-1), frames, fps set (a still has t=0)
  e.g. rot(0,0,90*t), camera((4*cos(t),4*sin(t),2),(0,0,0)), power=lerp(20,80,ease(t)); shutter=0.5 blurs over half of each frame's time what follows t

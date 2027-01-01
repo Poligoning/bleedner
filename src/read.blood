@@ -34,12 +34,14 @@ pub struct Loaded {
     pub pics: Vec<str>,
     /// Whether some of its pictures are left out.
     pub lost: bool,
+    /// Its splats, in place of parts, if that is what it has.
+    pub cloud: Option<bleedner.splat.Cloud>,
 }
 
 /// A file with nothing in it.
 @inline(never)
 pub fn Loaded.new(path: str) -> Loaded {
-    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false }
+    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false, cloud: .None }
 }
 
 /// Nothing: an index that is missing.

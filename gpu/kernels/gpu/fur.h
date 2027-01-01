@@ -4,6 +4,9 @@
 // They lie in a tree of their own beside that of the triangles. A piece of one is a ribbon that faces
 // the ray: from p along e, with the radius r and how much that grows.
 #pragma once
+#ifdef __METAL_VERSION__
+#define ray StrandRay  // until strands.h is over
+#endif
 
 // Where the ray meets a piece within lo to hi: along it, how far off its axis from -1 to 1, and t.
 FN bool strand_touch(const thread ray &r, const device float4 *piece, float hi, thread float3 &at) {
@@ -35,6 +38,10 @@ FN float3 strand_way(uint v) {
 FN float3 strand_dark(uint v) { return float3(float(v & 1023u), float((v >> 10) & 1023u), float((v >> 20) & 1023u)) / 1023.0f; }
 FN float3 strand_bright(float3 e) { return 1.0f - e * e; }
 
+#ifdef __METAL_VERSION__
+#include "../metal/strands.h"
+#endif
+
 // The nearest strand along the ray before maxT. Its way takes the place of the normal ng.
 inline bool strand_hit(const thread Scene &sc, float3 o, float3 d, float minT, float maxT, thread Hit &s) {
 #ifdef BLEEDNER_AIR
@@ -48,6 +55,12 @@ inline bool strand_hit(const thread Scene &sc, float3 o, float3 d, float minT, f
     uint found = optix_met_number();
     float3 at = float3(optix_met_at(0), optix_met_at(1), optix_met_far());
 #else
+#ifdef __METAL_VERSION__
+    Nearest walk = {pieces, maxT, TREE_NONE, maxT};
+    tree_walk(StrandRay(o, d, minT, maxT), sc.geometry.strands, walk);
+    uint found = walk.found;
+    float3 at = walk.at;
+#else
     ray r(o, d, minT, maxT);
     uint found = TREE_NONE;
     float3 at = maxT;
@@ -55,6 +68,7 @@ inline bool strand_hit(const thread Scene &sc, float3 o, float3 d, float minT, f
         if (strand_touch(r, pieces + 2u * i, at.z, at)) found = i;
         return false;
     });
+#endif
     if (found == TREE_NONE) return false;
 #endif
     uint4 look = sc.geometry.looks[found];
@@ -85,6 +99,11 @@ inline float3 strand_shadow(const thread Scene &sc, float3 o, float3 d, float ma
     return optix_met() ? float3(0.0f) : optix_light(words);
 #else
     const device float4 *pieces = sc.geometry.pieces;
+#ifdef __METAL_VERSION__
+    Passing walk = {pieces, sc.geometry.looks, maxT, tr};
+    tree_walk(StrandRay(o, d, 0.0f, maxT), sc.geometry.strands, walk);
+    return walk.tr;
+#else
     ray r(o, d, 0.0f, maxT);
     tree_walk(r, sc.geometry.strands, maxT, 1.0f, [&](uint i) {
         float3 at;
@@ -95,6 +114,7 @@ inline float3 strand_shadow(const thread Scene &sc, float3 o, float3 d, float ma
         return true;
     });
     return tr;
+#endif
 #endif
 }
 
@@ -138,8 +158,8 @@ struct Fibre {
     float3 tint[4];
 
     FN Fibre(const thread Mat &m, float3 wo) : own(triangle_frame(m.edge, wo)) {
-        so = dot(wo, own.c[0]);
-        co = dot(wo, own.c[1]);
+        so = dot(wo, own[0]);
+        co = dot(wo, own[1]);
         float h = clamp(m.cc_a, -0.999f, 0.999f);
         go = atan2(h, sqrt(1.0f - h * h));
         rough = m.rough;
@@ -165,7 +185,7 @@ inline float3 strand_light(const thread Mat &m, float3 wo, float3 wi) {
     if (m.flake) return m.base * ahead(-dot(wi, wo), m.rough);
 #endif
     Fibre f(m, wo);
-    float si = dot(wi, f.own.c[0]), phi = atan2(dot(wi, f.own.c[2]), dot(wi, f.own.c[1]));
+    float si = dot(wi, f.own[0]), phi = atan2(dot(wi, f.own[2]), dot(wi, f.own[1]));
     float3 sum = f.tint[3] * (f.much[3] * sqrt(max(1.0f - si * si, 0.0f)) * abs(cos((phi + f.go) * 0.5f)) / (2.0f * PI));
     for (uint p = 0; p < 3u; ++p) {
         float3 at = f.lobe(p);

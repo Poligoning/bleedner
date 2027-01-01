@@ -307,6 +307,13 @@ pub fn after(s: str, c: u8) -> str {
     s[i..].clone()
 }
 
+/// The name of the file at `path`, without its folders. Windows has \ between them, and / too.
+@inline(never)
+pub fn leaf(path: str) -> str {
+    let s = after(path, 47u8)
+    if std.os.target() is .Windows { after(s, 92u8) } else { s }
+}
+
 /// `String::from(s)`, made in one shared place rather than with an allocation inlined at each call.
 @inline(never)
 pub fn st(s: str) -> str from {} { s.clone() }

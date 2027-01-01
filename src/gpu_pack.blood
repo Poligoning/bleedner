@@ -19,6 +19,9 @@ pub struct Packed {
     pub better: bool,
     /// Whether `--better` was asked for, but this scene has what those kernels do not know.
     pub plain: bool,
+    /// Whether a card can sample this picture in two passes, the second where the noise is, and whether `--adaptive` asks for it.
+    pub spread: bool,
+    pub adaptive: bool,
     /// With `better`, how much of the sky's light is in each of its tiles, if the first samples can teach the others.
     pub sky: Vec<f64>,
 }
@@ -78,6 +81,9 @@ pub fn gpu_why(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>) -> Optio
     if holed {
         return .Some("it has pictures with holes or of a loaded model")
     }
+    if bleedner.gpu.MAC && falling(sc) {
+        return .Some("weather is rendered on the CPU only on a Mac")
+    }
     for m in parts {
         let (lo, hi) = bleedner.mesh.extent(m.verts)
         if gpu_flat(lo, hi) {
@@ -86,6 +92,9 @@ pub fn gpu_why(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>) -> Optio
     }
     .None
 }
+
+/// Whether something falls or hangs in the air, or has made things wet.
+priv fn falling(sc: bleedner.lang.Scene) -> bool { sc.air.lit || sc.air.much > 0.0 || sc.air.low > 0.0 || sc.air.wet > 0.0 }
 
 /// Whether single precision would make a line of a part in this box. One that only comes out flat was thin
 /// already, as a plate turned by a hair, and looks the same.
@@ -360,6 +369,8 @@ fn gpu_pack(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, 
     // The kernels for `--better` know neither strands nor weather. The usual ones find the right light too, with more noise.
     let asked = c.better && !rs.fast
     let better = asked && c.hair.tris.is_empty() && !weather
+    // The same goes for two passes. How the second is spread is for the denoiser.
+    let spread = !rs.fast && c.hair.tris.is_empty() && !weather && rs.denoise
     let taught = better && !c.env.strips.is_empty()
 
     // The sky's picture is the last. Its fourth numbers are how likely a pixel is, added up: over all, or with `better` anew in
@@ -502,6 +513,8 @@ fn gpu_pack(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, 
         denoise: rs.denoise && spp < 4096,
         better,
         plain: asked && !better,
+        spread,
+        adaptive: c.adaptive && !rs.fast,
         sky: move sky_shares,
     })
 }

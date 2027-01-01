@@ -104,6 +104,22 @@ class Mcp(unittest.TestCase):
             bad, t, _ = v.call("check", **a); s.assertTrue(bad); s.assertIn(word, t)
         s.assertEqual(os.listdir(s.d), ["p.pipe"])
 
+    def test_speaks_of_its_tools(s):
+        v = s.server(); by_hand = lambda *a: subprocess.run([BLEEDNER, "spec", *a], capture_output=True, text=True).stdout
+        for topic in ("", "roblox", "text3d", "materials"):
+            bad, t, _ = v.call("guide", **({"topic": topic} if topic else {})); s.assertFalse(bad)
+            for word in ("bleedner spec", "bleedner eval", " --"):
+                s.assertNotIn(word, t, topic)
+        t = v.call("guide")[1]; s.assertIn("guide with topic", t); s.assertIn("WT=ok", t); s.assertLess(len(t), len(by_hand())); s.assertIn("--collide", by_hand("roblox"))
+        s.assertIn("guide with topic materials", v.call("check", script='a = box(1,1,1) | mat("bark")')[1]); s.assertIn("bleedner", v.call("guide", topic="cli")[1])
+        bad, t, _ = v.call("export", script="a = torus(4, 1, segs=64)\n", out="r.glb", roblox=True, collide=1); s.assertFalse(bad, t); s.assertIn("raise collide", t); s.assertNotIn(" --", t)
+
+    def test_text_round_a_mug(s):
+        # As the guide says it: the letters lie on the mug, upright and to be read from the front.
+        v = s.server(); t = v.call("check", script='a = text3d("FFFF", size=0.5, depth=0.02) | deform(bend,x,-degrees(0.86*0.5*4/1)) | rot(90,0,0) | move(0,-1,3)\n')[1]
+        lo, hi = [eval("(" + x + ")") for x in t.split("bbox=[")[1].split("\n")[0].rstrip("]").split("]..[")]
+        s.assertLess(lo[1], -1); s.assertAlmostEqual(hi[1], -0.68, delta=0.03); s.assertTrue(2.7 < lo[2] < hi[2] < 3.3)
+
     def test_render(s):
         v = s.server(); size = lambda p: struct.unpack(">II", p[16:24]); seen = set()
         turned = 'a = box(1,2,3) + box(0.5,0.5,0.5,at=(0.7,0.4,1.2))\ncamera((9,9,9),(0,0,0),fov=20)\n'
@@ -112,8 +128,10 @@ class Mcp(unittest.TestCase):
             s.assertFalse(bad, t); s.assertEqual((p[:4], size(p)), (b"\x89PNG", (200, 120))); s.assertNotIn(tempfile.gettempdir(), t); seen.add(p)
         s.assertEqual(len(seen), 7)
         bad, t, (p,) = v.call("render", script=BOX, good=True, width=96, height=64, save="look.png"); s.assertFalse(bad, t); s.assertEqual(read(s.d + "/look.png"), p)
-        for a in ({"width": 5000}, {"width": 100.5}, {"view": "below"}, {"good": "yes"}, {"save": "x.sh"}):
+        for a in ({"width": 5000}, {"width": 100.5}, {"view": "below"}, {"view": "--help"}, {"good": "yes"}, {"save": "x.sh"}):
             bad, t, pics = v.call("render", script=BOX, **a); s.assertTrue(bad, a); s.assertEqual(pics, [])
+        bad, t, pics = v.call("render", script=BOX + "render(frames=2)\n", width=96, height=64)
+        s.assertFalse(bad, t); s.assertEqual(size(pics[0]), (96, 64))
         s.assertEqual(size(v.call("render", script=BOX)[2][0]), (768, 576)); s.assertEqual(os.listdir(s.d), ["look.png"])
 
     def test_export_and_inspect(s):

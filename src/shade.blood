@@ -470,7 +470,7 @@ fn brick_bump_at(q: bleedner.math.V3, ax: bleedner.math.V3, d: f64, iv: f64, gn:
 
 /// `tex` = (part centre, half height): patterns live in object space so
 /// they stick to the part, and the gradient spans the part's height.
-fn look_at<L: Lattice>(mut l: L, m: bleedner.mesh.Material, pw: bleedner.math.V3, n: bleedner.math.V3, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), d: bleedner.math.V3, fp: f64, imgs: Vec<bleedner.mesh.Img>, uv: [bleedner.math.V3; 3]) -> (Mat, bleedner.math.V3) {
+fn look_at<L: Lattice>(mut l: L, m: bleedner.mesh.Material, pw: bleedner.math.V3, n: bleedner.math.V3, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), d: bleedner.math.V3, fp: f64, imgs: Vec<bleedner.mesh.Img>, uv: [bleedner.math.V3; 4]) -> (Mat, bleedner.math.V3) {
     let base = m.color
     let rough = m.roughness
     let metallic = m.metallic
@@ -646,7 +646,7 @@ fn look_at<L: Lattice>(mut l: L, m: bleedner.mesh.Material, pw: bleedner.math.V3
 
 /// `look_at` for one place alone.
 @inline(always)
-fn eval_material(m: bleedner.mesh.Material, pw: bleedner.math.V3, n: bleedner.math.V3, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), d: bleedner.math.V3, fp: f64, imgs: Vec<bleedner.mesh.Img>, uv: [bleedner.math.V3; 3]) -> (Mat, bleedner.math.V3) {
+fn eval_material(m: bleedner.mesh.Material, pw: bleedner.math.V3, n: bleedner.math.V3, tex: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3), d: bleedner.math.V3, fp: f64, imgs: Vec<bleedner.mesh.Img>, uv: [bleedner.math.V3; 4]) -> (Mat, bleedner.math.V3) {
     let l = Fresh {}
     look_at(mut l, m, pw, n, tex, d, fp, imgs, uv)
 }
@@ -784,7 +784,7 @@ fn inside(o: bleedner.math.V3, e: bleedner.math.V3, wide: f64, bay: f64, r: f64)
 /// roughness, clearcoat weight, and heights one texel apart along the two tangents or a normal map
 /// tilting the normal. They lie by `uv` (see `Ctx::uv`) if the surface has it, else boxed.
 /// The light the surface gives off, `emit`, shows the picture too.
-fn photo(m: bleedner.mesh.Material, imgs: Vec<bleedner.mesh.Img>, p: bleedner.math.V3, n: bleedner.math.V3, base: bleedner.math.V3, rough: f64, uv: [bleedner.math.V3; 3], mut emit: bleedner.math.V3, mut metal: f64) -> (bleedner.math.V3, f64, bleedner.math.V3, f64) {
+fn photo(m: bleedner.mesh.Material, imgs: Vec<bleedner.mesh.Img>, p: bleedner.math.V3, n: bleedner.math.V3, base: bleedner.math.V3, rough: f64, uv: [bleedner.math.V3; 4], mut emit: bleedner.math.V3, mut metal: f64) -> (bleedner.math.V3, f64, bleedner.math.V3, f64) {
     let ts = m.tscale
     let r_base = base
     let r_rough = rough
@@ -834,7 +834,7 @@ fn photo(m: bleedner.mesh.Material, imgs: Vec<bleedner.mesh.Img>, p: bleedner.ma
 /// by the normal so seams fade where faces turn. A surface with UVs has it by those.
 /// `imgs`, p, the normal n, `s` (`Material::tscale`) and `uv` (`Ctx::uv`) say where it is looked up.
 @inline(never)
-fn tri(imgs: Vec<bleedner.mesh.Img>, p: bleedner.math.V3, n: bleedner.math.V3, s: f64, uv: [bleedner.math.V3; 3], i: u64, off: bleedner.math.V3) -> bleedner.math.V3 {
+fn tri(imgs: Vec<bleedner.mesh.Img>, p: bleedner.math.V3, n: bleedner.math.V3, s: f64, uv: [bleedner.math.V3; 4], i: u64, off: bleedner.math.V3) -> bleedner.math.V3 {
     let im = imgs[i - 1]
     if uv[0].z > 0.0 {
         return bleedner.uv.sheet(im, uv, off)

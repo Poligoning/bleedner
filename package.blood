@@ -2,8 +2,8 @@
 Package {
     name: "bleedner"
     src: "src"
-    caps: [.Fs, .Env, .Stdio, .Scheduler, .Process]
+    caps: [.Fs, .Env, .Stdio, .Scheduler, .Process, .Clock]
     toolchain: "0.0.22"
     // For src/gpu.blood alone: a graphics card's driver is loaded when a picture asks for it.
-    ffi: Ffi { symbols: ["dlsym", "free", "memcpy", "@indirect"] }
+    ffi: Ffi { symbols: ["dlsym", "free", "memcpy", "GetProcAddress", "LoadLibraryExW", "@indirect"] }
 }

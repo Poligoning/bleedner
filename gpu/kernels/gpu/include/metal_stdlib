@@ -266,6 +266,7 @@ FN float3 cross(float3 a, float3 b) {
 struct float3x3 {
     float3 c[3];
     FN constexpr float3x3(float3 a, float3 b, float3 d) : c{a, b, d} {}
+    FN const float3 &operator[](uint i) const { return c[i]; }
 };
 FN float3 operator*(const float3x3 &m, float3 v) { return m.c[0] * v.x + m.c[1] * v.y + m.c[2] * v.z; }
 FN float3x3 transpose(const float3x3 &m) {

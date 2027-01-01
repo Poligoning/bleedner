@@ -72,4 +72,11 @@ said = shape("p = box(4,4,4) | cut(cyl(0.1,9,segs=16) | rotate(90,0,0) | move(1.
 good = len(said) == 1 and "line 1: bevel: the edge at (2, 0, 2) stays sharp" in said[0]
 failed += not good
 print(f"{'ok  ' if good else 'FAIL'} an edge that cannot be cut: {said}")
+# Degenerate extrude2d outlines (0 or 1 point) must not emit empty faces that trap downstream ops.
+for outline in ("[]", "[(0,0)]"):
+    for op in ("bevel(all,0.1)", "subsurf(1)", "shell(0.1)", "offset(0.1)", "inset(all,0.1)", 'deform("bend",angle=45)'):
+        r = subprocess.run([PROGRAM, "eval", "--full", "-"], input=f"a = extrude2d({outline}, 1) | {op}\n", text=True, capture_output=True)
+        good = r.returncode in (0, 1) and "blood trap" not in (r.stdout + r.stderr)
+        failed += not good
+        print(f"{'ok  ' if good else 'FAIL'} extrude2d({outline},1) | {op}: rc={r.returncode}")
 sys.exit(failed != 0)

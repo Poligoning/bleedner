@@ -22,9 +22,15 @@ SCENES = {
     "examples": "studio_product v8_engine sneaker interior_table alpine_valley tree material_spheres pond physical_sky_sunset shader_showcase "
                 "night_skyline emissive_lights table_lamp rounded_edges breakfast_photo bicycle",
     "upstream": "image flag lamp room sky photo cut blur glass water house",
-    "draw": "big level clearlevel",
+    "draw": "big level clearlevel panes",
 }
 MORE = {
+    # Each point of each pixel is a thing of its own here, more than the card's list of them holds.
+    "panes": """a = box(6,0.2,5,at=(0,0,2.5)) | mat("windows", scale=0.5)
+b = sphere(0.5,at=(0,-1.5,1)) | mat("glass")
+light("sun", dir=(-0.5,0.4,-1), power=2)
+camera((0.5,-4,2.2), (0,0,2), fov=50)
+""",
     "moving": """floor = box(6,6,0.1,at=(0,0,-0.05)) | mat("clay")
 pole = box(0.2,0.2,3,at=(-2.5,2.5,1.5)) | mat("clay")
 a = box(0.8,0.8,0.8,at=(-1,t,0.4)) | mat("red_plastic")

@@ -2,7 +2,7 @@
 // Before the kernels, whose headers have a "long" of their own.
 struct Kernel {
     const char *name;
-    unsigned long job;  // bytes
+    __SIZE_TYPE__ job;  // bytes
     void (*group)(const void *job, unsigned x, unsigned y);  // the 64 lanes of a group
 };
 #include "kernels.cpp"
@@ -14,6 +14,9 @@ struct Kernel {
 extern "C" const Kernel SET[] = {
     ONE(bleedner_trace), ONE(bleedner_prepare), ONE(bleedner_paint), ONE(bleedner_filter), ONE(bleedner_resolve), ONE(bleedner_bloom_start),
     ONE(bleedner_bloom_pass), ONE(bleedner_finish), ONE(bleedner_moment),
+#ifndef BLEEDNER_FUR
+    ONE(bleedner_need), ONE(bleedner_soften), ONE(bleedner_deal), ONE(bleedner_gather),
+#endif
 #ifdef BLEEDNER_AIR
     ONE(bleedner_flakes), ONE(bleedner_strew), ONE(bleedner_fall),
 #endif

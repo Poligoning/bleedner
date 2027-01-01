@@ -10,8 +10,22 @@ __attribute__((__constant__)) Job bleedner_job;
 
 PROGRAM(__raygen__trace) {
     const Job &j = bleedner_job;
+    uint2 p = uint2(optix_x(), optix_y());
+#ifdef BLEEDNER_FUR
     trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters, j.info, j.pixels, j.geometry, j.outputs, j.batch,
-                 (uint *)j.out, WEATHER uint2(optix_x(), optix_y()));
+                 nullptr, (uint *)j.out, WEATHER p);
+#else
+    uint4 batch = j.batch;
+    Output *part = nullptr;
+    if (j.a) {  // portions, in groups of 64 as bleedner_trace has them
+        const uint at = batch.x + (p.x >> 3) * 64u + (p.y & 7u) * 8u + (p.x & 7u);
+        if (at >= batch.w) return;
+        const uint3 of = portion_of(j, at);
+        p = of.xy, batch = uint4(of.z, PORTION, 0u, 0u), part = (Output *)j.c + (at - j.knobs.x);
+    }
+    trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters, j.info, j.pixels, j.geometry, j.outputs, batch, part,
+                 (uint *)j.out, p);
+#endif
 }
 
 #ifdef BLEEDNER_AIR

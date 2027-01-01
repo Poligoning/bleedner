@@ -382,7 +382,8 @@ class Test(unittest.TestCase):
         ):
             with self.subTest(what):
                 v = self.view()
-                v.state("key p", "drawn", f"takes {always} {by_size}")
+                # Before the first picture: how long that one really took would count too.
+                v.state("key p", f"takes {always} {by_size}", "drawn")
                 w = self.sizes(v)
                 self.assertLessEqual(changes(w), 3, w)
                 self.assertTrue(all(least <= x <= most for x in w[25:]), w)
@@ -482,6 +483,24 @@ class Test(unittest.TestCase):
             r = subprocess.run([*VIA, BLEEDNER, "view", *args], cwd=ROOM.name, capture_output=True, text=True, env={**os.environ, "SDL_VIDEO_DRIVER": "dummy"}, timeout=30)
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertRegex(r.stderr, f"^error: .*{want}")
+
+    @unittest.skipUnless(sys.platform == "darwin", "where a Mac has SDL 3")
+    def test_sdl_on_a_mac(self):
+        """Without SDL 3 it says how to get it, and it never takes one from the folder that somebody's script is in."""
+        d = Path(tempfile.mkdtemp(dir=ROOM.name))
+        (d / "a.pipe").write_text(SCENE)
+        (d / "p.c").write_text('#include <unistd.h>\n__attribute__((constructor)) static void c(void) { write(2, "PLANTED", 7); _exit(3); }')
+        (d / "SDL3.framework").mkdir()
+        for name in ("libSDL3.dylib", "libSDL3.0.dylib", "libSDL3.so.0", "SDL3.framework/SDL3"):
+            subprocess.run(["cc", "-dynamiclib", "-o", name, "p.c"], cwd=d, check=True)
+        env = {**os.environ, "SDL_VIDEO_DRIVER": "dummy", "SDL_RENDER_DRIVER": "software"}
+        here = os.path.realpath(d).replace(".", "[.]")
+        hide = f'(version 1)(allow default)(deny file-read* (regex #"SDL3"))(allow file-read* (regex #"^{here}"))'
+        r = subprocess.run(["sandbox-exec", "-p", hide, BLEEDNER, "view", "--cpu", "a.pipe"], cwd=d, capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertRegex(r.stderr, "^error: .*brew install sdl3.*SDL3.framework")
+        r = subprocess.run([BLEEDNER, "view", "--cpu", "--play", "--size", "320x200", "a.pipe"], cwd=d, input="drawn\nclose\n", capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual((r.returncode, "PLANTED" in r.stderr), (0, False), r.stderr)
 
     def test_keys_that_end_it(self):
         for key in ("key q", "close"):

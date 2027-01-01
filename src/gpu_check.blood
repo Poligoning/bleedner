@@ -92,6 +92,22 @@ fn without_folders(s: str) -> str {
     let i = 0u64
     while i < s.len() {
         let c = s.byte(i)
+        // On Windows it begins with a letter and :\, or with two \, and there may be spaces in the name of a folder. So all goes up
+        // to the last \ or / before a mark that no name has, or the end of the line.
+        let drive = i + 2 < s.len() && s.byte(i + 1) == 58u8 && (s.byte(i + 2) == 92u8 || s.byte(i + 2) == 47u8) && (c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8)
+        if drive || i + 1 < s.len() && c == 92u8 && s.byte(i + 1) == 92u8 {
+            let end = i + 2
+            let last = end
+            while end < s.len() && s.byte(end) >= 32u8 && s.byte(end) != 34u8 && s.byte(end) != 58u8 && s.byte(end) != 42u8 && s.byte(end) != 63u8 {
+                if s.byte(end) == 92u8 || s.byte(end) == 47u8 {
+                    last = end
+                }
+                end += 1
+            }
+            out.push_str(s[std.num.min(last + 1, end)..end])
+            i = end
+            continue
+        }
         // A path begins with a / that is no part of a word, as in "and/or".
         let word = i > 0 && plain(s.byte(i - 1))
         if c == 47u8 && !word {
@@ -115,6 +131,13 @@ fn without_folders(s: str) -> str {
 
 priv fn plain(c: u8) -> bool { c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8 || c == 46u8 || c == 95u8 || c == 126u8 || c >= 128u8 }
 
+test "no folders in a report" {
+    assert without_folders("cannot read /home/jane/a.pipe, and/or b") == "cannot read a.pipe, and/or b"
+    assert without_folders("cannot read C:\\Users\\Jane Doe\\a b.pipe: why") == "cannot read a b.pipe: why"
+    assert without_folders("x \\\\server\\jane\\a.pipe\nc:/Users/jane/b.pipe") == "x a.pipe\nb.pipe"
+    assert without_folders("error 2: none") == "error 2: none"
+}
+
 /// The first line of a file that starts with `key`, without that, or nothing.
 priv fn line_of(path: str, key: str) -> str needs { std.sys.Fs } {
     let t = try { std.sys.Fs.read_text(path)? } catch {
@@ -126,6 +149,22 @@ priv fn line_of(path: str, key: str) -> str needs { std.sys.Fs } {
             let v = l[key.len()..l.len()].clone()
             return v.replace("\"", "").replace(":", "").replace("=", "").trim().clone()
         }
+    }
+    ""
+}
+
+/// The text between the tags of the line after that of `key` in one of Apple's lists, or nothing.
+priv fn after_key(path: str, key: str) -> str needs { std.sys.Fs } {
+    let t = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let next = false
+    for l in t.lines() {
+        if next {
+            return l.replace("<string>", "").replace("</string>", "").trim().clone()
+        }
+        next = l.contains(key)
     }
     ""
 }
@@ -203,14 +242,16 @@ priv fn judged(cpu: bleedner.render.Image, card: bleedner.render.Image, least: f
 
 /// `bleedner devices --check [N]`: the fastest card, or that of this number.
 pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
-    let system = line_of("/proc/sys/kernel/osrelease", "")
+    let system = if bleedner.gpu.MAC { bleedner.text.cat2("macOS ", after_key("/System/Library/CoreServices/SystemVersion.plist", "<key>ProductVersion</key>")) } else { bleedner.text.cat2("linux ", line_of("/proc/sys/kernel/osrelease", "")) }
     let name = line_of("/etc/os-release", "PRETTY_NAME")
     let cpu = line_of("/proc/cpuinfo", "model name")
-    bleedner.cli.say_s("bleedner $version, check of a graphics card\nsystem: linux $system, $name, $cpu, ${bleedner.cli.cores()} threads\n")
+    let (windows, temp) = bleedner.gpu.Gpu.machine()
+    let on = if !windows.is_empty() { windows } else if name.is_empty() { system } else { "$system, $name, $cpu" }
+    bleedner.cli.say_s("bleedner $version, check of a graphics card\nsystem: $on, ${bleedner.cli.cores()} threads\n")
     bleedner.cli.say_s(without_folders(bleedner.gpu.Gpu.devices()))
     // What is missing on this machine is no fault of the card, and nothing for an issue.
     if bleedner.gpu.Gpu.choose(card) is .Err(e) {
-        bleedner.cli.say_s(if e.contains("there is no device") { "${e.lines()[0]}\n" } else { "Nothing to check: no card that Bleedner can use, see above. AMD cards need the HIP runtime of ROCm (on Arch the package hip-runtime-amd), NVIDIA cards NVIDIA's driver.\n" })
+        bleedner.cli.say_s(if e.contains("there is no device") { "${e.lines()[0]}\n" } else { "Nothing to check: no card that Bleedner can use, see above. ${if bleedner.gpu.MAC { "It takes a Mac with a chip of Apple's and macOS 13 or later." } else if windows.is_empty() { "AMD cards need the HIP runtime of ROCm (on Arch the package hip-runtime-amd), NVIDIA cards NVIDIA's driver." } else { "AMD cards need AMD's driver (Adrenalin), NVIDIA cards NVIDIA's." }}\n" })
         return .Err("")
     }
     if bleedner.gpu.Gpu.ready() is .Err(e) {
@@ -222,8 +263,9 @@ pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu,
         bleedner.cli.say_s(without_folders("Nothing checked yet: ${e.lines()[0]}. $what\n"))
         return .Err("")
     }
-    // The pictures of two scenes need files. Nobody else can read or change this folder.
-    let folder = "/tmp/bleedner-check-${std.perf.now_ns()}"
+    // The pictures of two scenes need files. Nobody else can read or change this folder. It goes into a script, where a \ would
+    // stand for something else.
+    let folder = "${if windows.is_empty() { "/tmp" } else { temp.replace("\\", "/") }}/bleedner-check-${std.perf.now_ns()}"
     let there = try {
         std.sys.Fs.create_dir_mode(folder, 0o700)?
         std.sys.Fs.write("$folder/sky24.hdr", bytes_of(SKY))?
@@ -244,6 +286,11 @@ pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu,
             left += 1
             continue
         }
+        // What the card of a Mac has no kernels for. That is so on all of them, so it says nothing against this one.
+        if bleedner.gpu.MAC && (s.name == "rain" || s.name == "draw") {
+            bleedner.cli.say_s("-     ${s.what}: for the CPU on a Mac\n")
+            continue
+        }
         let script = s.script.replace("sky24.hdr", "$folder/sky24.hdr").replace("tile12.hdr", "$folder/tile12.hdr")
         let _ = bleedner.gpu.Gpu.choose("cpu")
         let draw = s.name == "draw"
@@ -252,7 +299,7 @@ pub fn run(card: str, version: str) -> Result<(), str> needs { bleedner.gpu.Gpu,
         // The scenes are too small for the queues that fur has otherwise, and for the ray hardware of an NVIDIA card, so both
         // get a turn of their own. There is none for a card that cannot do it.
         for other in [false, true] {
-            let queues = other && s.name == "fur"
+            let queues = other && s.name == "fur" && !bleedner.gpu.MAC
             let rays = other && s.name == "glass"
             if lost || other && !queues && !rays {
                 continue

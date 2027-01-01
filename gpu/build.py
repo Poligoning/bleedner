@@ -6,6 +6,7 @@ no ROCm, no CUDA, no card.
     python3 gpu/build.py                         every kind of card, to bleedner-gpu.kernels in the folder above
     python3 gpu/build.py --arch gfx1100 -o FILE  for some kinds only ("gfx1100 gfx1030 ptx")
                                                  ptx is for NVIDIA cards, with the programs for OptiX
+    python3 gpu/build.py --arch apple            for a Mac, where this is what is made without --arch too. Needs no clang
     python3 gpu/build.py --testers               bleedner-gpu-testers.kernels: the ray instruction for kinds where nobody has
                                                  run it yet, for BLEEDNER_GPU_KERNELS and their owners to try
     python3 gpu/build.py --check FILE            is this file whole, and is everything in it as it has to be?
@@ -31,7 +32,8 @@ The format of the file:
     zlib data           of each entry; kinds with the same code share it
 
 Numbers have 32 bits, little end first. If the entry names a near kind (it is 0xffffffff otherwise), the data is not
-the code but the runs of `difference`. In AMD code byte 48 is then set to the number of the kind and the kind's name
+the code but the runs of `difference`. The kind apple has the text of the kernels, which macOS
+compiles, and a 0 behind it. In AMD code byte 48 is then set to the number of the kind and the kind's name
 put after "amdgcn-amd-amdhsa--". PTX ends with the 0 that CUDA wants. Format 1 has entries of 48 bytes without the
 last number, and all its trees have 2.
 """
@@ -51,7 +53,7 @@ MAGIC = b"BLEEDNR\0"
 # Which kernels belong to which program: the same number as ABI in src/gpu.blood, which takes no file with another. Raise it in both
 # with every change of what they agree on (`Job`, the blobs, the names of the kernels), and also whenever the kernels' pictures
 # change, so that card and CPU never differ without a message because of an old file.
-ABI = 5
+ABI = 9
 JOB = 496
 NONE = 0xffffffff
 TARGET = b"amdgcn-amd-amdhsa--"
@@ -105,22 +107,27 @@ NVIDIA = ["-fgpu-flush-denormals-to-zero", "-mllvm", "-nvptx-prec-divf32=0"]
 OPTIX = ["-DBLEEDNER_OPTIX"]
 OPTIXSETS = ["kernels", "better", "fur", "air"]
 LAST = {"last": ["-DBLEEDNER_LAST", "-DBLEEDNER_FUR", "-DBLEEDNER_AIR"]}
+# Apple's chips: macOS compiles the text of the kernels itself. Weather and --fast are for the CPU there.
+APPLE = "apple"
+MAC = {"kernels": [], "fur": ["-DBLEEDNER_FUR"], "better": ["-DBLEEDNER_BETTER"]}
 NAMES = ["bleedner_trace", "bleedner_prepare", "bleedner_paint", "bleedner_filter", "bleedner_resolve", "bleedner_bloom_start", "bleedner_bloom_pass", "bleedner_finish", "bleedner_moment"]
+UNEVEN = ["bleedner_need", "bleedner_soften", "bleedner_deal", "bleedner_gather"]  # for the second pass; Macs have none
 AIR = ["bleedner_flakes", "bleedner_strew", "bleedner_fall"]
 QUEUES = ["bleedner_stream_start", "bleedner_stream_near", "bleedner_stream_shade", "bleedner_stream_dark"]
 
 
 PENS = ["draw_1_clear", "draw_2_sort", "draw_3_pixels", "draw_4_maps", "draw_5_small", "draw_6_note", "draw_7_box", "draw_8_net",
-        "draw_9_paint", "draw_keep_", "draw_count_", "draw_meter_", "draw_bright_", "draw_blur_", "draw_finish_"]
+        "draw_9_paint", "draw_things_", "draw_alone_", "draw_join_", "draw_whole_", "draw_keep_", "draw_count_",
+        "draw_meter_", "draw_bright_", "draw_blur_", "draw_finish_"]
 
 
 def names(which):
     if which == "draw":
         return set(PENS)
     if which == "last":
-        return {*NAMES[1:], *AIR[1:]}
+        return {*NAMES[1:], *AIR[1:], *UNEVEN}
     trace = {"fur": "bleedner_trace_fur", "air": "bleedner_trace_air"}.get(which, "bleedner_trace")
-    return {trace, *NAMES[1:], *(AIR if which == "air" else [])}
+    return {trace, *NAMES[1:], *(AIR if which == "air" else []), *(UNEVEN if which not in ("fur", "air") else [])}
 
 
 def programs(which):
@@ -139,7 +146,7 @@ def queues(which, kind, form):
 
 def near_of(which, kind, form):
     """The set and kind that this code is packed as the difference from, or None. That one is packed whole."""
-    if kind in ("ptx", "optix"):
+    if kind in ("ptx", "optix", APPLE):
         return None
     near = dict(NEAR)
     if form > 1:  # there gfx1100 has other kernels than these two
@@ -153,8 +160,22 @@ def near_of(which, kind, form):
     return ("kernels", kind) if which in ("fur", "air") and kind not in near.values() else None
 
 
+def joined(path):
+    """A text with all that it includes from files beside it, as Metal finds no files."""
+    lines = []
+    for line in path.read_text().splitlines(True):
+        m = re.match(r'#include "(.*)"', line)
+        # A comment alone in its line is only for who reads the files.
+        lines += [joined(path.parent / m[1])] if m else [] if re.match(r"#pragma once|\s*//", line) else [line]
+    return "".join(lines)
+
+
 def compiled(folder, which, kind, out, form, extra=()):
     """The code of a set for a kind of card. PTX for sm_52 (2014) runs on every later card: the driver compiles it."""
+    if kind == APPLE:
+        text = "".join(f"#define {d[2:]}\n" for d in [*MAC[which], *extra]) + joined(folder / "metal/kernels.metal")
+        sound(which, kind, text.encode() + b"\0")
+        return text.encode() + b"\0"
     if kind == "ptx":
         how = ["-x", "cuda", *FLAGS, *CARD, *NVIDIA, "--cuda-gpu-arch=sm_52", "-S"]
     elif kind == "optix":
@@ -283,6 +304,12 @@ def sound(which, kind, code):
         need(set(entries.values()) == {str(job)}, "a kernel does not take its job")
         need(".target sm_52" in text and not re.search(r"^\s*\.extern", text, re.M), "it needs something from outside")
         return
+    if kind == APPLE:
+        text = code[:-1].decode("ascii")
+        need(code[-1] == 0 and "\0" not in text, "no 0 at the end")
+        need(not re.search(r'#include "', text), "a file is not in it")
+        need(set(re.findall(r"^EACH(?:_ROW)?\((\w+),", text, re.M)) == set(NAMES), "not all kernels")
+        return
     number = next((k[kind] for k in AMD if kind in k), None)
     need(code[:8] == b"\x7fELF\x02\x01\x01\x40" and code[8] == 2, "not an AMD code object of version 4")
     need(number is None or code[48] == number, "the number of another kind")
@@ -354,7 +381,7 @@ def differing(runs, near):
 
 def renamed(code, kind, number):
     """The code of the first kind of a line for another one of it."""
-    if kind in ("ptx", "optix"):
+    if kind in ("ptx", "optix", APPLE):
         return code
     code = bytearray(code)
     code[48] = number
@@ -365,7 +392,7 @@ def renamed(code, kind, number):
 
 def bundle(codes, form):
     """The file. `codes` has for every set and first kind its code."""
-    lines = {next(iter(k)): k for k in AMD} | {"ptx": dict(ptx=0), "optix": dict(optix=0)}
+    lines = {next(iter(k)): k for k in AMD} | {"ptx": dict(ptx=0), "optix": dict(optix=0), APPLE: {APPLE: 0}}
     numbers = {k: n for line in AMD for k, n in line.items()}
     lines = {(s, k): {k: numbers[k]} if (s, k) in APART else {n: v for n, v in lines[k].items() if (s, n) not in APART} for s, k in codes}
     index, body = [], b""
@@ -419,7 +446,7 @@ def wanted(kinds, form):
     """Every set and kind that a file for these kinds has to have."""
     sets = [*SETS, *({**DRAW, **BETTER} if form > 1 else [])]
     more = [*INLINE, *(LAST if form > 1 else [])]
-    return [(s, k) for k in kinds for s in ([*sets, *more] if k == "ptx" else sets)] + [(s, "optix") for s in OPTIXSETS if form > 1 and "ptx" in kinds]
+    return [(s, k) for k in kinds for s in (MAC if k == APPLE else [*sets, *more] if k == "ptx" else sets)] + [(s, "optix") for s in OPTIXSETS if form > 1 and "ptx" in kinds]
 
 
 def build(folder, todo, jobs, form, extra=()):
@@ -489,9 +516,12 @@ def main():
     if o.no_rays:
         RAYS.clear()
     o.out = o.out or HERE.parent / ("bleedner-gpu-testers.kernels" if o.testers else "bleedner-gpu.kernels")
-    kinds = o.arch.split() if o.arch is not None else firsts
+    kinds = o.arch.split() if o.arch is not None else [APPLE] if sys.platform == "darwin" and not o.testers else firsts
+    firsts = [*firsts, *([] if o.testers else [APPLE])]
     if not kinds or not set(kinds) <= set(firsts):
         sys.exit(f"--arch takes some of: {' '.join(firsts)}")
+    if APPLE in kinds and o.format == 1:
+        sys.exit("apple needs format 2")
     firsts, extra = [k for k in firsts if k in kinds], o.flags.split()
     made = build(o.kernels, wanted(firsts, o.format) + [key for key, first in APART.items() if o.format > 1 and first in firsts], o.jobs, o.format, extra)
     file = bundle(made, o.format)
@@ -499,7 +529,7 @@ def main():
         codes(file)
         print("NOT compared with the code of each kind: not for a release")
     else:
-        lines = {next(iter(k)): k for k in AMD} | {"ptx": ["ptx"]}
+        lines = {next(iter(k)): k for k in AMD} | {"ptx": ["ptx"], APPLE: [APPLE]}
         compare(file, wanted([k for first in firsts for k in lines[first]], o.format), o.kernels, o.jobs, o.format, extra, made)
     # In one step, so that a program that starts now finds the old file or the new one, and only when all is right.
     fresh = o.out.with_name(o.out.name + ".new")

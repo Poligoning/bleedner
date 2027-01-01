@@ -39,8 +39,9 @@ struct Body {
     /// Where it was when it last got somewhere, and for how long it has not.
     spot: simd<f32, 4>,
     calm: f32,
-    /// Where its touches start.
+    /// Where its touches and cached sleeping misses start.
     touch: u64,
+    miss: u64,
     /// Whether it did not move in the last step.
     slept: bool,
     /// Whether it sleeps, and whether it lies on something.
@@ -93,8 +94,11 @@ pub struct Tumble {
     boxes: Vec<(bleedner.math.V3, bleedner.math.V3)>,
     grid: bleedner.csg.Grid,
     touches: Vec<Touch>,
+    /// Cached separating bounds for sleeping pairs with no touches: (a, id, min_sep).
+    misses: Vec<(u32, u32, f32)>,
     /// The same, eight at a time, while they push.
     queue: Queue,
+    fast: Rush,
     /// For each body at the start and after each step: where it is and the first two columns of how it is turned.
     path: Vec<[simd<f32, 4>; 4]>,
     /// The steps made and the pairs looked at.
@@ -356,62 +360,131 @@ fn bend8(m: [V8; 3], v: V8) -> V8 {
 /// Makes of `d` the first of the `n` points of `ps` farthest along it.
 @inline(never)
 fn top(ps: [[[f32; 8]; 3]], n: u64, mut d: simd<f32, 4>) {
-    let p = parts(d)
-    let a = std.simd.f32x8.splat(p[0])
-    let b = std.simd.f32x8.splat(p[1])
-    let c = std.simd.f32x8.splat(p[2])
-    let far: f32 = -1e30
-    let (bi, bj): (u64, u64) = (std.u64.MAX, 0)
-    let i: u64 = 0
-    while i < ps.len() && i * 8 < n {
-        let w = a * std.simd.f32x8.from_array(ps[i][0]) + b * std.simd.f32x8.from_array(ps[i][1]) + c * std.simd.f32x8.from_array(ps[i][2])
-        if std.simd.boolx8.bitmask(w > std.simd.f32x8.splat(far)) != 0 {
-            let w = std.simd.f32x8.to_array(w)
-            let j: u64 = 0
-            while j < 8 {
-                if w[j] > far {
-                    far = w[j]
-                    bi = i
-                    bj = j
-                }
-                j += 1
-            }
+    let end = std.num.min((n + 7) / 8, ps.len())
+    if end == 0 {
+        d = all(0.0)
+        return
+    }
+    if n == 1 {
+        let px = ps[0][0][0]
+        let py = ps[0][1][0]
+        let pz = ps[0][2][0]
+        let p = parts(d)
+        d = if p[0] * px + p[1] * py + p[2] * pz > -1e30 { lane(px, py, pz, 1.0) } else { all(0.0) }
+        return
+    }
+    let v = same8(d)
+    if end == 1 {
+        let w = dot8(v, three(ps[0]))
+        let most = high8(w, all8(-1e30))
+        let m = std.simd.f32x8.to_array(most)
+        let far = high(high(high(m[0], m[1]), high(m[2], m[3])), high(high(m[4], m[5]), high(m[6], m[7])))
+        if !(far > -1e30) {
+            d = all(0.0)
+            return
         }
+        let j = std.simd.boolx8.bitmask(w >= all8(far)).trailing_zeros().to_u64() % 8
+        d = lane(ps[0][0][j], ps[0][1][j], ps[0][2][j], 1.0)
+        return
+    }
+    let most = all8(-1e30)
+    let best_i = std.simd.u32x8.splat(0u32)
+    let i: u64 = 0
+    while i < end {
+        let w = dot8(v, three(ps[i]))
+        let gt = w > most
+        most = std.simd.f32x8.select(gt, w, most)
+        best_i = std.simd.u32x8.select(gt, std.simd.u32x8.splat(i.to_u32()), best_i)
         i += 1
     }
-    d = if bi < ps.len() { lane(ps[bi][0][bj], ps[bi][1][bj], ps[bi][2][bj], 1.0) } else { all(0.0) }
+    let m = std.simd.f32x8.to_array(most)
+    let far = high(high(high(m[0], m[1]), high(m[2], m[3])), high(high(m[4], m[5]), high(m[6], m[7])))
+    if !(far > -1e30) {
+        d = all(0.0)
+        return
+    }
+    let bits = std.simd.boolx8.bitmask(most >= all8(far))
+    let bi_arr = std.simd.u32x8.to_array(best_i)
+    let best_idx = std.u64.MAX
+    let best_ci: u64 = 0
+    let best_cj: u64 = 0
+    while bits != 0u32 {
+        let j = bits.trailing_zeros().to_u64() % 8
+        bits = bits & (bits - 1u32)
+        let ci = bi_arr[j].to_u64()
+        let idx = ci * 8 + j
+        if idx < best_idx {
+            best_idx = idx
+            best_ci = ci
+            best_cj = j
+        }
+    }
+    d = lane(ps[best_ci][0][best_cj], ps[best_ci][1][best_cj], ps[best_ci][2][best_cj], 1.0)
 }
 
 /// `top` of the points of a body.
 @inline(always)
 fn peak(ps: [[[f32; 8]; 3]; 25], n: u64, mut d: simd<f32, 4>) {
+    if n == 0 {
+        d = all(0.0)
+        return
+    }
+    if n == 1 {
+        let px = ps[0][0][0]
+        let py = ps[0][1][0]
+        let pz = ps[0][2][0]
+        let p = parts(d)
+        d = if p[0] * px + p[1] * py + p[2] * pz > -1e30 { lane(px, py, pz, 1.0) } else { all(0.0) }
+        return
+    }
     let v = same8(d)
+    if n <= 8 {
+        let w = dot8(v, three(ps[0]))
+        let most = high8(w, all8(-1e30))
+        let m = std.simd.f32x8.to_array(most)
+        let far = high(high(high(m[0], m[1]), high(m[2], m[3])), high(high(m[4], m[5]), high(m[6], m[7])))
+        if !(far > -1e30) {
+            d = all(0.0)
+            return
+        }
+        let j = std.simd.boolx8.bitmask(w >= all8(far)).trailing_zeros().to_u64() % 8
+        d = lane(ps[0][0][j], ps[0][1][j], ps[0][2][j], 1.0)
+        return
+    }
     let most = all8(-1e30)
-    let ws: [simd<f32, 8>; 25] = [most; 25]
+    let best_i = std.simd.u32x8.splat(0u32)
     let end = std.num.min((n + 7) / 8, 25)
     let i: u64 = 0
     while i < end {
         let w = dot8(v, three(ps[i]))
-        ws[i] = w
-        most = high8(w, most)
+        let gt = w > most
+        most = std.simd.f32x8.select(gt, w, most)
+        best_i = std.simd.u32x8.select(gt, std.simd.u32x8.splat(i.to_u32()), best_i)
         i += 1
     }
     let m = std.simd.f32x8.to_array(most)
     let far = high(high(high(m[0], m[1]), high(m[2], m[3])), high(high(m[4], m[5]), high(m[6], m[7])))
-    d = all(0.0)
     if !(far > -1e30) {
+        d = all(0.0)
         return
     }
-    let i: u64 = 0
-    while i < end {
-        let bits = std.simd.boolx8.bitmask(ws[i] >= all8(far))
-        if bits != 0 {
-            let j = bits.trailing_zeros().to_u64() % 8
-            d = lane(ps[i][0][j], ps[i][1][j], ps[i][2][j], 1.0)
-            return
+    let bits = std.simd.boolx8.bitmask(most >= all8(far))
+    let bi_arr = std.simd.u32x8.to_array(best_i)
+    let best_idx = std.u64.MAX
+    let best_ci: u64 = 0
+    let best_cj: u64 = 0
+    while bits != 0u32 {
+        let j = bits.trailing_zeros().to_u64() % 8
+        bits = bits & (bits - 1u32)
+        let ci = bi_arr[j].to_u64()
+        let idx = ci * 8 + j
+        if idx < best_idx {
+            best_idx = idx
+            best_ci = ci
+            best_cj = j
         }
-        i += 1
     }
+    d = lane(ps[best_ci][0][best_cj], ps[best_ci][1][best_cj], ps[best_ci][2][best_cj], 1.0)
 }
 
 /// Puts `p` after the `n` points of `ps`.
@@ -510,11 +583,11 @@ fn clip(mut ps: Vec<[[f32; 8]; 3]>, mut n: u64, mut out: Vec<[[f32; 8]; 3]>, p: 
 fn Body.new() -> Body {
     let o = all(0.0)
     let i = [lane(1.0, 0.0, 0.0, 0.0), lane(0.0, 1.0, 0.0, 0.0), lane(0.0, 0.0, 1.0, 0.0), lane(0.0, 0.0, 0.0, 1.0)]
-    Body { go: [o; 5], out: i, from: i[3], easy: [o; 4], free: [o; 4], light: 0.0, pts: [[[0.0; 8]; 3]; 25], many: 3, skin: 0.0, size: 0.0, thin: 0.0, g: 0.0, bounce: 0.0, rub: 1e30, reach: 0.0, spot: o, calm: 0.0, touch: 0, slept: true, idle: false, held: false, deep: false }
+    Body { go: [o; 5], out: i, from: i[3], easy: [o; 4], free: [o; 4], light: 0.0, pts: [[[0.0; 8]; 3]; 25], many: 3, skin: 0.0, size: 0.0, thin: 0.0, g: 0.0, bounce: 0.0, rub: 1e30, reach: 0.0, spot: o, calm: 0.0, touch: 0, miss: 0, slept: true, idle: false, held: false, deep: false }
 }
 
 /// Makes of `d` its point farthest along it, without the skin.
-@inline(never)
+@inline(always)
 fn Body.far(b: Body, mut d: simd<f32, 4>) {
     unturn(b.out, mut d)
     peak(b.pts, b.many, mut d)
@@ -525,56 +598,99 @@ fn Body.far(b: Body, mut d: simd<f32, 4>) {
 /// way across that face, into the body, and gives how far it leans from `n`.
 @inline(never)
 fn Body.face(b: Body, n: simd<f32, 4>, tilt: f32, mut out: [simd<f32, 4>; 12], mut sum: simd<f32, 4>) -> f32 {
+    if b.many == 1 {
+        let p = lane(b.pts[0][0][0], b.pts[0][1][0], b.pts[0][2][0], 1.0)
+        if dot(p, p) < 1e20 {
+            turn(b.out, mut p)
+            let k: u64 = 0
+            while k < 12 {
+                out[k] = p
+                k += 1
+            }
+            unit(mut sum)
+            return 0.0
+        }
+    }
     let m = all(0.0) - n
     let e = across(n)
-    // The ways to look, in lanes; the last four are not used.
-    let ways: [[[f32; 8]; 3]; 2] = [[[0.0; 8]; 3]; 2]
+    // The 12 ways to look: 8 in w0 and 4 in w1, checked in a single pass over `b.pts`.
+    let w0: [[f32; 8]; 3] = [[0.0; 8]; 3]
+    let w1: [[f32; 4]; 3] = [[0.0; 4]; 3]
     let k: u64 = 0
+    while k < 8 {
+        let p = parts(less(m, e, tilt))
+        w0[0][k] = p[0]
+        w0[1][k] = p[1]
+        w0[2][k] = p[2]
+        spin(mut e, m)
+        k += 1
+    }
     while k < 12 {
         let p = parts(less(m, e, tilt))
-        ways[k / 8][0][k % 8] = p[0]
-        ways[k / 8][1][k % 8] = p[1]
-        ways[k / 8][2][k % 8] = p[2]
+        w1[0][k - 8] = p[0]
+        w1[1][k - 8] = p[1]
+        w1[2][k - 8] = p[2]
         spin(mut e, m)
         k += 1
     }
     let c = [same8(b.out[0]), same8(b.out[1]), same8(b.out[2])]
-    let at = same8(b.out[3])
-    let g: u64 = 0
-    while g < 2 {
-        let v = three(ways[g])
-        let v = V8 { x: dot8(c[0], v), y: dot8(c[1], v), z: dot8(c[2], v) }
-        // The first of its points farthest along each, as `top` finds it.
-        let far = all8(-1e30)
-        let zero = all8(0.0)
-        let best = V8 { x: zero, y: zero, z: zero }
-        let some = zero
-        let i: u64 = 0
-        while i < 25 && i * 8 < b.many {
-            let ps = b.pts[i]
-            let left = std.num.min(b.many - i * 8, 8)
-            let j: u64 = 0
-            while j < left {
-                let p = V8 { x: all8(ps[0][j]), y: all8(ps[1][j]), z: all8(ps[2][j]) }
-                let w = dot8(v, p)
-                let more = w > far
-                far = std.simd.f32x8.select(more, w, far)
-                best = pick8(more, p, best)
-                some = std.simd.f32x8.select(more, all8(1.0), some)
-                j += 1
-            }
-            i += 1
-        }
-        let p = plus8(bend8(c, best), times8(at, some))
-        let x = std.simd.f32x8.to_array(p.x)
-        let y = std.simd.f32x8.to_array(p.y)
-        let z = std.simd.f32x8.to_array(p.z)
+    let raw0 = three(w0)
+    let v0 = V8 { x: dot8(c[0], raw0), y: dot8(c[1], raw0), z: dot8(c[2], raw0) }
+    let r1x = std.simd.f32x4.from_array(w1[0])
+    let r1y = std.simd.f32x4.from_array(w1[1])
+    let r1z = std.simd.f32x4.from_array(w1[2])
+    let c0 = parts(b.out[0])
+    let c1 = parts(b.out[1])
+    let c2 = parts(b.out[2])
+    let v1x = all(c0[0]) * r1x + all(c0[1]) * r1y + all(c0[2]) * r1z
+    let v1y = all(c1[0]) * r1x + all(c1[1]) * r1y + all(c1[2]) * r1z
+    let v1z = all(c2[0]) * r1x + all(c2[1]) * r1y + all(c2[2]) * r1z
+    let far0 = all8(-1e30)
+    let best0 = std.simd.u32x8.splat(std.u32.MAX)
+    let far1 = all(-1e30)
+    let best1 = std.simd.u32x4.splat(std.u32.MAX)
+    let i: u64 = 0
+    while i < 25 && i * 8 < b.many {
+        let ps = b.pts[i]
+        let left = std.num.min(b.many - i * 8, 8)
+        let base_idx = (i * 8).to_u32()
         let j: u64 = 0
-        while j < 8 && g * 8 + j < 12 {
-            out[g * 8 + j] = lane(x[j], y[j], z[j], 1.0)
+        while j < left {
+            let px = ps[0][j]
+            let py = ps[1][j]
+            let pz = ps[2][j]
+            let idx = base_idx + j.to_u32()
+            let d0 = v0.x * all8(px) + v0.y * all8(py) + v0.z * all8(pz)
+            let more0 = d0 > far0
+            far0 = std.simd.f32x8.select(more0, d0, far0)
+            best0 = std.simd.u32x8.select(more0, std.simd.u32x8.splat(idx), best0)
+            let d1 = v1x * all(px) + v1y * all(py) + v1z * all(pz)
+            let more1 = d1 > far1
+            far1 = std.simd.f32x4.select(more1, d1, far1)
+            best1 = std.simd.u32x4.select(more1, std.simd.u32x4.splat(idx), best1)
             j += 1
         }
-        g += 1
+        i += 1
+    }
+    let idx0 = std.simd.u32x8.to_array(best0)
+    let idx1 = std.simd.u32x4.to_array(best1)
+    let prev_id = std.u32.MAX - 1u32
+    let k: u64 = 0
+    while k < 12 {
+        let id = if k < 8 { idx0[k] } else { idx1[k - 8] }
+        if k > 0 && id == prev_id {
+            out[k] = out[k - 1]
+        } else if id == std.u32.MAX {
+            out[k] = lane(0.0, 0.0, 0.0, 1.0)
+        } else {
+            let ci = (id / 8u32).to_u64()
+            let cj = (id % 8u32).to_u64()
+            let p = lane(b.pts[ci][0][cj], b.pts[ci][1][cj], b.pts[ci][2][cj], 1.0)
+            turn(b.out, mut p)
+            out[k] = p
+        }
+        prev_id = id
+        k += 1
     }
     let first = out[0]
     let last = all(0.0)
@@ -594,7 +710,7 @@ fn Body.face(b: Body, n: simd<f32, 4>, tilt: f32, mut out: [simd<f32, 4>; 12], m
 }
 
 /// How far it is from `b` along `n`, which points from there to here, but for the skins, and the way between the points that say so.
-@inline(never)
+@inline(always)
 fn Body.apart(a: Body, b: Body, n: simd<f32, 4>, mut way: simd<f32, 4>) -> f32 {
     let p = n
     b.far(mut p)
@@ -683,11 +799,13 @@ fn Body.fill(mut b: Body, m: bleedner.mesh.Mesh, way: [simd<f32, 4>; 4], unit: f
         let far = dot(p, d)
         b.size = high(b.size, len(p))
         b.thin = low(b.thin, far)
-        let q = d
-        top(b.pts, b.many, mut q)
-        if b.many < MANY && far - dot(q, d) > far * 0.004 {
-            point(mut b.pts, b.many, p)
-            b.many += 1
+        if b.many < MANY {
+            let q = d
+            top(b.pts, b.many, mut q)
+            if far - dot(q, d) > far * 0.004 {
+                point(mut b.pts, b.many, p)
+                b.many += 1
+            }
         }
         i += 1
     }
@@ -699,7 +817,7 @@ fn Body.fill(mut b: Body, m: bleedner.mesh.Mesh, way: [simd<f32, 4>; 4], unit: f
     }
     // Small things are quick: how long a step may be.
     let h = high(((b.size * b.thin).sqrt() / b.g).sqrt() * 0.15, 1e-3)
-    b.fall(0.0)
+    b.fall(0.0, true)
     let _ = b.end(1.0f32 / 60.0)
     h
 }
@@ -713,19 +831,21 @@ fn Body.slow(mut b: Body, k: f32) {
 
 /// Lets it fall for the time `h`.
 @inline(never)
-fn Body.fall(mut b: Body, h: f32) {
+fn Body.fall(mut b: Body, h: f32, fresh_easy: bool) {
     b.go[0] = b.go[0] + lane(0.0, 0.0, -b.g * h, 0.0)
-    let easy: [simd<f32, 4>; 4] = [all(0.0); 4]
-    let i: u64 = 0
-    while i < 3 {
-        let c = b.free[i]
-        turn(b.out, mut c)
-        gather(mut easy, c * all(b.light), b.out[i])
-        i += 1
+    if fresh_easy {
+        let easy: [simd<f32, 4>; 4] = [all(0.0); 4]
+        let i: u64 = 0
+        while i < 3 {
+            let c = b.free[i]
+            turn(b.out, mut c)
+            gather(mut easy, c * all(b.light), b.out[i])
+            i += 1
+        }
+        b.easy = easy
     }
-    b.easy = easy
     let s = b.go[4]
-    turn(easy, mut s)
+    turn(b.easy, mut s)
     b.go[1] = s
     let w = 1.0f32 / high(len(s), 1e-30)
     // More than a third of a radian would look like less. What rolls or rocks is slowed a little.
@@ -777,20 +897,18 @@ fn Body.end(mut b: Body, h: f32) -> bool {
     lies
 }
 
-/// The touch in `ts`, from `i` on as long as the first body is that of `o`, that has the same bodies as `o`, is at most `far` from
-/// that, the nearest first, and has the same way to within what `least` says. Its place, or std.u64.MAX.
-@inline(never)
-fn find(ts: [Touch], i: u64, o: Touch, far: f32, least: f32) -> u64 {
+/// The touch in `ts[lo..hi]` (all sharing `who[0]` and `id` with `o`) that is at most `far` from `o`, nearest first, and has
+/// the same way to within what `least` says. Its place, or std.u64.MAX.
+@inline(always)
+fn find_in(ts: [Touch], lo: u64, hi: u64, o: Touch, far: f32, least: f32) -> u64 {
     let best = std.u64.MAX
     let far = far
-    let i = i
-    while i < ts.len() && ts[i].who[0] == o.who[0] {
-        if ts[i].id == o.id {
-            let x = len(ts[i].arm[0] - o.arm[0])
-            if x < far && dot(ts[i].n, o.n) > least {
-                best = i
-                far = x
-            }
+    let i = lo
+    while i < hi {
+        let x = len(ts[i].arm[0] - o.arm[0])
+        if x < far && dot(ts[i].n, o.n) > least {
+            best = i
+            far = x
         }
         i += 1
     }
@@ -801,7 +919,9 @@ fn find(ts: [Touch], i: u64, o: Touch, far: f32, least: f32) -> u64 {
 /// the spin in radians per second, (bounce, friction, gravity in m/s2) and (density in kg/m3, mass in kg, where the ground is).
 @inline(never)
 pub fn Tumble.new(unit: f64, n: u64, move ways: Vec<[simd<f32, 4>; 4]>) -> Tumble {
-    Tumble { who: Vec.new(), bodies: bleedner.math.filled(n + 1, Body.new()), walls: Vec.new(), boxes: Vec.new(), grid: bleedner.csg.Grid.new(Vec.new()), touches: Vec.new(), queue: Queue { rows: Vec.new(), ones: Vec.new(), plan: Vec.new() }, path: Vec.new(), steps: 0, work: 0, h: 1.0f32 / 60.0, unit, floor: 0.0, ways: move ways, rest: false, clip: 0 }
+    let o = all(0.0)
+    let fast = Rush { go: bleedner.math.filled(n + 1, all8(0.0)), way: bleedner.math.filled(n + 1, all8(0.0)), spin: bleedner.math.filled(n + 1, o), easy: bleedner.math.filled(n + 1, [o; 3]) }
+    Tumble { who: Vec.new(), bodies: bleedner.math.filled(n + 1, Body.new()), walls: Vec.new(), boxes: Vec.new(), grid: bleedner.csg.Grid.new(Vec.new()), touches: Vec.new(), misses: Vec.new(), queue: Queue { rows: Vec.new(), ones: Vec.new(), plan: Vec.new() }, fast, path: Vec.new(), steps: 0, work: 0, h: 1.0f32 / 60.0, unit, floor: 0.0, ways: move ways, rest: false, clip: 0 }
 }
 
 /// Adds the part `m`, which falls if there is a `line` for it.
@@ -816,7 +936,12 @@ pub fn Tumble.add(mut w: Tumble, name: str, m: bleedner.mesh.Mesh, line: Option<
             let b = vs[t[1].to_u64()]
             let c = vs[t[2].to_u64()]
             w.boxes.push(bleedner.csg.tri_box(a, b, c))
-            w.walls.push([wide(a), wide(b), wide(c), all(0.0)])
+            let wa = wide(a)
+            let wb = wide(b)
+            let wc = wide(c)
+            let wn = cross(wb - wa, wc - wa)
+            unit(mut wn)
+            w.walls.push([wa, wb, wc, wn])
         }
         return
     }
@@ -833,7 +958,12 @@ pub fn Tumble.add(mut w: Tumble, name: str, m: bleedner.mesh.Mesh, line: Option<
 @inline(never)
 pub fn Tumble.run(mut w: Tumble, t: f64) needs { std.tasks.Tasks } {
     let z = w.floor
-    w.walls.push([lane(-1e6, -1e6, z, 1.0), lane(4e6, -1e6, z, 1.0), lane(-1e6, 4e6, z, 1.0), all(0.0)])
+    let ga = lane(-1e6, -1e6, z, 1.0)
+    let gb = lane(4e6, -1e6, z, 1.0)
+    let gc = lane(-1e6, 4e6, z, 1.0)
+    let gn = cross(gb - ga, gc - ga)
+    unit(mut gn)
+    w.walls.push([ga, gb, gc, gn])
     w.grid = bleedner.csg.Grid.new(std.mem.take(mut w.boxes))
     w.keep()
     // The step that `t` is in must have an end.
@@ -897,9 +1027,9 @@ fn Desk.new() -> Desk {
 }
 
 /// Finds where the bodies `x` and `y` of `t` touch or may within `reach` and adds that to `got`. The way in `t` from the second to the
-/// first is where the search starts.
+/// first is where the search starts. Gives a separation bound below which no touches exist when `got` stays empty.
 @inline(never)
-fn meet(x: Body, y: Body, mut t: Touch, reach: f32, mut got: Vec<Touch>, mut rim: Vec<[[f32; 8]; 3]>, mut spare: Vec<[[f32; 8]; 3]>) {
+fn meet(x: Body, y: Body, mut t: Touch, reach: f32, mut got: Vec<Touch>, mut rim: Vec<[[f32; 8]; 3]>, mut spare: Vec<[[f32; 8]; 3]>) -> f32 {
     let size = (x.size + y.size) * 0.002
     let skin = x.skin + y.skin
     let from = t.n
@@ -915,7 +1045,7 @@ fn meet(x: Body, y: Body, mut t: Touch, reach: f32, mut got: Vec<Touch>, mut rim
     while i < 8 {
         let gap = x.apart(y, n, mut e)
         if gap - skin > reach {
-            return
+            return gap - skin
         }
         t.most[0] = high(t.most[0], gap - skin)
         if gap > best && dot(n, from) > least {
@@ -947,10 +1077,12 @@ fn meet(x: Body, y: Body, mut t: Touch, reach: f32, mut got: Vec<Touch>, mut rim
     // A face is better than an edge if they are as good.
     best -= size
     for c in [all(0.0) - a, b] {
-        let gap = x.apart(y, c, mut e)
-        if gap > best && dot(c, from) > least {
-            best = gap
-            t.n = c
+        if dot(c, from) > least {
+            let gap = x.apart(y, c, mut e)
+            if gap > best {
+                best = gap
+                t.n = c
+            }
         }
     }
     // What lies better across n carries the other.
@@ -960,8 +1092,22 @@ fn meet(x: Body, y: Body, mut t: Touch, reach: f32, mut got: Vec<Touch>, mut rim
         std.mem.swap(mut ps, mut base)
     }
     let many: u64 = 0
-    for p in ps {
-        put(mut rim, mut many, p)
+    if x.thin > 0.0 {
+        let prev = [0.0f32; 4]
+        let k: u64 = 0
+        while k < 12 {
+            let p = ps[k]
+            let a = parts(p)
+            if many == 0 || !(a[0] == prev[0] && a[1] == prev[1] && a[2] == prev[2]) {
+                put(mut rim, mut many, p)
+                prev = a
+            }
+            k += 1
+        }
+    } else {
+        for p in ps {
+            put(mut rim, mut many, p)
+        }
     }
     let e = m
     if swapped { x.far(mut e) } else { y.far(mut e) }
@@ -969,7 +1115,7 @@ fn meet(x: Body, y: Body, mut t: Touch, reach: f32, mut got: Vec<Touch>, mut rim
     // Its outline a little wider, for edges and corners, and more so while they are apart, for then the way is not exact.
     let e = across(m) * all(size + high(best - skin, 0.0) * 0.3)
     let i: u64 = 0
-    while i < 12 {
+    while i < 12 && many > 0 {
         let p = base[i]
         let to = e
         spin(mut e, m)
@@ -998,11 +1144,12 @@ fn meet(x: Body, y: Body, mut t: Touch, reach: f32, mut got: Vec<Touch>, mut rim
             t.most[1] = low(t.most[1], gap)
         }
     }
+    t.most[1]
 }
 
 /// Adds to `new` where body `a` touches what has the number `id`, or may within the step.
 @inline(never)
-fn Tumble.pair(w: Tumble, a: u64, id: u64, mut desk: Desk, mut new: Vec<Touch>) {
+fn Tumble.pair(w: Tumble, a: u64, id: u64, mut desk: Desk, mut new: Vec<Touch>, mut new_misses: Vec<(u32, u32, f32)>) {
     let last = w.bodies.len() - 1
     let b = if id < w.walls.len() { last } else { id - w.walls.len() }
     let at = w.bodies[a].out[3]
@@ -1010,16 +1157,61 @@ fn Tumble.pair(w: Tumble, a: u64, id: u64, mut desk: Desk, mut new: Vec<Touch>) 
     let touch = w.bodies[a].touch
     let size = w.bodies[a].size
     let thin = w.bodies[a].thin
+    let reach = w.bodies[a].reach + w.bodies[b].reach
+    // Contiguous touches of (a, id) from the last step.
+    let lo = touch
+    while lo < w.touches.len() && w.touches[lo].who[0] == a && w.touches[lo].id != id {
+        lo += 1
+    }
+    let hi = lo
+    while hi < w.touches.len() && w.touches[hi].who[0] == a && w.touches[hi].id == id {
+        hi += 1
+    }
+    let both_slept = slept && w.bodies[b].slept
+    let both_idle = w.bodies[a].idle && (b == last || w.bodies[b].idle)
+    if both_slept {
+        if lo < hi {
+            let most = w.touches[lo].most
+            if most[0] < reach && reach < most[1] {
+                if thin > 0.0 && dot(w.touches[lo].n, w.touches[lo].n) > 0.9 {
+                    let i = lo
+                    while i < hi {
+                        let o = w.touches[i]
+                        o.back = 0.0
+                        new.push(o)
+                        i += 1
+                    }
+                    return
+                }
+            }
+        } else {
+            let a32 = a.to_u32()
+            let id32 = id.to_u32()
+            let mi = w.bodies[a].miss
+            while mi < w.misses.len() && w.misses[mi].0 == a32 {
+                if w.misses[mi].1 == id32 {
+                    let sep = w.misses[mi].2
+                    if reach < sep {
+                        if both_idle {
+                            new_misses.push((a32, id32, sep))
+                        }
+                        return
+                    }
+                    break
+                }
+                mi += 1
+            }
+        }
+    }
     let up = all(0.0)
     // Straight up if the two are in the same place.
     let t = Touch { n: at - w.bodies[b].out[3] + lane(0.0, 0.0, 1e-12, 0.0), j: up, arm: [up; 2], who: [a, b], id, most: [-1e30f32, 1e30], gap: 0.0, now: 0.0, mass: 0.0, back: 0.0 }
-    let reach = w.bodies[a].reach + w.bodies[b].reach
     desk.got.clear()
-    if slept && w.bodies[b].slept {
-        let i = touch
-        while i < w.touches.len() && w.touches[i].who[0] == a {
+    if both_slept && lo < hi {
+        let i = lo
+        while i < hi {
             let most = w.touches[i].most
-            if w.touches[i].id == id && most[0] < reach && reach < most[1] {
+            if most[0] < reach && reach < most[1] {
                 t.most = most
                 desk.got.push(w.touches[i])
             }
@@ -1034,8 +1226,7 @@ fn Tumble.pair(w: Tumble, a: u64, id: u64, mut desk: Desk, mut new: Vec<Touch>) 
                 point(mut desk.wall.pts, i, wall[i])
                 i += 1
             }
-            up = cross(wall[1] - wall[0], wall[2] - wall[0])
-            unit(mut up)
+            up = wall[3]
             // The side on which it is, and always above the ground.
             if dot(at - wall[0], up) < 0.0 && id + 1 < w.walls.len() {
                 up = all(0.0) - up
@@ -1046,10 +1237,16 @@ fn Tumble.pair(w: Tumble, a: u64, id: u64, mut desk: Desk, mut new: Vec<Touch>) 
         unit(mut n)
         t.n = n
         t.j = up
-        if b == last {
+        let sep = if b == last {
             meet(w.bodies[a], desk.wall, mut t, reach, mut desk.got, mut desk.ps, mut desk.out)
         } else {
             meet(w.bodies[a], w.bodies[b], mut t, reach, mut desk.got, mut desk.ps, mut desk.out)
+        }
+        if desk.got.is_empty() {
+            if both_idle {
+                new_misses.push((a.to_u32(), id.to_u32(), sep))
+            }
+            return
         }
     }
     let first = new.len()
@@ -1057,9 +1254,9 @@ fn Tumble.pair(w: Tumble, a: u64, id: u64, mut desk: Desk, mut new: Vec<Touch>) 
     while i < desk.got.len() {
         let o = desk.got[i]
         // Each once.
-        if find(new, first, o, thin * 0.02, 0.9) == std.u64.MAX {
+        if find_in(new, first, new.len(), o, thin * 0.02, 0.9) == std.u64.MAX {
             // The last one that was near and pushed the same way.
-            let k = find(w.touches, touch, o, size * 0.2, 0.9)
+            let k = if lo < hi { find_in(w.touches, lo, hi, o, size * 0.2, 0.9) } else { std.u64.MAX }
             o.j = if k < w.touches.len() { w.touches[k].j } else { all(0.0) }
             o.most = t.most
             o.back = 0.0
@@ -1130,39 +1327,48 @@ fn Tumble.touch(mut w: Tumble) needs { std.tasks.Tasks } {
         w.work += looks
         a += 1
     }
-    let new = w.meets(pairs, fresh)
+    let (new, new_misses) = w.meets(pairs, fresh)
     let i: u64 = 0
+    let mi: u64 = 0
     let a: u64 = 0
     while a < last {
         w.bodies[a].touch = i
         while i < new.len() && new[i].who[0] == a {
             i += 1
         }
+        w.bodies[a].miss = mi
+        let a32 = a.to_u32()
+        while mi < new_misses.len() && new_misses[mi].0 == a32 {
+            mi += 1
+        }
         a += 1
     }
     w.touches = new
+    w.misses = new_misses
 }
 
 /// The touches of `pairs`, in their order, of which `fresh` are more than a look at the last step. No pair knows of another, so it
 /// does not matter which thread works one out.
 @inline(never)
-fn Tumble.meets(w: Tumble, pairs: Vec<(u32, u32)>, fresh: u64) -> Vec<Touch> needs { std.tasks.Tasks } {
+fn Tumble.meets(w: Tumble, pairs: Vec<(u32, u32)>, fresh: u64) -> (Vec<Touch>, Vec<(u32, u32, f32)>) needs { std.tasks.Tasks } {
     let new: Vec<Touch> = bleedner.math.room(w.touches.len() + 16)
+    let new_misses: Vec<(u32, u32, f32)> = bleedner.math.room(w.misses.len() + 16)
     let workers = if fresh < LOTS { 1 } else { std.num.min(std.num.min(std.tasks.Tasks.width(), fresh / (LOTS / 2)), 8) }
     if workers < 2 {
         let desk = Desk.new()
         for (a, id) in pairs {
-            w.pair(a.to_u64(), id.to_u64(), mut desk, mut new)
+            w.pair(a.to_u64(), id.to_u64(), mut desk, mut new, mut new_misses)
         }
-        return new
+        return (new, new_misses)
     }
     let jobs = (pairs.len() + SOME - 1) / SOME
     let next = std.sync.Atomic.new<u64>(0)
     let lists = std.tasks.run_workers(workers) { r: u64 =>
         let desk = Desk.new()
         let out: Vec<Touch> = Vec.new()
-        // Which jobs, and where the touches of each end.
-        let ends: Vec<(u64, u64)> = Vec.new()
+        let misses: Vec<(u32, u32, f32)> = Vec.new()
+        // Which jobs, and where the touches and misses of each end.
+        let ends: Vec<(u64, u64, u64)> = Vec.new()
         loop {
             let j = next.fetch_add(1, std.sync.Ordering.Relaxed)
             if j >= jobs {
@@ -1171,31 +1377,38 @@ fn Tumble.meets(w: Tumble, pairs: Vec<(u32, u32)>, fresh: u64) -> Vec<Touch> nee
             let i = j * SOME
             while i < pairs.len() && i < (j + 1) * SOME {
                 let (a, id) = pairs[i]
-                w.pair(a.to_u64(), id.to_u64(), mut desk, mut out)
+                w.pair(a.to_u64(), id.to_u64(), mut desk, mut out, mut misses)
                 i += 1
             }
-            ends.push((j, out.len()))
+            ends.push((j, out.len(), misses.len()))
         }
-        (out, ends)
+        (out, misses, ends)
     }
-    let whose: Vec<(u64, u64, u64)> = bleedner.math.filled(jobs, (0, 0, 0))
+    let whose: Vec<(u64, u64, u64, u64, u64)> = bleedner.math.filled(jobs, (0, 0, 0, 0, 0))
     let r: u64 = 0
     while r < lists.len() {
         let from: u64 = 0
-        for (j, end) in lists[r].1 {
-            whose[j] = (r, from, end)
+        let mfrom: u64 = 0
+        for (j, end, mend) in lists[r].2 {
+            whose[j] = (r, from, end, mfrom, mend)
             from = end
+            mfrom = mend
         }
         r += 1
     }
-    for (r, from, end) in whose {
+    for (r, from, end, mfrom, mend) in whose {
         let i = from
         while i < end {
             new.push(lists[r].0[i])
             i += 1
         }
+        let m = mfrom
+        while m < mend {
+            new_misses.push(lists[r].1[m])
+            m += 1
+        }
     }
-    new
+    (new, new_misses)
 }
 
 
@@ -1224,15 +1437,19 @@ struct Row {
     easy: [[[[f32; 8]; 3]; 3]; 2],
     /// Not 0 if one was in the other.
     deep: [f32; 8],
+    /// Whether any lane has a moving second body, and whether all moving bodies in the row are idle.
+    both: bool,
+    all_idle: bool,
 }
 
 fn Row.new(last: u64) -> Row {
     let o: [f32; 8] = [0.0; 8]
     let l = [last.to_u32(); 8]
-    Row { who: [l, l], from: [std.u32.MAX; 8], n: [o; 3], j: [o; 3], arm: [[o; 3]; 2], gap: o, now: o, mass: o, back: o, g: o, size: o, bounce: o, rub: o, light: [[1.0; 8], o], easy: [[[o; 3]; 3]; 2], deep: o }
+    Row { who: [l, l], from: [std.u32.MAX; 8], n: [o; 3], j: [o; 3], arm: [[o; 3]; 2], gap: o, now: o, mass: o, back: o, g: o, size: o, bounce: o, rub: o, light: [[1.0; 8], o], easy: [[[o; 3]; 3]; 2], deep: o, both: false, all_idle: true }
 }
 
 /// The speeds of all bodies while they push each other, close together.
+@derive(Default)
 struct Rush {
     /// How fast each moves and turns, and how far it did both.
     go: Vec<simd<f32, 8>>,
@@ -1341,30 +1558,34 @@ fn columns(r: [simd<f32, 4>; 8]) -> V8 {
     V8 { x: two_lo(p, q), y: two_hi(p, q), z: two_lo(mix_hi(a, b), mix_hi(c, d)) }
 }
 
+/// Adds `c` to `v` (branchless; inactive lanes have 0).
 @inline(always)
-fn fetch_one(v: [simd<f32, 4>], who: [u32; 8]) -> V8 {
-    columns([v[who[0].to_u64()], v[who[1].to_u64()], v[who[2].to_u64()], v[who[3].to_u64()], v[who[4].to_u64()], v[who[5].to_u64()], v[who[6].to_u64()], v[who[7].to_u64()]])
-}
-
-@inline(always)
-fn store_one(mut v: [simd<f32, 4>], who: [u32; 8], a: V8) {
+fn add_spin(mut v: [simd<f32, 4>], who: [u32; 8], c: V8) {
     let o = all8(0.0)
-    let p = mix_lo(a.x, a.y)
-    let q = mix_lo(a.z, o)
-    let r = mix_hi(a.x, a.y)
-    let s = mix_hi(a.z, o)
+    let p = mix_lo(c.x, c.y)
+    let q = mix_lo(c.z, o)
+    let r = mix_hi(c.x, c.y)
+    let s = mix_hi(c.z, o)
     let b = two_lo(p, q)
-    let c = two_hi(p, q)
+    let e0 = two_hi(p, q)
     let d = two_lo(r, s)
-    let e = two_hi(r, s)
-    v[who[0].to_u64()] = front(b)
-    v[who[1].to_u64()] = front(c)
-    v[who[2].to_u64()] = front(d)
-    v[who[3].to_u64()] = front(e)
-    v[who[4].to_u64()] = rear(b)
-    v[who[5].to_u64()] = rear(c)
-    v[who[6].to_u64()] = rear(d)
-    v[who[7].to_u64()] = rear(e)
+    let e1 = two_hi(r, s)
+    let i0 = who[0].to_u64()
+    v[i0] = v[i0] + front(b)
+    let i1 = who[1].to_u64()
+    v[i1] = v[i1] + front(e0)
+    let i2 = who[2].to_u64()
+    v[i2] = v[i2] + front(d)
+    let i3 = who[3].to_u64()
+    v[i3] = v[i3] + front(e1)
+    let i4 = who[4].to_u64()
+    v[i4] = v[i4] + rear(b)
+    let i5 = who[5].to_u64()
+    v[i5] = v[i5] + rear(e0)
+    let i6 = who[6].to_u64()
+    v[i6] = v[i6] + rear(d)
+    let i7 = who[7].to_u64()
+    v[i7] = v[i7] + rear(e1)
 }
 
 /// 1 / the mass that a push at `arm` along `d` moves.
@@ -1375,45 +1596,58 @@ fn ease(light: simd<f32, 8>, easy: [V8; 3], arm: V8, d: V8) -> simd<f32, 8> {
 }
 
 /// The touches of `t` push: with `pass` 0 as they did before, else to take away the speeds at which their bodies slide (1 and 3) and
-/// come nearer (2 and 4); with 2, those that are in each other also go apart.
+/// come nearer (2 and 4); with 2, those that are in each other also go apart. Specialized on compile-time `both`.
 @inline(always)
-fn press(mut t: Row, mut w: Rush, h: f32, pass: u64) {
+fn press_row(mut t: Row, mut w: Rush, h: f32, pass: u64, first: bool, both: bool) {
     let zero = all8(0.0)
     let none = V8 { x: zero, y: zero, z: zero }
     let who = t.who
-    if pass == 0 {
-        let s: u64 = 0
-        while s < 2 {
+    let was = three(t.j)
+    if pass % 2 > 0 {
+        let no_was = none8(was.x) & none8(was.y) & none8(was.z)
+        if std.simd.boolx8.bitmask(no_was) == 255u32 {
+            return
+        }
+    }
+    let fresh = first || !t.all_idle
+    if pass == 0 && fresh {
+        let q0 = who[0]
+        let i: u64 = 0
+        while i < 3 {
+            t.easy[0][i] = flat(columns([w.easy[q0[0].to_u64()][i], w.easy[q0[1].to_u64()][i], w.easy[q0[2].to_u64()][i], w.easy[q0[3].to_u64()][i], w.easy[q0[4].to_u64()][i], w.easy[q0[5].to_u64()][i], w.easy[q0[6].to_u64()][i], w.easy[q0[7].to_u64()][i]]))
+            i += 1
+        }
+        if both {
+            let q1 = who[1]
             let i: u64 = 0
             while i < 3 {
-                let q = who[s]
-                t.easy[s][i] = flat(columns([w.easy[q[0].to_u64()][i], w.easy[q[1].to_u64()][i], w.easy[q[2].to_u64()][i], w.easy[q[3].to_u64()][i], w.easy[q[4].to_u64()][i], w.easy[q[5].to_u64()][i], w.easy[q[6].to_u64()][i], w.easy[q[7].to_u64()][i]]))
+                t.easy[1][i] = flat(columns([w.easy[q1[0].to_u64()][i], w.easy[q1[1].to_u64()][i], w.easy[q1[2].to_u64()][i], w.easy[q1[3].to_u64()][i], w.easy[q1[4].to_u64()][i], w.easy[q1[5].to_u64()][i], w.easy[q1[6].to_u64()][i], w.easy[q1[7].to_u64()][i]]))
                 i += 1
             }
-            s += 1
         }
     }
     let n = three(t.n)
-    let was = three(t.j)
-    let arm = [three(t.arm[0]), three(t.arm[1])]
-    let light = [wide8(t.light[0]), wide8(t.light[1])]
-    let easy = [[three(t.easy[0][0]), three(t.easy[0][1]), three(t.easy[0][2])], [three(t.easy[1][0]), three(t.easy[1][1]), three(t.easy[1][2])]]
-    let size = wide8(t.size)
-    let g = wide8(t.g)
-    // They move only between the third pass and the fourth, which does not ask.
-    if pass % 4 == 0 {
-        let a = fetch(w.way, who[0])
-        let b = fetch(w.way, who[1])
-        let d = minus8(plus8(a[0], cross8(a[1], arm[0])), plus8(b[0], cross8(b[1], arm[1])))
-        let now = wide8(t.gap) + dot8(d, n)
+    let arm0 = three(t.arm[0])
+    // They move only between the third pass and the fourth; pass 0 reuses pass 4's `t.now` (and initial `t.gap` on k == 0).
+    if pass == 4 {
+        let aw = fetch(w.way, who[0])
+        let dw = plus8(aw[0], cross8(aw[1], arm0))
+        if both {
+            let bw = fetch(w.way, who[1])
+            dw = minus8(dw, plus8(bw[0], cross8(bw[1], three(t.arm[1]))))
+        }
+        let now = wide8(t.gap) + dot8(dw, n)
         t.now = std.simd.f32x8.to_array(now)
         // What is in another gets out before it lies.
-        t.deep = std.simd.f32x8.to_array(std.simd.f32x8.select(now < size.neg() * all8(0.02), all8(1.0), wide8(t.deep)))
+        t.deep = std.simd.f32x8.to_array(std.simd.f32x8.select(now < wide8(t.size).neg() * all8(0.02), all8(1.0), wide8(t.deep)))
     }
-    let gap = wide8(t.now)
     let a = fetch(w.go, who[0])
-    let b = fetch(w.go, who[1])
-    let u = minus8(plus8(a[0], cross8(a[1], arm[0])), plus8(b[0], cross8(b[1], arm[1])))
+    let b = [none, none]
+    let u = plus8(a[0], cross8(a[1], arm0))
+    if both {
+        b = fetch(w.go, who[1])
+        u = minus8(u, plus8(b[0], cross8(b[1], three(t.arm[1]))))
+    }
     let v = dot8(u, n)
     let old = dot8(was, n)
     // Which way it pushes, across for the friction, and the mass that this moves.
@@ -1423,15 +1657,24 @@ fn press(mut t: Row, mut w: Rush, h: f32, pass: u64) {
         d = times8(d, all8(1.0) / high8(dot8(d, d).sqrt(), all8(1e-30)))
     }
     let k = wide8(t.mass)
-    if pass % 2 > 0 || pass == 0 {
-        k = all8(1.0) / (ease(light[0], easy[0], arm[0], d) + ease(light[1], easy[1], arm[1], d))
+    if pass % 2 > 0 || (pass == 0 && fresh) {
+        let easy0 = [three(t.easy[0][0]), three(t.easy[0][1]), three(t.easy[0][2])]
+        let e = ease(wide8(t.light[0]), easy0, arm0, d)
+        if both {
+            let easy1 = [three(t.easy[1][0]), three(t.easy[1][1]), three(t.easy[1][2])]
+            e = e + ease(wide8(t.light[1]), easy1, three(t.arm[1]), d)
+        }
+        k = all8(1.0) / e
         if pass == 0 {
             t.mass = std.simd.f32x8.to_array(k)
         }
     }
-    let back = wide8(t.back)
     let to = was
     if pass == 0 {
+        let gap = wide8(t.now)
+        let back = wide8(t.back)
+        let g = wide8(t.g)
+        let size = wide8(t.size)
         // It has bounced, or it hits. Without what it gained in this part, as it turns back a little early.
         let up = back > zero
         let hit = none8(old) & (v < zero) & (v * v > g * size * all8(0.1)) & (gap + v * all8(h) <= zero)
@@ -1448,11 +1691,13 @@ fn press(mut t: Row, mut w: Rush, h: f32, pass: u64) {
             to = plus8(times8(n, old), times8(c, hold))
             to = pick8(none8(was.x) & none8(was.y) & none8(was.z), was, to)
         } else {
+            let gap = wide8(t.now)
+            let back = wide8(t.back)
             let still = none8(back)
             let need = back - v
             if pass == 2 {
                 // As a stiff spring that does not swing.
-                let soft = high8(gap, size.neg() * all8(0.1)).neg() * all8(0.07) / all8(h) - v - old * all8(0.03) / k
+                let soft = high8(gap, wide8(t.size).neg() * all8(0.1)).neg() * all8(0.07) / all8(h) - v - old * all8(0.03) / k
                 need = std.simd.f32x8.select(still, soft, need)
             }
             // Later it may come as near as it is.
@@ -1468,17 +1713,22 @@ fn press(mut t: Row, mut w: Rush, h: f32, pass: u64) {
     t.j = flat(to)
     // The push `d`, on the second the other way.
     let not = none8(d.x) & none8(d.y) & none8(d.z)
-    let c = cross8(arm[0], d)
-    let go = pick8(not, a[0], plus8(a[0], times8(d, light[0])))
-    store(mut w.go, who[0], go, pick8(not, a[1], plus8(a[1], bend8(easy[0], c))))
-    let l = fetch_one(w.spin, who[0])
-    store_one(mut w.spin, who[0], pick8(not, l, plus8(l, c)))
-    let d = minus8(none, d)
-    let c = cross8(arm[1], d)
-    let go = pick8(not, b[0], plus8(b[0], times8(d, light[1])))
-    store(mut w.go, who[1], go, pick8(not, b[1], plus8(b[1], bend8(easy[1], c))))
-    let l = fetch_one(w.spin, who[1])
-    store_one(mut w.spin, who[1], pick8(not, l, plus8(l, c)))
+    if std.simd.boolx8.bitmask(not) == 255u32 {
+        return
+    }
+    let easy0 = [three(t.easy[0][0]), three(t.easy[0][1]), three(t.easy[0][2])]
+    let c0 = cross8(arm0, d)
+    let go0 = pick8(not, a[0], plus8(a[0], times8(d, wide8(t.light[0]))))
+    store(mut w.go, who[0], go0, pick8(not, a[1], plus8(a[1], bend8(easy0, c0))))
+    add_spin(mut w.spin, who[0], pick8(not, none, c0))
+    if both {
+        let easy1 = [three(t.easy[1][0]), three(t.easy[1][1]), three(t.easy[1][2])]
+        let d1 = minus8(none, d)
+        let c1 = cross8(three(t.arm[1]), d1)
+        let go1 = pick8(not, b[0], plus8(b[0], times8(d1, wide8(t.light[1]))))
+        store(mut w.go, who[1], go1, pick8(not, b[1], plus8(b[1], bend8(easy1, c1))))
+        add_spin(mut w.spin, who[1], pick8(not, none, c1))
+    }
 }
 
 /// How many of a row's lanes must push for it to be worth it; else they go one by one.
@@ -1528,10 +1778,14 @@ fn shove(mut w: Rush, i: u64, a: simd<f32, 8>, arm: simd<f32, 4>, d: simd<f32, 4
 @inline(always)
 fn press_one(mut t: One, mut w: Rush, h: f32, pass: u64) {
     let (x, y) = (t.who[0].to_u64(), t.who[1].to_u64())
-    if pass % 4 == 0 {
+    if pass == 4 {
         let a = w.way[x]
-        let b = w.way[y]
-        t.now = t.gap + dot(front(a) + cross(rear(a), t.arm[0]) - (front(b) + cross(rear(b), t.arm[1])), t.n)
+        let dw = front(a) + cross(rear(a), t.arm[0])
+        if t.both {
+            let b = w.way[y]
+            dw = dw - (front(b) + cross(rear(b), t.arm[1]))
+        }
+        t.now = t.gap + dot(dw, t.n)
         t.deep = t.deep || t.now < -t.size * 0.02
     }
     let gap = t.now
@@ -1541,8 +1795,12 @@ fn press_one(mut t: One, mut w: Rush, h: f32, pass: u64) {
         return
     }
     let a = w.go[x]
-    let b = w.go[y]
-    let u = front(a) + cross(rear(a), t.arm[0]) - (front(b) + cross(rear(b), t.arm[1]))
+    let u = front(a) + cross(rear(a), t.arm[0])
+    let b = all8(0.0)
+    if t.both {
+        b = w.go[y]
+        u = u - (front(b) + cross(rear(b), t.arm[1]))
+    }
     let v = dot(u, t.n)
     let old = dot(was, t.n)
     let d = t.n
@@ -1602,14 +1860,18 @@ struct Queue {
 
 /// One pass over all touches.
 @inline(always)
-fn press_each(mut q: Queue, mut w: Rush, h: f32, pass: u64) {
+fn press_each(mut q: Queue, mut w: Rush, h: f32, pass: u64, first: bool) {
     let i: u64 = 0
     let j: u64 = 0
     let k: u64 = 0
     while k < q.plan.len() {
         let end = q.plan[k]
         while i < end[0] {
-            press(mut q.rows[i], mut w, h, pass)
+            if q.rows[i].both {
+                press_row(mut q.rows[i], mut w, h, pass, first, true)
+            } else {
+                press_row(mut q.rows[i], mut w, h, pass, first, false)
+            }
             i += 1
         }
         while j < end[1] {
@@ -1621,15 +1883,35 @@ fn press_each(mut q: Queue, mut w: Rush, h: f32, pass: u64) {
 }
 
 @inline(never)
-fn press_all(mut q: Queue, mut w: Rush, h: f32, pass: u64) {
+fn press_p0(mut q: Queue, mut w: Rush, h: f32, first: bool) {
+    press_each(mut q, mut w, h, 0, first)
+}
+
+@inline(never)
+fn press_p1(mut q: Queue, mut w: Rush, h: f32) {
+    press_each(mut q, mut w, h, 1, false)
+}
+
+@inline(never)
+fn press_p2(mut q: Queue, mut w: Rush, h: f32) {
+    press_each(mut q, mut w, h, 2, false)
+}
+
+@inline(never)
+fn press_p4(mut q: Queue, mut w: Rush, h: f32) {
+    press_each(mut q, mut w, h, 4, false)
+}
+
+@inline(always)
+fn press_all(mut q: Queue, mut w: Rush, h: f32, pass: u64, first: bool) {
     if pass == 0 {
-        press_each(mut q, mut w, h, 0)
+        press_p0(mut q, mut w, h, first)
     } else if pass == 2 {
-        press_each(mut q, mut w, h, 2)
+        press_p2(mut q, mut w, h)
     } else if pass == 4 {
-        press_each(mut q, mut w, h, 4)
+        press_p4(mut q, mut w, h)
     } else {
-        press_each(mut q, mut w, h, 1)
+        press_p1(mut q, mut w, h)
     }
 }
 
@@ -1684,7 +1966,9 @@ fn Tumble.line_up(mut w: Tumble, mut q: Queue) {
                 let (a, b) = (t.who[0], t.who[1])
                 let bounce = high(w.bodies[a].bounce, w.bodies[b].bounce)
                 let rub = low(w.bodies[a].rub, w.bodies[b].rub)
-                q.ones.push(One { n: t.n, j: t.j, arm: t.arm, who: [a.to_u32(), b.to_u32()], from: i, both: b < last, deep: false, gap: t.gap, now: 0.0, mass: 0.0, back: t.back, g: w.bodies[a].g, size: w.bodies[a].size, bounce, rub, light: [w.bodies[a].light, w.bodies[b].light] })
+                let now = t.gap + 0.0f32
+                let deep = now < -w.bodies[a].size * 0.02
+                q.ones.push(One { n: t.n, j: t.j, arm: t.arm, who: [a.to_u32(), b.to_u32()], from: i, both: b < last, deep, gap: t.gap, now, mass: 0.0, back: t.back, g: w.bodies[a].g, size: w.bodies[a].size, bounce, rub, light: [w.bodies[a].light, w.bodies[b].light] })
                 k += 1
             }
         } else {
@@ -1730,7 +2014,10 @@ fn Tumble.put_in(w: Tumble, mut o: Row, k: u64, i: u32) {
     o.who[0][k] = a.to_u32()
     o.who[1][k] = b.to_u32()
     o.from[k] = i
+    let now = t.gap + 0.0f32
     o.gap[k] = t.gap
+    o.now[k] = now
+    o.deep[k] = if now < -w.bodies[a].size * 0.02 { 1.0f32 } else { 0.0f32 }
     o.back[k] = t.back
     o.g[k] = w.bodies[a].g
     o.size[k] = w.bodies[a].size
@@ -1738,6 +2025,15 @@ fn Tumble.put_in(w: Tumble, mut o: Row, k: u64, i: u32) {
     o.rub[k] = low(w.bodies[a].rub, w.bodies[b].rub)
     o.light[0][k] = w.bodies[a].light
     o.light[1][k] = w.bodies[b].light
+    if b < w.who.len() {
+        o.both = true
+        if !w.bodies[b].idle {
+            o.all_idle = false
+        }
+    }
+    if !w.bodies[a].idle {
+        o.all_idle = false
+    }
 }
 
 
@@ -1750,8 +2046,12 @@ fn Tumble.step(mut w: Tumble) needs { std.tasks.Tasks } {
     w.touch()
     let q = std.mem.take(mut w.queue)
     w.line_up(mut q)
-    let o = all(0.0)
-    let fast = Rush { go: bleedner.math.filled(w.bodies.len(), all8(0.0)), way: bleedner.math.filled(w.bodies.len(), all8(0.0)), spin: bleedner.math.filled(w.bodies.len(), o), easy: bleedner.math.filled(w.bodies.len(), [o; 3]) }
+    let fast = std.mem.take(mut w.fast)
+    let i: u64 = 0
+    while i < last {
+        fast.way[i] = all8(0.0)
+        i += 1
+    }
     let k: u64 = 0
     while k < 30 {
         let pass = k % 5
@@ -1763,17 +2063,20 @@ fn Tumble.step(mut w: Tumble) needs { std.tasks.Tasks } {
                 w.bodies[i].go[4] = fast.spin[i]
             }
             if pass == 0 {
-                Body.fall(mut w.bodies[i], h)
+                let fresh_easy = !(w.bodies[i].idle && (k > 0 || w.bodies[i].slept))
+                Body.fall(mut w.bodies[i], h, fresh_easy)
                 fast.go[i] = join(w.bodies[i].go[0], w.bodies[i].go[1])
                 fast.spin[i] = w.bodies[i].go[4]
-                fast.easy[i] = [w.bodies[i].easy[0], w.bodies[i].easy[1], w.bodies[i].easy[2]]
+                if k == 0 || !w.bodies[i].idle {
+                    fast.easy[i] = [w.bodies[i].easy[0], w.bodies[i].easy[1], w.bodies[i].easy[2]]
+                }
             } else {
                 Body.advance(mut w.bodies[i], h)
                 fast.way[i] = join(w.bodies[i].go[2], w.bodies[i].go[3])
             }
             i += 1
         }
-        press_all(mut q, mut fast, h, pass)
+        press_all(mut q, mut fast, h, pass, k == 0)
         if k == 0 {
             // What touches something is held.
             for t in w.touches {
@@ -1816,12 +2119,14 @@ fn Tumble.step(mut w: Tumble) needs { std.tasks.Tasks } {
         w.rest = lies && w.rest
         if !(w.bodies[i].reach < 1e12) {
             // Off to where numbers end: this step does not count.
+            w.fast = fast
             w.rest = false
             w.work = MOST
             return
         }
         i += 1
     }
+    w.fast = fast
     w.steps += 1
     w.keep()
 }

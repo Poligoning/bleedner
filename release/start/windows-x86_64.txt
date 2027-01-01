@@ -1,0 +1,23 @@
+Bleedner VERSION: 3D modeling and rendering from short scripts.
+
+Needs 64-bit Windows 10 or 11 and a processor with AVX2 (most from 2013 on).
+It is a command line program: open this folder in Explorer, type cmd in the address bar, press Enter, then:
+
+  bleedner render --fast --out house.png examples\house.pipe   a quick picture
+  bleedner render --out house.png examples\house.pipe          a traced one
+  bleedner eval --out house.glb examples\house.pipe            a model
+  bleedner spec                                            the language
+  bleedner mcp                                             a server for AI agents, see MCP.md
+
+For Roblox: bleedner eval --roblox --out house.glb examples\house.pipe
+Import house.glb in Studio, then paste all of house.luau into the command bar.
+
+Live preview: bleedner view examples\house.pipe   (needs SDL3.dll beside bleedner.exe, from SDL3-3.x.x-win32-x64.zip at
+https://github.com/libsdl-org/SDL/releases)
+
+With a graphics card (bleedner-gpu.kernels has to stay beside the program). Nobody has tried this on a real card in Windows yet:
+  bleedner devices            which cards it can use. The driver from AMD or NVIDIA has all that is needed
+  bleedner devices --check    tests the card. Please put what it prints into an issue, passed or not
+  bleedner render --gpu --out house.png examples\house.pipe
+
+Windows may warn of an unknown publisher, as the program is not signed: More info, then Run anyway.

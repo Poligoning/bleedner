@@ -1,0 +1,471 @@
+// The graphics of Apple's chips, for `--gpu` on a Mac: what gpu.blood asks of a card, said to Metal.
+//
+// Metal is no library of plain functions but of objects that take messages. All of them go through one function,
+// `objc_msgSend`, which is found by its name like those of the other drivers: nothing of Apple's is linked. An object that does
+// not know a message would end the program, so every one is asked first whether it does (`Metal.ask`). How the arguments go
+// is that of 64 bit ARM, where a structure of more than 16 bytes goes by its address, so there is no card on a Mac with Intel.
+//
+// Lifetimes: what comes from `new` or `alloc` is ours until `release`. All else belongs to the pool that `Metal.pool` opens and
+// `Metal.drain` empties, in the same function, so on the same thread. An array keeps what is in it.
+// The kernels hold addresses of the card in their Job (`gpuAddress` and `gpuResourceID`, macOS 13), as on the other cards.
+
+namespace bleedner.gpu
+
+/// Whether this program is for a Mac. Metal is the only way to a card there, and there is none elsewhere.
+pub const MAC: bool = std.os.target() is .MacOs
+
+/// A card of Apple's: addresses of objects, all 0 in the other drivers.
+@derive(Copy)
+struct Metal {
+    device: u64,
+    queue: u64,
+    /// Arrays of the buffers, of the trees, and of the launches that are not known to have ended.
+    buffers: u64,
+    trees: u64,
+    running: u64,
+    send: u64,
+    name: u64,
+    /// The name of the message `respondsToSelector:`.
+    knows: u64,
+}
+
+const NO_METAL: Metal = Metal { device: 0, queue: 0, buffers: 0, trees: 0, running: 0, send: 0, name: 0, knows: 0 }
+
+priv const OLD: str = "this macOS is too old for Bleedner's kernels, which need version 13"
+
+/// Sends a message with up to four numbers or addresses. Those that it does not take do no harm.
+priv fn Metal.ask(m: Metal, to: u64, message: std.ffi.CStr, a: u64, b: u64, c: u64, d: u64) -> Result<u64, str> needs { Card } {
+    let it = Card.env(m.name, message)
+    if to == 0 {
+        return .Err("the system gave nothing back")
+    }
+    if it == 0 || Card.say(m.send, to, m.knows, it, 0, 0, 0) & 255 == 0 {
+        return .Err(OLD)
+    }
+    .Ok(Card.say(m.send, to, it, a, b, c, d))
+}
+
+/// The answer to a message that takes nothing, or 0.
+priv fn Metal.number(m: Metal, to: u64, message: std.ffi.CStr) -> u64 needs { Card } {
+    match m.ask(to, message, 0, 0, 0, 0) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+/// A message that has no answer worth a look.
+priv fn Metal.tell(m: Metal, to: u64, message: std.ffi.CStr, a: u64) needs { Card } {
+    let _ = m.ask(to, message, a, 0, 0, 0)
+}
+
+/// A new object of a class, ours.
+priv fn Metal.new(m: Metal, class: std.ffi.CStr) -> Result<u64, str> needs { C, Card } {
+    let f = own(c"objc_getClass")
+    if f == 0 {
+        return .Err(OLD)
+    }
+    m.ask(Card.env(f, class), c"new", 0, 0, 0, 0)
+}
+
+priv fn Metal.pool(m: Metal) -> u64 needs { C, Card } {
+    let f = own(c"objc_autoreleasePoolPush")
+    if f == 0 { 0 } else { Card.made(f) }
+}
+
+priv fn Metal.drain(m: Metal, pool: u64) needs { C, Card } {
+    let f = own(c"objc_autoreleasePoolPop")
+    if f != 0 && pool != 0 {
+        let _ = Card.one(f, pool)
+    }
+}
+
+/// A text as an object, ours.
+priv fn Metal.words(m: Metal, text: [u8]) -> Result<u64, str> needs { C, Card } {
+    let f = own(c"objc_getClass")
+    let some = m.ask(if f == 0 { 0 } else { Card.env(f, c"NSString") }, c"alloc", 0, 0, 0, 0)?
+    let start = Card.env(m.name, c"initWithBytes:length:encoding:")
+    // 4: NSUTF8StringEncoding.
+    let s = Card.say_bytes(m.send, some, start, text, text.len(), 4)
+    if s == 0 { .Err("the kernels are not a text") } else { .Ok(s) }
+}
+
+/// What an NSString or the description of an NSError says.
+priv fn Metal.read(m: Metal, text: u64) -> str needs { C, Card } {
+    match m.ask(text, c"UTF8String", 0, 0, 0, 0) {
+        .Ok(p) => text_at(p, 1500),
+        .Err(_) => "",
+    }
+}
+
+priv fn Metal.why(m: Metal, error: u64) -> str needs { C, Card } {
+    match m.ask(error, c"localizedDescription", 0, 0, 0, 0) {
+        .Ok(t) => m.read(t),
+        .Err(_) => "no reason given",
+    }
+}
+
+/// The card of this Mac: the line for the list, and whether it has hardware for rays.
+fn Metal.find() -> Result<(Metal, str, str, bool), str> needs { C, Card } {
+    if !(std.os.host_cpu() is .Aarch64) {
+        return .Err("Apple: only the graphics of Apple's own chips can be used, not those of a Mac with Intel")
+    }
+    let lib = open("/System/Library/Frameworks/Metal.framework/Metal")
+    // Apple's documentation asks programs without windows for the second one.
+    let _ = open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    let _ = open("/System/Library/Frameworks/Foundation.framework/Foundation")
+    let m = NO_METAL
+    m.send = own(c"objc_msgSend")
+    m.name = own(c"sel_registerName")
+    let first = if lib == 0 { 0u64 } else { find(lib, "MTLCreateSystemDefaultDevice") }
+    if first == 0 || m.send == 0 || m.name == 0 {
+        return .Err("Apple: no Metal on this system")
+    }
+    m.knows = Card.env(m.name, c"respondsToSelector:")
+    m.device = Card.made(first)
+    if m.device == 0 {
+        return .Err("Apple: Metal finds no graphics here, as in a virtual machine or without a screen")
+    }
+    let pool = m.pool()
+    let r = m.described()
+    m.drain(pool)
+    match r {
+        .Ok((name, detail, rays)) => .Ok((m, name, detail, rays)),
+        .Err(e) => .Err("Apple: $e"),
+    }
+}
+
+priv fn Metal.described(m: Metal) -> Result<(str, str, bool), str> needs { C, Card } {
+    let name = m.read(m.ask(m.device, c"name", 0, 0, 0, 0)?)
+    // 5001: MTLGPUFamilyMetal3. 1009: MTLGPUFamilyApple9, M3 and A17 Pro, the first with hardware for rays.
+    let three = m.ask(m.device, c"supportsFamily:", 5001, 0, 0, 0)? & 255 != 0
+    let rays = m.ask(m.device, c"supportsFamily:", 1009, 0, 0, 0)? & 255 != 0
+    if !three || m.ask(m.device, c"supportsRaytracing", 0, 0, 0, 0)? & 255 == 0 {
+        return .Err("${if name.is_empty() { "this card" } else { name }} cannot trace rays with Metal 3")
+    }
+    let gb = m.ask(m.device, c"recommendedMaxWorkingSetSize", 0, 0, 0, 0)?.to_f64() / 1073741824.0
+    .Ok((name, bleedner.text.cat3("up to ", bleedner.text.fixed(gb, 0), if rays { " GB of the Mac's memory, Metal" } else { " GB of the Mac's memory, Metal without hardware for rays: nobody has tried it" }), rays))
+}
+
+/// Makes what a card in use needs: its queue and the three arrays.
+fn Metal.started(m: Metal) -> Result<Metal, str> needs { C, Card } {
+    let n = m
+    n.buffers = m.new(c"NSMutableArray")?
+    n.trees = m.new(c"NSMutableArray")?
+    n.running = m.new(c"NSMutableArray")?
+    n.queue = m.ask(m.device, c"newCommandQueue", 0, 0, 0, 0)?
+    if n.queue == 0 { .Err("Metal gives no queue") } else { .Ok(n) }
+}
+
+// ---- The kernels.
+
+/// Sends a message that may take long on another thread, and waits for its end, but not for ever: a call to the compiler has no
+/// limit of its own. The last argument is the place for an error, which would be gone with that thread: 0.
+priv fn Metal.later(m: Metal, to: u64, message: std.ffi.CStr, args: [u64], patience: f64) -> Result<u64, str> needs { C, Card, std.sys.Stdio } {
+    let classes = own(c"objc_getClass")
+    let it = Card.env(m.name, message)
+    if to == 0 || classes == 0 || it == 0 || Card.say(m.send, to, m.knows, it, 0, 0, 0) & 255 == 0 {
+        return .Err(OLD)
+    }
+    let how = m.ask(to, c"methodSignatureForSelector:", it, 0, 0, 0)?
+    let call = m.ask(Card.env(classes, c"NSInvocation"), c"invocationWithMethodSignature:", how, 0, 0, 0)?
+    let _ = m.ask(call, c"setSelector:", it, 0, 0, 0)?
+    let _ = m.ask(call, c"setTarget:", to, 0, 0, 0)?
+    let set = Card.env(m.name, c"setArgument:atIndex:")
+    for i in 0..args.len() {
+        // It copies the argument from this address. The first two are the object and the message.
+        let one: [u64; 1] = [args[i]]
+        let _ = Card.say_words(m.send, call, set, one, i + 2)
+    }
+    let _ = m.ask(call, c"retainArguments", 0, 0, 0, 0)?
+    let some = m.ask(Card.env(classes, c"NSInvocationOperation"), c"alloc", 0, 0, 0, 0)?
+    let work = m.ask(some, c"initWithInvocation:", call, 0, 0, 0)?
+    let line = m.new(c"NSOperationQueue")?
+    // NSQualityOfServiceUserInitiated: somebody waits for it.
+    m.tell(line, c"setQualityOfService:", 25)
+    let _ = m.ask(line, c"addOperation:", work, 0, 0, 0)?
+    let t = std.perf.now_ns()
+    let said = false
+    while m.ask(work, c"isFinished", 0, 0, 0, 0)? & 255 == 0 {
+        if ms(t) > patience {
+            return .Err(bleedner.text.cat3("the system has not compiled the kernels in ", bleedner.text.fixed(patience / 1000.0, 0), " s"))
+        }
+        if ms(t) > 1000.0 && !std.mem.replace(mut said, true) {
+            std.sys.Stdio.eprintln("note: macOS compiles the kernels for this card. It keeps them, so this is only the first time.")
+        }
+        let _ = Card.pause(own(c"usleep"), if ms(t) < 20.0 { 200 } else { 2000 })
+    }
+    let back: [u64; 3] = [0u64; 3]
+    let _ = Card.say_back(m.send, call, Card.env(m.name, c"getReturnValue:"), mut back)
+    m.tell(work, c"release", 0)
+    m.tell(line, c"release", 0)
+    .Ok(back[0])
+}
+
+/// Compiles a text of kernels. `patience` in ms.
+fn Metal.library(m: Metal, code: [u8], patience: f64) -> Result<u64, str> needs { C, Card, std.sys.Stdio } {
+    let pool = m.pool()
+    let r = m.compiled(code, patience)
+    m.drain(pool)
+    r
+}
+
+priv fn Metal.compiled(m: Metal, code: [u8], patience: f64) -> Result<u64, str> needs { C, Card, std.sys.Stdio } {
+    // Without the 0 at its end.
+    let text = m.words(code[0..std.u64.saturating_sub(code.len(), 1)])?
+    let how = m.new(c"MTLCompileOptions")?
+    // MTLLanguageVersion3_0. Fast maths are the default.
+    let _ = m.ask(how, c"setLanguageVersion:", 0x30000, 0, 0, 0)?
+    let args: [u64; 3] = [text, how, 0]
+    let made = m.later(m.device, c"newLibraryWithSource:options:error:", args, patience)?
+    if made == 0 {
+        // Once more for the reason, which comes as soon as the text has been read.
+        let error = 0u64
+        made = Card.say_error(m.send, m.device, Card.env(m.name, c"newLibraryWithSource:options:error:"), text, how, mut error)
+        if made == 0 {
+            return .Err(bleedner.text.cat2("macOS does not take the kernels: ", m.why(error)))
+        }
+    }
+    m.tell(text, c"release", 0)
+    m.tell(how, c"release", 0)
+    .Ok(made)
+}
+
+/// Gets a kernel of a library ready to run.
+fn Metal.kernel(m: Metal, library: u64, name: str, patience: f64) -> Result<u64, str> needs { C, Card, std.sys.Stdio } {
+    let pool = m.pool()
+    let r = m.ready(library, name, patience)
+    m.drain(pool)
+    r
+}
+
+priv fn Metal.ready(m: Metal, library: u64, name: str, patience: f64) -> Result<u64, str> needs { C, Card, std.sys.Stdio } {
+    let bytes = std.bytes.of_str(name)
+    let text = m.words(bytes)?
+    let f = m.ask(library, c"newFunctionWithName:", text, 0, 0, 0)?
+    m.tell(text, c"release", 0)
+    if f == 0 {
+        return .Err("the kernels have no $name: bleedner-gpu.kernels is of another version of Bleedner")
+    }
+    let args: [u64; 2] = [f, 0]
+    let made = m.later(m.device, c"newComputePipelineStateWithFunction:error:", args, patience)?
+    m.tell(f, c"release", 0)
+    if made == 0 {
+        return .Err("macOS does not take the kernel $name")
+    }
+    if m.ask(made, c"maxTotalThreadsPerThreadgroup", 0, 0, 0, 0)? < 64 {
+        return .Err("$name needs more of this card than it has for 64 pixels at once")
+    }
+    .Ok(made)
+}
+
+// ---- Memory. It is the Mac's own, which both sides see, so a copy is one of C's.
+
+/// The memory that the card may still take, and all of it, as the system recommends.
+fn Metal.left(m: Metal) -> (u64, u64) needs { Card } {
+    let all = m.number(m.device, c"recommendedMaxWorkingSetSize")
+    let used = m.number(m.device, c"currentAllocatedSize")
+    (std.u64.saturating_sub(all, used), all)
+}
+
+/// New memory: its address on the card.
+fn Metal.room(m: Metal, bytes: u64) -> Result<u64, str> needs { Card } {
+    let (left, all) = m.left()
+    if bytes > m.ask(m.device, c"maxBufferLength", 0, 0, 0, 0)? || all > 0 && bytes > left {
+        return .Err(bleedner.text.cat5(": ", bleedner.text.fixed(left.to_f64() / 1e6, 0), " of its ", bleedner.text.fixed(all.to_f64() / 1e6, 0), " MB are free"))
+    }
+    // 0: MTLResourceStorageModeShared, with the order of reads and writes kept by Metal.
+    let b = m.ask(m.device, c"newBufferWithLength:options:", bytes, 0, 0, 0)?
+    if b == 0 {
+        return .Err("")
+    }
+    let _ = m.ask(m.buffers, c"addObject:", b, 0, 0, 0)?
+    m.tell(b, c"release", 0)
+    m.ask(b, c"gpuAddress", 0, 0, 0, 0)
+}
+
+/// The buffer that has all of these bytes of the card: its place in the array, the object, and where in it they begin.
+priv fn Metal.place(m: Metal, at: u64, bytes: u64) -> Result<(u64, u64, u64), str> needs { Card } {
+    let n = m.ask(m.buffers, c"count", 0, 0, 0, 0)?
+    for i in 0..n {
+        let b = m.ask(m.buffers, c"objectAtIndex:", i, 0, 0, 0)?
+        let from = m.ask(b, c"gpuAddress", 0, 0, 0, 0)?
+        let long = m.ask(b, c"length", 0, 0, 0, 0)?
+        if at >= from && at - from <= long && bytes <= long - (at - from) {
+            return .Ok((i, b, at - from))
+        }
+    }
+    .Err("no memory of the card is there")
+}
+
+/// Where the processor sees those bytes.
+priv fn Metal.seen(m: Metal, at: u64, bytes: u64) -> Result<u64, str> needs { Card } {
+    let (_, b, off) = m.place(at, bytes)?
+    let p = m.ask(b, c"contents", 0, 0, 0, 0)?
+    if p == 0 { .Err("no memory of the card is there") } else { .Ok(p + off) }
+}
+
+fn Metal.write(m: Metal, to: u64, words: [u32]) -> Result<(), str> needs { C, Card } {
+    let p = m.seen(to, words.len() * 4)?
+    let _ = C.fill_words(p, words, size(words.len() * 4))
+    .Ok(())
+}
+
+fn Metal.fetch(m: Metal, mut to: [u8], from: u64) -> Result<(), str> needs { C, Card } {
+    let p = m.seen(from, to.len())?
+    let n = to.len()
+    let _ = C.fetch(mut to, p, size(n))
+    .Ok(())
+}
+
+/// Frees the buffer that begins at `at`.
+fn Metal.free(m: Metal, at: u64) needs { Card } {
+    if m.place(at, 0) is .Ok((i, _, off)) && off == 0 {
+        m.tell(m.buffers, c"removeObjectAtIndex:", i)
+    }
+}
+
+/// Frees all trees: there is never more than that of the triangles.
+fn Metal.fell(m: Metal) needs { Card } {
+    m.tell(m.trees, c"removeAllObjects", 0)
+}
+
+// ---- Work.
+
+/// Starts a launch of x by y groups of 8 by 8 pixels. `job` is C's memory, which is copied.
+fn Metal.launch(m: Metal, kernel: u64, x: u64, y: u64, job: u64, bytes: u64) -> Result<(), str> needs { C, Card } {
+    let pool = m.pool()
+    let r = m.encoded(kernel, x, y, job, bytes)
+    m.drain(pool)
+    r
+}
+
+priv fn Metal.encoded(m: Metal, kernel: u64, x: u64, y: u64, job: u64, bytes: u64) -> Result<(), str> needs { C, Card } {
+    let work = m.ask(m.queue, c"commandBuffer", 0, 0, 0, 0)?
+    let e = m.ask(work, c"computeCommandEncoder", 0, 0, 0, 0)?
+    // Nothing may fail before `endEncoding`: an encoder that is let go without it ends the program.
+    let r = m.filled(e, kernel, x, y, job, bytes)
+    let _ = m.ask(e, c"endEncoding", 0, 0, 0, 0)?
+    r?
+    let _ = m.ask(m.running, c"addObject:", work, 0, 0, 0)?
+    let _ = m.ask(work, c"commit", 0, 0, 0, 0)?
+    .Ok(())
+}
+
+priv fn Metal.filled(m: Metal, e: u64, kernel: u64, x: u64, y: u64, job: u64, bytes: u64) -> Result<(), str> needs { Card } {
+    let _ = m.ask(e, c"setComputePipelineState:", kernel, 0, 0, 0)?
+    // What the Job has addresses of has to be there while it runs: read and written, and the trees only read.
+    for i in 0..m.ask(m.buffers, c"count", 0, 0, 0, 0)? {
+        let _ = m.ask(e, c"useResource:usage:", m.ask(m.buffers, c"objectAtIndex:", i, 0, 0, 0)?, 3, 0, 0)?
+    }
+    for i in 0..m.ask(m.trees, c"count", 0, 0, 0, 0)? {
+        let _ = m.ask(e, c"useResource:usage:", m.ask(m.trees, c"objectAtIndex:", i, 0, 0, 0)?, 1, 0, 0)?
+    }
+    let _ = m.ask(e, c"setBytes:length:atIndex:", job, bytes, 0, 0)?
+    // Two MTLSize, three numbers of 64 bits each, by their addresses.
+    let groups: [u64; 3] = [x, y, 1]
+    let each: [u64; 3] = [8, 8, 1]
+    let it = Card.env(m.name, c"dispatchThreadgroups:threadsPerThreadgroup:")
+    if Card.say(m.send, e, m.knows, it, 0, 0, 0) & 255 == 0 {
+        return .Err(OLD)
+    }
+    Card.say_sizes(m.send, e, it, groups, each)
+    .Ok(())
+}
+
+/// Whether a launch has not ended yet.
+fn Metal.busy(m: Metal) -> bool needs { C, Card } {
+    let pool = m.pool()
+    let last = m.number(m.running, c"lastObject")
+    // MTLCommandBufferStatus: 4 has completed, 5 has failed.
+    let on = last != 0 && m.number(last, c"status") < 4
+    m.drain(pool)
+    on
+}
+
+/// How many ms the card was at work on the launches that have ended, or what went wrong in them.
+fn Metal.ended(m: Metal) -> Result<f64, str> needs { C, Card } {
+    let pool = m.pool()
+    let r = m.judged()
+    m.tell(m.running, c"removeAllObjects", 0)
+    m.drain(pool)
+    r
+}
+
+priv fn Metal.judged(m: Metal) -> Result<f64, str> needs { C, Card } {
+    let all = 0.0
+    for i in 0..m.ask(m.running, c"count", 0, 0, 0, 0)? {
+        let work = m.ask(m.running, c"objectAtIndex:", i, 0, 0, 0)?
+        if m.ask(work, c"status", 0, 0, 0, 0)? != 4 {
+            return .Err(m.why(m.ask(work, c"error", 0, 0, 0, 0)?))
+        }
+        // Seconds. Known to this kind of object, as it knows `status`, since macOS 10.15.
+        let from = Card.say_time(m.send, work, Card.env(m.name, c"GPUStartTime"))
+        let to = Card.say_time(m.send, work, Card.env(m.name, c"GPUEndTime"))
+        all += bleedner.math.fmax(to - from, 0.0) * 1000.0
+    }
+    .Ok(all)
+}
+
+/// Starts to build Metal's tree over the triangles whose corners are at `corners`, 16 bytes each. Gives what a Job has of it.
+fn Metal.tree(m: Metal, corners: u64, triangles: u64) -> Result<u64, str> needs { C, Card } {
+    m.fell()
+    let pool = m.pool()
+    let r = m.grown(corners, std.num.max(triangles, 1))
+    m.drain(pool)
+    r
+}
+
+priv fn Metal.grown(m: Metal, corners: u64, triangles: u64) -> Result<u64, str> needs { C, Card } {
+    let classes = own(c"objc_getClass")
+    let (_, b, off) = m.place(corners, triangles * 48)?
+    if classes == 0 || off != 0 {
+        return .Err(OLD)
+    }
+    // The corners are three floats each, which is the default, and so is that there are no indices.
+    let shape = m.ask(Card.env(classes, c"MTLAccelerationStructureTriangleGeometryDescriptor"), c"descriptor", 0, 0, 0, 0)?
+    let _ = m.ask(shape, c"setVertexBuffer:", b, 0, 0, 0)?
+    let _ = m.ask(shape, c"setVertexStride:", 16, 0, 0, 0)?
+    let _ = m.ask(shape, c"setTriangleCount:", triangles, 0, 0, 0)?
+    let _ = m.ask(shape, c"setOpaque:", 1, 0, 0, 0)?
+    let list = m.ask(Card.env(classes, c"NSArray"), c"arrayWithObject:", shape, 0, 0, 0)?
+    let plan = m.ask(Card.env(classes, c"MTLPrimitiveAccelerationStructureDescriptor"), c"descriptor", 0, 0, 0, 0)?
+    let _ = m.ask(plan, c"setGeometryDescriptors:", list, 0, 0, 0)?
+    // MTLAccelerationStructureSizes: three numbers of 64 bits, for the tree, for building it and for changing it. A structure
+    // that large comes back in a way that no plain call can ask for, so NSInvocation does.
+    let it = Card.env(m.name, c"accelerationStructureSizesWithDescriptor:")
+    let how = m.ask(m.device, c"methodSignatureForSelector:", it, 0, 0, 0)?
+    if how == 0 || m.ask(how, c"methodReturnLength", 0, 0, 0, 0)? != 24 {
+        return .Err(OLD)
+    }
+    let call = m.ask(Card.env(classes, c"NSInvocation"), c"invocationWithMethodSignature:", how, 0, 0, 0)?
+    let _ = m.ask(call, c"setSelector:", it, 0, 0, 0)?
+    let one: [u64; 1] = [plan]
+    let _ = Card.say_words(m.send, call, Card.env(m.name, c"setArgument:atIndex:"), one, 2)
+    let _ = m.ask(call, c"invokeWithTarget:", m.device, 0, 0, 0)?
+    let sizes: [u64; 3] = [0u64; 3]
+    let _ = Card.say_back(m.send, call, Card.env(m.name, c"getReturnValue:"), mut sizes)
+    let (left, all) = m.left()
+    if sizes[0] == 0 || all > 0 && (sizes[0] > left || sizes[1] > left - sizes[0]) {
+        return .Err("the card has no room for the tree")
+    }
+    let tree = m.ask(m.device, c"newAccelerationStructureWithSize:", sizes[0], 0, 0, 0)?
+    if tree == 0 {
+        return .Err("the card has no room for the tree")
+    }
+    let _ = m.ask(m.trees, c"addObject:", tree, 0, 0, 0)?
+    m.tell(tree, c"release", 0)
+    // 32: MTLResourceStorageModePrivate. The launch keeps it until it has ended.
+    let rough = m.ask(m.device, c"newBufferWithLength:options:", std.num.max(sizes[1], 256), 32, 0, 0)?
+    if rough == 0 {
+        return .Err("the card has no room for the tree")
+    }
+    let work = m.ask(m.queue, c"commandBuffer", 0, 0, 0, 0)?
+    let e = m.ask(work, c"accelerationStructureCommandEncoder", 0, 0, 0, 0)?
+    let r = m.ask(e, c"buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:", tree, plan, rough, 0)
+    let _ = m.ask(e, c"endEncoding", 0, 0, 0, 0)?
+    m.tell(rough, c"release", 0)
+    let _ = r?
+    let _ = m.ask(m.running, c"addObject:", work, 0, 0, 0)?
+    let _ = m.ask(work, c"commit", 0, 0, 0, 0)?
+    m.ask(tree, c"gpuResourceID", 0, 0, 0, 0)
+}

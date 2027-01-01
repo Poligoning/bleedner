@@ -41,18 +41,23 @@ pub fn ring_normal(n: u64, at: (u64) -> V3) -> V3 {
     sum
 }
 
+@inline(always)
 pub fn V3.zero() -> V3 {
     vf(0.0, 0.0, 0.0)
 }
+@inline(always)
 pub fn V3.splat(a: f64) -> V3 {
     v3(a, a, a)
 }
+@inline(always)
 pub fn V3.add(a: V3, o: V3) -> V3 {
     v3(a.x + o.x, a.y + o.y, a.z + o.z)
 }
+@inline(always)
 pub fn V3.sub(a: V3, o: V3) -> V3 {
     v3(a.x - o.x, a.y - o.y, a.z - o.z)
 }
+@inline(always)
 pub fn V3.mul(a: V3, s: f64) -> V3 {
     v3(a.x * s, a.y * s, a.z * s)
 }
@@ -62,6 +67,7 @@ pub fn V3.hadamard(a: V3, o: V3) -> V3 {
 pub fn V3.neg(a: V3) -> V3 {
     v3(-a.x, -a.y, -a.z)
 }
+@inline(always)
 pub fn V3.dot(a: V3, o: V3) -> f64 {
     a.x * o.x + a.y * o.y + a.z * o.z
 }
@@ -72,9 +78,11 @@ pub fn V3.cross(a: V3, o: V3) -> V3 {
         a.x * o.y - a.y * o.x,
     )
 }
+@inline(always)
 pub fn V3.len2(a: V3) -> f64 {
     a.dot(a)
 }
+@inline(always)
 pub fn V3.len(a: V3) -> f64 {
     a.len2().sqrt()
 }
@@ -148,6 +156,7 @@ pub fn V3.lum(a: V3) -> f64 {
 
 /// f64 to i64 with Rattle's Real::to_i64 saturation at +-4.6e18 (hardware i64 limits break
 /// lattice + 1 arithmetic for very far points).
+@inline(always)
 pub fn sat_i64(x: f64) -> i64 {
     let y = if x > 4.6e18 { 4.6e18 } else if x < -4.6e18 { -4.6e18 } else { x }
     y.to_i64()

@@ -2352,6 +2352,7 @@ pub fn extrude2d(pts_in: Vec<(f64, f64)>, z0: f64, z1: f64) -> Mesh {
     let hi_z = bleedner.math.fmax(z0, z1)
     let m = Mesh.new()
     let n = pts.len()
+    if n < 3 { return m }
     let ccw = bleedner.csg.area2(pts) > 0.0
     let i = 0u64
     while i < n {

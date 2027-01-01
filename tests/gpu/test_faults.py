@@ -64,6 +64,18 @@ SCENES |= {
 }
 for name in ("room", "open", "roomblur", "furfilm"):
     (WORK / f"{name}.pipe").write_text(SCENES[name])
+# A room with a lamp, things in the open, and a picture of specks: the sun through a small window.
+SCENES |= {
+    "closed": 'walls = box(4,4,2.6,at=(0,0,1.3)) | cut(box(3.8,3.8,2.4,at=(0,0,1.3))) | mat(color=(0.75,0.72,0.68))\n'
+              'ball = sphere(0.4, segs=48, at=(-0.4,0.6,0.5)) | mat("red_plastic")\nblock = box(0.6,0.6,0.8,at=(0.6,0.9,0.5)) | mat("oak")\n'
+              'light("area", at=(0,0.4,2.3), look=(0,0.4,0), size=0.6, power=60)\ncamera((-0.9,-1.7,1.4), (0.2,0.8,0.7), fov=70)\n',
+    "product": 'a = cyl(0.3,0.8,at=(0,0,0.4),segs=48) | cut(box(0.3,1,0.3,at=(0,0,0.8))) | mat("steel")\nb = box(0.5,0.5,0.5,at=(0.7,0.2,0.25)) | mat("wood")\n'
+               'c = sphere(0.25, segs=48, at=(-0.6,-0.3,0.25)) | mat("glass")\ncamera((2,-3,1.8), (0.1,0,0.3), fov=30)\n',
+}
+SCENES["specks"] = SCENES["room"].replace("render(denoise=false)\n", "")
+SCENES["clearproduct"] = SCENES["product"] + "render(transparent=true)\n"
+for name in ("closed", "product", "clearproduct", "specks"):
+    (WORK / f"{name}.pipe").write_text(SCENES[name])
 CLEAN = {k: v for k, v in os.environ.items() if not k.startswith(("BLEEDNER_", "STANDIN"))}
 LIMIT = 60  # seconds: whoever takes longer hangs
 
@@ -917,7 +929,7 @@ class Faults(unittest.TestCase):
         for scene in ("plain", "clear"):
             good = self.drawn(scene)
             n = good.count("launch")
-            for call, many in (("launch", n), ("upload", good.count("alloc")), ("wait", 6), ("download", 9), ("load", 1), ("function", 15), ("select", 1)):
+            for call, many in (("launch", n), ("upload", good.count("alloc")), ("wait", 6), ("download", 9), ("load", 1), ("function", 19), ("select", 1)):
                 for k in range(1, many + 1):
                     with self.subTest(scene=scene, call=call, k=k):
                         r = self.render(self.maker, "--gpu", "--fast", scene=scene, BLEEDNER_STANDIN_FAULT=f"{call}@{k}=999")
@@ -1108,6 +1120,93 @@ class Faults(unittest.TestCase):
                     if not left:
                         raise
             self.better_fails(api, "has not answered for", BLEEDNER_GPU_PATIENCE=0.3, BLEEDNER_STANDIN_FAULT="launch@2=hang")
+
+    # ---- Two passes, the second where the noise is: what every picture with the denoiser gets.
+    def spread(self, api, scene="closed", *how, spp=48, size="96x64", **env):
+        return self.render(api, *(how or ("--gpu",)), scene=scene, spp=spp, size=size, **env)
+
+    def test_two_passes_look_as_the_cpus(self):
+        """As bright as the CPU's in squares of 12 pixels, with fewer samples than all would get, and in both makers' calls the same bytes."""
+        for scene, areas in (("closed", 3), ("product", 2), ("clearproduct", 4)):
+            made = set()
+            for api in MAKERS:
+                with self.subTest(api, scene=scene):
+                    r = self.spread(api, scene, spp=64, size="192x108", BLEEDNER_GPU_TIMES=1, BLEEDNER_STANDIN_GUARD=1, BLEEDNER_STANDIN_THREADS=3)
+                    self.sane(r)
+                    self.assertEqual(r.code, 0, r.text)
+                    self.assertLess(float(re.search(r"([\d.]+) samples a pixel, spread by noise", r.text)[1]), 64)
+                    self.alike(self.render(api, "--cpu", scene=scene, spp=64, size="192x108").out, r.out, 0.02, areas)
+                    made.add(r.out.read_bytes())
+            self.assertEqual(len(made), 1, "hip and cuda differ")
+
+    def test_two_passes_in_small_pieces(self):
+        for api in MAKERS:
+            for scene in ("closed", "product", "clearproduct"):
+                good = self.spread(api, scene, BLEEDNER_STANDIN_GUARD=1)
+                self.sane(good)
+                self.assertEqual(good.code, 0, good.text)
+                for env in ({}, {"BLEEDNER_GPU_SLICE": 1}, {"BLEEDNER_STANDIN_THREADS": 1}, {"BLEEDNER_STANDIN_FAULT": "wait=slow20"}):
+                    with self.subTest(api, scene=scene, **env):
+                        r = self.spread(api, scene, **env)
+                        self.sane(r)
+                        self.assertEqual((r.code, r.out.read_bytes()), (0, good.out.read_bytes()), r.text)
+
+    def test_two_passes_in_odd_sizes(self):
+        """Tiles that the picture ends in, and pictures smaller than one."""
+        for api in MAKERS:
+            for size in ("1x1", "7x5", "9x8", "65x33"):
+                for spp in (4, 5, 16):
+                    with self.subTest(api, size=size, spp=spp):
+                        r = self.spread(api, "product", "--gpu", "--adaptive", size=size, spp=spp, BLEEDNER_STANDIN_GUARD=1)
+                        self.sane(r)
+                        self.assertEqual(r.code, 0, r.text)
+
+    def test_specks_get_the_same_everywhere(self):
+        """Where a few samples cannot tell where the noise is, the others are not spread by them, until there are many."""
+        for spp, words in ((16, "in specks: the same samples for all"), (48, "spread by noise")):
+            r = self.spread("hip", "specks", "--gpu", "--adaptive", spp=spp, BLEEDNER_GPU_TIMES=1)
+            self.sane(r)
+            self.assertEqual(r.code, 0, r.text)
+            self.assertIn(words, r.text)
+
+    def test_two_passes_with_calls_that_fail(self):
+        """Its copies and launches: an error with --gpu, the CPU's picture with BLEEDNER_GPU=1."""
+        cpu = self.spread("hip", "closed", "--cpu").out.read_bytes()
+        for api in MAKERS:
+            good = self.spread(api)
+            for call in ("upload", "download", "launch", "alloc"):
+                n = good.count(call)
+                self.assertGreater(n, 2)
+                for k in sorted({n - 1, n - 2, n // 2}):
+                    fault = f"{call}@{k}={2 if call == 'alloc' else 999}"
+                    with self.subTest(api, fault=fault):
+                        r = self.spread(api, BLEEDNER_STANDIN_FAULT=fault)
+                        if r.code == 0 and (call == "alloc" or good.count(call) != r.count(call)):
+                            continue  # what this picture does not use has made room, or it was cut into fewer launches
+                        self.sane(r)
+                        self.assertEqual(r.code, 1, r.text)
+                        r = self.render(api, scene="closed", spp=48, size="96x64", BLEEDNER_GPU=1, BLEEDNER_STANDIN_FAULT=fault)
+                        if "did not" not in r.text:
+                            continue  # cut into fewer launches, as it took another time
+                        self.assertEqual((r.code, r.out.read_bytes()), (0, cpu), r.text)
+
+    def test_what_has_no_second_pass(self):
+        note = "note: on the card, --adaptive does nothing for fur and weather, without the denoiser, and on Macs"
+        for scene, said in (("fur", 1), ("rain", 1), ("open", 1), ("product", 0)):
+            with self.subTest(scene):
+                r, plain = self.spread("hip", scene, "--gpu", "--adaptive", spp=8), self.spread("hip", scene, spp=8)
+                self.sane(r)
+                self.assertEqual((r.code, r.text.count(note), plain.text.count(note)), (0, said, 0), r.text)
+                if said:
+                    self.assertEqual(r.out.read_bytes(), plain.out.read_bytes())
+
+    def test_few_samples_are_even(self):
+        """Below 48 samples there is one pass, unless --adaptive asks for two."""
+        for spp, how, two in ((47, ("--gpu",), False), (48, ("--gpu",), True), (16, ("--gpu", "--adaptive"), True)):
+            with self.subTest(spp=spp, how=how):
+                r = self.spread("hip", "closed", *how, spp=spp, BLEEDNER_GPU_TIMES=1)
+                self.sane(r)
+                self.assertEqual((r.code, "spread by noise" in r.text), (0, two), r.text)
 
     def test_better_without_its_kernels(self):
         self.taught("hip")

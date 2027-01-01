@@ -130,6 +130,9 @@ priv fn Optix.call(o: Optix, i: u64, a: [u64; 12], what: str) -> Result<(), str>
 
 /// Finds OptiX and starts it on a card. `other` is a library to look in, in place of NVIDIA's, or 0.
 priv fn Optix.open(mut k: Desk, d: Driver, id: i32, other: u64) -> Result<Optix, str> needs { C, Card } {
+    if std.os.target() is .Windows {
+        return .Err("the ray hardware is not used on Windows yet")
+    }
     let lib = other
     for n in ["libnvoptix.so.1", "/usr/lib/wsl/lib/libnvoptix.so.1"] {
         if lib == 0 {
@@ -200,7 +203,7 @@ priv fn Loaded.programs(mut g: Loaded, set: u64, code: Vec<u8>, mut k: Desk) -> 
     let to = k.blank(2)
     let _ = C.fill_words(long, fresh, size(8))
     let r = logged(o.call(O_MODULE, [o.context, how, line, at, code.len() - 1, log, long, to, 0, 0, 0, 0], "OptiX did not take the programs"), log)
-    C.free(at)
+    give_back(at)
     r?
     let module = number_at(to)
 
@@ -280,7 +283,7 @@ fn Loaded.rays_ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> ne
         match Optix.open(mut k, d, g.card.id, if e.library.is_some() { d.lib } else { 0u64 }) {
             .Ok(o) => { g.rays.optix = o },
             .Err(w) => {
-                C.free(k.at)
+                give_back(k.at)
                 return .Err(w)
             },
         }
@@ -288,11 +291,11 @@ fn Loaded.rays_ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> ne
             tell("OptiX ready", start)
         }
     } else if d.select(g.card.id) is .Err(w) {
-        C.free(k.at)
+        give_back(k.at)
         return .Err(w)
     }
     let made = g.programs(set, code, mut k)
-    C.free(k.at)
+    give_back(k.at)
     g.rays.sets[set] = made?
     if g.rays.last.each[FINISH] == 0 {
         g.rays.last = d.load(g.card.id, LAST, e)?
@@ -305,6 +308,9 @@ fn Loaded.rays_ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> ne
 
 /// Whether the card in use, or the one that will be, finds the way of rays by OptiX for scenes that need this set.
 fn rays_for(mut s: State, set: u64) -> bool needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    if MAC {
+        return false
+    }
     let e = s.known()
     // With queues it is the kernels for CUDA that were asked for.
     if !(e.rays ?? true) || s.never || set == FUR && (e.queues ?? false) || set == AIR && (e.queues ?? false) {
@@ -350,10 +356,10 @@ fn rays_set(air: bool, fur: bool, better: bool) -> u64 { if air { AIR } else if 
 // ---- Trees.
 
 /// Has the card build a tree into slot `i`. `input` are the words of what it is over, and `tree` is where its name is kept.
-priv fn Loaded.grow(mut g: Loaded, i: u64, tree: u64, input: Vec<u32>, lists: [(u64, u64)], flags: [u32], flags_at: u64, what: str) -> Result<(), str> needs { C, Card } {
+priv fn Loaded.grow_tree(mut g: Loaded, i: u64, tree: u64, input: Vec<u32>, lists: [(u64, u64)], flags: [u32], flags_at: u64, what: str) -> Result<(), str> needs { C, Card } {
     let k = Desk.new()?
     let r = g.grow_on(mut k, i, tree, input, lists, flags, flags_at, what)
-    C.free(k.at)
+    give_back(k.at)
     r
 }
 
@@ -433,7 +439,7 @@ fn Loaded.grow_triangles(mut g: Loaded, n: u64) -> Result<(), str> needs { C, Ca
     input[22] = 1u32
     input[23] = 1u32
     // What is opaque is not asked about; what is clear once for each ray.
-    g.grow(S_NODES, 0, input, [(2u64, g.slots[S_INPUTS].p), (20u64, g.slots[S_CORNERS].p)], [1u32, 2u32], 16, "the tree of the card")
+    g.grow_tree(S_NODES, 0, input, [(2u64, g.slots[S_INPUTS].p), (20u64, g.slots[S_CORNERS].p)], [1u32, 2u32], 16, "the tree of the card")
 }
 
 /// The tree over the boxes round the pieces of strands, which are in slot S_HAIR + 1 and after.
@@ -446,7 +452,7 @@ fn Loaded.grow_strands(mut g: Loaded, n: u64, boxes: [u32]) -> Result<(), str> n
     input[4] = n.to_u32()
     input[5] = 24u32
     input[8] = 1u32
-    let r = if r.is_err() { r } else { g.grow(S_HAIR, 1, input, [(2u64, at)], [2u32], 6, "the tree of the fur") }
+    let r = if r.is_err() { r } else { g.grow_tree(S_HAIR, 1, input, [(2u64, at)], [2u32], 6, "the tree of the fur") }
     if !g.dead {
         let _ = Card.one(d.free, at)
     }

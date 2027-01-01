@@ -13,6 +13,7 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
     const bool laid = raw.pattern.w < 0.0f, bent = rest != 0u;
     Sheet sheet;
     sheet.at = sheet.u = sheet.v = 0.0f;
+    sheet.covers = 0.0f;
     // The two frames of a bent triangle, now and before.
     float3x3 from = float3x3(0.0f, 0.0f, 0.0f), to = from;
     if (bent || laid) {
@@ -30,7 +31,8 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
                 float turn = s1.x*s2.y - s2.x*s1.y;
                 float3 u = e1*s2.y - e2*s1.y, v = e2*s1.x - e1*s2.x;
                 sheet.at = at + s1*uv.x + s2*uv.y;
-                sheet.at.z = max(pix * abs(turn) / max(min(length(u), length(v)), 1e-30f), 1e-9f);
+                sheet.at.z = 1.0f;
+                sheet.covers = pix * abs(turn) / max(float2(length(u), length(v)), 1e-30f);
                 // Where all of a triangle has one colour, turn is 0; match CPU V3::norm().
                 sheet.u = unit_or_z(turn < 0.0f ? -u : u);
                 sheet.v = unit_or_z(turn < 0.0f ? -v : v);
@@ -771,6 +773,8 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          primitive_acceleration_structure geometry [[buffer(9)]],
                          device Output *outputs [[buffer(10)]],
                          constant uint4 &job [[buffer(11)]],
+                         // Where the samples of this launch go if they are a portion of a pixel's, else null: then they follow on those before.
+                         device Output *part,
                          device uint *hitCounts [[buffer(12)]],
 #ifdef BLEEDNER_AIR
                          device const Air *air, device float *depth,
@@ -784,11 +788,13 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     sc.air = air;
 #endif
     Output sum = {};
-    if (job.x != 0u) sum = outputs[id];
-    uint hits = job.x;
-    if (cfg.options.w != 0u && job.x != 0u) hits = hitCounts[id];
+    const uint before = part ? 0u : job.x;
+    if (before != 0u) sum = outputs[id];
+    uint hits = before;
+    if (cfg.options.w != 0u && before != 0u) hits = hitCounts[id];
     Rng rng;
-    rng.init(cfg.options.xy,id,job.x,as_type<uint2>(float2(sum.albedo.w,sum.normal.w)));
+    rng.init(cfg.options.xy,id,before,as_type<uint2>(float2(sum.albedo.w,sum.normal.w)));
+    if (part) rng.state += (ulong(hash32(job.x)) << 32) | hash32(~job.x);  // a place of its own in the pixel's sequence
     float aspect = float(cfg.frame.x)/float(cfg.frame.y);
     Path path;
     for (uint s = job.x; s < job.x + job.y; ++s) {
@@ -803,6 +809,11 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
         trace_path(sc, path, rng);
 #endif
         add_sample(path, sum, hits);
+    }
+    if (part) {
+        sum.normal.w = float(hits);
+        *part = sum;
+        return;
     }
     if (job.x + job.y == cfg.frame.z) {
         // Average over hits only for straight (unassociated) alpha.

@@ -552,10 +552,10 @@ fn Ctx.note(c: Ctx, at: u64, v: f64, by: f64, mark: u64) {
     poke(c.spots[at], mark + n)
 }
 
-/// The (u, v) where a ray `fp` metres wide met a surface, with how much of the picture that
-/// covers, and the directions of u and v on the surface; zeros where it has no UVs.
+/// The (u, v) where a ray `fp` metres wide met a surface, with a number above 0, the directions of u and v on
+/// the surface, and how much of the picture's width and of its height the ray covers; zeros where it has no UVs.
 @inline(never)
-fn Ctx.uv(c: Ctx, mat: u64, on: (u64, f64, f64), fp: f64) -> [bleedner.math.V3; 3] {
+fn Ctx.uv(c: Ctx, mat: u64, on: (u64, f64, f64), fp: f64) -> [bleedner.math.V3; 4] {
     let n = c.mats[mat].tscale
     if n < 0.0 {
         let k = c.bvh.attrs[on.0].edge.to_u64() * 3 + (-n).to_u64()
@@ -572,12 +572,14 @@ fn Ctx.uv(c: Ctx, mat: u64, on: (u64, f64, f64), fp: f64) -> [bleedner.math.V3; 
             let v = t.e2.mul(p.x).sub(t.e1.mul(q.x))
             let o = a.add(p.mul(on.1)).add(q.mul(on.2))
             // Where all of a triangle has one colour, `d` is 0.
-            o.z = bleedner.math.fmax(fp * d.abs() / bleedner.math.fmax(bleedner.math.fmin(u.len(), v.len()), 1e-30), 1e-9)
+            let wide = fp * d.abs() / bleedner.math.fmax(u.len(), 1e-30)
+            let high = fp * d.abs() / bleedner.math.fmax(v.len(), 1e-30)
+            o.z = 1.0
             let dsg = d.signum()
-            return [o, u.mul(dsg).norm(), v.mul(dsg).norm()]
+            return [o, u.mul(dsg).norm(), v.mul(dsg).norm(), bleedner.math.v3(wide, high, 0.0)]
         }
     }
-    [bleedner.math.V3.zero(), bleedner.math.V3.zero(), bleedner.math.V3.zero()]
+    [bleedner.math.V3.zero(), bleedner.math.V3.zero(), bleedner.math.V3.zero(), bleedner.math.V3.zero()]
 }
 
 /// The point `on` of a triangle and its two sides, where they were before the part was bent.
@@ -2332,6 +2334,7 @@ fn photograph(mut cam: Cam, sc: bleedner.lang.Scene, bvh: Bvh, aspect: f64, unit
     }
 }
 
+@inline(always)
 fn aces(x: f64) -> f64 {
     let a = 2.51
     let b = 0.03
@@ -3068,6 +3071,51 @@ fn deal(mut k: Vec<Vec<f32>>, own: Vec<Vec<f32>>, w: u64, some: u64, least: f64,
             k[y][x] = (bleedner.math.clamp(k[y][x].to_f64() * lo, least, most) - some.to_f64()).to_f32()
         }
     }
+}
+
+/// How many samples of a picture tell where a card needs the others: as in `two_passes`.
+pub fn gpu_first(spp: u64) -> u64 { std.num.max((spp + 10) / 7, SOME) }
+
+/// The mean noise of one sample from which on a picture counts as full of rare bright specks, like a room with the sun in its window.
+/// In nine scenes where a free hand took away much noise it was 0.02 to 0.59, in two where it did not 0.84 and 0.92 (4 samples a pixel).
+const SPECKS: f64 = 0.7
+
+/// How many samples a card has for the second pass, if what all `pixels` need comes to `all`, and the fewest that each pixel gets with
+/// those before, by the `noise` of one sample. In a picture of specks the first few samples cannot tell where they fall, and a pixel
+/// left at four is far worse than one with its share, so each gets 16. Of fewer than 48 there is too little left to hand out then: none,
+/// all pixels get the same.
+pub fn gpu_others(all: f64, pixels: u64, spp: u64, noise: f64) -> Option<(f64, f64)> {
+    let some = gpu_first(spp).to_f64()
+    if noise > SPECKS && spp < 48 {
+        return .None
+    }
+    let rest = (pixels * (spp - gpu_first(spp))).to_f64()
+    .Some((bleedner.math.fmin(all, rest * 0.78) * 0.85, if noise > SPECKS { bleedner.math.fmax(some, 16.0) } else { some }))
+}
+
+/// By how much to take what each pixel needs, so that all together get `others` samples more, and each `least` in all: see `deal`.
+/// `bins` says how many pixels there are in each sixteenth of a doubling.
+pub fn gpu_scale(bins: Vec<u64>, spp: u64, others: f64, least: f64) -> f64 {
+    let some = gpu_first(spp).to_f64()
+    let most = spp.to_f64() * 8.0
+    let lo: f64 = 1e-12
+    let hi: f64 = 1e18
+    for _ in 0..64 {
+        let by = (lo * hi).sqrt()
+        let count: f64 = 0.0
+        for b in 0..bins.len() {
+            if bins[b] > 0 {
+                let v = std.f32.from_bits(((b << 19) | (1 << 18)).to_u32()).to_f64()
+                count += (bleedner.math.clamp(v * by, least, most) - some) * bins[b].to_f64()
+            }
+        }
+        if count < others {
+            lo = by
+        } else {
+            hi = by
+        }
+    }
+    lo
 }
 
 /// All rows without a denoiser for `render(adaptive=true)`: as clean as `spp` samples for each pixel make them, with fewer.
@@ -3811,22 +3859,31 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
     let film = (!card || rs.fast || sum.keep) && (rs.frames > 1.0 || !(last && moment == 0))
     let made = std.mem.replace(mut sum.made, .None) ?? Made.new()
     let first = made.meet(parts, film, sc, unit)
+    // What is only drawn needs no tree, but how far off the parts are for splats is looked up in one.
+    let tree = if rs.fast && sc.splats.is_empty() { 0u64 } else { threads }
     let lo = bleedner.math.V3.splat(1e300)
     let hi = bleedner.math.V3.splat(-1e300)
     // Those that stand still, then those that move.
     for pass in first..(if film { 2u64 } else { 1u64 }) {
         made.fill(parts, pass, film, sc, unit, mut lo, mut hi)
         // A card has a tree of its own. This one is then just for measuring the light and for a photo's focus.
-        if !card || (rs.photo && sc.camera.focus <= 0.0 && rs.frames <= 1.0) || (held.gain <= 0.0 && rs.meter && (rs.tonemap <= 2 || rs.tonemap >= 6)) {
-            made.bvh.build_on(made.still[2], false, if rs.fast { 0u64 } else { threads }, solid(made.mats))
+        if !card || !sc.splats.is_empty() || (rs.photo && sc.camera.focus <= 0.0 && rs.frames <= 1.0) || (held.gain <= 0.0 && rs.meter && (rs.tonemap <= 2 || rs.tonemap >= 6)) {
+            made.bvh.build_on(made.still[2], false, tree, solid(made.mats))
         }
         made.settle(pass)
     }
     let mats = made.looks(film)
     differ(mut mats, made.like, made.bvh.rank)
     if made.bvh.tris.is_empty() {
-        lo = bleedner.math.V3.splat(-1.0)
-        hi = bleedner.math.V3.splat(1.0)
+        // Without parts it is the splats that are looked at.
+        for s in sc.splats {
+            lo = lo.min(s.lo)
+            hi = hi.max(s.hi)
+        }
+        if sc.splats.is_empty() {
+            lo = bleedner.math.V3.splat(-1.0)
+            hi = bleedner.math.V3.splat(1.0)
+        }
     }
     // The ground, and flakes and drops, have the last ones.
     let plain: (bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3) = (bleedner.math.V3.zero(), 1.0, bleedner.math.AXES[0], bleedner.math.AXES[2])
@@ -4003,7 +4060,11 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
     if (sight == 0 || made.sight != sight) && sc.furry() {
         // The others make room first.
         ctx.hair = Bvh.none()
-        grow(mut ctx, cam, if rs.fast { 0u64 } else { threads }, held.strands, mut hair)
+        grow(mut ctx, cam, tree, held.strands, mut hair)
+    }
+    if last && !sc.splats.is_empty() {
+        sum.far = depths(ctx, cam, w, h, threads)
+        sum.eye = .Some(cam.clone())
     }
     let glow = order(ctx, GLOW)
     for k in glow {
@@ -4145,9 +4206,11 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
     if hh > 0 && rs.denoise && spp2 < 4096 && !rs.fast {
         rows = denoise(move rows, w, hh, spp2, cam.aperture > 0.0 && !cam.ortho, threads)
     }
-    let color: Vec<bleedner.math.V3> = if fallv.is_empty() { colors(mut rows, w, threads) } else { bleedner.math.room<bleedner.math.V3>(w * hh) }
+    // What nothing spreads over other pixels goes from the rows to bytes, without a copy of the whole picture.
+    let plain = fallv.is_empty() && (rs.transparent || bl <= 0.0 && rs.lens <= 0.0)
+    let color: Vec<bleedner.math.V3> = if plain { Vec.new() } else if fallv.is_empty() { colors(mut rows, w, threads) } else { bleedner.math.room<bleedner.math.V3>(w * hh) }
     let ri2 = 0u64
-    while ri2 < rows.len() {
+    while !plain && ri2 < rows.len() {
         // Each row is freed once it is copied, so the frame is never held twice.
         let rr = std.mem.take(mut rows[ri2])
         let y = ri2
@@ -4178,24 +4241,53 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
         color = cb
     }
     if hh > 0 && rs.lens > 0.0 && !rs.transparent {
-        let cl = lens(color, w, hh, rs.lens, cam.tan_half, sc.render.seed)
+        let cl = lens(color, w, hh, rs.lens, cam.tan_half, sc.render.seed, threads)
         color = cl
     }
     // Tone map and encode rows in parallel.
     let tm = rs.tonemap
     let rgb: Vec<u8> = bleedner.math.filled(w * hh * 3, 0u8)
-    let teach = portion(hh, threads)
+    let teach = some_of(hh, threads)
+    let steps = Steps.new()
     std.tasks.par_for_chunks_mut(mut rgb, teach * w * 3) { (i: u64, mut some: [u8]) -> () =>
-        let y = 0u64
-        while y * w * 3 < some.len() {
-            tone_row(color, w, i * teach + y, tm, exp, mut some[y * w * 3..(y + 1) * w * 3])
-            y += 1
+        let at = i * teach * w
+        if !plain {
+            tone_row(color[at..at + some.len() / 3], tm, exp, steps, mut some)
+            return
+        }
+        let line: Vec<bleedner.math.V3> = bleedner.math.filled(w, bleedner.math.V3.zero())
+        for y in 0..some.len() / (w * 3) {
+            for x in 0..w {
+                line[x] = pixel(rows[i * teach + y], x, w)
+            }
+            tone_row(line, tm, exp, steps, mut some[y * w * 3..(y + 1) * w * 3])
         }
     }
     let fast_label = if rs.fast { " drawn (--fast)" } else { "" }
     let stats = bleedner.text.cat22("render ", w, "x", hh, fast_label, " spp=", spp2, " bounces=", bounces, " tris=", ntris, " lights=", nlights, " threads=", threads, " bvh=", bleedner.text.fixed(t_bvh, 1), "ms trace=", bleedner.text.fixed(t_trace - t_bvh, 1), "ms denoise=", bleedner.text.fixed(t_dn - t_trace, 1), "ms")
     held.shared = (t_dn - t_bvh) * 0.001
     .Ok(Image { w, h: hh, rgb, a, stats })
+}
+
+/// How far in front of the camera the first thing is that is seen through the middle of each pixel, without the lens.
+@inline(never)
+fn depths(c: Ctx, cam: Cam, w: u64, h: u64, threads: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = bleedner.math.filled(w * h, std.f32.INFINITY)
+    let each = portion(h, threads)
+    std.tasks.par_for_chunks_mut(mut out, each * w) { (i: u64, mut some: [f32]) -> () =>
+        let st: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+        let surf = Surf.none()
+        for k in 0..some.len() {
+            let px = ((k % w).to_f64() + 0.5) / w.to_f64() * 2.0 - 1.0
+            let py = 1.0 - ((i * each + k / w).to_f64() + 0.5) / h.to_f64() * 2.0
+            let rd = cam.ray(px, py, w.to_f64() / h.to_f64())
+            let t = intersect_scene(c, rd.0, rd.1, 1e30, mut st, mut surf)
+            if t > 0.0 {
+                some[k] = (t * rd.1.dot(cam.fwd)).to_f32()
+            }
+        }
+    }
+    out
 }
 
 /// The error of a card. If nobody asked for one, the CPU does the rest.
@@ -4351,21 +4443,101 @@ pub fn visibility(sc: bleedner.lang.Scene) -> Visibility {
     Visibility { w, h, pixels, bbox }
 }
 
-/// Row y of the image tone mapped with curve `tm` at exposure `exp`: 255 x the sRGB value plus
-/// a half, per channel.
+/// A row of the image tone mapped with curve `tm` at exposure `exp`, as the bytes of its sRGB values.
 @inline(never)
-fn tone_row(color: Vec<bleedner.math.V3>, w: u64, y: u64, tm: u64, exp: f64, mut row: [u8]) {
-    let i = y * w
-    while i < (y + 1) * w {
+fn tone_row(color: [bleedner.math.V3], tm: u64, exp: f64, steps: Steps, mut row: [u8]) {
+    if tm == 0 {
+        // The usual one, without a choice for each value.
+        for i in 0..color.len() {
+            let c = color[i]
+            row[i * 3] = steps.byte(aces(c.x * exp * 0.8))
+            row[i * 3 + 1] = steps.byte(aces(c.y * exp * 0.8))
+            row[i * 3 + 2] = steps.byte(aces(c.z * exp * 0.8))
+        }
+        return
+    }
+    for i in 0..color.len() {
         let c = color[i]
         let ag = if tm == 1 { agx(c.mul(exp)) } else if tm == 6 { film(c.mul(exp)) } else { bleedner.math.V3.zero() }
-        let k = 0u64
-        while k < 3 {
-            let q = bleedner.math.clamp(srgb(tone(tm, c.axis(k) * exp, ag.axis(k))), 0.0, 1.0) * 255.0 + 0.5
-            row[(i - y * w) * 3 + k] = std.num.min(q.to_f32().to_f64().to_u64(), 255u64).to_u8()
-            k += 1
+        row[i * 3] = steps.byte(tone(tm, c.x * exp, ag.x))
+        row[i * 3 + 1] = steps.byte(tone(tm, c.y * exp, ag.y))
+        row[i * 3 + 2] = steps.byte(tone(tm, c.z * exp, ag.z))
+    }
+}
+
+/// 255 x the sRGB value of v plus a half, as a byte.
+@inline(never)
+fn srgb_byte(v: f64) -> u8 {
+    let q = bleedner.math.clamp(srgb(v), 0.0, 1.0) * 255.0 + 0.5
+    std.num.min(q.to_f32().to_f64().to_u64(), 255u64).to_u8()
+}
+
+/// What `srgb_byte` gives, without a power for each value: `from` has for each byte the least value that gives it, and
+/// `first` the byte at the start of each of 256 equal parts between a power of two and the next, from 2^-12 to 1.
+/// Within a part it grows by one at most.
+struct Steps {
+    from: Vec<f64>,
+    first: Vec<u8>,
+}
+
+fn Steps.new() -> Steps {
+    let from: Vec<f64> = bleedner.math.filled(257, 2.0f64)
+    from[0] = 0.0
+    for b in 1u64..256u64 {
+        // The value is near this one. Halving finds the first.
+        let s = (b.to_f64() - 0.5) / 255.0
+        let near = if s <= 0.04045 { s / 12.92 } else { bleedner.elementary.powf((s + 0.055) / 1.055, 2.4) }
+        let lo = (near * 0.999999).to_bits()
+        let hi = (near * 1.000001).to_bits()
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2
+            if srgb_byte(std.f64.from_bits(mid)).to_u64() < b {
+                lo = mid
+            } else {
+                hi = mid
+            }
         }
-        i += 1
+        from[b] = std.f64.from_bits(hi)
+    }
+    let first: Vec<u8> = bleedner.math.room<u8>(3072)
+    let b = 0u64
+    for k in 0u64..3072u64 {
+        let v = std.f64.from_bits((k + LOWEST) << 44)
+        while v >= from[b + 1] {
+            b += 1
+        }
+        first.push(b.to_u8())
+    }
+    Steps { from, first }
+}
+
+/// The first bits of 2^-12: its exponent, and eight of what comes after that.
+const LOWEST: u64 = 1011 * 256
+
+@inline(always)
+fn Steps.byte(s: Steps, v: f64) -> u8 {
+    if v >= 1.0 {
+        return 255
+    }
+    if !(v >= 0.000244140625) {
+        return srgb_byte(v)
+    }
+    let b = s.first[(v.to_bits() >> 44) - LOWEST]
+    if v >= s.from[b.to_u64() + 1] { b + 1 } else { b }
+}
+
+test "the steps of sRGB bytes are where the power has them" {
+    let s = Steps.new()
+    for b in 1u64..256u64 {
+        let at = s.from[b].to_bits()
+        for k in 0u64..4000u64 {
+            let v = std.f64.from_bits(at - 2000 + k)
+            assert s.byte(v) == srgb_byte(v)
+        }
+    }
+    for k in 0u64..100000u64 {
+        let v = k.to_f64() / 99000.0
+        assert s.byte(v) == srgb_byte(v)
     }
 }
 
@@ -4403,26 +4575,28 @@ fn bil(c: Vec<bleedner.math.V3>, w: u64, h: u64, x: f64, y: f64) -> bleedner.mat
 /// Lens and film, strength k: cos^4 vignetting, lateral chromatic aberration (red pushed out,
 /// blue pulled in, about a pixel at the corners) and fine luminance grain.
 @inline(never)
-fn lens(c: Vec<bleedner.math.V3>, w: u64, h: u64, k: f64, tan_half: f64, seed: u64) -> Vec<bleedner.math.V3> {
+fn lens(c: Vec<bleedner.math.V3>, w: u64, h: u64, k: f64, tan_half: f64, seed: u64, threads: u64) -> Vec<bleedner.math.V3> needs { std.tasks.Tasks } {
     let cx = w.to_f64() * 0.5
     let cy = h.to_f64() * 0.5
-    let out: Vec<bleedner.math.V3> = bleedner.math.room<bleedner.math.V3>(c.len())
-    let i = 0u64
-    while i < c.len() {
-        let xi = i % w
-        let yi = i / w
-        let x = xi.to_f64() + 0.5
-        let y = yi.to_f64() + 0.5
-        let dx = x - cx
-        let dy = y - cy
-        let t2 = (dx * dx + dy * dy) / (cy * cy) * tan_half * tan_half
-        let e = k * 0.002
-        let v = (1.0 + k * (1.0 / ((1.0 + t2) * (1.0 + t2)) - 1.0)) * (1.0 + k * 0.08 * (hash(xi.to_i64(), yi.to_i64(), seed.to_i64()) - 0.5))
-        let c0 = c[i]
-        let r = bil(c, w, h, cx + dx * (1.0 + e), cy + dy * (1.0 + e)).x
-        let b = bil(c, w, h, cx + dx * (1.0 - e), cy + dy * (1.0 - e)).z
-        out.push(bleedner.math.v3(r, c0.y, b).mul(v))
-        i += 1
+    let out: Vec<bleedner.math.V3> = bleedner.math.filled(c.len(), bleedner.math.V3.zero())
+    let each = some_of(h, threads) * w
+    std.tasks.par_for_chunks_mut(mut out, each) { (part: u64, mut some: [bleedner.math.V3]) -> () =>
+        for j in 0..some.len() {
+            let i = part * each + j
+            let xi = i % w
+            let yi = i / w
+            let x = xi.to_f64() + 0.5
+            let y = yi.to_f64() + 0.5
+            let dx = x - cx
+            let dy = y - cy
+            let t2 = (dx * dx + dy * dy) / (cy * cy) * tan_half * tan_half
+            let e = k * 0.002
+            let v = (1.0 + k * (1.0 / ((1.0 + t2) * (1.0 + t2)) - 1.0)) * (1.0 + k * 0.08 * (hash(xi.to_i64(), yi.to_i64(), seed.to_i64()) - 0.5))
+            let c0 = c[i]
+            let r = bil(c, w, h, cx + dx * (1.0 + e), cy + dy * (1.0 + e)).x
+            let b = bil(c, w, h, cx + dx * (1.0 - e), cy + dy * (1.0 - e)).z
+            some[j] = bleedner.math.v3(r, c0.y, b).mul(v)
+        }
     }
     out
 }
@@ -4432,6 +4606,14 @@ fn portion(n: u64, threads: u64) -> u64 {
     let workers = std.num.max(1u64, std.num.min(threads, n))
     std.num.max(1u64, (n + workers - 1) / workers)
 }
+
+/// How many of `n` lines a thread takes at a time, so that fast ones can take more of them than slow ones.
+fn some_of(n: u64, threads: u64) -> u64 {
+    if threads < 2 { std.num.max(n, 1u64) } else { portion(n, threads * SHARES) }
+}
+
+/// How many times each of some threads that are equally fast takes lines.
+const SHARES: u64 = 4
 
 /// Each point of `line` becomes the mean of those up to `r` from it. `pre` is room for the sums, one more than those.
 @inline(never)
@@ -4597,10 +4779,13 @@ pub struct Past {
     pub gpu: bleedner.gpu_film.Kept,
     pub rows: Vec<Vec<f32>>,
     pub made: Option<Made>,
+    /// For a scene with splats: where it was seen from, and how far in front of that the first part is in each pixel.
+    pub eye: Option<Cam>,
+    pub far: Vec<f32>,
 }
 
 pub fn Past.new() -> Past {
-    Past { card: false, keep: false, only: false, easel: Easel.new(), shades: Shades.new(), gpu: bleedner.gpu_film.Kept.new(), rows: Vec.new(), made: .None }
+    Past { card: false, keep: false, only: false, easel: Easel.new(), shades: Shades.new(), gpu: bleedner.gpu_film.Kept.new(), rows: Vec.new(), made: .None, eye: .None, far: Vec.new() }
 }
 
 /// The parts of a scene ready to render, for the next picture of a film to use what is the same: a number for each part (see
@@ -4990,8 +5175,8 @@ fn denoise(move t: Vec<Vec<f32>>, w: u64, h: u64, spp: u64, blurred: bool, threa
     // A pixel's samples are spread evenly over it, so its albedo has less noise than they differ by: with all of that, bricks
     // as large as a pixel would be averaged. Where the lens blurs, they are not.
     let trust = if blurred { 1.0 } else { 0.7 }
-    // How many rows a thread takes.
-    let each = portion(h, threads)
+    // How many rows a thread takes at a time.
+    let each = some_of(h, threads)
     std.tasks.par_for_chunks_mut(mut t, each) { (i: u64, mut rows: [Vec<f32>]) -> () =>
         let k = 0u64
         while k < rows.len() {
@@ -5004,34 +5189,14 @@ fn denoise(move t: Vec<Vec<f32>>, w: u64, h: u64, spp: u64, blurred: bool, threa
             k += 1
         }
     }
-    let dworkers = std.num.max(1u64, std.num.min(threads, h))
-    let from: Vec<Vec<f32>> = if dworkers <= 1u64 {
-        let out: Vec<Vec<f32>> = bleedner.math.room<Vec<f32>>(h)
-        let y = 0u64
-        while y < h {
-            out.push(denoise_prep(t, w, h, y, trust))
-            y += 1
+    let from: Vec<Vec<f32>> = bleedner.math.room<Vec<f32>>(h)
+    while from.len() < h {
+        from.push(Vec.new<f32>())
+    }
+    std.tasks.par_for_chunks_mut(mut from, each) { (i: u64, mut rows: [Vec<f32>]) -> () =>
+        for k in 0..rows.len() {
+            rows[k] = denoise_prep(t, w, h, i * each + k, trust)
         }
-        out
-    } else {
-        let parts = std.tasks.run_workers(dworkers) { r: u64 =>
-            let out: Vec<Vec<f32>> = Vec.new()
-            let lo = work_split(h, dworkers, r)
-            let hi = work_split(h, dworkers, r + 1)
-            let y = lo
-            while y < hi {
-                out.push(denoise_prep(t, w, h, y, trust))
-                y += 1
-            }
-            out
-        }
-        let out: Vec<Vec<f32>> = bleedner.math.room<Vec<f32>>(h)
-        for part in move parts {
-            for row in move part {
-                out.push(move row)
-            }
-        }
-        out
     }
     // Of each row of `from` the last plane is for `allow`.
     let more: Vec<Vec<f32>> = std.tasks.run_workers((h + each - 1) / each) { r: u64 =>
@@ -5125,58 +5290,28 @@ fn allow(mut c: Vec<Vec<f32>>, more: Vec<Vec<f32>>, w: u64, each: u64, undo: boo
 /// becomes the variance left. `t` holds the albedo, the normal and their variances.
 @inline(never)
 fn denoise_pass(cur: Vec<Vec<f32>>, base: u64, t: Vec<Vec<f32>>, w: u64, h: u64, step: u64, threads: u64) -> Vec<Vec<f32>> needs { std.tasks.Tasks } {
-    // Enough bands for all threads, but not so low that most of the work is on the rows above them.
-    let band_h = std.num.max(std.num.min(portion(h, threads), BAND), 8u64)
-    let bands = (h + band_h - 1u64) / band_h
-    let workers = std.num.max(1u64, std.num.min(threads, bands))
-    if workers <= 1u64 {
-        let out: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
-        let y = 0u64
-        while y < h {
-            let band = denoise_band(cur, base * w, t, w, h, y, band_h, step)
-            for row in move band {
-                out.push(move row)
-            }
-            y += band_h
-        }
-        return out
+    let out: Vec<Vec<f32>> = bleedner.math.room<Vec<f32>>(h)
+    while out.len() < h {
+        out.push(Vec.new<f32>())
     }
-    let parts = std.tasks.run_workers(workers) { r: u64 =>
-        let out: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
-        let lo = work_split(bands, workers, r)
-        let hi = work_split(bands, workers, r + 1)
-        let k = lo
-        while k < hi {
-            let y = k * band_h
-            let band = denoise_band(cur, base * w, t, w, h, y, band_h, step)
-            for row in move band {
-                out.push(move row)
-            }
-            k += 1
-        }
-        out
-    }
-    let out: Vec<Vec<f32>> = Vec.new<Vec<f32>>()
-    for part in move parts {
-        for row in move part {
-            out.push(move row)
-        }
+    // Not too few at a time, as the work on the rows above them is done again.
+    let each = std.num.max(some_of(h, threads), 8u64)
+    std.tasks.par_for_chunks_mut(mut out, each) { (i: u64, mut rows: [Vec<f32>]) -> () =>
+        denoise_rows(cur, base * w, t, w, h, i * each, step, mut rows)
     }
     out
 }
 
-/// How much farther apart than their noise explains the first n values of `p` and `q` are, n in whole lanes:
+/// How much farther apart than their noise explains the first n colours of `p` and `q` are, n in whole lanes:
 /// each in three planes `w` apart, with the variance in a fourth. It is the squared distance less the noise's
-/// share of it, over `k` times the noise, plus `rel` times the values' size and `least`.
+/// share of it, over the noise and a little of the colours' size.
 @inline(never)
-fn apart(p: [f32], q: [f32], w: u64, n: u64, mut to: [f32], mut other: [f32], k: f32, rel: f32, least: f32, keep: f32) {
+fn apart(p: [f32], q: [f32], w: u64, n: u64, mut to: [f32], mut other: [f32]) {
     let zero = std.simd.f32x8.splat(0.0f32)
     let one = std.simd.f32x8.splat(1.0f32)
-    let half = std.simd.f32x8.splat(0.5f32)
-    let ks = std.simd.f32x8.splat(k)
-    let rels = std.simd.f32x8.splat(rel)
-    let leasts = std.simd.f32x8.splat(least)
-    let keeps = std.simd.f32x8.splat(keep)
+    let ks = std.simd.f32x8.splat(0.5f32)
+    let rels = std.simd.f32x8.splat(2e-4f32)
+    let leasts = std.simd.f32x8.splat(3e-6f32)
     // As long as each other, so that their ends are looked at once.
     let p0 = p[0..n]
     let p1 = p[w..w + n]
@@ -5190,7 +5325,6 @@ fn apart(p: [f32], q: [f32], w: u64, n: u64, mut to: [f32], mut other: [f32], k:
     while x + 8 <= n {
         let vp = std.simd.f32x8.load_slice(p3, x)
         let vq = std.simd.f32x8.load_slice(q3, x)
-        let v = vp + vq
         let a0 = std.simd.f32x8.load_slice(p0, x)
         let a1 = std.simd.f32x8.load_slice(p1, x)
         let a2 = std.simd.f32x8.load_slice(p2, x)
@@ -5198,19 +5332,50 @@ fn apart(p: [f32], q: [f32], w: u64, n: u64, mut to: [f32], mut other: [f32], k:
         let b1 = std.simd.f32x8.load_slice(q1, x)
         let b2 = std.simd.f32x8.load_slice(q2, x)
         let d = zero - std.simd.f32x8.select(vp < vq, vp, vq) + (a0 - b0) * (a0 - b0) + (a1 - b1) * (a1 - b1) + (a2 - b2) * (a2 - b2)
-        if rel > 0.0 {
-            let size = zero + a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1 + a2 * a2 + b2 * b2
-            let much = one / (ks * v + rels * size + leasts)
-            std.simd.f32x8.store_slice((d - vp) * much, mut to, x)
-            std.simd.f32x8.store_slice((d - vq) * much, mut other, x)
-        } else {
-            let much = one / (ks * v + rels * zero + leasts)
-            let was = std.simd.f32x8.load_slice(to, x) * keeps
-            let dd = (d - half * v) * much
-            std.simd.f32x8.store_slice(std.simd.f32x8.select(dd > was, dd, was), mut to, x)
-        }
+        let size = zero + a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1 + a2 * a2 + b2 * b2
+        let much = one / (ks * (vp + vq) + rels * size + leasts)
+        std.simd.f32x8.store_slice((d - vp) * much, mut to, x)
+        std.simd.f32x8.store_slice((d - vq) * much, mut other, x)
         x += 8
     }
+}
+
+/// The same for the surfaces that `p` and `q` show: the albedo, and four planes on the normal. Of the two what is more, if
+/// it is above 0. Normals may differ more, so that curved surfaces are averaged over enough pixels.
+@inline(never)
+fn surfaces(p: [f32], q: [f32], w: u64, n: u64, mut to: [f32]) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let p0 = p[0..n]
+    let p1 = p[w..w + n]
+    let p2 = p[w * 2..w * 2 + n]
+    let p3 = p[w * 3..w * 3 + n]
+    let p4 = p[w * 4..w * 4 + n]
+    let p5 = p[w * 5..w * 5 + n]
+    let p6 = p[w * 6..w * 6 + n]
+    let p7 = p[w * 7..w * 7 + n]
+    let q0 = q[0..n]
+    let q1 = q[w..w + n]
+    let q2 = q[w * 2..w * 2 + n]
+    let q3 = q[w * 3..w * 3 + n]
+    let q4 = q[w * 4..w * 4 + n]
+    let q5 = q[w * 5..w * 5 + n]
+    let q6 = q[w * 6..w * 6 + n]
+    let q7 = q[w * 7..w * 7 + n]
+    let x = 0u64
+    while x + 8 <= n {
+        let a = surface([std.simd.f32x8.load_slice(p0, x), std.simd.f32x8.load_slice(p1, x), std.simd.f32x8.load_slice(p2, x), std.simd.f32x8.load_slice(p3, x)], [std.simd.f32x8.load_slice(q0, x), std.simd.f32x8.load_slice(q1, x), std.simd.f32x8.load_slice(q2, x), std.simd.f32x8.load_slice(q3, x)], 0.006f32)
+        let b = surface([std.simd.f32x8.load_slice(p4, x), std.simd.f32x8.load_slice(p5, x), std.simd.f32x8.load_slice(p6, x), std.simd.f32x8.load_slice(p7, x)], [std.simd.f32x8.load_slice(q4, x), std.simd.f32x8.load_slice(q5, x), std.simd.f32x8.load_slice(q6, x), std.simd.f32x8.load_slice(q7, x)], 0.02f32)
+        let c = std.simd.f32x8.select(a > zero, a, zero)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(b > c, b, c), mut to, x)
+        x += 8
+    }
+}
+
+@inline(always)
+fn surface(p: [simd<f32, 8>; 4], q: [simd<f32, 8>; 4], least: f32) -> simd<f32, 8> {
+    let v = p[3] + q[3]
+    let d = std.simd.f32x8.splat(0.0f32) - std.simd.f32x8.select(p[3] < q[3], p[3], q[3]) + (p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2])
+    (d - std.simd.f32x8.splat(0.5f32) * v) * (std.simd.f32x8.splat(1.0f32) / (std.simd.f32x8.splat(2.5f32) * v + std.simd.f32x8.splat(least)))
 }
 
 /// Adds to a row of `sums`, in each of its planes, `part` apart, what `count` pixels take from as many
@@ -5256,6 +5421,27 @@ fn take(mut sums: [f32], part: u64, count: u64, d0: [f32], d1: [f32], d2: [f32],
     }
 }
 
+/// `take` of the pixels themselves, which are as like themselves as can be.
+@inline(never)
+fn take_own(mut sums: [f32], part: u64, count: u64, v: [f32], w: u64, g: f32) {
+    for k in 0u64..3u64 {
+        add_part(mut sums[k * part..k * part + count], v[k * w..k * w + count], g, 1.0f32)
+    }
+    add_part(mut sums[part * 3..part * 3 + count], v[w * 3..w * 3 + count], g, g)
+    for x in part * 4..part * 4 + count {
+        sums[x] = sums[x] + g
+    }
+}
+
+/// Adds `from` times both `g` and `also`.
+@inline(never)
+fn add_part(mut to: [f32], from: [f32], g: f32, also: f32) {
+    let v = from[0..to.len()]
+    for x in 0..to.len() {
+        to[x] = to[x] + v[x] * g * also
+    }
+}
+
 @inline(always)
 fn add_at(mut sums: [f32], i: u64, v: simd<f32, 8>) {
     std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(sums, i) + v, mut sums, i)
@@ -5280,26 +5466,24 @@ fn strictness(p: [f32], w: u64, mut to: [f32]) {
     }
 }
 
-/// `high` rows from y0 of one pass.
+/// Fills `rows` with those from y0 on of one pass.
 @inline(never)
-fn denoise_band(cur: Vec<Vec<f32>>, base: u64, t: Vec<Vec<f32>>, w: u64, h: u64, y0: u64, high: u64, step: u64) -> Vec<Vec<f32>> {
+fn denoise_rows(cur: Vec<Vec<f32>>, base: u64, t: Vec<Vec<f32>>, w: u64, h: u64, y0: u64, step: u64, mut rows: [Vec<f32>]) {
     let kernel: [f32; 3] = [0.375f32, 0.25, 0.0625]
     let w4 = w * 4
-    let y1 = std.num.min(y0 + high, h)
-    // Rows of the band's own images are `wide` apart, so that lanes past a row's end stay off
-    // the next: weighted sums of three channels and of the variance, then of the weights.
+    let y1 = y0 + rows.len()
+    // Images of its own have rows `wide` apart, so that lanes past a row's end stay off the next: for each row
+    // that is not done yet the weighted sums of three channels and of the variance, then of the weights. A row is done
+    // once the one `step * 2` below it has been met, and its place is free then.
     let wide = w + 10
-    let part = (y1 - y0) * wide
-    let sums: Vec<f32> = bleedner.math.filled(part * 5 + 8, 0.0f32)
+    let held = std.num.min(step * 2 + 1, y1 - y0)
+    let sums: Vec<f32> = bleedner.math.filled(held * wide * 5 + 8, 0.0f32)
     let dist_a: Vec<f32> = bleedner.math.filled(wide * 39, 0.0f32)
     let dist_b: Vec<f32> = bleedner.math.filled(wide * 39, 0.0f32)
     let far: Vec<f32> = bleedner.math.filled(wide, 0.0f32)
-    let no_out: Vec<f32> = Vec.new<f32>()
     // The same for all taps of a pixel.
-    let strict: Vec<f32> = bleedner.math.filled((y1 - y0) * wide + 8, 0.0f32)
-    for y in y0..y1 {
-        strictness(cur[y][base..], w, mut strict[(y - y0) * wide..])
-    }
+    let strict: Vec<f32> = bleedner.math.filled(held * wide + 8, 0.0f32)
+    let ready = y0
     // The taps are 5 by 5 around the pixel, without the corners, which count next to nothing. Those before the
     // middle one are the others the other way round. All of a row before the next, as its pixels are near at
     // hand then.
@@ -5310,6 +5494,27 @@ fn denoise_band(cur: Vec<Vec<f32>>, base: u64, t: Vec<Vec<f32>>, w: u64, h: u64,
         let y = each / 25
         let tap = each % 25
         each += 1
+        if tap == 0 {
+            while ready < std.num.min(y + step * 2 + 1, y1) {
+                strictness(cur[ready][base..], w, mut strict[(ready - y0) % held * wide..])
+                ready += 1
+            }
+        }
+        if tap == 24 && y >= y0 {
+            // The corner counts for nothing, and all others are done.
+            let o = (y - y0) % held * wide * 5
+            rows[y - y0] = mean_of(sums[o..], wide, cur[y][base + w * 3..], w)
+            for x in o..o + wide * 5 {
+                sums[x] = 0.0f32
+            }
+            continue
+        }
+        if tap == 12 {
+            if y >= y0 {
+                take_own(mut sums[(y - y0) % held * wide * 5..], wide, w, cur[y][base..], w, kernel[0] * kernel[0])
+            }
+            continue
+        }
         let ox = (tap % 5) * step
         let oy = (tap / 5) * step
         let back = step * 2
@@ -5333,7 +5538,7 @@ fn denoise_band(cur: Vec<Vec<f32>>, base: u64, t: Vec<Vec<f32>>, w: u64, h: u64,
         let next = if y == start { first } else { y + 1 }
         while next < std.num.min(y + 2, end) {
             let o = ((tap - 12) * 3 + next % 3) * wide + 1
-            apart(cur[next][base + lo..], cur[next + down][base + to..], w, n, mut dist_a[o..o + n], mut dist_b[o..o + n], 0.5f32, 2e-4f32, 3e-6f32, 0.0f32)
+            apart(cur[next][base + lo..], cur[next + down][base + to..], w, n, mut dist_a[o..o + n], mut dist_b[o..o + n])
             dist_a[o - 1] = dist_a[o]
             dist_a[o + count] = dist_a[o + count - 1]
             dist_b[o - 1] = dist_b[o]
@@ -5341,57 +5546,51 @@ fn denoise_band(cur: Vec<Vec<f32>>, base: u64, t: Vec<Vec<f32>>, w: u64, h: u64,
             next += 1
         }
         let z = y + down
-        // Albedo from plane 4, normal from 8, each before its variance. Normals may differ more, so that
-        // curved surfaces are averaged over enough pixels.
-        apart(t[y][w4 + lo..], t[z][w4 + to..], w, n, mut far[0..n], mut no_out[0..0], 2.5f32, 0.0f32, 0.006f32, 0.0f32)
-        apart(t[y][w4 * 2 + lo..], t[z][w4 * 2 + to..], w, n, mut far[0..n], mut no_out[0..0], 2.5f32, 0.0f32, 0.02f32, 1.0f32)
-        // Each takes from the other, by the mean distance of the 3x3 pixels around both; the middle one is its
-        // own other.
+        // Albedo from plane 4, normal from 8, each before its variance.
+        surfaces(t[y][w4 + lo..], t[z][w4 + to..], w, n, mut far[0..n])
+        // Each takes from the other, by the mean distance of the 3x3 pixels around both.
         let ly = y % 3
         let row0 = (((tap - 12) * 3 + ((std.num.max(y, first + 1) - 1) % 3)) * wide)
         let row1 = (((tap - 12) * 3 + ly) * wide)
         let row2 = (((tap - 12) * 3 + (std.num.min(y + 1, end - 1) % 3)) * wide)
         let len = n + 2
         if y >= y0 && y < y1 {
-            let o = (y - y0) * wide + lo
-            take(mut sums[o..], part, count, dist_a[row0..row0 + len], dist_a[row1..row1 + len], dist_a[row2..row2 + len], far[0..n], strict[o..o + n], cur[z][base + to..], w, [kx, ky])
+            let k = (y - y0) % held
+            let o = k * wide + lo
+            take(mut sums[k * wide * 5 + lo..], wide, count, dist_a[row0..row0 + len], dist_a[row1..row1 + len], dist_a[row2..row2 + len], far[0..n], strict[o..o + n], cur[z][base + to..], w, [kx, ky])
         }
-        if tap > 12 && z >= y0 && z < y1 {
-            let o = (z - y0) * wide + to
-            take(mut sums[o..], part, count, dist_b[row0..row0 + len], dist_b[row1..row1 + len], dist_b[row2..row2 + len], far[0..n], strict[o..o + n], cur[y][base + lo..], w, [kx, ky])
+        if z >= y0 && z < y1 {
+            let k = (z - y0) % held
+            let o = k * wide + to
+            take(mut sums[k * wide * 5 + to..], wide, count, dist_b[row0..row0 + len], dist_b[row1..row1 + len], dist_b[row2..row2 + len], far[0..n], strict[o..o + n], cur[y][base + lo..], w, [kx, ky])
         }
     }
-    let out: Vec<Vec<f32>> = bleedner.math.room<Vec<f32>>(y1 - y0)
-    let y = y0
-    while y < y1 {
-        let row: Vec<f32> = bleedner.math.filled(w4 + 8, 0.0f32)
-        let k = 0u64
-        // In this order, as lanes past a plane's end reach into the next.
-        while k < 4 {
-            let x = 0u64
-            while x < w {
-                let o = (y - y0) * wide + x
-                let r = std.simd.f32x8.splat(1.0f32) / (load(sums, o + part * 4) + std.simd.f32x8.splat(1e-30f32))
-                let v = load(sums, o + part * k) * r
-                let v2 = if k == 3 {
-                    // Neighbours averaged before share noise, so less of it goes than the
-                    // weights say.
-                    let vv = v * r
-                    (vv * (vv * load(cur[y], base + w * 3 + x)).sqrt()).sqrt()
-                } else {
-                    v
-                }
-                store(mut row, w * k + x, v2)
-                x += 8
-            }
-            k += 1
-        }
-        out.push(move row)
-        y += 1
-    }
-    out
 }
 
+/// A row of a pass from its `sums`, whose planes are `wide` apart, and the variance `was` of its pixels.
+@inline(never)
+fn mean_of(sums: [f32], wide: u64, was: [f32], w: u64) -> Vec<f32> {
+    let row: Vec<f32> = bleedner.math.filled(w * 4 + 8, 0.0f32)
+    // In this order, as lanes past a plane's end reach into the next.
+    for k in 0u64..4u64 {
+        let x = 0u64
+        while x < w {
+            let r = std.simd.f32x8.splat(1.0f32) / (load(sums, x + wide * 4) + std.simd.f32x8.splat(1e-30f32))
+            let v = load(sums, x + wide * k) * r
+            let v2 = if k == 3 {
+                // Neighbours averaged before share noise, so less of it goes than the
+                // weights say.
+                let vv = v * r
+                (vv * (vv * load(was, x)).sqrt()).sqrt()
+            } else {
+                v
+            }
+            store(mut row, w * k + x, v2)
+            x += 8
+        }
+    }
+    row
+}
 
 /// The samples of a pixel so far: of light, albedo and normal the sums and those of the squares.
 struct Sum {

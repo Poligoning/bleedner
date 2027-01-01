@@ -609,7 +609,7 @@ priv fn Jpeg.read(mut r: Jpeg, b: [u8], all: bool) -> bool {
             r.w = y >> 8 & 0xffff
             // A block of 64 pixels has a bit or more.
             let n = r.w * r.h
-            let ok = x >> 24 == 8 && y & 0xfd == 1 && n > 0 && n / 512 <= b.len() && r.count == 0
+            let ok = x >> 24 == 8 && y & 0xfd == 1 && n > 0 && n <= bleedner.uv.MOST && n / 512 <= b.len() && r.count == 0
             r.count = y & 3
             let j: u64 = 0
             while j < r.count {

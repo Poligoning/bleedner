@@ -2,7 +2,7 @@
 
 namespace bleedner.cli
 
-pub const VERSION: str = "1.0.0"
+pub const VERSION: str = "1.1.0"
 /// TODO: the address of the repository, once there is one. `version` prints it if it is not empty.
 const PROJECT_URL: str = ""
 
@@ -48,8 +48,8 @@ struct Opts {
     units: [str; 2],
     /// `--roblox` and what goes with it.
     roblox: bleedner.roblox.Want,
-    /// The folder for baked pictures, "" for none.
-    kept: str,
+    /// Where baked pictures are kept.
+    kept: bleedner.keep.Place,
 }
 
 /// The formats that Bleedner reads, those that only load() has first, and writes.
@@ -180,7 +180,7 @@ fn parse_opts(args: Vec<str>, start: u64) -> Result<Opts, str> needs { bleedner.
         exts: Vec.new(),
         units: ["", ""],
         roblox: bleedner.roblox.Want.none(),
-        kept: "",
+        kept: bleedner.keep.Place.none(),
     }
     let i = start
     while i < args.len() {
@@ -982,8 +982,16 @@ fn read_image(path: str, how: u64) -> Result<bleedner.read.Loaded, str> needs { 
 @inline(never)
 fn decode_hdr(b: [u8], mut im: bleedner.mesh.Img) -> bool {
     let i: u64 = 2
-    // The resolution line follows the blank line that ends the header.
-    while i < b.len() && (bleedner.uv.byte(b, i) != 10 || bleedner.uv.byte(b, i + 1) != 10) {
+    // The resolution line follows the blank line that ends the header (LF or CRLF).
+    while i < b.len() {
+        let c0 = bleedner.uv.byte(b, i)
+        if c0 == 10 && bleedner.uv.byte(b, i + 1) == 10 {
+            break
+        }
+        if c0 == 13 && bleedner.uv.byte(b, i + 1) == 10 && bleedner.uv.byte(b, i + 2) == 13 && bleedner.uv.byte(b, i + 3) == 10 {
+            i += 2
+            break
+        }
         i += 1
     }
     let nums: [u64; 2] = [0, 0]
@@ -998,6 +1006,9 @@ fn decode_hdr(b: [u8], mut im: bleedner.mesh.Img) -> bool {
                 k += 1
             }
         }
+    }
+    if bleedner.uv.byte(b, i) == 13 {
+        i += 1
     }
     i += 1
     let w = nums[1]
@@ -1171,7 +1182,7 @@ fn render_image(mut sc: bleedner.lang.Scene, o: Opts, mut sum: bleedner.render.P
             fi += 1
         }
     }
-    if empty && last {
+    if empty && last && sc.splats.is_empty() {
         for k in 0..which.len() {
             take_back(mut sc.parts[which[k]].1, mut all[k])
         }
@@ -1190,6 +1201,28 @@ fn render_image(mut sc: bleedner.lang.Scene, o: Opts, mut sum: bleedner.render.P
         held.gain = 0.0
     }
     .Ok(img)
+}
+
+/// Puts the splats of the scene over `img`, which `sum` knows where it was seen from.
+@inline(never)
+fn splats_over(it: bleedner.lang.Interp, mut sum: bleedner.render.Past, open: bool, mut img: bleedner.render.Image) needs { std.tasks.Tasks } {
+    let .Some(cam) = sum.eye.take() else { return }
+    let far = std.mem.take(mut sum.far)
+    let t = std.perf.now_ns()
+    let sc = it.scene
+    let near = 0.01 / (bleedner.export.unit_mm(sc.units) * 0.001)
+    let which: Vec<(u64, bleedner.math.Mat)> = Vec.new()
+    for p in sc.splats {
+        let i = 0u64
+        while i < it.assets.len() && !(it.assets[i].how == 0 && it.assets[i].path == p.path) {
+            i += 1
+        }
+        which.push((i, p.by))
+    }
+    bleedner.splat.edges(mut far, img.a, img.w)
+    let some = bleedner.splat.layer(it.assets, which, cam, img.w, img.h, near, far, std.num.max(sc.render.threads, 1u64))
+    bleedner.splat.over(mut img, some, open)
+    bleedner.text.put3(mut img.stats, " splats=", bleedner.text.fixed(since_ms(t), 1), "ms")
 }
 
 /// Renders frame `k` of `n` (evaluating the script again for it when there are several). `sum` has what the one before was made from.
@@ -1251,7 +1284,15 @@ fn picture(mut it: bleedner.lang.Interp, src: str, o: Opts, k: u64, n: u64, fps:
             }
         }
         j += 1
+        // Splats go over the parts alone, without ground and backdrop.
+        let open = it.scene.render.transparent
+        let some = !it.scene.splats.is_empty()
+        it.scene.render.transparent = open || some
         let img = render_image(mut it.scene, o, mut sum, j - 1, j == moments, mut it.held)?
+        it.scene.render.transparent = open
+        if some && j == moments {
+            splats_over(it, mut sum, open, mut img)
+        }
         if j == moments {
             it.held.alone = (std.perf.now_ns() - t).to_f64() / 1000000000.0 - it.held.shared
             return .Ok(img)
@@ -2185,6 +2226,9 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
             warns.push(bleedner.text.st("fur() shows in renders only: the file has the part without its strands. fur(export=true) puts them in"))
         }
     }
+    if !it.scene.splats.is_empty() && !o.outs.is_empty() {
+        warns.push(bleedner.text.st("splats() shows in pictures only: a file of the model has none of them"))
+    }
     if it.scene.render.fast && !o.renders.is_empty() && (it.scene.render.shutter > 0.0 || it.scene.air.much > 0.0 || it.scene.camera.aperture > 0.0) {
         warns.push(bleedner.text.st("--fast draws no motion blur, lens blur, snow or rain"))
     }
@@ -2289,9 +2333,6 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
     let r: Result<str, str> = if o.renders.is_empty() {
         .Ok(bleedner.text.st(""))
     } else {
-        if bleedner.gpu.Gpu.wanted() && it.scene.render.adaptive && !it.scene.render.fast {
-            std.sys.Stdio.eprintln("note: on the card, every pixel gets the same samples: --adaptive is for the CPU")
-        }
         it.held.lane = o.lane
         let card = bleedner.gpu.Gpu.wanted()
         if card || cores() >= 4 {
@@ -2432,7 +2473,7 @@ fn tell(o: Opts, sc: bleedner.lang.Scene, tag: str, t_eval: f64, total: f64, war
 /// The file name in `path`.
 @inline(never)
 fn base(path: str) -> str {
-    bleedner.text.after(path, 47u8)
+    bleedner.text.leaf(path)
 }
 
 /// Where the last dot of a file's name is, or the name's length.
@@ -2518,6 +2559,12 @@ fn load_file(path: str) -> Result<bleedner.read.Loaded, str> needs { std.tasks.T
     let m = bleedner.mesh.Mesh.new()
     if k == 0 || k == 1 {
         load_mesh(data, k == 0, mut all, mut m)
+    } else if k == 2 && bleedner.splat.is_cloud(data) {
+        match bleedner.splat.read(data) {
+            .Ok(c) => { all.cloud = .Some(move c) }
+            .Err(e) => return .Err(bleedner.text.cat2(all.path.clone(), e)),
+        }
+        return .Ok(all)
     } else if k == 2 || k == 3 {
         bleedner.read.ply(data, mut all, mut m)
     } else if k == 4 {
@@ -3029,6 +3076,9 @@ fn run_all(mut o: Opts) -> Result<(), str> needs { bleedner.gpu.Gpu, std.tasks.T
 @inline(never)
 fn inspect(path: str, json: bool) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } {
     let f = load_file(path)?
+    if f.cloud.is_some() {
+        return .Err(bleedner.text.cat2(path.clone(), ": it has splats and no mesh: splats() in a script shows them"))
+    }
     let one = f.parts.len() == 1 && kind(path, READS) < 4
     let out = if json { "{\"ok\":true,\"parts\":{" } else { "" }
     let i = 0u64
@@ -3062,10 +3112,10 @@ fn card_early(args: Vec<str>) -> Option<bool> {
 
 /// `eval`, `render` and `convert`.
 @inline(never)
-fn evaluate(args: Vec<str>, command: str) -> Result<(), str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+fn evaluate(args: Vec<str>, command: str) -> Result<(), str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let o = parse_opts(args, 2)?
-    if !args.contains("--no-cache") {
-        o.kept = bleedner.keep.folder()
+    if o.roblox.on && !args.contains("--no-cache") {
+        o.kept = bleedner.keep.place()
     }
     if command == "convert" {
         // The first file to the others.
@@ -3087,7 +3137,7 @@ fn evaluate(args: Vec<str>, command: str) -> Result<(), str> needs { bleedner.gp
     cmd_run(mut o)
 }
 
-fn real_main(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+fn real_main(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if args.len() < 2 {
         say_line(usage())
         return .Ok(())
@@ -3159,7 +3209,7 @@ fn real_main(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.Gpu, std.ta
     }
 }
 
-pub fn run() -> u8 needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn run() -> u8 needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let raw: Vec<str> = std.os.args()
     let args: Vec<str> = Vec.new()
     let prog = bleedner.text.st("bleedner")

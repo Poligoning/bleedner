@@ -26,7 +26,8 @@ pub fn ready(p: bleedner.render.Packed, grown: bool, threads: u64, mut kept: Kep
         return .Err(bleedner.text.st("invalid picture configuration"))
     }
     let corners = p.blobs[bleedner.render.PACK_CORNERS]
-    if !grown && (kept.corners != corners || kept.tree.nodes.is_empty()) {
+    // On a Mac the card builds its own, as an NVIDIA card does with its ray hardware.
+    if !bleedner.gpu.MAC && !grown && (kept.corners != corners || kept.tree.nodes.is_empty()) {
         kept.tree = bleedner.gpu_tree.triangle_tree(corners, threads)
         kept.corners = corners.clone()
     }

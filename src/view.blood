@@ -97,6 +97,24 @@ const WINDOW: u64 = 0x2020
 
 priv const NO_SDL: str = "bleedner view needs SDL 3, which is not on this machine: install the package sdl3 (Arch), SDL3 (Fedora) or libsdl3-0 (Debian, Ubuntu)"
 
+priv const NO_SDL_MAC: str = "bleedner view needs SDL 3, which is not on this Mac: install it with `brew install sdl3`, or take SDL3.framework out of the .dmg at https://github.com/libsdl-org/SDL/releases and put it beside bleedner or into /Library/Frameworks"
+
+/// Where a Mac has SDL 3: beside the program, where Homebrew puts it on Macs with Apple's chips and with Intel's, and as a
+/// framework for all users. Whole paths only: for a bare name macOS also looks in the folder that one is in, which may be
+/// anybody's.
+priv const ON_MAC: [str; 8] = [
+    "@executable_path/libSDL3.0.dylib",
+    "@executable_path/libSDL3.dylib",
+    "@executable_path/SDL3.framework/SDL3",
+    "/opt/homebrew/lib/libSDL3.0.dylib",
+    "/usr/local/lib/libSDL3.0.dylib",
+    "/opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib",
+    "/usr/local/opt/sdl3/lib/libSDL3.0.dylib",
+    "/Library/Frameworks/SDL3.framework/SDL3",
+]
+
+priv const NO_DLL: str = "bleedner view needs SDL 3, which is not on this machine: put SDL3.dll beside bleedner.exe or into a folder of PATH. It is in SDL3-3.x.x-win32-x64.zip at https://github.com/libsdl-org/SDL/releases"
+
 /// How long a picture may take while the camera moves, in ms, on a card and on the CPU, and how large the steps down are.
 const BUDGET: [f64; 2] = [24.0, 40.0]
 const SCALES: [f64; 7] = [1.0, 0.85, 0.7, 0.55, 0.42, 0.32, 0.24]
@@ -142,17 +160,34 @@ const GLIDE: f64 = 55.0
 
 fn ms() -> f64 { std.perf.now_ns().to_f64() / 1e6 }
 
-fn far_name(lib: u64, name: str) -> u64 needs { bleedner.gpu.C } {
-    provide { std.mem.Arena } {
-        try { bleedner.gpu.C.symbol(lib, std.ffi.CStr.from_str(name)?) } catch { std.Malformed { .. } => 0u64 }
+fn far_name(lib: u64, name: str) -> u64 needs { bleedner.gpu.C } { bleedner.gpu.find(lib, name) }
+
+/// SDL 3, or 0.
+fn library() -> u64 needs { bleedner.gpu.C, bleedner.gpu.Card, Sdl } {
+    if std.os.target() is .Windows {
+        return bleedner.windows.sdl()
     }
+    let f = far_name(bleedner.gpu.OWN, "dlopen")
+    if f == 0 { 0u64 } else if std.os.macos() { on_mac(f) } else { Sdl.open(f, c"libSDL3.so.0", 2) }
 }
 
-fn Window.open(title: str, w: u64, h: u64) -> Result<Window, str> needs { bleedner.gpu.C, Sdl } {
-    let f = far_name(bleedner.gpu.OWN, "dlopen")
-    let lib = if f == 0 { 0u64 } else { Sdl.open(f, c"libSDL3.so.0", 2) }
+/// The first of these that loads, or 0. `open` is dlopen.
+priv fn on_mac(open: u64) -> u64 needs { Sdl } {
+    for path in ON_MAC {
+        let lib = provide { std.mem.Arena } {
+            try { Sdl.open(open, std.ffi.CStr.from_str(path)?, 2) } catch { std.Malformed { .. } => 0u64 }
+        }
+        if lib != 0 {
+            return lib
+        }
+    }
+    0
+}
+
+fn Window.open(title: str, w: u64, h: u64) -> Result<Window, str> needs { bleedner.gpu.C, bleedner.gpu.Card, Sdl } {
+    let lib = library()
     if lib == 0 {
-        return .Err(NO_SDL)
+        return .Err(if std.os.target() is .Windows { NO_DLL } else if std.os.macos() { NO_SDL_MAC } else { NO_SDL })
     }
     for name in ["SDL_Init", "SDL_CreateWindow", "SDL_CreateRenderer", "SDL_SetRenderVSync", "SDL_GetWindowSizeInPixels", "SDL_GetWindowSize", "SDL_SetWindowSize", "SDL_SetWindowTitle", "SDL_CreateTexture", "SDL_DestroyTexture", "SDL_UpdateTexture", "SDL_RenderTexture", "SDL_RenderPresent", "SDL_PollEvent", "SDL_WaitEventTimeout", "SDL_PushEvent", "SDL_Quit"] {
         if far_name(lib, name) == 0 {
@@ -861,6 +896,9 @@ fn View.loaded(mut v: View, move d: Done) needs { std.sys.Stdio } {
         for w in m.it.scene.warn {
             std.sys.Stdio.eprintln("view: warning: $w")
         }
+        if !m.it.scene.splats.is_empty() {
+            std.sys.Stdio.eprintln("view: warning: splats() shows in `bleedner render` only, not in this window")
+        }
         if v.wrong != "" {
             v.tell("loaded again")
         } else if first && !v.play {
@@ -1497,7 +1535,7 @@ pub fn run(args: Vec<str>) -> u8 needs { bleedner.gpu.C, bleedner.gpu.Card, blee
 }
 
 fn watch(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, Sdl, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
-    if args.contains("--cpu") || args.contains("--device") {
+    if args.contains("--cpu") || args.contains("--device") || bleedner.gpu.MAC && !args.contains("--gpu") {
         return watch_on(args)
     }
     // The driver starts while the window opens.
@@ -1542,7 +1580,11 @@ fn watch_on(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.
             return .Err(e)
         }
     }
-    if !chosen {
+    if !chosen && bleedner.gpu.MAC {
+        // The card of a Mac only traces, and what moves is drawn.
+        let _ = bleedner.gpu.Gpu.choose("cpu")
+        cpu = true
+    } else if !chosen {
         // The card, if there is one that works.
         let _ = bleedner.gpu.Gpu.choose("")
         if bleedner.gpu.Gpu.sure() is .Err(e) {
@@ -1573,7 +1615,7 @@ fn watch_on(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.
         win.close()
         if v.since != 0.0 {
             // A script may run for long, and nobody waits for it any more.
-            bleedner.gpu.Card.leave(far_name(0, "_exit"), if r.is_ok() { 0 } else { 1 })
+            bleedner.gpu.end(if r.is_ok() { 0u8 } else { 1u8 })
         }
         std.tasks.Task.join_ok(move loader)
         r

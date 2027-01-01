@@ -57,27 +57,11 @@ CALLED bool path_step(const thread Scene &sc, thread Path &path, thread Rng &rng
 #include "../metal/shaders/Denoise.metal"
 #include "filter.h"
 #include "../metal/shaders/Finish.metal"
+#include "../metal/shaders/Moment.metal"
 #ifdef BLEEDNER_AIR
 #include "fall.h"
 #endif
 
-// Motion blur: adds a moment to those before, and after the last makes the samples of the whole frame.
-// The noise is that within the moments, as on the CPU: what moves is not noise. In between, `squares`
-// is the sum of the variances of the moments.
-FN void add_moment(Output *all, Output *pixels, uint moment, bool last, uint i) {
-    Output p = pixels[i], a = {};
-    if (moment) a = all[i];
-    a.squares.xyz += pixel_variances(p);
-    a.color.xyz += p.color.xyz, a.albedo.xyz += p.albedo.xyz, a.normal.xyz += p.normal.xyz, a.normal.w += p.normal.w;
-    if (!last) {
-        all[i] = a;
-        return;
-    }
-    float hits = max(a.normal.w, 1.0f), inv = a.albedo.w = 1.0f / hits, each = 1.0f / float(moment + 1u);
-    float3 c = a.color.xyz * inv, b = a.albedo.xyz * inv, n = a.normal.xyz * inv;
-    a.squares.xyz = (a.squares.xyz * (each * each) * hits + float3(dot(c, c), dot(b, b), dot(n, n))) * hits;
-    pixels[i] = a;
-}
 }
 #undef noinline
 
@@ -127,6 +111,9 @@ static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 2
 #endif
 
 // `top` is the first row of pixels of a launch: the kernel that traces adds it by itself.
+#if !defined(BLEEDNER_FUR) || defined(BLEEDNER_LAST)
+#include "uneven.h"
+#endif
 #define EACH_PIXEL(call) EACH(0u, call)
 #define EACH_ROW(call) EACH(j.batch.w, call)
 #define EACH(top, call)                                                       \
@@ -162,8 +149,37 @@ __attribute__((amdgpu_num_vgpr(TRACE_VGPRS)))
 #pragma clang diagnostic pop
 #endif
 #if !defined(BLEEDNER_OPTIX) && !defined(BLEEDNER_LAST)  // OptiX has programs in place of it, and the set `last` has all but what traces
+#ifdef BLEEDNER_FUR
 ENTRY(bleedner_trace) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
                                                j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, WEATHER p))
+#else
+ENTRY(bleedner_trace) {
+    const uint lane = LANE;
+    uint2 p = GROUP * 8u + uint2(lane & 7u, lane >> 3);
+    uint4 batch = j.batch;
+    Output *part = nullptr;
+    if (j.a) {  // portions, from batch.x to before batch.w
+        const uint at = batch.x + GROUP.x * 64u + lane;
+        if (at >= batch.w) return;
+        const uint3 of = portion_of(j, at);
+        p = of.xy, batch = uint4(of.z, PORTION, 0u, 0u), part = (Output *)j.c + (at - j.knobs.x);
+    } else if (p.x >= j.size.x || p.y >= j.size.y) return;
+    trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
+                 j.info, j.pixels, j.geometry, j.outputs, batch, part, (uint *)j.out, p);
+}
+#endif
+#endif
+#if !defined(BLEEDNER_OPTIX) && (!defined(BLEEDNER_FUR) || defined(BLEEDNER_LAST))
+ENTRY(bleedner_need) EACH_ROW(need(j, p))
+ENTRY(bleedner_soften) EACH_ROW(soften(j, p))
+ENTRY(bleedner_deal) {
+    const uint lane = LANE;
+    deal(j, GROUP * 8u + uint2(lane & 7u, (lane >> 3) + j.batch.w), lane);
+}
+ENTRY(bleedner_gather) {
+    const uint lane = LANE;
+    gather(j, j.batch.x + GROUP.x, lane);
+}
 #endif
 #ifdef BLEEDNER_AIR
 // a: the flakes, b: of every 8 by 8 pixels the first of c, the numbers of those flakes that lie there.

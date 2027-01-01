@@ -51,7 +51,7 @@ Every part comes back with checks (closed, pieces, holes, volume, size), so the 
 Bleedner grew out of [Bob](https://github.com/Bndrwe/bob) 1.4. Scripts for it still run, and some of them look better now. The same
 script with the same settings, once in each:
 
-| Bob 1.4 | Bleedner |
+| Bob 1.4 | Bleedner 1.1 |
 |---|---|
 | ![No sun through the window once it stands high](docs/images/compare/window-before.jpg)<br>No sun through the window once it stands high | ![Sunlight comes in, however high the sun stands](docs/images/compare/window-bleedner.jpg)<br>**Sunlight comes in, however high the sun stands** |
 | ![Things that glow hardly light what is near them](docs/images/compare/glow-before.jpg)<br>Things that glow hardly light what is near them | ![They light it](docs/images/compare/glow-bleedner.jpg)<br>**They light it** |
@@ -64,14 +64,14 @@ The scripts are in [docs/images/compare](docs/images/compare), what was wrong an
 
 Whole runs on a graphics card, start to picture, at 1280x720 with 128 samples a pixel and no denoiser:
 
-| Scene | Bleedner | Bob 1.4 | Blender 5.3.1, Cycles |
+| Scene | Bleedner 1.1 | Bob 1.4 | Blender 5.3.1, Cycles |
 |---|---|---|---|
 | still life | **0.8 s** | 1.7 s | 2.5 s |
 | cup | **1.0 s** | 2.1 s | 3.1 s |
-| interior | **1.2 s** | 2.9 s | 4.7 s |
+| interior | **1.3 s** | 2.8 s | 4.7 s |
 
-On the processor the same scenes take Blender about twice as long (9 to 21 s against 5 to 9 s), and Bob 7 to 10 % longer. Models
-of large scenes are written in about 70 % of Bob's time: a street of houses in 30 ms instead of 43.
+On the processor Bleedner 1.1 takes 6 to 10 s for the same scenes, and Bob 12 to 14 % longer. Blender took about twice as long as Bleedner 1.0.
+Models of large scenes are written in about 70 % of Bob's time: a street of houses in 28 ms instead of 37.
 
 Measured on a Radeon RX 7900 GRE and a Ryzen 9 9950X, Blender with hardware ray tracing on the card. The samples are the same,
 not the noise: against Blender, Bleedner's is a little lower in the first two scenes and higher in the interior, where it takes

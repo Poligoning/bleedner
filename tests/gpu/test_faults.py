@@ -399,7 +399,7 @@ class Faults(unittest.TestCase):
             flipped[struct.unpack_from("<I", whole, e + 20)[0] + 100] ^= 1
         cases = {"cut at 7": whole[:7], "cut at 31": whole[:31], "cut in the list": whole[:32 + 20], "cut in the middle": whole[:len(whole) // 2],
                  "one byte less": whole[:-1], "one byte more": whole + b"x", "other words": b"x" * len(whole), "a bit in the code": flipped,
-                 "a bit in the list": entry(1, 77, raw=True), "format 9": head(8, 9), "ABI 9": head(12, 9), "the ABI before this": head(12, abi - 1),
+                 "a bit in the list": entry(1, 77, raw=True), "format 9": head(8, 9), "the ABI behind this": head(12, abi + 1), "the ABI before this": head(12, abi - 1),
                  "4 billion entries": head(16, 0xffffffff), "entries whose size wraps in 32 bits": head(16, (1 << 32) // size + 1), "no entries": signed(bytearray(head(16, 0))),
                  "place outside": entry(1, 0xfffffff0), "size outside": entry(2, 0xffffffff), "size 0": entry(2, 0),
                  "unpacked 4 GB": entry(7, 0xffffffff), "unpacked 0": entry(7, 0), "code 4 GB": entry(3, 0xffffffff),

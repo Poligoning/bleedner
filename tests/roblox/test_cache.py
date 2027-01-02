@@ -207,7 +207,7 @@ class Cache(unittest.TestCase):
         mesh = (SRC / 'mesh.blood').read_text()
         def fields(name): return re.findall(r'^    pub (\w+):', re.search(r'^pub struct %s \{(.*?)^\}' % name, mesh, re.S | re.M)[1], re.M)
         # Parts with a skeleton, with layers or with a picture that goes round are not kept at all, and what morph() does is not in the pictures. The atlas is made from the layers.
-        left = {'Material': {'name'}, 'Mesh': {'pivot'}, 'More': {'bind', 'form', 'over', 'lay', 'tile', 'under', 'atlas'}, 'Fur': set(), 'Img': set()}
+        left = {'Material': {'name', 'boxes'}, 'Mesh': {'pivot'}, 'More': {'bind', 'form', 'over', 'lay', 'tile', 'under', 'atlas'}, 'Fur': set(), 'Img': set()}
         for name, out in left.items():
             s.assertGreater(len(fields(name)), 4 - 2 * (name == 'More'))
             for f in fields(name):

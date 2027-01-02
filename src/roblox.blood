@@ -800,6 +800,8 @@ struct Sheets {
     known: [u64; 4],
 }
 
+const LATE: u64 = 1u64 << 40
+
 fn Sheets.none() -> Sheets {
     Sheets { made: [bleedner.bake.NONE; 4], known: [bleedner.bake.NONE; 4] }
 }
@@ -883,6 +885,8 @@ struct Out {
     /// The node over the bones of a character, and its skin; empty for none.
     top: str,
     skin: str,
+    extra: str,
+    late: Vec<Photo>,
 }
 
 /// Three numbers for the script.
@@ -1239,6 +1243,14 @@ fn Out.picture(mut w: Out, png: Vec<u8>) -> u64 {
 
 /// The texture `known`, or a new one with this picture if it is NONE.
 fn Out.texture(mut w: Out, s: Sheets, k: u64, mut photos: Vec<Photo>) -> u64 {
+    if s.known[k] >= LATE && s.known[k] != bleedner.bake.NONE {
+        let at = s.known[k] - LATE
+        if w.late[at].tex == bleedner.bake.NONE {
+            let png = w.late[at].png.clone()
+            w.late[at].tex = w.picture(png)
+        }
+        return w.late[at].tex
+    }
     if s.known[k] != bleedner.bake.NONE {
         return s.known[k]
     }
@@ -1367,7 +1379,8 @@ fn Out.piece(mut w: Out, name: str, v: bleedner.export.Shaded, mat: u64, at: ble
         bleedner.text.put6(mut w.accessors, bleedner.text.sep(), "{\"bufferView\":", b, ",\"componentType\":5126,\"count\":", v.pos.len(), ",\"type\":\"VEC4\"}")
         w.n_acc = w.n_acc + 2
     }
-    bleedner.text.put6(mut w.meshes, bleedner.text.sep(), "{\"name\":", bleedner.text.quoted(name, true), ",\"primitives\":[{\"attributes\":{\"POSITION\":", a, ",\"NORMAL\":")
+    let own = if w.extra.is_empty() { name.clone() } else { bleedner.text.cat2(name.clone(), "_Mesh") }
+    bleedner.text.put6(mut w.meshes, bleedner.text.sep(), "{\"name\":", bleedner.text.quoted(own, true), ",\"primitives\":[{\"attributes\":{\"POSITION\":", a, ",\"NORMAL\":")
     bleedner.text.put1(mut w.meshes, a + 1)
     if !v.uv.is_empty() {
         bleedner.text.put2(mut w.meshes, ",\"TEXCOORD_0\":", a + 2)
@@ -1380,7 +1393,7 @@ fn Out.piece(mut w: Out, name: str, v: bleedner.export.Shaded, mat: u64, at: ble
     if !shares.is_empty() {
         w.nodes.push(",\"skin\":0")
     }
-    bleedner.text.put2(mut w.nodes, Shift { p: at }, "}")
+    bleedner.text.put3(mut w.nodes, Shift { p: at }, w.extra.clone(), "}")
     w.grouped.push((group.clone(), w.n_mesh))
     w.n_mesh = w.n_mesh + 1
 }
@@ -1471,6 +1484,232 @@ fn Out.bones(mut w: Out, b: bleedner.rbxrig.Bones) {
     w.n_acc = w.n_acc + 1
 }
 
+fn Out.stream(mut w: Out, from: u64, count: u64, kind: str) -> u64 {
+    let v = w.view(from, 0)
+    bleedner.text.put8(mut w.accessors, bleedner.text.sep(), "{\"bufferView\":", v, ",\"componentType\":5126,\"count\":", count, ",\"type\":\"", kind.clone(), "\"")
+    w.n_acc = w.n_acc + 1
+    w.n_acc - 1
+}
+
+fn Out.expressions(mut w: Out, f: bleedner.facs.Face, b: bleedner.rbxrig.Bones) {
+    let n = f.poses.len() + 1
+    let from = w.bin.len()
+    for p in 0..n {
+        w.bin.push_u32_le((p.to_f64() / bleedner.facs.RATE).to_f32().to_bits())
+    }
+    let times = w.stream(from, n, "SCALAR")
+    bleedner.text.put3(mut w.accessors, ",\"min\":[0],\"max\":[", ((n - 1).to_f64() / bleedner.facs.RATE).to_f32().to_f64(), "]}")
+    let samplers = ""
+    let channels = ""
+    for j in 0..f.joints.len() + 1 {
+        for way in 0..2u64 {
+            from = w.bin.len()
+            for p in 0..n {
+                let (at, q) = bleedner.rbxrig.posed_face(b, f, j, p)
+                floats(mut w.bin, if way == 0 { at } else { q.v })
+                if way == 1 {
+                    w.bin.push_u32_le(q.w.to_f32().to_bits())
+                }
+            }
+            let to = w.stream(from, n, if way == 0 { "VEC3" } else { "VEC4" })
+            w.accessors.push("}")
+            bleedner.text.put6(mut samplers, bleedner.text.sep(), "{\"input\":", times, ",\"output\":", to, ",\"interpolation\":\"LINEAR\"}")
+            bleedner.text.put7(mut channels, bleedner.text.sep(), "{\"sampler\":", j * 2 + way, ",\"target\":{\"node\":", w.n_mesh + 1 + b.face + j, ",\"path\":", if way == 0 { "\"translation\"}}" } else { "\"rotation\"}}" })
+        }
+    }
+    bleedner.text.put5(mut w.skin, ",\"animations\":[{\"name\":\"FACS\",\"samplers\":[", samplers, "],\"channels\":[", channels, "]}]")
+}
+
+fn slots(s: Vec<bleedner.rig.Share>, b: bleedner.rbxrig.Bones) -> (Vec<[u64; 4]>, Vec<[f64; 4]>) {
+    let js: Vec<[u64; 4]> = bleedner.math.room(s.len())
+    let ws: Vec<[f64; 4]> = bleedner.math.room(s.len())
+    for x in s {
+        let to: [u64; 4] = [0; 4]
+        for e in 0..4u64 {
+            to[e] = if x.w[e] > 0.0 { b.slot[x.b[e].to_u64()] } else { 0 }
+        }
+        js.push(to)
+        ws.push(x.w)
+    }
+    (js, ws)
+}
+
+fn parted(p: Piece, f: bleedner.facs.Face, head: bool) -> Piece {
+    let one = bleedner.export.Shaded.none()
+    let own: Vec<bleedner.rig.Share> = Vec.new()
+    let to: Vec<u64> = bleedner.math.filled(p.v.pos.len(), bleedner.bake.NONE)
+    let t = 0u64
+    while t + 2 < p.v.idx.len() {
+        let c: [u64; 3] = [p.v.idx[t].to_u64(), p.v.idx[t + 1].to_u64(), p.v.idx[t + 2].to_u64()]
+        t += 3
+        if bleedner.facs.inside(p.s[c[0]], p.s[c[1]], p.s[c[2]], f.up, f.bones) != head {
+            continue
+        }
+        for i in c {
+            if to[i] == bleedner.bake.NONE {
+                to[i] = one.pos.len()
+                one.pos.push(p.v.pos[i])
+                one.nrm.push(p.v.nrm[i])
+                if !p.v.uv.is_empty() {
+                    one.uv.push(p.v.uv[i])
+                }
+                own.push(p.s[i])
+            }
+            one.idx.push(to[i].to_u32())
+        }
+    }
+    let count = one.idx.len() / 3
+    Piece { box: if count == 0 { (bleedner.math.V3.zero(), bleedner.math.V3.zero()) } else { bleedner.mesh.extent(one.pos) }, count, v: one, s: own }
+}
+
+struct Head {
+    piece: Piece,
+    runs: Vec<(u64, u64, u64)>,
+    whole: Vec<bool>,
+    taken: Vec<u64>,
+}
+
+fn Head.of(mut cuts: Vec<Cut>, f: bleedner.facs.Face) -> Head {
+    let h = Head { piece: Piece { box: (bleedner.math.V3.zero(), bleedner.math.V3.zero()), count: 0, v: bleedner.export.Shaded.none(), s: Vec.new() }, runs: Vec.new(), whole: bleedner.math.filled(cuts.len(), false), taken: bleedner.math.filled(cuts.len(), 0u64) }
+    for j in 0..cuts.len() {
+        if !f.parts[j] {
+            continue
+        }
+        let kept: Vec<Piece> = Vec.new()
+        let keys: Vec<(u64, u64)> = Vec.new()
+        let q = 0u64
+        for p in cuts[j].ps {
+            let was = cuts[j].keys[q]
+            q += 1
+            let (a, b) = (parted(p, f, true), parted(p, f, false))
+            if b.count > 0 {
+                keys.push(if a.count == 0 { was } else { mesh_key(b.v, b.box.0, [was.0, was.1, 0, 0, 0, 0, 0, 0, 0, 0]) })
+                kept.push(b)
+            }
+            if a.count == 0 {
+                continue
+            }
+            let base = h.piece.v.pos.len()
+            h.runs.push((j, base, base + a.v.pos.len()))
+            for i in 0..a.v.pos.len() {
+                h.piece.v.pos.push(a.v.pos[i])
+                h.piece.v.nrm.push(a.v.nrm[i])
+                h.piece.v.uv.push(if i < a.v.uv.len() { a.v.uv[i] } else { bleedner.math.V3.splat(0.5) })
+                h.piece.s.push(a.s[i])
+            }
+            for i in a.v.idx {
+                h.piece.v.idx.push(i + base.to_u32())
+            }
+            h.piece.count = h.piece.count + a.count
+            h.taken[j] += a.count
+        }
+        h.whole[j] = kept.is_empty()
+        cuts[j].ps = kept
+        cuts[j].keys = keys
+    }
+    h.piece.box = bleedner.mesh.extent(h.piece.v.pos)
+    h
+}
+
+fn Out.sheet_of(w: Out, s: Sheets, k: u64, photos: Vec<Photo>) -> bleedner.mesh.Img needs { std.tasks.Tasks } {
+    let im = bleedner.mesh.Img.default()
+    if s.known[k] != bleedner.bake.NONE && s.known[k] >= LATE {
+        let _ = bleedner.uv.decode_png(w.late[s.known[k] - LATE].png, k == 0, mut im)
+    } else if s.made[k] != bleedner.bake.NONE {
+        let _ = bleedner.uv.decode_png(photos[s.made[k]].png, k == 0, mut im)
+    }
+    im
+}
+
+fn byte_of(x: f64) -> u32 {
+    (bleedner.math.clamp(x, 0.0, 1.0) * 255.0).round().to_u32()
+}
+
+const CELL: u64 = 16
+
+fn Head.dressed(mut h: Head, mut w: Out, sheets: Vec<Sheets>, looks: Vec<Look>, mats: Vec<(f64, f64)>, photos: Vec<Photo>) -> (Sheets, bool) needs { std.tasks.Tasks } {
+    let order: Vec<u64> = Vec.new()
+    for (j, _, _) in h.runs {
+        if !order.contains(j) {
+            order.push(j)
+        }
+    }
+    let (pictured, flat): (Vec<u64>, Vec<u64>) = (Vec.new(), Vec.new())
+    let side = 0u64
+    let (bumps, holes) = (false, false)
+    for j in order {
+        if sheets[j].has(0) || sheets[j].has(1) || sheets[j].has(2) {
+            pictured.push(j)
+            for k in 0..3u64 {
+                let im = w.sheet_of(sheets[j], k, photos)
+                side = std.num.max(side, std.num.max(im.w, im.h))
+                holes = holes || k == 0 && im.cut > 0
+            }
+            bumps = bumps || sheets[j].has(1)
+        } else {
+            flat.push(j)
+        }
+    }
+    let grid = 1u64
+    while grid * grid < pictured.len() + if flat.is_empty() { 0 } else { 1 } {
+        grid += 1
+    }
+    let small = 1u64
+    while small * small < flat.len() {
+        small *= 2
+    }
+    side = if pictured.is_empty() { CELL * small } else { std.num.max(std.num.min(side, 2048 / grid), CELL * small) }
+    let wide = side * grid
+    let (color, bump, both): (Vec<u8>, Vec<u8>, Vec<u8>) = (Vec.new(), Vec.new(), Vec.new())
+    let layers: [Vec<u32>; 3] = [bleedner.math.filled(wide * wide, 0xff00_0000u32), bleedner.math.filled(wide * wide, 0xffff_8080u32), bleedner.math.filled(wide * wide, 0xff00_ff00u32)]
+    let spots: Vec<(u64, u64, u64)> = bleedner.math.filled(sheets.len(), (0u64, 0u64, side))
+    for at in 0..order.len() {
+        let j = order[at]
+        let has = pictured.contains(j)
+        let n = if has { side } else { side / small }
+        let i = 0u64
+        while (if has { pictured[i] } else { flat[i] }) != j {
+            i += 1
+        }
+        let (x0, y0) = if has { (i % grid * side, i / grid * side) } else { (pictured.len() % grid * side + i % small * n, pictured.len() / grid * side + i / small * n) }
+        spots[j] = (x0, y0, n)
+        for k in 0..3u64 {
+            let im = w.sheet_of(sheets[j], k, photos)
+            let c = looks[j].color
+            let one: u32 = if k == 0 { byte_of(bleedner.render.srgb(c.x)) | byte_of(bleedner.render.srgb(c.y)) << 8 | byte_of(bleedner.render.srgb(c.z)) << 16 | 0xff00_0000u32 } else if k == 1 { 0xffff_8080u32 } else { byte_of(mats[j].1) << 8 | byte_of(mats[j].0) << 16 | 0xff00_0000u32 }
+            for y in 0..n {
+                for x in 0..n {
+                    layers[k][(y0 + y) * wide + x0 + x] = if im.w == 0 { one } else { im.raw[y * im.h / n * im.w + x * im.w / n] | if holes && k == 0 && im.cut > 0 { 0u32 } else { 0xff00_0000u32 } }
+                }
+            }
+        }
+    }
+    for (j, from, to) in h.runs {
+        let (x0, y0, n) = spots[j]
+        for i in from..to {
+            let p = h.piece.v.uv[i]
+            let x = (x0.to_f64() + 0.5 + bleedner.math.clamp(p.x, 0.0, 1.0) * (n - 1).to_f64()) / wide.to_f64()
+            let y = (y0.to_f64() + 0.5 + (1.0 - bleedner.math.clamp(p.y, 0.0, 1.0)) * (n - 1).to_f64()) / wide.to_f64()
+            h.piece.v.uv[i] = bleedner.math.v3(x, 1.0 - y, 1.0)
+        }
+    }
+    let out = Sheets.none()
+    for k in 0..3u64 {
+        if k == 1 && !bumps {
+            continue
+        }
+        let ch: u64 = if k == 0 && holes { 4 } else { 3 }
+        let px: Vec<u8> = bleedner.math.room(wide * wide * ch)
+        for c in layers[k] {
+            for b in 0..ch {
+                px.push((c >> (b.to_u32() * 8) & 255).to_u8())
+            }
+        }
+        out.known[k] = w.picture(bleedner.export.png_small(wide, wide, ch, px))
+    }
+    (out, holes)
+}
+
 /// The path above group `g`.
 fn above(g: str) -> str {
     let i = g.len()
@@ -1496,7 +1735,7 @@ fn check(name: str, m: bleedner.mesh.Mesh, d: bleedner.math.V3, mut warn: Vec<st
         let at = r.open_at
         warn.push(bleedner.text.cat11("roblox: ", name.clone(), " is not closed (", r.boundary_edges + r.nonmanifold_edges, " open or shared edges, one at (", bleedner.text.fixed(at.x, 3), ",", bleedner.text.fixed(at.y, 3), ",", bleedner.text.fixed(at.z, 3), ")): close it with repair()"))
     }
-    if least >= 0.001 && least < SHORTEST {
+    if least >= 0.001 && least < SHORTEST - 0.0005 {
         warn.push(bleedner.text.cat5("roblox: ", name.clone(), " is only ", bleedner.text.fixed(least, 3), " studs thick and may flicker or vanish: make it 0.05 or more, or join it to another part"))
     }
     if d.max_comp() > LONGEST {
@@ -1809,7 +2048,7 @@ fn boxes(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, k: f64) -> Boxed
     let kinds = bleedner.collide.Kinds.new()
     let kind: Vec<(u64, bleedner.math.V3)> = Vec.new()
     let firsts: Vec<u64> = Vec.new()
-    if want.most > 0 {
+    if want.most > 0 || chosen.any(|i| sc.parts[i].1.mat.view().boxes > 1) {
         for i in chosen {
             let q = kinds.of(sc.parts[i].1)
             if q.0 == firsts.len() {
@@ -1828,8 +2067,9 @@ fn boxes(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, k: f64) -> Boxed
             }
             let m = sc.parts[firsts[j]].1
             let (lo, hi) = m.bbox()
-            let blocks: Vec<bleedner.collide.Block> = if m.faces.is_empty() || hi.sub(lo).mul(k).max_comp() < BUMPS { Vec.new() } else { bleedner.collide.cover(m, want.most, 1.0 / k, want.ramps) }
-            let left = if !blocks.is_empty() && blocks.len() >= want.most { bleedner.collide.uncovered(m, blocks, 1.0 / k) } else { 0.0 }
+            let most = bleedner.collide.most(m, want.most)
+            let blocks: Vec<bleedner.collide.Block> = if m.faces.is_empty() || most == 0 || hi.sub(lo).mul(k).max_comp() < BUMPS { Vec.new() } else { bleedner.collide.cover(m, most, 1.0 / k, want.ramps) }
+            let left = if !blocks.is_empty() && m.mat.view().boxes == 0 && blocks.len() >= most { bleedner.collide.uncovered(m, blocks, 1.0 / k) } else { 0.0 }
             some.push((j, blocks, left))
         }
         some
@@ -1849,6 +2089,7 @@ fn boxes(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, k: f64) -> Boxed
 
 pub struct Cover {
     pub name: str,
+    pub open: bool,
     pub blocks: Vec<bleedner.collide.Block>,
     pub stud: f64,
     pub told: Option<str>,
@@ -1869,7 +2110,7 @@ pub fn covers(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want) -> Vec<Cove
     let out: Vec<Cover> = Vec.new()
     for j in 0..chosen.len() {
         if !sc.parts[chosen[j]].1.faces.is_empty() {
-            out.push(Cover { name: names[j].clone(), blocks: boxed.of(j), stud: 1.0 / k, told: told[j].clone() })
+            out.push(Cover { name: names[j].clone(), open: sc.parts[chosen[j]].1.mat.view().boxes == 1, blocks: boxed.of(j), stud: 1.0 / k, told: told[j].clone() })
         }
     }
     out
@@ -2267,6 +2508,7 @@ fn dressed(plain: bleedner.mesh.Mesh, w: bleedner.bake.Worn) -> bool {
 
 fn cut_one(photo: Sheets, pivot: bleedner.math.V3, plain: bleedner.mesh.Mesh, worn: Vec<bleedner.bake.Worn>, known: Vec<[u64; 4]>, j: u64, k: f64, obj: bool, shares: Vec<bleedner.rig.Share>) -> Cut {
     let sheets = photo
+    let mt = plain.mat.view()
     let dressed = !obj && dressed(plain, worn[j])
     if dressed {
         sheets.known = known[worn[j].sheet]
@@ -2291,7 +2533,7 @@ fn cut_one(photo: Sheets, pivot: bleedner.math.V3, plain: bleedner.mesh.Mesh, wo
     let ps: Vec<Piece> = Vec.new()
     if !shares.is_empty() {
         // A cut would need bones for its new corners: these are split between triangles, and the corners there bend alike.
-        let ts = if dressed { worn[j].mesh.tri_mesh().1 } else { plain.tri_mesh().1 }
+        let ts = if dressed { worn[j].mesh.tri_mesh().1 } else if !mt.has_uv() && !mt.bound() { plain.even_mesh().1 } else { plain.tri_mesh().1 }
         for list in halves(s) {
             let one = bleedner.export.Shaded.none()
             let q = Soup.new()
@@ -2339,6 +2581,84 @@ fn picked(shares: Vec<bleedner.rig.Share>, from: Vec<u32>) -> Vec<bleedner.rig.S
     own
 }
 
+fn follow(mut shares: Vec<Vec<bleedner.rig.Share>>, j: u64, parts: u64, from: Vec<u32>) {
+    let q = j
+    while q < shares.len() {
+        shares[q] = picked(shares[q], from)
+        q += parts
+    }
+}
+
+const FEW: u64 = 400
+
+fn headroom(sc: bleedner.lang.Scene, made: Vec<bleedner.bake.Given>, shares: Vec<Vec<bleedner.rig.Share>>, f: bleedner.facs.Face) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    for j in 0..made.len() {
+        let heads = 0u64
+        let ts = if f.parts[j] { made[j].mesh(sc).tri_mesh().1 } else { Vec.new<[u32; 3]>() }
+        for t in ts {
+            if bleedner.facs.inside(shares[j][t[0].to_u64()], shares[j][t[1].to_u64()], shares[j][t[2].to_u64()], f.up, f.bones) {
+                heads += 1
+            }
+        }
+        out.push((heads, ts.len()))
+    }
+    out
+}
+
+fn fitted(sc: bleedner.lang.Scene, mut made: Vec<bleedner.bake.Given>, mut shares: Vec<Vec<bleedner.rig.Share>>, f: bleedner.facs.Face) -> Result<(), u64> {
+    let (tried, moved) = (made.clone(), shares.clone())
+    let first = 0u64
+    for _ in 0..6u64 {
+        let counts = headroom(sc, tried, moved, f)
+        let (all, small) = (0u64, 0u64)
+        for (n, _) in counts {
+            all += n
+            small += if n < FEW { n } else { 0 }
+        }
+        if first == 0 {
+            first = all
+        }
+        if all <= MOST {
+            made = tried
+            shares = moved
+            return .Ok(())
+        }
+        if small >= MOST {
+            break
+        }
+        let part = (MOST - small).to_f64() * 0.97 / (all - small).to_f64()
+        for j in 0..counts.len() {
+            if counts[j].0 < FEW {
+                continue
+            }
+            let from: Vec<u32> = Vec.new()
+            let less = tried[j].mesh(sc).to_owned()
+            match bleedner.decimate.decimate(mut less, std.f64.NAN, (counts[j].1.to_f64() * part).floor(), mut from) {
+                .Ok(r) => {
+                    if r.1 {
+                        return .Err(first)
+                    }
+                    tried[j].own = .Some(less)
+                    follow(mut moved, j, counts.len(), from)
+                },
+                .Err(_) => return .Err(first),
+            }
+        }
+    }
+    .Err(first)
+}
+
+struct Plan {
+    kind: Vec<(u64, bleedner.math.V3)>,
+    firsts: Vec<u64>,
+    was: Vec<u64>,
+    left: Vec<u64>,
+    known: Vec<Vec<(u64, u64)>>,
+    model: f64,
+    stuck: bool,
+}
+
 struct Slim {
     kind: Vec<(u64, bleedner.math.V3)>,
     all: Vec<Option<(bleedner.mesh.Mesh, Vec<u32>)>>,
@@ -2369,7 +2689,7 @@ fn slimmed(m: bleedner.mesh.Mesh, model: f64, goal: u64, known: Vec<(u64, u64)>)
     (out, from)
 }
 
-fn slim(sc: bleedner.lang.Scene, chosen: Vec<u64>, budget: u64) -> Slim needs { std.tasks.Tasks } {
+fn planned(sc: bleedner.lang.Scene, chosen: Vec<u64>, budget: u64) -> Plan needs { std.tasks.Tasks } {
     let kind: Vec<(u64, bleedner.math.V3)> = Vec.new()
     let firsts: Vec<u64> = Vec.new()
     let times: Vec<u64> = Vec.new()
@@ -2410,12 +2730,9 @@ fn slim(sc: bleedner.lang.Scene, chosen: Vec<u64>, budget: u64) -> Slim needs { 
         total += n * times[left.len()]
         left.push(n)
     }
-    let all: Vec<Option<(bleedner.mesh.Mesh, Vec<u32>)>> = Vec.new()
-    while all.len() < firsts.len() {
-        all.push(.None)
-    }
+    let was = left.clone()
     if total <= budget {
-        return Slim { kind, all, stuck: false }
+        return Plan { kind, firsts, was, left, known: Vec.new(), model, stuck: false }
     }
     let workers = std.num.max(1, std.num.min(std.tasks.Tasks.width(), firsts.len()))
     let next = std.sync.Atomic.new<u64>(0u64)
@@ -2461,16 +2778,33 @@ fn slim(sc: bleedner.lang.Scene, chosen: Vec<u64>, budget: u64) -> Slim needs { 
         left[j] = now
         taken[j] += 1
     }
+    let known: Vec<Vec<(u64, u64)>> = Vec.new()
+    for c in courses {
+        known.push(c.1.clone())
+    }
+    Plan { kind, firsts, was, left, known, model, stuck: total > budget }
+}
+
+fn slim(sc: bleedner.lang.Scene, chosen: Vec<u64>, budget: u64) -> Slim needs { std.tasks.Tasks } {
+    let plan = planned(sc, chosen, budget)
+    let all: Vec<Option<(bleedner.mesh.Mesh, Vec<u32>)>> = Vec.new()
+    while all.len() < plan.firsts.len() {
+        all.push(.None)
+    }
+    if plan.known.is_empty() {
+        return Slim { kind: plan.kind.clone(), all, stuck: false }
+    }
     let next = std.sync.Atomic.new<u64>(0u64)
+    let workers = std.num.max(1, std.num.min(std.tasks.Tasks.width(), plan.firsts.len()))
     let ready = std.tasks.run_workers(workers) { r: u64 =>
         let some: Vec<(u64, (bleedner.mesh.Mesh, Vec<u32>))> = Vec.new()
         loop {
             let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            if j >= firsts.len() {
+            if j >= plan.firsts.len() {
                 break
             }
-            if taken[j] > 0 {
-                some.push((j, slimmed(sc.parts[firsts[j]].1, model, left[j], courses[j].1)))
+            if plan.left[j] < plan.was[j] {
+                some.push((j, slimmed(sc.parts[plan.firsts[j]].1, plan.model, plan.left[j], plan.known[j])))
             }
         }
         some
@@ -2481,7 +2815,7 @@ fn slim(sc: bleedner.lang.Scene, chosen: Vec<u64>, budget: u64) -> Slim needs { 
             all[j] = .Some(m)
         }
     }
-    Slim { kind, all, stuck: total > budget }
+    Slim { kind: plan.kind.clone(), all, stuck: plan.stuck }
 }
 
 fn put_by(mut m: bleedner.mesh.Mesh, like: bleedner.mesh.Mesh, by: bleedner.math.V3) {
@@ -2505,6 +2839,10 @@ fn put_by(mut m: bleedner.mesh.Mesh, like: bleedner.mesh.Mesh, by: bleedner.math
     std.mem.swap(mut out, mut m)
 }
 
+fn drawn(sc: bleedner.lang.Scene, mt: bleedner.mesh.Material) -> bool {
+    mt.ti[0] != 0 && bleedner.text.starts(sc.tex[mt.ti[0].to_u64() - 1], bleedner.picture.NAMED)
+}
+
 fn prepared(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, rigged: bool, mut shares: Vec<Vec<bleedner.rig.Share>>) -> (Vec<bleedner.bake.Given>, Vec<(str, str)>, bool) needs { std.tasks.Tasks } {
     let k = scale_of(sc, want)
     // The look of all parts at once, before the scale: patterns are in the units of the script.
@@ -2522,7 +2860,7 @@ fn prepared(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, rigged: bool,
                 put_by(mut m, less.0, by)
                 one.own = .Some(m)
                 if rigged {
-                    shares[told.len()] = picked(shares[told.len()], less.1)
+                    follow(mut shares, told.len(), chosen.len(), less.1)
                 }
             }
         }
@@ -2537,7 +2875,7 @@ fn prepared(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, rigged: bool,
                         note.1 = " lost its shape when simplified: leave out --roblox-decimate to split it instead"
                     }
                     if rigged {
-                        shares[told.len()] = picked(shares[told.len()], from)
+                        follow(mut shares, told.len(), chosen.len(), from)
                     }
                 },
                 .Err(_) => {},
@@ -2546,7 +2884,7 @@ fn prepared(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, rigged: bool,
         }
         if want.pixels == 0 {
             let (lo, hi) = one.mesh(sc).bbox()
-            let size = if one.mesh(sc).mat.view().has_paint() { bleedner.bake.WIDE } else { bleedner.bake.size_for(hi.sub(lo).max_comp() * k) }
+            let size = if one.mesh(sc).mat.view().has_paint() || drawn(sc, one.mesh(sc).mat.view()) { bleedner.bake.WIDE } else { bleedner.bake.size_for(hi.sub(lo).max_comp() * k) }
             one.size = size
         }
         made.push(one)
@@ -2555,16 +2893,24 @@ fn prepared(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, rigged: bool,
     (made, told, slims.stuck)
 }
 
-pub fn tally(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, rigged: bool) -> (Vec<(str, u64)>, bool) needs { std.tasks.Tasks } {
+pub struct Tally {
+    pub each: Vec<(str, u64)>,
+    pub stuck: bool,
+    pieces: u64,
+    wrong: Vec<str>,
+}
+
+pub fn tally(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, rigged: bool) -> Tally needs { std.tasks.Tasks } {
     let shares: Vec<Vec<bleedner.rig.Share>> = Vec.new()
     let (made, _, stuck) = prepared(sc, chosen, want, false, mut shares)
-    let out: Vec<(str, u64)> = Vec.new()
+    let t = Tally { each: Vec.new(), stuck, pieces: 0, wrong: Vec.new() }
     let groups = groups_of(sc)
     for j in 0..chosen.len() {
         let m: view bleedner.mesh.Mesh = made[j].mesh(sc)
         let mt = m.mat.view()
         let baked = if mt.ti != [0u8; 6] { (mt.gl == 0 || mt.has_paint()) && !mt.own_sheet() } else { bleedner.bake.patterned(sc, mt) }
         let n = if baked || mt.has_uv() || mt.bound() { m.tri_mesh().1.len() } else { m.even_mesh().1.len() }
+        let parts = if m.faces.is_empty() { 0u64 } else { 1 }
         if n > MOST && !rigged {
             let one = m.to_owned()
             if baked {
@@ -2572,22 +2918,268 @@ pub fn tally(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, rigged: bool
                 mb[0].set(.None, bleedner.math.filled(n * 6, bleedner.math.V3.zero()))
             }
             let (_, pivot) = pivots(sc, chosen[j], groups.lookup(sc.parts[chosen[j]].0) ?? "", mut Map.new())
+            let c = cut_one(Sheets.none(), pivot, one, Vec.new(), Vec.new(), j, scale_of(sc, want), true, Vec.new())
+            let name = clean(sc.parts[chosen[j]].0)
             n = 0
-            for p in cut_one(Sheets.none(), pivot, one, Vec.new(), Vec.new(), j, scale_of(sc, want), true, Vec.new()).ps {
-                n += p.count
+            parts = c.ps.len()
+            for q in 0..parts {
+                n += c.ps[q].count
+                if c.ps[q].count > MOST {
+                    t.wrong.push(too_many(if parts > 1 { bleedner.text.cat3(name.clone(), "_", q + 1) } else { name.clone() }, c.ps[q].count))
+                }
+            }
+            if c.raw {
+                t.wrong.push(raw_cut(name))
             }
         }
-        out.push((sc.parts[chosen[j]].0.clone(), n))
+        t.pieces += parts
+        t.each.push((sc.parts[chosen[j]].0.clone(), n))
     }
-    (out, stuck)
+    t
+}
+
+fn too_many(name: str, n: u64) -> str {
+    bleedner.text.cat5("roblox: ", name.clone(), " still has ", n, " triangles, over Roblox's 20000: add --roblox-decimate or build it with fewer segments")
+}
+
+fn raw_cut(name: str) -> str {
+    bleedner.text.cat3("roblox: a cut through ", name.clone(), " could not be closed: it looks right, but its pieces are open inside; repair() it or lower its triangles")
+}
+
+const EMPTY: str = " is empty and left out"
+const HOLES: str = " has a picture with holes, which paint() fills: put the paint into the picture, or on a part without holes"
+const NO_UVS: str = " has a photo without UVs, which is left out: add unwrap() after its cuts and bevels"
+const OUTSIDE: str = " has UVs outside 0 to 1, which Roblox does not take: unwrap() it, or put the repeats in the picture"
+const STILLS: str = "roblox: skeletons and motion are left out: the parts are as in the first frame"
+const NO_CLIPS: str = "roblox: the skeleton is left out, for it has no clips: the parts stand as they are. clips(\"idle\", \"walk\") makes a character of them"
+
+fn of_part(name: str, what: str) -> str { bleedner.text.cat3("roblox: ", name.clone(), what.clone()) }
+
+fn crowded(np: u64, copies: u64, share: bool) -> Option<str> {
+    if np < MANY && copies < COPIES {
+        return .None
+    }
+    let line = bleedner.text.cat3("roblox: ", np, " MeshParts")
+    if copies * 10 >= np {
+        bleedner.text.put3(mut line, ", ", copies, " of them copies of others. The importer gives each copy a mesh of its own, which loads and is drawn as if it were new: export each kind once and place the copies in Studio")
+        if !share {
+            line.push(", or try --share-meshes")
+        }
+    } else {
+        line.push(" are many for one import: export the map in several files, and what repeats only once, to be copied in Studio")
+    }
+    .Some(line)
+}
+
+fn lampless(away: u64) -> str {
+    bleedner.text.cat3("roblox: ", away, " light()s are at no lamp and stay out: put a part that glows there, or light the place in Studio")
+}
+
+fn clashes(old: str, name: str) -> str {
+    bleedner.text.cat5("roblox: the name of ", old.clone(), " clashes with another part's, so it is ", name.clone(), " in the file: rename it")
+}
+
+fn strays(m: bleedner.mesh.Mesh) -> bool {
+    m.uvs().any(|t| t.x < -1e-4 || t.x > 1.0001 || t.y < -1e-4 || t.y > 1.0001)
+}
+
+pub fn foreseen(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, cast: Option<bleedner.rbxrig.Cast>, t: Tally) -> (Vec<str>, Vec<str>) needs { std.tasks.Tasks } {
+    let k = scale_of(sc, want)
+    let (warn, refused, log): (Vec<str>, Vec<str>, Vec<str>) = (Vec.new(), Vec.new(), Vec.new())
+    let names: Vec<str> = Vec.new()
+    let taken: Set<str> = Set.new()
+    for i in chosen {
+        let c = clean(sc.parts[i].0)
+        let name = free(c, taken)
+        if name != c {
+            warn.push(clashes(sc.parts[i].0, name))
+        }
+        let _ = taken.insert(bleedner.text.lower(name))
+        names.push(name)
+    }
+    let boxed = if cast.is_some() { Boxed { kind: Vec.new(), all: Vec.new() } } else { boxes(sc, chosen, want, k) }
+    let gaps = gaps_told(sc, chosen, names, boxed, want.gaps, k)
+    let bones = false
+    let faced = !want.still && chosen.any(|i| if sc.parts[i].1.form() is .Some(f) { bleedner.facs.shaped(f) } else { false })
+    if cast is .Some(ca) && !ca.takes.is_empty() && !ca.takes[0].poses.is_empty() && ca.takes[0].poses[0] is bleedner.lang.Value.Rig(rig) {
+        faced = faced || rig.view().who.height > 0.0
+    }
+    for j in 0..chosen.len() {
+        let m: view bleedner.mesh.Mesh = sc.parts[chosen[j]].1
+        if m.faces.is_empty() {
+            warn.push(of_part(names[j], EMPTY))
+            continue
+        }
+        let mt = m.mat.view()
+        let (lo, hi) = m.bbox()
+        bones = bones || mt.bind().is_some()
+        if !faced {
+            check(names[j], m, hi.sub(lo).mul(k), mut warn, mut refused)
+        }
+        if gaps[j] is .Some(line) {
+            warn.push(line.clone())
+        }
+        let photos = mt.ti != [0u8; 6]
+        if mt.has_paint() && sc.cut(mt).1 > 0.0 {
+            warn.push(of_part(names[j], HOLES))
+        }
+        if photos && mt.own_sheet() && strays(m) {
+            warn.push(of_part(names[j], OUTSIDE))
+        } else if photos && !mt.own_sheet() && mt.gl != 0 && !mt.has_paint() {
+            warn.push(of_part(names[j], NO_UVS))
+        }
+    }
+    for some in [refused, t.wrong.clone()] {
+        for w in some {
+            warn.push(w.clone())
+        }
+    }
+    if crowded(t.pieces, if boxed.kind.is_empty() { 0 } else { chosen.len() - boxed.all.len() }, want.share) is .Some(w) {
+        warn.push(w)
+    }
+    if cast is .Some(ca) {
+        let (_, wrong) = bleedner.rbxrig.own(ca, 0, k, "the clip", mut "")
+        for w in wrong {
+            warn.push(w.clone())
+        }
+    } else if sc.render.frames > 1.0 || !sc.clips.is_empty() {
+        warn.push(bleedner.text.st(STILLS))
+    } else if bones {
+        warn.push(bleedner.text.st(NO_CLIPS))
+    }
+    if want.lights && cast.is_none() && !sc.lights.is_empty() {
+        let (_, _, away) = lamps(sc, chosen, k)
+        if away > 0 {
+            log.push(lampless(away))
+        }
+    }
+    (warn, log)
+}
+
+pub fn to_fit(sc: bleedner.lang.Scene, chosen: Vec<u64>, budget: u64, each: Vec<(str, u64)>) -> str needs { std.tasks.Tasks } {
+    let all = gathered(each)
+    let sum = 0u64
+    for p in all {
+        sum += p.1
+    }
+    if budget == 0 || sum <= budget {
+        return ""
+    }
+    let (n, top, share) = (0u64, 0u64, 0.0f64)
+    while n < std.num.min(all.len(), 6) && share < 0.6 && (n == 0 || all[n].1 * 50 >= sum) {
+        top += all[n].1
+        n += 1
+        share = 1.0 - (sum - budget).to_f64() / top.to_f64()
+    }
+    let evenly = share < 0.05 || share < 0.6 && n < all.len() && all[n].1 * 50 >= sum
+    if evenly {
+        share = budget.to_f64() / sum.to_f64()
+        n = std.num.min(n, 4)
+    }
+    let line = "to fit, about: "
+    for i in 0..n {
+        bleedner.text.put6(mut line, if i > 0 { ", " } else { "" }, all[i].0.clone(), " ", all[i].1, " to ", rounded(all[i].1.to_f64() * share))
+    }
+    if evenly {
+        bleedner.text.put3(mut line, ", and the rest to ", bleedner.math.fmax((share * 100.0).floor(), 1.0), "%")
+    }
+    let plan = planned(sc, chosen, budget)
+    let after: Vec<(str, u64)> = Vec.new()
+    for j in 0..chosen.len() {
+        let q = plan.kind[j].0
+        after.push((each[j].0.clone(), if plan.was[q] == 0 { 0u64 } else { each[j].1 * plan.left[q] / plan.was[q] }))
+    }
+    let less: Map<str, u64> = Map.new()
+    let end = 0u64
+    for p in gathered(after) {
+        end += p.1
+        less.insert(p.0.clone(), p.1)
+    }
+    let (hard, keys): (Vec<(str, u64, u64)>, Vec<u64>) = (Vec.new(), Vec.new())
+    for p in all {
+        let left = less.lookup(p.0) ?? p.1
+        if p.1 >= 40 && left * 10 < p.1 * 6 {
+            keys.push(bleedner.math.fkey(left.to_f64() / p.1.to_f64()))
+            hard.push((p.0.clone(), p.1, left))
+        }
+    }
+    let order = bleedner.math.sort_order(keys)
+    for i in 0..std.num.min(order.len(), 3) {
+        let h = hard[order[i]]
+        bleedner.text.put6(mut line, if i > 0 { ", " } else { ". Left to the export these lose most: " }, h.0.clone(), " ", h.1, " to ", h.2)
+    }
+    if plan.stuck {
+        bleedner.text.put3(mut line, ". It comes down to ", end, " at the least")
+    }
+    line
+}
+
+fn rounded(x: f64) -> u64 {
+    let step = if x >= 1000.0 { 100.0 } else if x >= 100.0 { 10.0 } else { 1.0 }
+    ((x / step).floor() * step).to_u64()
 }
 
 /// The `chosen` parts of `sc` as a file (`obj`: OBJ, else GLB), and the script that goes beside it. What it did
 /// goes to the scene's log, and what is wrong to its warnings. `kept`: where baked pictures are. With `cast` they are one
 /// character, and at rest.
 pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: str, obj: bool, kept: bleedner.keep.Place, cast: Option<bleedner.rbxrig.Cast>) -> (Vec<u8>, str, Vec<str>) needs { std.tasks.Tasks, std.sys.Fs } {
+    let shaped = false
+    let bound = false
+    for i in chosen {
+        bound = bound || sc.parts[i].1.mat.view().bound()
+        if sc.parts[i].1.form() is .Some(f) {
+            shaped = shaped || bleedner.facs.shaped(f)
+        }
+    }
+    if cast.is_some() || obj || want.still || !shaped || bound {
+        return written(mut sc, chosen, want, path, obj, kept, cast)
+    }
+    let held: Vec<bleedner.mesh.Mesh> = Vec.new()
+    let takes: Vec<bleedner.export.Take> = Vec.new()
+    let (lo, hi) = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
+    for i in chosen {
+        held.push(sc.parts[i].1.clone())
+        let morph: Option<bleedner.export.Morphs> = .None
+        if sc.parts[i].1.form() is .Some(f) {
+            morph = .Some(bleedner.export.Morphs.of(f))
+            sc.parts[i].1.hold()
+            sc.parts[i].1.verts = f.base.clone()
+            sc.parts[i].1.drape(.None)
+        }
+        let (a, b) = sc.parts[i].1.bbox()
+        lo = lo.min(a)
+        hi = hi.max(b)
+        takes.push(bleedner.export.Take { name: sc.parts[i].0.clone(), rest: sc.parts[i].1.clone(), poses: Vec.new(), key: 0, path: Vec.new(), spread: [(0u64, 0.0), (0u64, 0.0), (0u64, 0.0)], morph })
+    }
+    let (wide, mid): (f64, f64) = (0.0, 0.0)
+    for t in takes {
+        if t.morph is .Some(_) {
+            let (a, b) = t.rest.bbox()
+            if b.x - a.x > wide {
+                wide = b.x - a.x
+                mid = (a.x + b.x) * 0.5
+            }
+        }
+    }
+    let foot = bleedner.math.v3(if mid.abs() < wide * 0.1 { 0.0 } else { mid }, (lo.y + hi.y) * 0.5, lo.z)
+    let rig = bleedner.rig.Rig.bare()
+    rig.names = "head"
+    rig.set(0, foot, bleedner.math.v3(foot.x, foot.y, hi.z), bleedner.rig.ROOT)
+    for t in mut takes {
+        t.poses.push(bleedner.lang.Value.Rig(Box.new(rig.clone())))
+    }
+    let idle = bleedner.lang.Clip.new("idle", 0.0, true)
+    idle.n = 1
+    let out = written(mut sc, chosen, want, path, obj, kept, .Some(bleedner.rbxrig.Cast { takes, spans: [idle], fps: 24 }))
+    for j in 0..chosen.len() {
+        std.mem.swap(mut sc.parts[chosen[j]].1, mut held[j])
+    }
+    out
+}
+
+fn written(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: str, obj: bool, kept: bleedner.keep.Place, cast: Option<bleedner.rbxrig.Cast>) -> (Vec<u8>, str, Vec<str>) needs { std.tasks.Tasks, std.sys.Fs } {
     let k = scale_of(sc, want)
-    let w = Out { obj, text: "# bleedner, in studs, Y up\n", base: [0, 0, 0], bin: Vec.new(), views: "", accessors: "", meshes: "", materials: "", nodes: "", images: "", textures: "", n_view: 0, n_mesh: 0, n_acc: 0, n_mat: 0, n_tex: 0, grouped: Vec.new(), data: "", top: "", skin: "" }
+    let w = Out { obj, text: "# bleedner, in studs, Y up\n", base: [0, 0, 0], bin: Vec.new(), views: "", accessors: "", meshes: "", materials: "", nodes: "", images: "", textures: "", n_view: 0, n_mesh: 0, n_acc: 0, n_mat: 0, n_tex: 0, grouped: Vec.new(), data: "", top: "", skin: "", extra: "", late: Vec.new() }
     let warn: Vec<str> = Vec.new()
     let refused: Vec<str> = Vec.new()
     let log: Vec<str> = Vec.new()
@@ -2602,8 +3194,48 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
     if cast is .Some(ca) {
         for t in ca.takes {
             if shares.len() < chosen.len() {
-                shares.push(bleedner.rbxrig.shares(t))
+                let some = bleedner.rbxrig.shares(t)
+                shares.push(if some.is_empty() { bleedner.math.filled(t.rest.verts.len(), bleedner.rig.Share { b: [0u8; 4], w: [1.0, 0.0, 0.0, 0.0] }) } else { some })
             }
+        }
+    }
+    let face: Option<bleedner.facs.Face> = .None
+    let caption = clean(bleedner.text.leaf(beside(path)[0..beside(path).len() - 5]))
+    let plain = shares.clone()
+    if cast is .Some(ca) {
+        face = bleedner.facs.found(ca.takes, ca.spans, ca.fps.to_f64(), caption, mut shares, k, if want.budget > 0 || want.simple { std.u64.MAX } else { MOST })
+    }
+    for some in plain {
+        shares.push(some.clone())
+    }
+    let (made, told, stuck) = prepared(sc, chosen, want, rigged, mut shares)
+    if face is .Some(f) && !f.joints.is_empty() {
+        match fitted(sc, mut made, mut shares, f) {
+            .Ok(_) => {
+                for j in 0..chosen.len() {
+                    let (was, now) = (sc.parts[chosen[j]].1.tri_mesh().1.len(), made[j].mesh(sc).tri_mesh().1.len())
+                    if f.parts[j] && now < was {
+                        told[j].0 = bleedner.text.cat4(" simplified from ", was, " to ", now)
+                    }
+                }
+            },
+            .Err(n) => {
+                face = .None
+                shares = shares[chosen.len()..shares.len()].to_vec()
+                warn.push(bleedner.text.cat5("roblox: the face has ", n, " triangles in one mesh, over Roblox's ", MOST, ", and loses its shape with fewer, so it stays still: detail=1, or a coarser remesh()"))
+            },
+        }
+    }
+    shares.truncate(chosen.len())
+    if face is .Some(f) {
+        for x in f.warn {
+            warn.push(x.clone())
+        }
+        for x in f.log {
+            log.push(x.clone())
+        }
+        if f.joints.is_empty() {
+            face = .None
         }
     }
     // The names of all parts first, so that no piece takes one of theirs.
@@ -2613,24 +3245,34 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
             let _ = taken.insert(bleedner.text.lower(n))
         }
     }
+    let titled = ""
+    if face is .Some(f) {
+        for n in 0..f.joints.len() + 1 {
+            let _ = taken.insert(bleedner.text.cat2("face_", n))
+        }
+        let _ = taken.insert(bleedner.text.lower(bleedner.facs.ROOT))
+        titled = free(bleedner.facs.MESH, taken)
+        let _ = taken.insert(bleedner.text.lower(titled))
+    }
     let names: Vec<str> = Vec.new()
+    let renamed: Vec<(bool, str)> = Vec.new()
     for i in chosen {
         let old = sc.parts[i].0.clone()
         let c = clean(old)
+        let looked_up = rigged && (bleedner.text.among(c, bleedner.rbxrig.SCRIPTS) || face.is_some() && bleedner.text.among(c, bleedner.facs.SCRIPTS))
         // A part and a bone of one name would be taken for each other.
-        if rigged && taken.contains(bleedner.text.lower(c)) && !names.contains(c) {
+        if looked_up || rigged && taken.contains(bleedner.text.lower(c)) && !names.contains(c) {
             c = bleedner.text.cat2(c, "_part")
         }
         let name = free(c, taken)
         if name != c {
-            warn.push(bleedner.text.cat5("roblox: the name of ", old, " clashes with another part's, so it is ", name.clone(), " in the file: rename it"))
-        } else if name != old {
-            log.push(bleedner.text.cat4("roblox: ", old, " is named ", name.clone()))
+            renamed.push((true, clashes(old, name)))
+        } else {
+            renamed.push((false, if name != old { bleedner.text.cat4("roblox: ", old, " is named ", name.clone()) } else { "" }))
         }
         let _ = taken.insert(bleedner.text.lower(name))
         names.push(name)
     }
-    let (made, told, stuck) = prepared(sc, chosen, want, rigged, mut shares)
     let known: Vec<[u64; 4]> = Vec.new()
     let worn: Vec<bleedner.bake.Worn> = Vec.new()
     let boxed = Boxed { kind: Vec.new(), all: Vec.new() }
@@ -2640,7 +3282,7 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
             let (parts, sheets) = if obj { (Vec.new<bleedner.bake.Worn>(), Vec.new<bleedner.bake.Sheet>()) } else { bleedner.bake.bake_all(sc, made, want.pixels > 0, kept) }
             Half { parts, sheets, boxed: Boxed { kind: Vec.new(), all: Vec.new() } }
         } else {
-            Half { parts: Vec.new(), sheets: Vec.new(), boxed: boxes(sc, chosen, want, k) }
+            Half { parts: Vec.new(), sheets: Vec.new(), boxed: if rigged { Boxed { kind: Vec.new(), all: Vec.new() } } else { boxes(sc, chosen, want, k) } }
         }
     }
     let sheets: Vec<bleedner.bake.Sheet> = Vec.new()
@@ -2661,7 +3303,10 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
             let q = 0u64
             while q < 4 {
                 let png: view Vec<u8> = if q == 0 { s.color } else if q == 1 { s.normal } else if q == 2 { s.both } else { s.glow }
-                if !png.is_empty() {
+                if !png.is_empty() && face.is_some() {
+                    at[q] = LATE + w.late.len()
+                    w.late.push(Photo { ti: 0, k: q, gl: false, by: (0.0, 0.0), png: png.to_owned(), tex: bleedner.bake.NONE })
+                } else if !png.is_empty() {
                     at[q] = w.picture(png)
                 }
                 q += 1
@@ -2677,8 +3322,13 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
     let cuts = cut_up(sc, chosen, names, made, worn, known, groups, k, obj, shares, mut pictures)
     let bones_of: Option<bleedner.rbxrig.Bones> = .None
     if cast is .Some(ca) {
-        bones_of = .Some(bleedner.rbxrig.bones(ca.takes[0], shares, k))
+        bones_of = .Some(bleedner.rbxrig.bones(ca.takes[0], shares, k, face))
     }
+    let head: Option<Head> = .None
+    if face is .Some(f) {
+        head = .Some(Head.of(mut cuts, f))
+    }
+    let joined = ""
     let gaps = gaps_told(sc, chosen, names, boxed, want.gaps, k)
     let np = 0u64
     let nb = 0u64
@@ -2704,8 +3354,23 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
         j += 1
         let was: view bleedner.mesh.Mesh = sc.parts[i].1
         if was.faces.is_empty() {
-            warn.push(bleedner.text.cat3("roblox: ", name, " is empty and left out"))
+            warn.push(of_part(name, EMPTY))
             continue
+        }
+        if head is .Some(h) && h.taken[j - 1] > 0 {
+            bleedner.text.put2(mut joined, if joined.is_empty() { "" } else { ", " }, sc.parts[i].0.clone())
+            if !told[j - 1].0.is_empty() && h.whole[j - 1] {
+                log.push(bleedner.text.cat3("roblox: ", sc.parts[i].0.clone(), told[j - 1].0.clone()))
+            }
+            if h.whole[j - 1] {
+                continue
+            }
+            bleedner.text.put3(mut joined, " (", h.taken[j - 1], " of its triangles)")
+        }
+        if renamed[j - 1].0 {
+            warn.push(renamed[j - 1].1.clone())
+        } else if !renamed[j - 1].1.is_empty() {
+            log.push(renamed[j - 1].1.clone())
         }
         bones = bones || bleedner.mesh.Material.bind(was.mat.view()).is_some()
         let g = if rigged { "" } else { groups.lookup(sc.parts[i].0) ?? "" }
@@ -2735,7 +3400,7 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
         let dressed = !obj && dressed(plain, worn[j - 1])
         let m: view bleedner.mesh.Mesh = if dressed { worn[j - 1].mesh } else { plain }
         if !obj && mt.has_paint() && sc.cut(mt).1 > 0.0 {
-            warn.push(bleedner.text.cat3("roblox: ", name.clone(), " has a picture with holes, which paint() fills: put the paint into the picture, or on a part without holes"))
+            warn.push(of_part(name, HOLES))
         }
         if !obj {
             if !(photos && bleedner.mesh.Material.own_sheet(mt)) {
@@ -2744,11 +3409,11 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
                         look = Look.of(m.mat.view())
                         look.thin = m.mat.view().cut == 2.0
                         if look.thin {
-                            warn.push(bleedner.text.cat3("roblox: ", name.clone(), " is clear with paint on it, which the alpha of its picture says: if it looks solid in Studio, set AlphaMode of its SurfaceAppearance to Transparency"))
+                            log.push(bleedner.text.cat3("roblox: ", name.clone(), " is clear with paint on it, which the alpha of its picture says: if it looks solid in Studio, set AlphaMode of its SurfaceAppearance to Transparency"))
                         }
                     }
                 } else if photos {
-                    warn.push(bleedner.text.cat3("roblox: ", name.clone(), " has a photo without UVs, which is left out: add unwrap() after its cuts and bevels"))
+                    warn.push(of_part(name, NO_UVS))
                 }
             }
         } else if photos || m.mat.view().sk > 0 || m.mat.view().has_paint() {
@@ -2757,7 +3422,7 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
         let sheets: view Sheets = cuts[j - 1].sheets
         let ps: view Vec<Piece> = cuts[j - 1].ps
         if cuts[j - 1].outside {
-            warn.push(bleedner.text.cat3("roblox: ", name.clone(), " has UVs outside 0 to 1, which Roblox does not take: unwrap() it, or put the repeats in the picture"))
+            warn.push(of_part(name, OUTSIDE))
         }
         let from = cuts[j - 1].from
         let raw = cuts[j - 1].raw
@@ -2780,22 +3445,9 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
             all = (all.0.min(pv.add(a)), all.1.max(pv.add(b)))
             total += ps[q].count
             if ps[q].count > MOST {
-                refused.push(bleedner.text.cat5("roblox: ", pn.clone(), " still has ", ps[q].count, " triangles, over Roblox's 20000: add --roblox-decimate or build it with fewer segments"))
+                refused.push(too_many(pn, ps[q].count))
             }
-            let js: Vec<[u64; 4]> = Vec.new()
-            let ws: Vec<[f64; 4]> = Vec.new()
-            if bones_of is .Some(b) {
-                for s in ps[q].s {
-                    let to: [u64; 4] = [0; 4]
-                    let e = 0u64
-                    while e < 4 {
-                        to[e] = if s.w[e] > 0.0 { b.slot[s.b[e].to_u64()] } else { 0 }
-                        e += 1
-                    }
-                    js.push(to)
-                    ws.push(s.w)
-                }
-            }
+            let (js, ws) = if bones_of is .Some(b) { slots(ps[q].s, b) } else { (Vec.new<[u64; 4]>(), Vec.new<[f64; 4]>()) }
             w.piece(pn, ps[q].v, mat, shift, pv, g, js, ws)
             let key = cuts[j - 1].keys[q]
             if same.lookup(key) is .Some(n) {
@@ -2844,12 +3496,52 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
         }
         if raw {
             line.push(", with open cuts")
-            warn.push(bleedner.text.cat3("roblox: a cut through ", name.clone(), " could not be closed: it looks right, but its pieces are open inside; repair() it or lower its triangles"))
+            warn.push(raw_cut(name))
         }
         if !blocks.is_empty() {
             bleedner.text.put3(mut line, ", ", blocks.len(), if blocks.len() == 1 { " collision box" } else { " collision boxes" })
         }
         log.push(line)
+    }
+    if head is .Some(h) && face is .Some(f) && bones_of is .Some(b) {
+        let h = h.clone()
+        let sheets: Vec<Sheets> = Vec.new()
+        let seen: Vec<Look> = Vec.new()
+        let mats: Vec<(f64, f64)> = Vec.new()
+        let cutoff = 0.0
+        for q in 0..chosen.len() {
+            let mt = made[q].mesh(sc).mat.view()
+            sheets.push(cuts[q].sheets)
+            seen.push(Look.of(mt))
+            mats.push((bleedner.math.clamp(mt.metallic, 0.0, 1.0), bleedner.math.clamp(mt.roughness, 0.0, 1.0)))
+            cutoff = bleedner.math.fmax(cutoff, sc.cut(mt).1)
+            if f.parts[q] && (seen[q].clear > 0.0 || seen[q].material == "Neon") {
+                warn.push(bleedner.text.cat5("roblox: ", sc.parts[chosen[q]].0.clone(), " is clear or glows, and ", titled.clone(), " has one look for all of the face: it comes solid there. Leave morph() and the face bones off it to keep it a part of its own"))
+            }
+        }
+        let (worn_by, holes) = h.dressed(mut w, sheets, seen, mats, pictures)
+        let look = Look { color: bleedner.math.V3.splat(1.0), material: "SmoothPlastic", clear: 0.0, shine: 0.0, thin: false }
+        let mat = w.material(titled, bleedner.mesh.Material.default_mat(), look, worn_by, mut pictures, false, if holes { if cutoff > 0.0 && cutoff <= 1.0 { cutoff } else { 0.5 } } else { 0.0 })
+        let (js, ws) = slots(h.piece.s, b)
+        bleedner.text.put5(mut w.extra, ",\"extras\":{\"RootFaceJoint\":", bleedner.text.quoted(b.joints[b.face].name, true), ",\"Frame0\":\"Neutral\"", "", "")
+        for p in 0..f.poses.len() {
+            bleedner.text.put5(mut w.extra, ",\"Frame", p + 1, "\":\"", f.poses[p].name.clone(), "\"")
+        }
+        w.extra.push("}")
+        let none = bleedner.math.V3.zero()
+        w.piece(titled, h.piece.v, mat, none, none, "", js, ws)
+        w.extra = ""
+        let (lo, hi) = h.piece.box
+        all = (all.0.min(lo), all.1.max(hi))
+        let shape = bleedner.text.cat2("", Nums { p: hi.sub(lo) })
+        let look_line = bleedner.text.cat2(hex(look.color), " SmoothPlastic 0 0 1")
+        entries.push(Entry { name: titled.clone(), shape: shapes.number(shape), look: looks.number(look_line), mid: lo.lerp(hi, 0.5), pivot: bleedner.text.cat2("a ", Coarse { p: none }) })
+        np += 1
+        sum += h.piece.count
+        if h.piece.count > heavy.0 {
+            heavy = (h.piece.count, titled.clone())
+        }
+        log.push(bleedner.text.cat8("roblox: ", titled.clone(), " ", sizes(hi.sub(lo)), " studs, ", h.piece.count, " triangles", if joined.is_empty() { "" } else { bleedner.text.cat2(", made of ", joined) }))
     }
     w.data.push(shapes.text)
     w.data.push(looks.text)
@@ -2882,16 +3574,7 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
     } else if want.budget == 0 && !dense.1.is_empty() {
         log.push(bleedner.text.cat5("roblox: ", dense.1.clone(), " has ", dense.0, " triangles, which is many for a part under 2 studs: --budget N simplifies the parts where it shows least, to N triangles in the whole file"))
     }
-    if np >= MANY || copies >= COPIES {
-        let line = bleedner.text.cat3("roblox: ", np, " MeshParts")
-        if copies * 10 >= np {
-            bleedner.text.put3(mut line, ", ", copies, " of them copies of others. The importer gives each copy a mesh of its own, which loads and is drawn as if it were new: export each kind once and place the copies in Studio")
-            if !want.share {
-                line.push(", or try --share-meshes")
-            }
-        } else {
-            line.push(" are many for one import: export the map in several files, and what repeats only once, to be copied in Studio")
-        }
+    if crowded(np, copies, want.share) is .Some(line) {
         warn.push(line)
     }
     if want.lights {
@@ -2914,22 +3597,25 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
             log.push(bleedner.text.cat5("roblox: ", more, " more parts or places that glow get no light: a model has at most ", LAMPS, ", the brightest"))
         }
         if away > 0 {
-            log.push(bleedner.text.cat3("roblox: ", away, " light()s are at no lamp and stay out: put a part that glows there, or light the place in Studio"))
+            log.push(lampless(away))
         }
     }
     if cast is .Some(ca) && bones_of is .Some(b) {
         w.bones(b)
+        if face is .Some(f) {
+            w.expressions(f, b)
+        }
         w.data.push(b.lines)
-        let (line, wrong) = bleedner.rbxrig.own(ca, 0, k, clean(bleedner.text.leaf(beside(path)[0..beside(path).len() - 5])), mut w.data)
+        let (line, wrong) = bleedner.rbxrig.own(ca, 0, k, caption, mut w.data)
         log.push(bleedner.text.cat5("roblox: a character with ", b.joints.len(), " bones, and ", if ca.spans.len() == 1 { "the clip " } else { "clips " }, line))
         log.push("roblox: for a published game, publish each clip to Roblox and write its number into its attribute AnimationId. In Studio they play without")
         for x in wrong {
             warn.push(x.clone())
         }
     } else if sc.render.frames > 1.0 || !sc.clips.is_empty() {
-        warn.push(bleedner.text.st("roblox: skeletons and motion are left out: the parts are as in the first frame"))
+        warn.push(bleedner.text.st(STILLS))
     } else if bones {
-        warn.push(bleedner.text.st("roblox: the skeleton is left out, for it has no clips: the parts stand as they are. clips(\"idle\", \"walk\") makes a character of them"))
+        warn.push(bleedner.text.st(NO_CLIPS))
     }
     let lua = beside(path)
     let title = clean(bleedner.text.leaf(path[0..lua.len() - 5]))
@@ -2949,7 +3635,8 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
     if rigged {
         head = head.replace("local TURN = nil\n", "local TURN = nil\nlocal HUMANOID = false\n").replace("scale, pivots, anchors and collision boxes.", "and scale, joins the parts to a HumanoidRootPart and makes the clips.").replace("If the collision boxes face", "With HUMANOID = true it gets a Humanoid, for Humanoid:MoveTo(); else an AnimationController, and stays anchored. If it faces")
     }
-    let script = bleedner.text.cat6("--[[ ", title.clone(), head, w.data.clone(), "]]\n", body.replace("@RIG@", if rigged { bleedner.rbxrig.character() } else { "" })).replace("@NAME@", title)
+    let joins = if !rigged { "" } else if face is .Some(f) { bleedner.facs.script(bleedner.rbxrig.character(), f, titled) } else { bleedner.rbxrig.character() }
+    let script = bleedner.text.cat6("--[[ ", title.clone(), head, w.data.clone(), "]]\n", body.replace("@RIG@", joins)).replace("@NAME@", title)
     if script.len() > 190000 {
         warn.push(bleedner.text.cat3("roblox: the .luau has ", script.len(), " characters and may be too long for Studio: lower --collide, or export the scene in several files"))
     } else if script.len() > 50000 {
@@ -3325,6 +4012,7 @@ Import the GLB in Studio, then paste prop.luau into the command bar: it sets col
  --gaps              look whether a player gets through where the boxes leave a part open, and say where; takes time in large scenes
  --collide N         most collision boxes for one part (default 16; 0 = none, and nothing collides)
  --collide-ramps     stairs get a ramp instead of steps
+                     One part by itself, in the script: leaves | collide("none"), sign | collide("box"), trunk | collide(8)
  --texture N         pixels a side of each picture, 16 to 4096 (default by size: 256 up to 5 studs, 512 up to 10, else 1024)
  --no-lights         no lights in the parts that glow
  --share-meshes      prop.luau gives copies the mesh of the first of them, so that Roblox can draw them together (not yet tried in Studio)
@@ -3335,5 +4023,7 @@ Import the GLB in Studio, then paste prop.luau into the command bar: it sets col
 Parts: one material each, closed, at least 0.05 and at most 2048 studs. group() makes Models, with its pivot=; pivot() sets a part's own, or else it is the middle of its base.
 Looks: patterns become pictures. transmission= is Glass, a glow Neon, metallic= 0.5 or more Metal, alpha= Transparency. Parts that glow by 0.5 or more light what is round them, at most 16 of them, the brightest; a light() point or spot in one goes there. Other lights, motion without a skeleton and the camera stay out.
 Characters: clips() (or frames) and parts that bind() bent make one skinned character, other parts stay out. Import with Rig Type Custom; the .luau adds a HumanoidRootPart and each clip as a KeyframeSequence, and plays idle, walk and run by speed. model:SetAttribute("Play","attack") plays one. 4 to 6 studs high is as tall as a player; clips stay on the spot (no path=, travel=).
+Faces: shapes named as Roblox's face poses make a head that talks and blinks (FaceControls): morph("JawDrop",to,0) opens the mouth, morph("EyeClosed",to,0) shuts both eyes, before bind(); also Pucker LipCornerPuller LipCornerDown LipStretcher InnerBrowRaiser BrowLowerer EyesLookLeft, Left.. or Right.. for one side. person() has them all. A head alone needs no skeleton.
+ In the game: model:SetAttribute("Talk","Hello there"), model:SetAttribute("Look","happy"|"sad"|"angry"|"surprised"|"scared"|"sleepy"|"wink"|"neutral"); it blinks by itself. Not yet tried in Studio
 In Studio clips play at once; a published game needs each published to Roblox, and its number in the clip's attribute AnimationId.
 A long .luau: put it in a ModuleScript in ServerStorage named as the file, and run the line at its top in the command bar."#;

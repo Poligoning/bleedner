@@ -1,0 +1,1443 @@
+namespace bleedner.forms
+
+pub const OPS: str = "symmetrize hull shrinkwrap loopcut"
+
+const MOST_FACES: u64 = 400000
+const LEVEL: f64 = 1e-6
+const STEEP: f64 = 0.2
+const MORE: u64 = 300
+const CELLS: f64 = 536870912.0
+const NOWHERE: u32 = 0xffff_ffff
+const FLAT: str = "hull: the points all lie in one plane, which holds no volume; give them thickness, as in extrude2d(points, 0.1) | hull()"
+
+pub fn made(name: str, mut a: bleedner.lang.Args, mut notes: Vec<str>) -> Result<bleedner.mesh.Mesh, str> needs { std.tasks.Tasks } {
+    let cloud: Option<Vec<bleedner.math.V3>> = .None
+    if bleedner.text.is("hull", name) && !a.pos.is_empty() && !bleedner.lang.is_meshes(a.pos[0]) {
+        cloud = bleedner.lang.to_pts3(a.pos[0])
+        if cloud.is_none() {
+            return .Err("hull: takes a part, a list of parts, or a list of points, all of one kind: [box(1), sphere(0.7)] | hull() or hull([(0,0,0),(1,0,0),(0,1,0),(0,0,1)])")
+        }
+    }
+    let m = if cloud is .Some(points) { of_points(points)? } else { a.base("part")? }
+    a.npos = std.num.max(a.npos, 1)
+    shaped(name, m, mut a, mut notes)
+}
+
+fn of_points(points: Vec<bleedner.math.V3>) -> Result<bleedner.mesh.Mesh, str> {
+    if points.len() < 4 {
+        return .Err(bleedner.text.cat3("hull: ", points.len(), " points hold no volume; give a part, a list of parts or 4 points or more that are not in one plane: hull([(0,0,0),(1,0,0),(0,1,0),(0,0,1)])"))
+    }
+    if points.all({ p => p.to(points[0]) == 0.0 }) {
+        return .Err(FLAT)
+    }
+    let m = bleedner.mesh.Mesh.new()
+    m.verts = points.clone()
+    m.faces.push(bleedner.math.iota32(points.len().to_u32()))
+    .Ok(m)
+}
+
+fn shaped(name: str, m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args, mut notes: Vec<str>) -> Result<bleedner.mesh.Mesh, str> needs { std.tasks.Tasks } {
+    let op = bleedner.lang.pick(name, OPS)
+    let (axis, far) = if op == 0 { side_of(mut a)? } else { (0u64, false) }
+    let onto = if op == 2 { a.mesh(1, "onto")? } else { bleedner.mesh.Mesh.new() }
+    let offset = if op == 2 { a.num(2, "offset", 0.0) } else { 0.0 }
+    let way: Option<bleedner.lang.Value> = if op == 3 { a.get(1, "axis") } else { .None }
+    if op == 3 && way.is_none() {
+        way = a.get(1, "edges")
+    }
+    let n = if op == 3 { a.num(2, "n", 1.0) } else { 1.0 }
+    if !a.bad.is_empty() {
+        return .Err(a.bad.clone())
+    }
+    a.unknown()?
+    if !(n >= 1.0 && n <= 200.0 && n == n.floor()) {
+        return .Err("loopcut: n= is how many rings to add, a whole number from 1 to 200; write part | loopcut(z, n=3)")
+    }
+    if !offset.is_finite() {
+        return .Err("shrinkwrap: offset= must be finite; write part | shrinkwrap(body, offset=0.01)")
+    }
+    if m.faces.is_empty() {
+        return .Ok(m.dup())
+    }
+    let size = span(name, m)?
+    match op {
+        0 => symmetrize(m, axis, far, size),
+        1 => hull(m, size, mut notes),
+        2 => shrinkwrap(m, onto, offset, size),
+        _ => match way {
+            .Some(bleedner.lang.Value.Sym(w)) | .Some(bleedner.lang.Value.Str(w)) if bleedner.lang.pick(w, "x y z") < 3 => cut_across(m, bleedner.lang.pick(w, "x y z"), n.to_u64(), size, mut notes),
+            .Some(bleedner.lang.Value.Rule(r)) if r.view().edges => cut_rings(m, r.view(), n.to_u64(), size, mut notes),
+            _ => .Err("loopcut: say where the rings go: an axis they lie across, loopcut(z, n=3), or an edge they cross, loopcut(edges(near=(0,-1,0)), n=3)"),
+        },
+    }
+}
+
+fn side_of(mut a: bleedner.lang.Args) -> Result<(u64, bool), str> {
+    match a.get(1, "axis") {
+        .Some(bleedner.lang.Value.Sym(w)) | .Some(bleedner.lang.Value.Str(w)) if bleedner.lang.pick(w, "x y z +x +y +z -x -y -z") < 9 => {
+            let k = bleedner.lang.pick(w, "x y z +x +y +z -x -y -z")
+            .Ok((k % 3, k > 5))
+        }
+        _ => .Err("symmetrize: say which half stays: symmetrize(x) keeps the +x half and mirrors it to -x, symmetrize(\"-x\"), in quotes, keeps the -x half; also y and z"),
+    }
+}
+
+fn span(name: str, m: bleedner.mesh.Mesh) -> Result<f64, str> {
+    for p in m.verts {
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            return .Err(bleedner.text.cat2(name.clone(), ": the part has points that are no numbers; make it again without dividing by 0"))
+        }
+    }
+    let (lo, hi) = m.bbox()
+    let size = hi.sub(lo).len()
+    if !size.is_finite() || size > 1e12 || size < 1e-9 {
+        return .Err(bleedner.text.cat2(name.clone(), ": the part is too large or too small for this; scale() it first"))
+    }
+    .Ok(size)
+}
+
+fn unpainted(name: str, call: str, m: bleedner.mesh.Mesh) -> Result<(), str> {
+    if bleedner.render.marked(m.mat.view()) {
+        return .Err(bleedner.text.cat4(name.clone(), ": paint() stays where it was put and would not follow; write part | ", call.clone(), " | paint(...)"))
+    }
+    .Ok(())
+}
+
+fn resting(name: str, call: str, m: bleedner.mesh.Mesh, size: f64) -> Result<Vec<bleedner.rig.Share>, str> {
+    if m.form().is_some() {
+        return .Err(bleedner.text.cat4(name.clone(), ": the part has shapes of morph() already, which are for its points as they were; write part | ", call.clone(), " | morph(...)"))
+    }
+    let shares: Vec<bleedner.rig.Share> = Vec.new()
+    if m.mat.view().bind() is .Some(b) && b.mark == bleedner.rig.mark(m.verts, 0) && b.rest.len() == m.verts.len() {
+        for i in 0..m.verts.len() {
+            if b.rest[i].p.to(m.verts[i]) > size * 1e-6 {
+                return .Err(bleedner.text.cat4(name.clone(), ": the part is bent by a pose already; shape it at rest and bend it after that: part | ", call.clone(), " | bind(pose)"))
+            }
+            shares.push(b.rest[i].s)
+        }
+    }
+    .Ok(shares)
+}
+
+fn rebound(mut m: bleedner.mesh.Mesh, shares: Vec<bleedner.rig.Share>) {
+    if !shares.is_empty() && m.mat.view().bind() is .Some(b) {
+        let rest: Vec<bleedner.rig.Rest> = bleedner.math.room(m.verts.len())
+        for i in 0..m.verts.len() {
+            rest.push(bleedner.rig.Rest { p: m.verts[i], s: shares[i] })
+        }
+        m.hold()
+        let key = bleedner.rig.mark(m.verts, b.key)
+        bleedner.rig.bend(mut m, key, move rest, b.rig.clone())
+    }
+}
+
+struct Knife {
+    m: bleedner.mesh.Mesh,
+    shares: Vec<bleedner.rig.Share>,
+}
+
+fn Knife.add(mut k: Knife, of: Vec<(u32, f64)>) -> u32 {
+    let p = bleedner.math.V3.zero()
+    for (v, part) in of {
+        p = p.add(k.m.verts[v.to_u64()].mul(part))
+    }
+    if !k.shares.is_empty() {
+        let some: Vec<(u64, f64)> = Vec.new()
+        for (v, part) in of {
+            let s = k.shares[v.to_u64()]
+            for j in 0..4 {
+                if s.w[j] > 0.0 {
+                    some.push((s.b[j].to_u64(), s.w[j] * part))
+                }
+            }
+        }
+        k.shares.push(bleedner.rig.gathered(some))
+    }
+    k.m.add_vert(p)
+}
+
+fn Knife.triangles(mut k: Knife, f: Vec<u32>) -> Vec<Vec<u32>> {
+    let one = bleedner.mesh.Mesh.new()
+    for v in f {
+        one.verts.push(k.m.verts[v.to_u64()])
+    }
+    one.faces.push(bleedner.math.iota(f.len()).map { i => i.to_u32() })
+    let (vs, ts) = one.tri_mesh()
+    let ids = f.clone()
+    while ids.len() < vs.len() {
+        ids.push(k.add(f.map { v => (v, 1.0 / f.len().to_f64()) }))
+    }
+    ts.map { t => [ids[t[0].to_u64()], ids[t[1].to_u64()], ids[t[2].to_u64()]].to_vec() }
+}
+
+fn crossing(f: Vec<u32>, sides: Vec<f64>) -> (bool, bool) {
+    let (above, below) = (false, false)
+    let (turns, odd) = (0u64, false)
+    for i in 0..f.len() {
+        let s = sides[f[i].to_u64()]
+        let next = sides[f[(i + 1) % f.len()].to_u64()]
+        above = above || s > 0.0
+        below = below || s < 0.0
+        if s == 0.0 {
+            let last = sides[f[(i + f.len() - 1) % f.len()].to_u64()]
+            odd = odd || !(last * next < 0.0)
+            turns += 1
+        } else if s * next < 0.0 {
+            turns += 1
+        }
+    }
+    (above && below, !odd && turns == 2)
+}
+
+fn Knife.cut(mut k: Knife, axis: u64, at: f64, mut sides: Vec<f64>) {
+    let made: Map<u64, u32> = Map.new()
+    let todo: Vec<Vec<u32>> = std.mem.take(mut k.m.faces)
+    let done: Vec<Vec<u32>> = bleedner.math.room(todo.len())
+    let i = 0u64
+    while i < todo.len() {
+        let f: Vec<u32> = std.mem.take(mut todo[i])
+        i += 1
+        let (both, plain) = crossing(f, sides)
+        if !both {
+            done.push(move f)
+            continue
+        }
+        if !plain {
+            for t in move k.triangles(f) {
+                todo.push(t)
+            }
+            while sides.len() < k.m.verts.len() {
+                sides.push(k.m.verts[sides.len()].axis(axis) - at)
+            }
+            continue
+        }
+        let (high, low): (Vec<u32>, Vec<u32>) = (Vec.new(), Vec.new())
+        for j in 0..f.len() {
+            let (v, w) = (f[j], f[(j + 1) % f.len()])
+            let (s, t) = (sides[v.to_u64()], sides[w.to_u64()])
+            if s >= 0.0 { high.push(v) }
+            if s <= 0.0 { low.push(v) }
+            if s * t < 0.0 {
+                let e = bleedner.math.ekey(v, w)
+                let c = made.get_cloned(e).unwrap_or(NOWHERE)
+                if c == NOWHERE {
+                    let (a, b) = if s < 0.0 { (v, w) } else { (w, v) }
+                    let (x, y) = (sides[a.to_u64()], sides[b.to_u64()])
+                    let part = x / (x - y)
+                    c = k.add([(a, 1.0 - part), (b, part)].to_vec())
+                    k.m.verts[c.to_u64()] = bleedner.ops.put(k.m.verts[c.to_u64()], axis, at)
+                    sides.push(0.0)
+                    made.insert(e, c)
+                }
+                high.push(c)
+                low.push(c)
+            }
+        }
+        done.push(move high)
+        done.push(move low)
+    }
+    k.m.faces = move done
+}
+
+fn Knife.sides(k: Knife, axis: u64, at: f64, near: f64) -> Vec<f64> {
+    k.m.verts.map { p => if (p.axis(axis) - at).abs() <= near { 0.0 } else { p.axis(axis) - at } }
+}
+
+fn symmetrize(m: bleedner.mesh.Mesh, axis: u64, far: bool, size: f64) -> Result<bleedner.mesh.Mesh, str> {
+    let letter = bleedner.text.nth("x y z", axis)
+    let call = if far { bleedner.text.cat3("symmetrize(\"-", letter.clone(), "\")") } else { bleedner.text.cat3("symmetrize(", letter.clone(), ")") }
+    if bleedner.render.marked(m.mat.view()) {
+        return .Err(bleedner.text.cat5("symmetrize: paint() would stay on one side; write part | ", call.clone(), " | paint(..., mirror=", letter.clone(), ")"))
+    }
+    if !resting("symmetrize", call, m, size)?.is_empty() {
+        return .Err(bleedner.text.cat3("symmetrize: bind() gave the points to the bones of their own side; write part | ", call.clone(), " | bind(...)"))
+    }
+    let closed = bleedner.mesh.is_watertight(m)
+    let k = Knife { m: m.dup(), shares: Vec.new() }
+    let sides = k.sides(axis, 0.0, size * 1e-7)
+    for i in 0..sides.len() {
+        if sides[i] == 0.0 {
+            k.m.verts[i] = bleedner.ops.put(k.m.verts[i], axis, 0.0)
+        }
+    }
+    k.cut(axis, 0.0, mut sides)
+    let way = if far { -1.0 } else { 1.0 }
+    k.m.faces.retain { f => f.any { v => sides[v.to_u64()] * way > 0.0 } }
+    if k.m.faces.is_empty() {
+        let other = if far { letter.clone() } else { bleedner.text.cat3("\"-", letter.clone(), "\"") }
+        return .Err(bleedner.text.cat7("symmetrize: nothing of the part is on the ", if far { "-" } else { "+" }, letter.clone(), " side; write part | symmetrize(", other, ")", ""))
+    }
+    let Knife { m: half, .. } = move k
+    bleedner.csg.drop_unused(mut half)
+    let other = half.transformed(bleedner.math.Mat.scale(bleedner.math.V3.splat(1.0).sub(bleedner.math.AXES[axis].mul(2.0))))
+    half.uv_with(other)
+    if half.mat.view().bound() {
+        let none: Option<bleedner.rig.Bind> = .None
+        let look = half.mat.view_of_mut()
+        look[0].swap_bind(mut none)
+    }
+    let count = half.verts.len()
+    half.take(mut other)
+    for f in mut half.faces {
+        for v in mut f {
+            let i = v.to_u64()
+            if i >= count && half.verts[i - count].axis(axis) == 0.0 {
+                v = (i - count).to_u32()
+            }
+        }
+    }
+    bleedner.csg.drop_unused(mut half)
+    if closed && !bleedner.mesh.is_watertight(half) {
+        bleedner.csg.split_nonmanifold(mut half)
+        if !bleedner.mesh.is_watertight(half) {
+            return .Err(bleedner.text.cat5("symmetrize: the part only touches ", letter.clone(), " = 0 in places and does not close there; move() it by a hair along ", letter.clone(), " first"))
+        }
+    }
+    .Ok(half)
+}
+
+fn cut_across(m: bleedner.mesh.Mesh, axis: u64, n: u64, size: f64, mut notes: Vec<str>) -> Result<bleedner.mesh.Mesh, str> {
+    let letter = bleedner.text.nth("x y z", axis)
+    let shares = resting("loopcut", bleedner.text.cat5("loopcut(", letter.clone(), ", n=", n, ")"), m, size)?
+    let (lo, hi) = m.bbox()
+    let (from, to) = (lo.axis(axis), hi.axis(axis))
+    if to - from < size * LEVEL {
+        return .Err(bleedner.text.cat4("loopcut: the part is flat along ", letter.clone(), ", so no ring fits across it; write another axis than ", letter.clone()))
+    }
+    let k = Knife { m: m.dup(), shares }
+    let near = bleedner.math.fmax(bleedner.math.fmin(size * LEVEL, (to - from) / (n + 1).to_f64() * 1e-3), bleedner.math.fmax(from.abs(), to.abs()) * 1e-15)
+    let (there, gaps) = (0u64, 0u64)
+    for i in 1..n + 1 {
+        let at = from + (to - from) * i.to_f64() / (n + 1).to_f64()
+        let sides = k.sides(axis, at, near)
+        let before = k.m.faces.len()
+        let on = sides.any { s => s == 0.0 }
+        k.cut(axis, at, mut sides)
+        if k.m.faces.len() == before {
+            if on { there += 1 } else { gaps += 1 }
+        }
+        if k.m.faces.len() > MOST_FACES {
+            return .Err(too_many(n))
+        }
+    }
+    if there + gaps > 0 {
+        let why = bleedner.text.cat2(if there > 0 { bleedner.text.cat2(there, " would lie where the part has points already") } else { "" }, if gaps > 0 { bleedner.text.cat3(if there > 0 { " and " } else { "" }, gaps, " where there is nothing of it") } else { "" })
+        let said = bleedner.text.cat8("loopcut: ", n - there - gaps, " of ", n, " rings added across ", letter.clone(), ", as ", bleedner.text.cat2(why, "; write another n="))
+        if there + gaps == n {
+            return .Err(said)
+        }
+        notes.push(said)
+    }
+    k.finish(m)
+}
+
+fn Knife.finish(move k: Knife, m: bleedner.mesh.Mesh) -> Result<bleedner.mesh.Mesh, str> {
+    let Knife { m: out, shares } = move k
+    if bleedner.mesh.is_watertight(m) && !bleedner.mesh.is_watertight(out) {
+        return .Err("loopcut: the part does not stay closed when cut there; clean() it first, or write another n=")
+    }
+    rebound(mut out, shares)
+    .Ok(out)
+}
+
+fn too_many(n: u64) -> str {
+    bleedner.text.cat5("loopcut: n=", n, " would make more than ", MOST_FACES, " faces; write a smaller n=, or decimate() the part first")
+}
+
+fn on_line(p: bleedner.math.V3, a: bleedner.math.V3, b: bleedner.math.V3, near: f64) -> bool {
+    bleedner.sculpt.on_side(p, a, b).to(p) <= near
+}
+
+fn picked_edges(m: bleedner.mesh.Mesh, r: bleedner.inset.Rule, size: f64, mut notes: Vec<str>) -> Result<Vec<u64>, str> {
+    let lines = bleedner.ops.pick_edges(m, r, mut notes)?
+    let grid = bleedner.csg.Grid.new(lines.map { l => (l.0.min(l.1), l.0.max(l.1)) })
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = Vec.new()
+    let some: Vec<u32> = Vec.new()
+    for f in m.faces {
+        for i in 0..f.len() {
+            let (v, w) = (f[i], f[(i + 1) % f.len()])
+            let e = bleedner.math.ekey(v, w)
+            if seen.insert(e) {
+                let (p, q) = (m.verts[v.to_u64()], m.verts[w.to_u64()])
+                let near = bleedner.math.fmin(size * 1e-5, p.to(q) * 0.01)
+                grid.query(p.min(q), p.max(q), near, mut some)
+                let on = some.any { j => on_line(p, lines[j.to_u64()].0, lines[j.to_u64()].1, near) && on_line(q, lines[j.to_u64()].0, lines[j.to_u64()].1, near) }
+                if on {
+                    out.push(e)
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+struct Rings {
+    n: u64,
+    first: Map<u64, u32>,
+}
+
+fn Rings.along(r: Rings, v: u32, w: u32, i: u64) -> u32 {
+    if i == 0 {
+        return v
+    }
+    if i > r.n {
+        return w
+    }
+    let start = r.first.get_cloned(bleedner.math.ekey(v, w)).unwrap_or(0)
+    start + (if v < w { i - 1 } else { r.n - i }).to_u32()
+}
+
+fn cut_rings(m: bleedner.mesh.Mesh, rule: bleedner.inset.Rule, n: u64, size: f64, mut notes: Vec<str>) -> Result<bleedner.mesh.Mesh, str> {
+    let shares = resting("loopcut", bleedner.text.cat3("loopcut(edges(...), n=", n, ")"), m, size)?
+    let hit = picked_edges(m, rule, size, mut notes)?
+    let faces_at: Map<u64, (u32, u32)> = Map.new()
+    let four = bleedner.math.filled(m.faces.len(), false)
+    for i in 0..m.faces.len() {
+        let f: view Vec<u32> = m.faces[i]
+        four[i] = f.len() == 4 && bleedner.mesh.face_is_convex(m, f)
+        for j in 0..f.len() {
+            let e = bleedner.math.ekey(f[j], f[(j + 1) % f.len()])
+            let (a, _) = faces_at.get_cloned(e).unwrap_or((NOWHERE, NOWHERE))
+            faces_at.insert(e, if a == NOWHERE { (i.to_u32(), NOWHERE) } else { (a, i.to_u32()) })
+        }
+    }
+    let marked: Set<u64> = Set.new()
+    let todo: Vec<u64> = Vec.new()
+    for e in hit {
+        let (a, b) = faces_at.get_cloned(e).unwrap_or((NOWHERE, NOWHERE))
+        let starts = a != NOWHERE && four[a.to_u64()] || b != NOWHERE && four[b.to_u64()]
+        if starts && marked.insert(e) { todo.push(e) }
+    }
+    if !todo.is_empty() && todo.len() < hit.len() {
+        notes.push(bleedner.text.cat5("loopcut: rings start at ", todo.len(), " of the ", hit.len(), " edges; the others have no face of four corners beside them, so cut across with an axis there: loopcut(z, n=3)"))
+    }
+    let crossed = 0u64
+    let at = 0u64
+    while at < todo.len() {
+        let e = todo[at]
+        at += 1
+        let (a, b) = faces_at.get_cloned(e).unwrap_or((NOWHERE, NOWHERE))
+        for i in [a, b] {
+            if i != NOWHERE && four[i.to_u64()] {
+                crossed += 1
+                let f: view Vec<u32> = m.faces[i.to_u64()]
+                for j in 0..4 {
+                    if bleedner.math.ekey(f[j], f[(j + 1) % 4]) == e {
+                        let o = bleedner.math.ekey(f[(j + 2) % 4], f[(j + 3) % 4])
+                        if marked.insert(o) { todo.push(o) }
+                    }
+                }
+            }
+        }
+    }
+    if crossed == 0 {
+        return .Err("loopcut: that edge has no face of four corners beside it, so no ring starts there; cut straight across with an axis: part | loopcut(z, n=3)")
+    }
+    if crossed * (n + 1) > MOST_FACES {
+        return .Err(too_many(n))
+    }
+    let k = Knife { m: m.dup(), shares }
+    let r = Rings { n, first: Map.new() }
+    for e in todo {
+        let (v, w) = ((e >> 32).to_u32(), (e & 0xffff_ffff).to_u32())
+        let (v, w) = if v < w { (v, w) } else { (w, v) }
+        r.first.insert(e, k.m.verts.len().to_u32())
+        for i in 1..n + 1 {
+            let part = i.to_f64() / (n + 1).to_f64()
+            let _ = k.add([(v, 1.0 - part), (w, part)].to_vec())
+        }
+    }
+    k.m.faces.clear()
+    for i in 0..m.faces.len() {
+        let f: view Vec<u32> = m.faces[i]
+        if four[i] {
+            k.grid(f, r, marked)
+        } else {
+            let ring: Vec<u32> = Vec.new()
+            for j in 0..f.len() {
+                let (v, w) = (f[j], f[(j + 1) % f.len()])
+                ring.push(v)
+                if marked.contains(bleedner.math.ekey(v, w)) {
+                    for s in 1..n + 1 {
+                        ring.push(r.along(v, w, s))
+                    }
+                }
+            }
+            k.m.faces.push(move ring)
+        }
+        if k.m.faces.len() > MOST_FACES {
+            return .Err(too_many(n))
+        }
+    }
+    k.finish(m)
+}
+
+fn Knife.grid(mut k: Knife, f: Vec<u32>, r: Rings, marked: Set<u64>) {
+    let (a, b, c, d) = (f[0], f[1], f[2], f[3])
+    let wide = if marked.contains(bleedner.math.ekey(a, b)) { r.n + 1 } else { 1 }
+    let high = if marked.contains(bleedner.math.ekey(b, c)) { r.n + 1 } else { 1 }
+    let at: Vec<u32> = Vec.new()
+    for j in 0..high + 1 {
+        for i in 0..wide + 1 {
+            at.push(if j == 0 || j == high {
+                let (v, w) = if j == 0 { (a, b) } else { (d, c) }
+                if i == 0 { v } else if i == wide { w } else { r.along(v, w, i) }
+            } else if i == 0 {
+                r.along(a, d, j)
+            } else if i == wide {
+                r.along(b, c, j)
+            } else {
+                let (s, t) = (i.to_f64() / wide.to_f64(), j.to_f64() / high.to_f64())
+                k.add([(a, (1.0 - s) * (1.0 - t)), (b, s * (1.0 - t)), (c, s * t), (d, (1.0 - s) * t)].to_vec())
+            })
+        }
+    }
+    for j in 0..high {
+        for i in 0..wide {
+            let o = j * (wide + 1) + i
+            k.m.quad(at[o], at[o + 1], at[o + wide + 2], at[o + wide + 1])
+        }
+    }
+}
+
+struct Side {
+    v: [u32; 3],
+    next: [u32; 3],
+    n: [i64; 3],
+    there: bool,
+    above: Vec<u32>,
+}
+
+struct Hull {
+    at: Vec<[i64; 3]>,
+    sides: Vec<Side>,
+}
+
+fn less(a: [i64; 3], b: [i64; 3]) -> [i64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn square(a: [i64; 3], b: [i64; 3]) -> [i64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn tall(n: [i64; 3], d: [i64; 3]) -> f64 {
+    let (big, small) = (0i64, 0i64)
+    for k in 0..3 {
+        big += (n[k] >> 30) * d[k]
+        small += (n[k] & 0x3fff_ffff) * d[k]
+    }
+    big += small >> 30
+    big.to_f64() * 1073741824.0 + (small & 0x3fff_ffff).to_f64()
+}
+
+fn real(a: [i64; 3]) -> bleedner.math.V3 {
+    bleedner.math.v3(a[0].to_f64(), a[1].to_f64(), a[2].to_f64())
+}
+
+fn Hull.height(h: Hull, s: u64, p: u32) -> f64 {
+    tall(h.sides[s].n, less(h.at[p.to_u64()], h.at[h.sides[s].v[0].to_u64()]))
+}
+
+fn Hull.side(mut h: Hull, a: u32, b: u32, c: u32) -> u32 {
+    let (p, q, r) = (h.at[a.to_u64()], h.at[b.to_u64()], h.at[c.to_u64()])
+    h.sides.push(Side { v: [a, b, c], next: [NOWHERE, NOWHERE, NOWHERE], n: square(less(q, p), less(r, p)), there: true, above: Vec.new() })
+    (h.sides.len() - 1).to_u32()
+}
+
+fn Hull.share(mut h: Hull, points: Vec<u32>, from: u64) {
+    for p in points {
+        for s in from..h.sides.len() {
+            if h.height(s, p) > 0.0 {
+                h.sides[s].above.push(p)
+                break
+            }
+        }
+    }
+}
+
+fn Hull.start(mut h: Hull) -> bool {
+    let (a, b, c, d) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..h.at.len() {
+        let (p, q) = (h.at[i], h.at[a])
+        if p[0] < q[0] || p[0] == q[0] && (p[1] < q[1] || p[1] == q[1] && p[2] < q[2]) { a = i }
+    }
+    let o = real(h.at[a])
+    let most = 0.0
+    for i in 0..h.at.len() {
+        let l = real(h.at[i]).to(o)
+        if l > most { most = l; b = i }
+    }
+    if most == 0.0 { return false }
+    let way = real(less(h.at[b], h.at[a])).norm()
+    most = 0.0
+    for i in 0..h.at.len() {
+        let l = real(less(h.at[i], h.at[a])).cross(way).len()
+        if l > most { most = l; c = i }
+    }
+    if most <= CELLS * LEVEL { return false }
+    let n = square(less(h.at[b], h.at[a]), less(h.at[c], h.at[a]))
+    let (best, l) = (0.0f64, real(n).len())
+    for i in 0..h.at.len() {
+        let t = tall(n, less(h.at[i], h.at[a]))
+        if t.abs() > best.abs() { best = t; d = i }
+    }
+    if best.abs() <= CELLS * LEVEL * l { return false }
+    let (a, b, c, d) = (a.to_u32(), b.to_u32(), c.to_u32(), d.to_u32())
+    let (b, c) = if best > 0.0 { (c, b) } else { (b, c) }
+    let _ = h.side(a, b, c)
+    let _ = h.side(a, d, b)
+    let _ = h.side(b, d, c)
+    let _ = h.side(c, d, a)
+    h.sides[0].next = [1, 2, 3]
+    h.sides[1].next = [3, 2, 0]
+    h.sides[2].next = [1, 3, 0]
+    h.sides[3].next = [2, 1, 0]
+    h.share(bleedner.math.iota32(h.at.len().to_u32()), 0)
+    true
+}
+
+fn Hull.grow(mut h: Hull, s: u64, p: u32) {
+    let seen = [s.to_u32()].to_vec()
+    let rim: Vec<(u32, u32, u32)> = Vec.new()
+    h.sides[s].there = false
+    let i = 0u64
+    while i < seen.len() {
+        let f = seen[i].to_u64()
+        i += 1
+        for k in 0..3 {
+            let g = h.sides[f].next[k]
+            if h.sides[g.to_u64()].there {
+                if h.height(g.to_u64(), p) > 0.0 {
+                    h.sides[g.to_u64()].there = false
+                    seen.push(g)
+                } else {
+                    rim.push((h.sides[f].v[k], h.sides[f].v[(k + 1) % 3], g))
+                }
+            }
+        }
+    }
+    let from = h.sides.len()
+    let begins: Map<u32, u32> = Map.new()
+    for (a, b, g) in rim {
+        let f = h.side(a, b, p)
+        begins.insert(a, f)
+        h.sides[f.to_u64()].next[0] = g
+        for k in 0..3 {
+            if h.sides[g.to_u64()].v[k] == b && h.sides[g.to_u64()].v[(k + 1) % 3] == a {
+                h.sides[g.to_u64()].next[k] = f
+            }
+        }
+    }
+    for f in from..h.sides.len() {
+        let g = begins.get_cloned(h.sides[f].v[1]).unwrap_or(NOWHERE)
+        h.sides[f].next[1] = g
+        h.sides[g.to_u64()].next[2] = f.to_u32()
+    }
+    for f in seen {
+        let points: Vec<u32> = std.mem.take(mut h.sides[f.to_u64()].above)
+        h.share(points, from)
+    }
+}
+
+fn Hull.close(mut h: Hull) {
+    let s = 0u64
+    while s < h.sides.len() {
+        if h.sides[s].there && !h.sides[s].above.is_empty() {
+            let (best, most) = (0u32, 0.0f64)
+            for p in h.sides[s].above {
+                let t = h.height(s, p)
+                if t > most { most = t; best = p }
+            }
+            h.grow(s, best)
+        }
+        s += 1
+    }
+}
+
+fn Hull.polygons(h: Hull) -> Vec<Vec<u32>> {
+    let near = CELLS * LEVEL
+    let order: Vec<(u64, f64)> = Vec.new()
+    for s in 0..h.sides.len() {
+        if h.sides[s].there { order.push((s, real(h.sides[s].n).len2())) }
+    }
+    order.sort_by { a, b => if a.1 > b.1 { Ordering.Less } else if a.1 < b.1 { Ordering.Greater } else { a.0.cmp(b.0) } }
+    let group = bleedner.math.filled32(h.sides.len(), NOWHERE)
+    let out: Vec<Vec<u32>> = Vec.new()
+    for (s, _) in order {
+        if group[s] != NOWHERE { continue }
+        let own = s.to_u32()
+        let (n, o) = (real(h.sides[s].n).norm(), real(h.at[h.sides[s].v[0].to_u64()]))
+        group[s] = own
+        let some = [own].to_vec()
+        let i = 0u64
+        while i < some.len() {
+            let f = some[i].to_u64()
+            i += 1
+            for g in h.sides[f].next {
+                let j = g.to_u64()
+                if group[j] == NOWHERE && real(h.sides[j].n).dot(n) > 0.0 {
+                    let level = true
+                    for v in h.sides[j].v {
+                        level = level && real(h.at[v.to_u64()]).sub(o).dot(n).abs() <= near
+                    }
+                    if level {
+                        group[j] = own
+                        some.push(g)
+                    }
+                }
+            }
+        }
+        let after: Map<u32, u32> = Map.new()
+        let (sides, start) = (0u64, 0u32)
+        for f in some {
+            for k in 0..3 {
+                if group[h.sides[f.to_u64()].next[k].to_u64()] != own {
+                    start = h.sides[f.to_u64()].v[k]
+                    after.insert(start, h.sides[f.to_u64()].v[(k + 1) % 3])
+                    sides += 1
+                }
+            }
+        }
+        let ring = [start].to_vec()
+        let v = after.get_cloned(start).unwrap_or(start)
+        while v != start && ring.len() < sides {
+            ring.push(v)
+            v = after.get_cloned(v).unwrap_or(start)
+        }
+        if ring.len() == sides && after.len() == sides && sides > 2 {
+            out.push(ring)
+        } else {
+            for f in some {
+                out.push(h.sides[f.to_u64()].v.to_vec())
+            }
+        }
+    }
+    out
+}
+
+fn Hull.straighten(h: Hull, mut faces: Vec<Vec<u32>>) {
+    let at: Vec<Vec<u32>> = bleedner.math.lists(h.at.len())
+    for i in 0..faces.len() {
+        for v in faces[i] { at[v.to_u64()].push(i.to_u32()) }
+    }
+    for v in 0..at.len() {
+        if at[v].len() == 2 && faces[at[v][0].to_u64()].len() > 3 && faces[at[v][1].to_u64()].len() > 3 {
+            let f: view Vec<u32> = faces[at[v][0].to_u64()]
+            let i = f.find_index({ w => w.to_u64() == v }).unwrap_or(0)
+            let (a, b) = (real(h.at[f[(i + f.len() - 1) % f.len()].to_u64()]), real(h.at[f[(i + 1) % f.len()].to_u64()]))
+            if on_line(real(h.at[v]), a, b, CELLS * LEVEL) {
+                for g in at[v] {
+                    faces[g.to_u64()].retain { w => w.to_u64() != v }
+                }
+            }
+        }
+    }
+}
+
+fn hull(m: bleedner.mesh.Mesh, size: f64, mut notes: Vec<str>) -> Result<bleedner.mesh.Mesh, str> {
+    unpainted("hull", "hull()", m)?
+    let shares = resting("hull", "hull()", m, size)?
+    let used = bleedner.math.filled(m.verts.len(), false)
+    for f in m.faces {
+        for v in f { used[v.to_u64()] = true }
+    }
+    let (lo, _) = m.bbox()
+    let h = Hull { at: Vec.new(), sides: Vec.new() }
+    let from: Vec<u32> = Vec.new()
+    let seen: Set<(i64, i64, i64)> = Set.new()
+    for i in 0..m.verts.len() {
+        if used[i] {
+            let p = m.verts[i].sub(lo).mul(CELLS / size)
+            let q = [p.x.round().to_i64(), p.y.round().to_i64(), p.z.round().to_i64()]
+            if seen.insert((q[0], q[1], q[2])) {
+                h.at.push(q)
+                from.push(i.to_u32())
+            }
+        }
+    }
+    if h.at.len() < 4 || !h.start() {
+        return .Err(FLAT)
+    }
+    h.close()
+    let faces = h.polygons()
+    h.straighten(mut faces)
+    let out = h.built(m, faces, from, shares)
+    if !bleedner.mesh.is_watertight(out) {
+        faces.clear()
+        for s in h.sides {
+            if s.there { faces.push(s.v.to_vec()) }
+        }
+        out = h.built(m, faces, from, shares)
+    }
+    if m.mat.view().has_uv() && !keeps_uv(m, out) {
+        let bind = out.mat.view().bind()
+        let look = out.mat.view_of_mut()
+        look[0].take_uv(bind, Vec.new())
+        notes.push("hull: its new faces have no place in the UVs of the part, so those are gone, and a picture laid by them; write part | hull() | unwrap() | mat(...)")
+    }
+    .Ok(out)
+}
+
+fn keeps_uv(m: bleedner.mesh.Mesh, out: bleedner.mesh.Mesh) -> bool {
+    if (m.area() - out.area()).abs() > out.area() * 1e-5 {
+        return false
+    }
+    let skin: Vec<bleedner.math.V3> = Vec.new()
+    out.soup(mut skin)
+    let probe = m.dup()
+    let look = probe.mat.view_of_mut()
+    look[0].take_uv(.None, move skin)
+    let (was, now) = (m.uvs(), probe.uvs())
+    for i in 0..was.len() {
+        if was[i].to(now[i]) > 1e-4 { return false }
+    }
+    true
+}
+
+fn Hull.built(h: Hull, m: bleedner.mesh.Mesh, faces: Vec<Vec<u32>>, from: Vec<u32>, shares: Vec<bleedner.rig.Share>) -> bleedner.mesh.Mesh {
+    let out = bleedner.mesh.Mesh.new()
+    out.look_of(m)
+    let place = bleedner.math.filled32(h.at.len(), NOWHERE)
+    let own: Vec<bleedner.rig.Share> = Vec.new()
+    for f in faces {
+        let ring: Vec<u32> = Vec.new()
+        for v in f {
+            if place[v.to_u64()] == NOWHERE {
+                let i = from[v.to_u64()].to_u64()
+                place[v.to_u64()] = out.add_vert(m.verts[i])
+                if !shares.is_empty() { own.push(shares[i]) }
+            }
+            ring.push(place[v.to_u64()])
+        }
+        out.faces.push(move ring)
+    }
+    rebound(mut out, own)
+    out
+}
+
+@derive(Copy)
+struct Knot {
+    lo: bleedner.math.V3,
+    hi: bleedner.math.V3,
+    from: u32,
+    to: u32,
+    right: u32,
+}
+
+struct Skin {
+    tris: Vec<[bleedner.math.V3; 3]>,
+    order: Vec<u32>,
+    knots: Vec<Knot>,
+    normals: Vec<[bleedner.math.V3; 3]>,
+    beside: Vec<[u32; 3]>,
+}
+
+@derive(Copy)
+struct Foot {
+    at: bleedner.math.V3,
+    up: bleedner.math.V3,
+    tri: u32,
+}
+
+fn Skin.new(m: bleedner.mesh.Mesh) -> Skin {
+    let (vs, ts) = m.tri_mesh()
+    let s = Skin { tris: Vec.new(), order: Vec.new(), knots: Vec.new(), normals: Vec.new(), beside: Vec.new() }
+    let kept: Vec<[u32; 3]> = Vec.new()
+    for t in ts {
+        let c = bleedner.uv.corners(vs, t)
+        if bleedner.math.tri_normal(c[0], c[1], c[2]).len2() > 0.0 {
+            s.tris.push(c)
+            kept.push(t)
+        }
+    }
+    s.order = bleedner.math.iota32(s.tris.len().to_u32())
+    if !s.tris.is_empty() { s.halve(0, s.tris.len()) }
+    s.soften(kept)
+    s
+}
+
+fn Skin.soften(mut s: Skin, ts: Vec<[u32; 3]>) {
+    let flat = s.tris.map { c => bleedner.math.tri_normal(c[0], c[1], c[2]).norm() }
+    s.beside = bleedner.math.filled(ts.len(), [NOWHERE, NOWHERE, NOWHERE])
+    let group = bleedner.math.iota32((ts.len() * 3).to_u32())
+    let open: Map<(u32, u32), u32> = Map.new()
+    for t in 0..ts.len() {
+        for k in 0..3 {
+            let (v, w) = (ts[t][k], ts[t][(k + 1) % 3])
+            open.insert((v, w), (t * 3 + k).to_u32())
+            if open.get_cloned((w, v)) is .Some(o) {
+                let (u, j) = (o.to_u64() / 3, o.to_u64() % 3)
+                if flat[t].dot(flat[u]) > 0.7 {
+                    s.beside[t][k] = u.to_u32()
+                    s.beside[u][j] = t.to_u32()
+                    bleedner.mesh.unite(mut group, t * 3 + k, u * 3 + (j + 1) % 3)
+                    bleedner.mesh.unite(mut group, t * 3 + (k + 1) % 3, u * 3 + j)
+                }
+            }
+        }
+    }
+    let sums = bleedner.math.filled(group.len(), bleedner.math.V3.zero())
+    for t in 0..ts.len() {
+        for k in 0..3 {
+            let (u, v) = (s.tris[t][(k + 1) % 3].sub(s.tris[t][k]), s.tris[t][(k + 2) % 3].sub(s.tris[t][k]))
+            let g = bleedner.mesh.find(mut group, t * 3 + k)
+            sums[g] = sums[g].add(flat[t].mul(bleedner.elementary.atan2(u.cross(v).len(), u.dot(v))))
+        }
+    }
+    for t in 0..ts.len() {
+        let n = [flat[t], flat[t], flat[t]]
+        for k in 0..3 { n[k] = sums[bleedner.mesh.find(mut group, t * 3 + k)].norm() }
+        s.normals.push(n)
+    }
+}
+
+fn Skin.halve(mut s: Skin, from: u64, to: u64) {
+    let (lo, hi) = (bleedner.math.V3.splat(std.f64.INFINITY), bleedner.math.V3.splat(-std.f64.INFINITY))
+    for i in s.order[from..to] {
+        let c = s.tris[i.to_u64()]
+        let (l, h) = bleedner.csg.tri_box(c[0], c[1], c[2])
+        lo = lo.min(l)
+        hi = hi.max(h)
+    }
+    let own = s.knots.len()
+    s.knots.push(Knot { lo, hi, from: from.to_u32(), to: to.to_u32(), right: 0 })
+    if to - from <= 4 {
+        return
+    }
+    let wide = hi.sub(lo)
+    let axis = if wide.x >= wide.y && wide.x >= wide.z { 0u64 } else if wide.y >= wide.z { 1 } else { 2 }
+    let old = s.order[from..to].to_vec()
+    let keys = old.map { i => bleedner.math.fkey(s.tris[i.to_u64()][0].axis(axis) + s.tris[i.to_u64()][1].axis(axis) + s.tris[i.to_u64()][2].axis(axis)) }
+    let sorted = bleedner.math.sort_order(keys)
+    for i in 0..sorted.len() {
+        s.order[from + i] = old[sorted[i]]
+    }
+    let mid = (from + to) / 2
+    s.halve(from, mid)
+    s.knots[own].right = s.knots.len().to_u32()
+    s.halve(mid, to)
+}
+
+fn Skin.nearest(s: Skin, p: bleedner.math.V3, size: f64) -> Foot {
+    let best = Foot { at: p, up: bleedner.math.V3.zero(), tri: 0 }
+    let (far, slope) = (std.f64.INFINITY, 0.0f64)
+    let todo = [0u32].to_vec()
+    while todo.try_pop() is .Some(i) {
+        let k = s.knots[i.to_u64()]
+        if p.sub(p.max(k.lo).min(k.hi)).len() > far * (1.0 + 1e-9) { continue }
+        if k.right > 0 {
+            let (l, r) = (s.knots[i.to_u64() + 1], s.knots[k.right.to_u64()])
+            let near_left = p.sub(p.max(l.lo).min(l.hi)).len2() <= p.sub(p.max(r.lo).min(r.hi)).len2()
+            todo.push(if near_left { k.right } else { i + 1 })
+            todo.push(if near_left { i + 1 } else { k.right })
+            continue
+        }
+        for t in s.order[k.from.to_u64()..k.to.to_u64()] {
+            let c = s.tris[t.to_u64()]
+            let q = bleedner.lang.point_tri_near(p, c[0], c[1], c[2])
+            let d = p.to(q)
+            let n = bleedner.math.tri_normal(c[0], c[1], c[2]).norm()
+            let lean = p.sub(q).dot(n)
+            if d < far * (1.0 - 1e-9) || d <= far * (1.0 + 1e-9) && lean.abs() > slope {
+                far = bleedner.math.fmin(far, d)
+                slope = lean.abs()
+                best = Foot { at: q, up: if d < size * 1e-7 { n } else if lean < 0.0 { q.sub(p).norm() } else { p.sub(q).norm() }, tri: t }
+            }
+        }
+    }
+    best
+}
+
+fn Skin.foot(s: Skin, p: bleedner.math.V3, size: f64) -> Foot {
+    let first = s.nearest(p, size)
+    let most = p.to(first.at) * 2.0 + size * 1e-3
+    let t = first.tri.to_u64()
+    let (u, v, h) = (1.0f64 / 3.0, 1.0f64 / 3.0, p.sub(first.at).dot(first.up))
+    for walk in 0..32 {
+        let (c, n) = (s.tris[t], s.normals[t])
+        let (e, f) = (c[1].sub(c[0]), c[2].sub(c[0]))
+        let (g, k) = (n[1].sub(n[0]), n[2].sub(n[0]))
+        for turn in 0..8 {
+            let up = n[0].add(g.mul(u)).add(k.mul(v))
+            let off = p.sub(c[0]).sub(e.mul(u)).sub(f.mul(v)).sub(up.mul(h))
+            let (a, b) = (e.add(g.mul(h)), f.add(k.mul(h)))
+            let whole = a.cross(b).dot(up)
+            if whole.abs() < e.cross(f).len() * 1e-3 { return first }
+            u += off.cross(b).dot(up) / whole
+            v += a.cross(off).dot(up) / whole
+            h += a.cross(b).dot(off) / whole
+        }
+        let w = 1.0 - u - v
+        let least = bleedner.math.fmin(bleedner.math.fmin(u, v), w)
+        if !(least.abs() < 1e6) { return first }
+        if least > -1e-9 {
+            let up = n[0].mul(w).add(n[1].mul(u)).add(n[2].mul(v))
+            if h.abs() * up.len() > most || up.len() < 0.5 { return first }
+            let x = c[0].mul(w).add(c[1].mul(u)).add(c[2].mul(v))
+            let round = n[0].mul(w * x.sub(c[0]).dot(n[0])).add(n[1].mul(u * x.sub(c[1]).dot(n[1]))).add(n[2].mul(v * x.sub(c[2]).dot(n[2])))
+            return Foot { at: x.sub(round.mul(0.5)), up: up.norm(), tri: t.to_u32() }
+        }
+        let next = s.beside[t][if least == v { 0 } else if least == w { 1 } else { 2 }]
+        if next == NOWHERE { return first }
+        t = next.to_u64()
+        u = 1.0 / 3.0
+        v = 1.0 / 3.0
+    }
+    first
+}
+
+fn meets(k: Knot, p: bleedner.math.V3, d: bleedner.math.V3, pad: f64) -> bool {
+    let (from, to) = (0.0f64, std.f64.INFINITY)
+    for a in 0..3 {
+        let (o, w) = (p.axis(a), d.axis(a))
+        let (lo, hi) = (k.lo.axis(a) - pad - o, k.hi.axis(a) + pad - o)
+        if w.abs() < 1e-12 {
+            if lo > 0.0 || hi < 0.0 { return false }
+        } else {
+            let (u, v) = (lo / w, hi / w)
+            from = bleedner.math.fmax(from, bleedner.math.fmin(u, v))
+            to = bleedner.math.fmin(to, bleedner.math.fmax(u, v))
+        }
+    }
+    from <= to
+}
+
+fn Skin.hits(s: Skin, p: bleedner.math.V3, d: bleedner.math.V3, size: f64) -> Vec<(f64, bool)> {
+    let hits: Vec<(f64, bool)> = Vec.new()
+    let todo = [0u32].to_vec()
+    while todo.try_pop() is .Some(i) {
+        let k = s.knots[i.to_u64()]
+        if !meets(k, p, d, size * 1e-9) { continue }
+        if k.right > 0 {
+            todo.push(k.right)
+            todo.push(i + 1)
+            continue
+        }
+        for t in s.order[k.from.to_u64()..k.to.to_u64()] {
+            let c = s.tris[t.to_u64()]
+            let n = bleedner.math.tri_normal(c[0], c[1], c[2]).norm()
+            let slope = n.dot(d)
+            if slope.abs() > 1e-9 {
+                let l = c[0].sub(p).dot(n) / slope
+                let q = p.add(d.mul(l))
+                if l > 0.0 && bleedner.lang.point_tri_dist(q, c[0], c[1], c[2]) < size * 1e-9 { hits.push((l, slope > 0.0)) }
+            }
+        }
+    }
+    hits.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
+    let out: Vec<(f64, bool)> = Vec.new()
+    for h in hits {
+        if out.is_empty() || out[out.len() - 1].1 != h.1 || h.0 - out[out.len() - 1].0 >= size * 1e-8 { out.push(h) }
+    }
+    out
+}
+
+fn leaves(hits: Vec<(f64, bool)>, deep: i64) -> Option<f64> {
+    let deep = deep
+    for (l, out) in hits {
+        deep += if out { -1 } else { 1 }
+        if deep == 0 { return .Some(l) }
+    }
+    .None
+}
+
+fn Skin.below(s: Skin, p: bleedner.math.V3, up: bleedner.math.V3, size: f64) -> Option<f64> {
+    let o = p.add(up.mul(size * 1e-6))
+    let above = s.hits(o, up, size)
+    let deep = 0i64
+    for (_, out) in above { deep += if out { 1 } else { -1 } }
+    if deep > 0 {
+        return leaves(above, deep)
+    }
+    for (l, out) in s.hits(o, up.neg(), size) {
+        if !out { return .Some(-l) }
+    }
+    .None
+}
+
+struct Wrap {
+    body: Skin,
+    offset: f64,
+    size: f64,
+}
+
+@derive(Copy)
+struct Piece {
+    up: bleedner.math.V3,
+    flat: bool,
+    size: f64,
+    deep: f64,
+    room: u64,
+    last: f64,
+    vain: u64,
+}
+
+struct Laid {
+    c: bleedner.sculpt.Clay,
+    whose: Vec<u32>,
+    settled: Vec<bool>,
+    of: Vec<u32>,
+    ups: Vec<bleedner.math.V3>,
+    high: Vec<f64>,
+    bases: Vec<bleedner.math.V3>,
+    to: Vec<bleedner.math.V3>,
+}
+
+fn Wrap.place(w: Wrap, base: bleedner.math.V3, height: f64, piece: Piece) -> Foot {
+    let far = w.offset + height
+    if !piece.flat {
+        let f = w.body.foot(base, w.size)
+        return Foot { at: f.at.add(f.up.mul(far)), ..f }
+    }
+    let hit = w.body.below(base, piece.up, w.size)
+    let below: Option<f64> = if base.dot(piece.up) + hit.unwrap_or(0.0) < piece.deep { .None } else { hit }
+    let t = below.unwrap_or(0.0)
+    let (lo, hi) = (-std.f64.INFINITY, std.f64.INFINITY)
+    let f = Foot { at: base, up: piece.up, tri: 0 }
+    for turn in 0..40 {
+        let p = base.add(piece.up.mul(t))
+        f = w.body.foot(p, w.size)
+        let gap = p.sub(f.at).dot(f.up) - far
+        let slope = f.up.dot(piece.up)
+        if gap.abs() < w.size * 1e-7 { break }
+        if below.is_none() && gap > 0.0 {
+            let over = p.sub(f.at)
+            let drop = over.dot(piece.up) - over.len() * STEEP
+            if drop < w.size * 1e-4 { break }
+            t -= bleedner.math.fmin(gap, drop)
+            continue
+        }
+        if gap > 0.0 { hi = t } else { lo = t }
+        let next = t - gap / bleedner.math.fmax(slope, STEEP)
+        t = if next > lo && next < hi { next } else { (lo + hi) * 0.5 }
+    }
+    Foot { at: base.add(piece.up.mul(t)), ..f }
+}
+
+fn together(m: bleedner.mesh.Mesh, twin: Vec<u32>, size: f64) -> Vec<u32> {
+    let group = twin.clone()
+    for i in 0..group.len() { group[i] = i.to_u32() }
+    for i in 0..twin.len() { bleedner.mesh.unite(mut group, i, twin[i].to_u64()) }
+    for f in m.faces {
+        for v in f { bleedner.mesh.unite(mut group, f[0].to_u64(), v.to_u64()) }
+    }
+    let (vs, ts) = m.tri_mesh()
+    let owner: Vec<u64> = bleedner.math.room(ts.len())
+    for t in ts {
+        let v = t[0]
+        for o in t { v = std.num.min(v, o) }
+        owner.push(v.to_u64())
+    }
+    let first = bleedner.mesh.find(mut group, owner[0])
+    if owner.all({ v => bleedner.mesh.find(mut group, v) == first }) {
+        return bleedner.math.filled32(group.len(), 0)
+    }
+    let near = size * 1e-5
+    let tris = ts.map { t => (vs[t[0].to_u64()], vs[t[1].to_u64()], vs[t[2].to_u64()]) }
+    let boxes = tris.map { t => bleedner.csg.tri_box(t.0, t.1, t.2) }
+    let grid = bleedner.csg.Grid.new(boxes.clone())
+    let some: Vec<u32> = Vec.new()
+    for i in 0..tris.len() {
+        grid.query(boxes[i].0, boxes[i].1, near, mut some)
+        for j in some {
+            let k = j.to_u64()
+            if k > i && bleedner.mesh.find(mut group, owner[i]) != bleedner.mesh.find(mut group, owner[k]) && bleedner.csg.boxes_overlap(boxes[i].0, boxes[i].1, boxes[k].0, boxes[k].1, near) && touching(tris[i], tris[k], near) {
+                bleedner.mesh.unite(mut group, owner[i], owner[k])
+            }
+        }
+    }
+    let number: Map<u64, u32> = Map.new()
+    let out: Vec<u32> = bleedner.math.room(group.len())
+    for i in 0..group.len() {
+        let g = bleedner.mesh.find(mut group, i)
+        let k = number.get_cloned(g).unwrap_or(number.len().to_u32())
+        number.insert(g, k)
+        out.push(k)
+    }
+    out
+}
+
+fn touching(a: (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3), b: (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3), near: f64) -> bool {
+    for p in [a.0, a.1, a.2] {
+        if bleedner.lang.point_tri_dist(p, b.0, b.1, b.2) < near { return true }
+    }
+    for p in [b.0, b.1, b.2] {
+        if bleedner.lang.point_tri_dist(p, a.0, a.1, a.2) < near { return true }
+    }
+    bleedner.csg.enters(a, b, near) || bleedner.csg.enters(b, a, near)
+}
+
+fn Wrap.pieces(w: Wrap, m: bleedner.mesh.Mesh, whose: Vec<u32>, ups: Vec<bleedner.math.V3>, count: u64) -> Vec<Piece> {
+    let zero = bleedner.math.V3.zero()
+    let (under, over, mean) = (bleedner.math.filled(count, zero), bleedner.math.filled(count, zero), bleedner.math.filled(count, zero))
+    let (down, top) = (bleedner.math.filled(count, 0.0f64), bleedner.math.filled(count, 0.0f64))
+    let many = bleedner.math.filled(count, 0u64)
+    let (lo, hi) = (bleedner.math.filled(count, bleedner.math.V3.splat(std.f64.INFINITY)), bleedner.math.filled(count, bleedner.math.V3.splat(-std.f64.INFINITY)))
+    let normals = m.faces.map { f => bleedner.math.ring_normal(f.len()) { k => m.verts[f[k].to_u64()] } }
+    for i in 0..m.faces.len() {
+        let g = whose[i].to_u64()
+        let n = normals[i]
+        let up = middle_of(ups, m.faces[i]).norm()
+        let lean = n.norm().dot(up)
+        if lean < -0.3 {
+            under[g] = under[g].sub(n)
+            down[g] += n.len()
+        }
+        if lean > 0.3 {
+            over[g] = over[g].add(n)
+            top[g] += n.len()
+        }
+        many[g] += 1
+        for v in m.faces[i] {
+            lo[g] = lo[g].min(m.verts[v.to_u64()])
+            hi[g] = hi[g].max(m.verts[v.to_u64()])
+        }
+    }
+    let out: Vec<Piece> = Vec.new()
+    for g in 0..count {
+        let (way, all) = if down[g] > 0.0 { (under[g], down[g]) } else { (over[g], top[g]) }
+        out.push(Piece { up: way.norm(), flat: way.len() > all * 0.6, size: hi[g].sub(lo[g]).len(), deep: -std.f64.INFINITY, room: many[g] + MORE, last: std.f64.INFINITY, vain: 0 })
+    }
+    for i in 0..m.faces.len() {
+        let g = whose[i].to_u64()
+        let lean = normals[i].norm().dot(out[g].up)
+        if lean.abs() > 0.8 { mean[g] = mean[g].add(normals[i].mul(if lean > 0.0 { 1.0 } else { -1.0 })) }
+    }
+    for g in 0..count {
+        if out[g].flat && mean[g].len2() > 0.0 { out[g].up = mean[g].norm() }
+    }
+    for i in 0..m.faces.len() {
+        let g = whose[i].to_u64()
+        if out[g].flat {
+            for v in m.faces[i] {
+                let p = m.verts[v.to_u64()]
+                if w.body.below(p, out[g].up, w.size) is .Some(l) {
+                    out[g].deep = bleedner.math.fmax(out[g].deep, p.dot(out[g].up) + l - out[g].size)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn heights(own: Skin, m: bleedner.mesh.Mesh, ups: Vec<bleedner.math.V3>, from: u64, size: f64) -> Vec<f64> {
+    let out: Vec<f64> = bleedner.math.filled(m.verts.len() - from, 0.0)
+    if own.tris.is_empty() {
+        return out
+    }
+    let inner = size * 1e-5
+    for f in m.faces {
+        if !f.any({ v => v.to_u64() >= from }) { continue }
+        let n = m.face_normal(f)
+        let mid = middle_of(m.verts, f)
+        for v in f {
+            let i = v.to_u64()
+            let slope = n.dot(ups[i])
+            if i >= from && slope > -0.5 && n.len2() > 0.0 {
+                let d = if slope > 0.9 { n.neg() } else if slope > 0.2 { ups[i].neg() } else { n.mul(slope).sub(ups[i]).norm() }
+                let p = m.verts[i].lerp(mid, 1e-4).sub(n.mul(inner))
+                let l = leaves(own.hits(p, d, size), 1).unwrap_or(0.0)
+                if l > 0.0 {
+                    out[i - from] = bleedner.math.fmax(out[i - from], l * d.dot(ups[i]).abs() + bleedner.math.fmax(slope, 0.0) * inner)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn middle_of(vs: Vec<bleedner.math.V3>, f: [u32]) -> bleedner.math.V3 {
+    let sum = bleedner.math.V3.zero()
+    for v in f { sum = sum.add(vs[v.to_u64()]) }
+    sum.mul(1.0 / f.len().to_f64())
+}
+
+fn Laid.grow(mut l: Laid, w: Wrap, own: Skin, pieces: Vec<Piece>) {
+    let from = l.to.len()
+    while l.of.len() < l.c.m.verts.len() { l.of.push(0) }
+    for i in 0..l.c.m.faces.len() {
+        for v in l.c.m.faces[i] {
+            if v.to_u64() >= from { l.of[v.to_u64()] = l.whose[i] }
+        }
+    }
+    for i in l.ups.len()..l.c.m.verts.len() {
+        l.ups.push(w.body.foot(l.c.m.verts[i], w.size).up)
+    }
+    for i in from..l.ups.len() {
+        let piece = pieces[l.of[i].to_u64()]
+        if piece.flat { l.ups[i] = piece.up }
+    }
+    let high = heights(own, l.c.m, l.ups, from, w.size)
+    for i in from..l.ups.len() {
+        let h = high[i - from]
+        let base = l.c.m.verts[i].sub(l.ups[i].mul(h))
+        l.high.push(h)
+        l.bases.push(base)
+        l.to.push(w.place(base, h, pieces[l.of[i].to_u64()]).at)
+    }
+}
+
+fn Laid.off(l: Laid, w: Wrap, f: [u32], piece: Piece) -> f64 {
+    let high = 0.0
+    for v in f { high += l.high[v.to_u64()] / f.len().to_f64() }
+    let mid = w.place(middle_of(l.bases, f), high, piece)
+    mid.at.sub(middle_of(l.to, f)).dot(mid.up).abs()
+}
+
+fn Laid.rough(mut l: Laid, w: Wrap, mut pieces: Vec<Piece>) -> Vec<u64> {
+    let count = bleedner.math.filled(pieces.len(), 0u64)
+    let sums: Vec<f64> = bleedner.math.filled(pieces.len(), 0.0)
+    let found: Vec<(f64, u64)> = Vec.new()
+    for i in 0..l.c.m.faces.len() {
+        let g = l.whose[i].to_u64()
+        count[g] += 1
+        if l.settled[i] { continue }
+        let piece = pieces[g]
+        let f: view Vec<u32> = l.c.m.faces[i]
+        let (most, long) = (l.off(w, l.c.m.faces[i], piece), 0.0f64)
+        for k in 0..f.len() {
+            let side = [f[k], f[(k + 1) % f.len()]]
+            most = bleedner.math.fmax(most, l.off(w, side, piece))
+            long = bleedner.math.fmax(long, l.to[side[0].to_u64()].to(l.to[side[1].to_u64()]))
+        }
+        if most > piece.size * 3e-3 && long > piece.size / 20.0 {
+            found.push((most, i))
+            sums[g] += most * long * long
+        } else {
+            l.settled[i] = true
+        }
+    }
+    for g in 0..pieces.len() {
+        pieces[g].vain = if sums[g] > pieces[g].last * 0.8 { pieces[g].vain + 1 } else { 0 }
+        pieces[g].last = sums[g]
+    }
+    found.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
+    let out: Vec<u64> = Vec.new()
+    for (_, i) in found {
+        let g = l.whose[i].to_u64()
+        let more = std.num.max(l.c.m.faces[i].len(), 4)
+        if pieces[g].vain < 2 && count[g] + more <= pieces[g].room {
+            count[g] += more
+            out.push(i)
+        }
+    }
+    out
+}
+
+fn Laid.apart(mut l: Laid, i: u64) {
+    l.c.in_triangles(i)
+    while l.whose.len() < l.c.m.faces.len() {
+        l.whose.push(l.whose[i])
+        l.settled.push(false)
+    }
+}
+
+fn Laid.split(mut l: Laid, which: Vec<u64>) {
+    let marks: Map<u64, u32> = Map.new()
+    let hot = bleedner.math.filled(l.c.m.verts.len(), false)
+    for i in which {
+        if l.c.m.faces[i].len() > 3 {
+            l.apart(i)
+        } else {
+            let _ = l.c.mark_longest(l.c.m.faces[i], mut hot, mut marks)
+        }
+    }
+    while hot.len() < l.c.m.verts.len() { hot.push(false) }
+    let more = true
+    while more {
+        more = false
+        let i = 0u64
+        while i < l.c.m.faces.len() {
+            if l.c.m.faces[i].len() > 2 && l.c.has_marked(l.c.m.faces[i], hot, marks) {
+                if l.c.m.faces[i].len() > 3 {
+                    l.apart(i)
+                    while hot.len() < l.c.m.verts.len() { hot.push(false) }
+                    more = true
+                } else if l.c.mark_longest(l.c.m.faces[i], mut hot, mut marks) {
+                    more = true
+                }
+            }
+            i += 1
+        }
+    }
+    let mids: Map<u64, u32> = Map.new()
+    let faces: Vec<Vec<u32>> = Vec.new()
+    let whose: Vec<u32> = Vec.new()
+    let settled: Vec<bool> = Vec.new()
+    for i in 0..l.c.m.faces.len() {
+        let f = l.c.m.faces[i].clone()
+        if f.is_empty() { continue }
+        let before = faces.len()
+        if f.len() == 3 && l.c.has_marked(f, hot, marks) {
+            let k = l.c.first_side(bleedner.sculpt.triple(f))
+            let (a, b, d) = (f[k], f[(k + 1) % 3], f[(k + 2) % 3])
+            let .Some(mid) = l.c.middle(a, b, mut marks, mut mids) else { continue }
+            if l.c.middle(d, a, mut marks, mut mids) is .Some(q) {
+                faces.push([a, mid, q].to_vec())
+                faces.push([q, mid, d].to_vec())
+            } else {
+                faces.push([a, mid, d].to_vec())
+            }
+            if l.c.middle(b, d, mut marks, mut mids) is .Some(q) {
+                faces.push([mid, b, q].to_vec())
+                faces.push([mid, q, d].to_vec())
+            } else {
+                faces.push([mid, b, d].to_vec())
+            }
+        } else {
+            faces.push(move f)
+        }
+        let same = faces.len() == before + 1
+        while whose.len() < faces.len() {
+            whose.push(l.whose[i])
+            settled.push(same && l.settled[i])
+        }
+    }
+    l.c.m.faces = move faces
+    l.whose = move whose
+    l.settled = move settled
+}
+
+fn shrinkwrap(m: bleedner.mesh.Mesh, onto: bleedner.mesh.Mesh, offset: f64, size: f64) -> Result<bleedner.mesh.Mesh, str> {
+    unpainted("shrinkwrap", "shrinkwrap(...)", m)?
+    let shares = resting("shrinkwrap", "shrinkwrap(...)", m, size)?
+    if onto.faces.is_empty() {
+        return .Err("shrinkwrap: onto has no faces; write part | shrinkwrap(body, offset=0.01) with the part to lie on")
+    }
+    let reach = span("shrinkwrap", onto)?
+    if offset.abs() > reach + size {
+        return .Err("shrinkwrap: offset= is larger than the parts; it is how far off the surface the part lies, as in offset=0.01")
+    }
+    let w = Wrap { body: Skin.new(onto), offset, size }
+    if w.body.tris.is_empty() {
+        return .Err("shrinkwrap: onto has no area; write part | shrinkwrap(body, offset=0.01) with the part to lie on")
+    }
+    let own = Skin.new(m)
+    let c = bleedner.sculpt.Clay { m: m.dup(), twin: bleedner.sculpt.twins(m.verts), was: m.verts.clone(), shares, axis: 0 }
+    let group = together(m, c.twin, size)
+    let whose = m.faces.map { f => group[f[0].to_u64()] }
+    let ups = m.verts.map { p => w.body.foot(p, size).up }
+    let count = 0u64
+    for g in group { count = std.num.max(count, g.to_u64() + 1) }
+    let pieces = w.pieces(m, whose, ups, count)
+    let l = Laid { c, whose, settled: bleedner.math.filled(m.faces.len(), false), of: Vec.new(), ups, high: Vec.new(), bases: Vec.new(), to: Vec.new() }
+    l.grow(w, own, pieces)
+    loop {
+        let which = l.rough(w, mut pieces)
+        if which.is_empty() { break }
+        l.split(which)
+        l.grow(w, own, pieces)
+    }
+    let moves: Vec<(u32, bleedner.math.V3)> = Vec.new()
+    for i in 0..l.to.len() { moves.push((i.to_u32(), l.to[i].sub(l.c.m.verts[i]))) }
+    l.c.shift(moves)
+    let Laid { c: done, .. } = move l
+    let bleedner.sculpt.Clay { m: out, shares: all, .. } = move done
+    if bleedner.mesh.is_watertight(m) && m.volume() > 0.0 && !(out.volume() > m.volume() * 0.02) {
+        return .Err("shrinkwrap: the part folds up on that surface; start it just outside, in front of the place it is to cover, and no wider than that")
+    }
+    rebound(mut out, all)
+    .Ok(out)
+}

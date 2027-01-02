@@ -197,6 +197,111 @@ pub fn round(m: bleedner.mesh.Mesh, tile: f64) -> Option<Vec<bleedner.math.V3>> 
     .Some(out)
 }
 
+fn evened(p: bleedner.math.V3, axis: u8, s: bleedner.math.V3) -> bleedner.math.V3 {
+    let q = upright(p, axis)
+    bleedner.math.v3(q.x / s.x, q.y / s.y, q.z / s.x)
+}
+
+fn turn_of(p: bleedner.math.V3, from: f64, way: f64) -> f64 {
+    let a = (bleedner.elementary.atan2(p.y, p.x) - from) * way / TAU
+    a - (a + 0.5).floor()
+}
+
+fn spun(ps: Vec<bleedner.math.V3>, mid: bleedner.math.V3, half: bleedner.math.V3) -> Option<(u8, bleedner.math.V3)> {
+    let best = 0.7
+    let found: Option<(u8, bleedner.math.V3)> = .None
+    for k in 0..6u64 {
+        let ax = (k % 3).to_u8()
+        let s = upright(half, ax)
+        if k < 3 {
+            s.x = bleedner.math.fmax(s.x, s.y)
+            s.y = s.x
+        }
+        if !(s.x > 0.0 && s.y > 0.0) {
+            continue
+        }
+        let (all, side, round) = (0.0f64, 0.0f64, 0.0f64)
+        let quarter: [f64; 4] = [0.0; 4]
+        let i = 0u64
+        while i + 2 < ps.len() {
+            let (a, b, c) = (evened(ps[i].sub(mid), ax, s), evened(ps[i + 1].sub(mid), ax, s), evened(ps[i + 2].sub(mid), ax, s))
+            i += 3
+            let n = b.sub(a).cross(c.sub(a))
+            let p = a.add(b).add(c)
+            let (nr, r) = ((n.x * n.x + n.y * n.y).sqrt(), (p.x * p.x + p.y * p.y).sqrt())
+            all += n.len()
+            if nr <= n.len() * 1e-3 || r <= 1e-9 {
+                continue
+            }
+            side += nr
+            if (n.y * p.x - n.x * p.y).abs() > 0.26 * r * nr {
+                continue
+            }
+            round += nr
+            quarter[(if p.x > 0.0 { 1u64 } else { 0u64 }) + (if p.y > 0.0 { 2u64 } else { 0u64 })] += nr
+        }
+        let least = bleedner.math.fmin(bleedner.math.fmin(quarter[0], quarter[1]), bleedner.math.fmin(quarter[2], quarter[3]))
+        if side > all * 1e-3 && round > side * best && least >= round * 0.12 {
+            best = bleedner.math.fmin(round / side + 0.02, 1.0)
+            found = .Some((ax, s))
+        }
+    }
+    found
+}
+
+@inline(never)
+pub fn belt(m: bleedner.mesh.Mesh, wide: f64, high: f64, edge: f64) -> Option<Vec<bleedner.math.V3>> {
+    if m.faces.is_empty() || !(wide > 0.0 && high > 0.0) {
+        return .None
+    }
+    let (vs, ts) = m.tri_mesh()
+    let ax = m.mat.view().axes()
+    let ps: Vec<bleedner.math.V3> = Vec.with_capacity(ts.len() * 3)
+    for t in ts {
+        for k in t {
+            let p = vs[k.to_u64()]
+            ps.push(bleedner.math.v3(p.dot(ax[0]), p.dot(ax[1]), p.dot(ax[2])))
+        }
+    }
+    let (lo, hi) = bleedner.mesh.extent(ps)
+    let (mid, half) = (lo.add(hi).mul(0.5), hi.sub(lo).mul(0.5))
+    let (axis, s) = spun(ps, mid, half)?
+    let e = [ax[axis.to_u64() % 3], ax[(axis.to_u64() + 1) % 3], ax[(axis.to_u64() + 2) % 3]]
+    let down = e[2].z < -0.01
+    let front = if e[2].y.abs() < 0.9999 { bleedner.math.AXES[1].neg() } else { bleedner.math.AXES[2] }
+    let way = if (e[0].cross(e[1]).dot(e[2]) < 0.0) != down { -1.0 } else { 1.0 }
+    let from = bleedner.elementary.atan2(front.dot(e[1]) / s.y, front.dot(e[0]) / s.x)
+    let flat = (s.x - s.y) / (s.x + s.y)
+    let girth = TAU * 0.5 * (s.x + s.y) * (1.0 + 3.0 * flat * flat / (10.0 + (4.0 - 3.0 * flat * flat).sqrt()))
+    let many = bleedner.math.fmax((girth / wide).round(), 1.0)
+    let top = s.z * 2.0 / high
+    let rim = bleedner.math.fmin(edge, top * 0.5)
+    let out: Vec<bleedner.math.V3> = Vec.with_capacity(ps.len() * 2)
+    for i in 0..ts.len() {
+        for k in ts[i] {
+            out.push(vs[k.to_u64()])
+        }
+        let q = [evened(ps[i * 3].sub(mid), axis, s), evened(ps[i * 3 + 1].sub(mid), axis, s), evened(ps[i * 3 + 2].sub(mid), axis, s)]
+        let middle = turn_of(q[0].add(q[1]).add(q[2]), from, way)
+        let off: [f64; 3] = [std.f64.NAN; 3]
+        let (sum, count) = (0.0f64, 0.0f64)
+        for k in 0..3 {
+            if bleedner.math.fmax(q[k].x.abs(), q[k].y.abs()) > 1e-6 {
+                let d = turn_of(q[k], from, way) - middle
+                off[k] = d - d.round()
+                sum += off[k]
+                count += 1.0
+            }
+        }
+        for k in 0..3 {
+            let d = if off[k] == off[k] { off[k] } else { sum / bleedner.math.fmax(count, 1.0) }
+            let v = ((if down { -q[k].z } else { q[k].z }) * s.x + s.z) / high
+            out.push(bleedner.math.v3((middle + d) * many + 0.5, bleedner.math.clamp(v, rim, top - rim), 1.0))
+        }
+    }
+    .Some(out)
+}
+
 /// A flat picture on a triangle that faces n, in tiles.
 fn flat(ps: [bleedner.math.V3], i: u64, n: bleedner.math.V3, tile: f64, mut out: Vec<bleedner.math.V3>) {
     let k = 1.0 / tile

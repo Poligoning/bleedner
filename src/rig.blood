@@ -639,6 +639,10 @@ pub fn rebind(mut m: bleedner.mesh.Mesh, b: Bind, from: Vec<u32>) {
 /// The change of a share that its neighbours need not hear of.
 priv const CALM: f64 = 0.001
 
+priv const PARENT_SHARE: f64 = 0.1
+
+priv const SLIVER: f64 = 0.0001
+
 priv const SHARE_NONE: Share = Share { b: [0u8; 4], w: [0.0; 4] }
 
 /// Takes bone `b` in, if its `w` is among the four largest; they stay in order.
@@ -763,6 +767,54 @@ priv fn Share.halve(mut s: Share, rig: Rig) {
     s.take(old.b[3], old.w[3])
 }
 
+fn bleedner.mesh.Mesh.without_slivers(m: bleedner.mesh.Mesh) -> Option<(bleedner.mesh.Mesh, Vec<u32>)> {
+    let count = m.verts.len()
+    let (lo, hi) = m.bbox()
+    let least = hi.sub(lo).len() * SLIVER
+    let group: Vec<u32> = bleedner.math.iota(count).map { k => k.to_u32() }
+    let any = false
+    for f in m.faces {
+        let last = f[f.len() - 1].to_u64()
+        for v in f {
+            let d = m.verts[v.to_u64()].to(m.verts[last])
+            if d > 0.0 && d < least {
+                bleedner.mesh.unite(mut group, last, v.to_u64())
+                any = true
+            }
+            last = v.to_u64()
+        }
+    }
+    if !any {
+        return .None
+    }
+    let out = bleedner.mesh.Mesh.new()
+    let of = bleedner.math.filled32(count, std.u32.MAX)
+    for i in 0..count {
+        let g = bleedner.mesh.find(mut group, i)
+        if of[g] == std.u32.MAX {
+            of[g] = out.verts.len().to_u32()
+            out.verts.push(m.verts[g])
+        }
+        of[i] = of[g]
+    }
+    for f in m.faces {
+        let kept: Vec<u32> = Vec.new()
+        for v in f {
+            let n = of[v.to_u64()]
+            if kept.is_empty() || kept[kept.len() - 1] != n {
+                kept.push(n)
+            }
+        }
+        while kept.len() > 1 && kept[0] == kept[kept.len() - 1] {
+            kept.truncate(kept.len() - 1)
+        }
+        if kept.len() > 2 {
+            out.faces.push(move kept)
+        }
+    }
+    if out.faces.is_empty() { .None } else { .Some((out, of)) }
+}
+
 /// Weights of the vertices of `m` for the bones that `on` allows. Every vertex starts with the bone
 /// it is nearest to, bones in front of the surface counting as far. The weights then are the
 /// steady state of heat that each vertex's bone feeds in, the more the nearer it is, and that
@@ -771,6 +823,14 @@ priv fn Share.halve(mut s: Share, rig: Rig) {
 @inline(never)
 pub fn weights(m: bleedner.mesh.Mesh, rig: Rig) -> Vec<Rest> {
     let count = m.verts.len()
+    if m.without_slivers() is .Some((whole, of)) {
+        let out: Vec<Rest> = bleedner.math.room(count)
+        let solved = weights(whole, rig)
+        for i in 0..count {
+            out.push(Rest { p: m.verts[i], s: solved[of[i].to_u64()].s })
+        }
+        return out
+    }
     let ns: Vec<bleedner.math.V3> = bleedner.math.filled(count, bleedner.math.V3.zero())
     // Normals, the enclosed volume (to tell inside out meshes) and, for each corner of a face,
     // the next vertex around it: on a closed mesh, each vertex's neighbours, once each.
@@ -822,7 +882,7 @@ pub fn weights(m: bleedner.mesh.Mesh, rig: Rig) -> Vec<Rest> {
     }
     let nwords = (count + 63) / 64
     let v = Heat { own, hot: bleedner.math.filled(nwords, 0u64), s, from, near }
-    islands(mut v, rig.bones.len())
+    islands(mut v, rig, m, segs)
     // The heat that goes between each vertex and a neighbour: with 1 / distance^2.
     let links: Vec<f64> = bleedner.math.room(v.near.len())
     for i in 0..count {
@@ -939,6 +999,64 @@ pub fn Share.apart(s: Share, o: Share) -> f64 {
     d
 }
 
+pub fn Share.held(s: Share, rig: Rig, holds: [(u64, f64)], by: f64, halves: bool) -> Option<Share> {
+    let n = rig.bones.len()
+    let some: Vec<(u64, f64)> = Vec.new()
+    for k in 0..4 {
+        let (b, w) = (s.b[k].to_u64(), s.w[k])
+        if w > 0.0 && b >= n && rig.bones[b - n].up != ROOT {
+            some.push((b - n, w * 0.5))
+            some.push((rig.bones[b - n].up, w * 0.5))
+        } else if w > 0.0 {
+            some.push((b % n, w))
+        }
+    }
+    let wanted: Vec<(u64, f64)> = Vec.new()
+    let (had, sum) = (0.0f64, 0.0f64)
+    for (bone, strength) in holds {
+        let old = 0.0
+        for o in mut some {
+            if o.0 == bone {
+                old += o.1
+                o.1 = 0.0
+            }
+        }
+        let new = by * strength + old * (1.0 - strength)
+        wanted.push((bone, new))
+        had += old
+        sum += new
+    }
+    let over = bleedner.math.fmax(sum, 1.0)
+    let others = 0.0
+    for o in some {
+        others += o.1
+    }
+    let left = 1.0 - sum / over
+    if left > others {
+        for (bone, _) in holds {
+            let up = rig.bones[bone].up
+            if up != ROOT {
+                some.push((up, had * PARENT_SHARE))
+                others += had * PARENT_SHARE
+            }
+        }
+        if others <= 0.0 && left > 1e-9 {
+            return .None
+        }
+    }
+    for o in mut some {
+        o.1 = if others > 0.0 { o.1 * left / others } else { 0.0 }
+    }
+    for (bone, w) in wanted {
+        some.push((bone, w / over))
+    }
+    let out = gathered(some)
+    if halves {
+        out.halve(rig)
+    }
+    .Some(out)
+}
+
 /// Where the pose takes the vertex: the sum of the moves rather than of the places, so a rest
 /// pose moves nothing.
 priv fn Rest.bent(r: Rest, rig: Rig) -> bleedner.math.V3 {
@@ -972,6 +1090,16 @@ priv struct Seg {
     hi: bleedner.math.V3,
     l: f64,
     l2: f64,
+}
+
+fn Seg.runs_through(s: Seg, wall: (Vec<bleedner.math.V3>, Vec<[u32; 3]>)) -> bool {
+    let inside: u64 = 0
+    for along in [0.125f64, 0.375, 0.625, 0.875] {
+        if bleedner.sculpt.within(wall, s.a.add(s.d.mul(along))) {
+            inside += 1
+        }
+    }
+    s.l > 0.0 && inside > 2
 }
 
 /// The bone that the vertex at `p` with the normal `up` is nearest to, and the square of how far.
@@ -1069,45 +1197,130 @@ priv fn segments(rig: Rig, face: u64) -> Vec<Seg> {
     out
 }
 
-/// Turns the squared distance of each vertex to its bone into the heat that it gets from it. In a
-/// fold (a mouth, between toes) every bone near is in front of the surface, so one far off has it,
-/// as a patch cut off from the rest that this bone has: there the skin around it counts instead.
-priv fn islands(mut v: Heat, bones: u64) {
-    let best: Vec<f64> = bleedner.math.filled(bones, 1e300)
-    for o in v.own {
-        best[o.0.to_u64()] = bleedner.math.fmin(best[o.0.to_u64()], o.1)
-    }
-    let patch: Vec<u32> = Vec.new()
-    for i in 0..v.own.len() {
-        if ((v.hot[i >> 6] >> (i & 63)) & 1) != 0 {
-            continue
+fn shells(m: bleedner.mesh.Mesh) -> Map<u64, (Vec<bleedner.math.V3>, Vec<[u32; 3]>)> {
+    let group: Vec<u32> = bleedner.math.iota(m.verts.len()).map { k => k.to_u32() }
+    for f in m.faces {
+        for v in f {
+            bleedner.mesh.unite(mut group, f[0].to_u64(), v.to_u64())
         }
-        let (own, d) = v.own[i]
-        patch.clear()
-        patch.push(i.to_u32())
-        v.hot[i >> 6] |= 1u64 << (i & 63)
-        let k: u64 = 0
-        while k < patch.len() {
-            let pj = patch[k].to_u64()
-            for q in v.from[pj].to_u64()..v.from[pj + 1].to_u64() {
-                let j = v.near[q]
-                let jj = j.to_u64()
-                let bit = 1u64 << (jj & 63)
-                if (v.hot[jj >> 6] & bit) == 0 && v.own[jj].0 == own {
-                    v.hot[jj >> 6] |= bit
-                    d = bleedner.math.fmin(d, v.own[jj].1)
-                    patch.push(j)
-                }
+    }
+    let first: Vec<u64> = bleedner.math.room(m.faces.len())
+    for f in m.faces {
+        first.push(bleedner.mesh.find(mut group, f[0].to_u64()))
+    }
+    let order = bleedner.math.iota(m.faces.len())
+    order.sort_by_key { k => first[k] }
+    let out: Map<u64, (Vec<bleedner.math.V3>, Vec<[u32; 3]>)> = Map.new()
+    let k: u64 = 0
+    while k < order.len() {
+        let g = first[order[k]]
+        let (corners, tris): (Vec<bleedner.math.V3>, Vec<[u32; 3]>) = (Vec.new(), Vec.new())
+        while k < order.len() && first[order[k]] == g {
+            let f: view Vec<u32> = m.faces[order[k]]
+            for i in 1..f.len() - 1 {
+                let n = corners.len().to_u32()
+                corners.push(m.verts[f[0].to_u64()])
+                corners.push(m.verts[f[i].to_u64()])
+                corners.push(m.verts[f[i + 1].to_u64()])
+                tris.push([n, n + 1, n + 2])
             }
             k += 1
         }
-        let far = d > best[own.to_u64()] * 2.0
-        let heat = if far { 0.0005 } else { 0.5 }
-        for j in patch {
-            let jj = j.to_u64()
-            v.own[jj].1 = (v.from[jj + 1] - v.from[jj]).to_f64() * heat / (v.own[jj].1 + 1e-18)
-            if far {
-                v.s[jj] = SHARE_NONE
+        out.insert(g, (move corners, move tris))
+    }
+    out
+}
+
+fn Rig.apart(r: Rig, a: u64, b: u64) -> bool {
+    if r.bones[a].up == r.bones[b].up {
+        return false
+    }
+    let (low, high) = (std.num.max(a, b), std.num.min(a, b))
+    while low != ROOT && low > high {
+        low = r.bones[low].up
+    }
+    low != high
+}
+
+/// Turns the squared distance of each vertex to its bone into the heat that it gets from it. In a
+/// fold (a mouth, between toes) every bone near is in front of the surface, so one far off has it,
+/// as a patch cut off from the rest that this bone has: there the skin around it counts instead.
+priv fn islands(mut v: Heat, rig: Rig, m: bleedner.mesh.Mesh, segs: Vec<Seg>) {
+    let walls: Map<u64, (Vec<bleedner.math.V3>, Vec<[u32; 3]>)> = Map.new()
+    let best: Vec<f64> = bleedner.math.filled(rig.bones.len(), 1e300)
+    for o in v.own {
+        best[o.0.to_u64()] = bleedner.math.fmin(best[o.0.to_u64()], o.1)
+    }
+    let shelled: Vec<bool> = bleedner.math.filled(v.own.len(), false)
+    let seam: Vec<bool> = bleedner.math.filled(v.own.len(), false)
+    let shell: Vec<u32> = Vec.new()
+    let patch: Vec<u32> = Vec.new()
+    for first in 0..v.own.len() {
+        if shelled[first] {
+            continue
+        }
+        let inner: [f64; 128] = [1e300; 128]
+        shell.clear()
+        shell.push(first.to_u32())
+        shelled[first] = true
+        let at: u64 = 0
+        while at < shell.len() {
+            let i = shell[at].to_u64()
+            let (own, d) = v.own[i]
+            inner[own.to_u64() & 127] = bleedner.math.fmin(inner[own.to_u64() & 127], d)
+            for q in v.from[i].to_u64()..v.from[i + 1].to_u64() {
+                let j = v.near[q]
+                seam[i] = seam[i] || rig.apart(own.to_u64(), v.own[j.to_u64()].0.to_u64())
+                if !shelled[j.to_u64()] {
+                    shelled[j.to_u64()] = true
+                    shell.push(j)
+                }
+            }
+            at += 1
+        }
+        let least = shell[0]
+        for i0 in shell {
+            let i = i0.to_u64()
+            if ((v.hot[i >> 6] >> (i & 63)) & 1) != 0 {
+                continue
+            }
+            let (own, d) = v.own[i]
+            let welded = seam[i]
+            patch.clear()
+            patch.push(i0)
+            v.hot[i >> 6] |= 1u64 << (i & 63)
+            let k: u64 = 0
+            while k < patch.len() {
+                let pj = patch[k].to_u64()
+                for q in v.from[pj].to_u64()..v.from[pj + 1].to_u64() {
+                    let j = v.near[q]
+                    let jj = j.to_u64()
+                    let bit = 1u64 << (jj & 63)
+                    if (v.hot[jj >> 6] & bit) == 0 && v.own[jj].0 == own {
+                        v.hot[jj >> 6] |= bit
+                        d = bleedner.math.fmin(d, v.own[jj].1)
+                        patch.push(j)
+                    }
+                    welded = welded || seam[jj]
+                }
+                k += 1
+            }
+            let far = d > best[own.to_u64()] * 2.0
+            if far && !welded && d <= inner[own.to_u64() & 127] * 2.0 {
+                if walls.is_empty() {
+                    walls = shells(m)
+                }
+                if walls.get_view(least.to_u64()) is .Some(wall) {
+                    far = !segs.any({ seg => seg.n == own.to_u64() && seg.runs_through(wall) })
+                }
+            }
+            let heat = if far { 0.0005 } else { 0.5 }
+            for j in patch {
+                let jj = j.to_u64()
+                v.own[jj].1 = (v.from[jj + 1] - v.from[jj]).to_f64() * heat / (v.own[jj].1 + 1e-18)
+                if far {
+                    v.s[jj] = SHARE_NONE
+                }
             }
         }
     }

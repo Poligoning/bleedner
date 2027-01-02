@@ -1509,6 +1509,51 @@ priv fn Glb.sheet_of(mut w: Glb, mut b: bleedner.bake.Baked) -> [u64; 5] needs {
     at
 }
 
+const TOLD: u64 = 5
+
+fn baked_only(mt: bleedner.mesh.Material) -> bool {
+    if mt.ti != [0u8; 6] && !mt.has_uv() {
+        return true
+    }
+    if mt.ti[0] != 0u8 {
+        return false
+    }
+    mt.sk != 0u8 && mt.sk != bleedner.mesh.SH_OTHER || mt.fin == bleedner.mesh.FN_CLOTH || mt.fx.y > 0.0 || mt.rough_var > 0.0 || mt.aniso > 0.0 && mt.grooves > 0.0
+}
+
+@inline(never)
+pub fn flattened(sc: bleedner.lang.Scene, chosen: Vec<u64>, format: str) -> str {
+    let kind = bleedner.text.which(bleedner.text.lower(format), "glb obj off ply dae x3d wrl usda usdz")
+    if kind > 8 {
+        return ""
+    }
+    let plain = bleedner.mesh.Material.default_mat().view_look()
+    let names: Vec<str> = Vec.new()
+    let n = 0u64
+    for i in chosen {
+        let mt = sc.parts[i].1.mat.view()
+        let worked = mt.has_over() || baked_only(mt)
+        let lost = match kind {
+            0 => worked && !mt.has_paint(),
+            1 | 2 => worked || mt.ti != [0u8; 6] || mt.view_look() != plain,
+            _ => worked || mt.ti != [0u8; 6],
+        }
+        if lost {
+            n += 1
+            if names.len() < TOLD { names.push(sc.parts[i].0.clone()) }
+        }
+    }
+    if n == 0 {
+        return ""
+    }
+    let who = "${std.text.join(names, ", ")}${if n > names.len() { " and ${n - names.len()} more" } else { "" }}"
+    match kind {
+        0 => "a flat colour in place of the pattern or picture on $who: for Roblox, --roblox writes them as pictures",
+        1 | 2 => "has the shape only, no colours, patterns or pictures of $who: write .glb, for Roblox with --roblox",
+        _ => "a flat colour in place of the pattern or picture on $who: write .glb, for Roblox with --roblox",
+    }
+}
+
 /// The JSON of a material, of `Merged` if `one`; `pics` and `ext_used` take the pictures and extensions it needs.
 @inline(never)
 priv fn material(mt: bleedner.mesh.Material, open: bool, one: bool, own: [u64; 5], scene: Option<bleedner.lang.Scene>, mut pics: Vec<u32>, mut ext_used: Vec<u64>) -> str {

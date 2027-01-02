@@ -80,6 +80,11 @@ pub struct Kinds {
   first: Vec<(Vec<bleedner.math.V3>, Vec<Vec<u32>>)>,
 }
 
+pub fn most(m: bleedner.mesh.Mesh, all: u64) -> u64 {
+  let n = m.mat.view().boxes.to_u64()
+  if n == 0 { all } else { n - 1 }
+}
+
 pub fn Kinds.new() -> Kinds {
   Kinds { seen: Map.new(), first: [] }
 }
@@ -96,7 +101,7 @@ pub fn Kinds.of(mut k: Kinds, m: bleedner.mesh.Mesh) -> (u64, bleedner.math.V3) 
   let (lo, hi) = m.bbox()
   let d = hi.sub(lo)
   let near = d.len() * 1e-10
-  let key = m.verts.len() * 0x9E3779B97F4A7C15 + m.faces.len()
+  let key = (m.verts.len() * 0x9E3779B97F4A7C15 + m.faces.len()) ^ m.mat.view().boxes.to_u64() << 40
   for x in [d.x, d.y, d.z] {
     key = (key ^ x.to_f32().to_bits().to_u64()) * 0x9E3779B97F4A7C15
     key = key ^ (key >> 29)

@@ -290,3 +290,502 @@ pub fn blend(a: bleedner.mesh.Mesh, b: bleedner.mesh.Mesh, op: u8, r: f64, size:
 fn count_of(d: f64, h: f64) -> u64 {
     (d / h).ceil().to_u64() + 3
 }
+
+struct Seam {
+    a: bleedner.strands.Ground,
+    b: bleedner.strands.Ground,
+    k: f64,
+    h: f64,
+    size: f64,
+}
+
+fn signed(g: bleedner.strands.Ground, p: bleedner.math.V3, least: f64) -> (f64, bleedner.math.V3) {
+    let f = g.near(p)
+    let off = p.sub(f.p)
+    let d = off.len()
+    if d < least {
+        return (0.0, f.n)
+    }
+    if off.dot(f.n) < 0.0 { (-d, off.mul(-1.0 / d)) } else { (d, off.mul(1.0 / d)) }
+}
+
+fn Seam.gap(s: Seam, p: bleedner.math.V3) -> f64 {
+    let most = s.k * 1.5
+    let (x, y) = (s.a.find(p, most).0, s.b.find(p, most).0)
+    if x.is_finite() && y.is_finite() { (x - y).abs() } else { std.f64.INFINITY }
+}
+
+fn Seam.onto(s: Seam, p_in: bleedner.math.V3) -> bleedner.math.V3 {
+    let p = p_in
+    for _ in 0..8 {
+        let (x, e) = signed(s.a, p, s.size * 1e-9)
+        let (y, f) = signed(s.b, p, s.size * 1e-9)
+        if (x - y).abs() >= s.k {
+            break
+        }
+        let (d, u, v) = blended(0, s.k, x, y)
+        if d.abs() < s.h * 2e-3 {
+            break
+        }
+        let g = e.mul(u).add(f.mul(v))
+        p = p.sub(g.mul(bleedner.math.clamp(d / bleedner.math.fmax(g.len2(), 0.2), -s.k * 0.3, s.k * 0.3)))
+    }
+    p
+}
+
+fn Seam.wanted(s: Seam, p: bleedner.math.V3) -> f64 {
+    s.h + bleedner.math.fmax(s.gap(p) - s.k, 0.0) * 0.8
+}
+
+fn edge_sides(ts: Vec<[u32; 3]>) -> Map<u64, (u32, u32)> {
+    let out: Map<u64, (u32, u32)> = Map.with_capacity(ts.len() * 2)
+    for t in ts {
+        for k in 0..3 {
+            let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3])
+            let key = bleedner.math.ekey(a, b)
+            let old = out.get_cloned(key) ?? (std.u32.MAX, std.u32.MAX)
+            out.insert(key, if a < b { (c, old.1) } else { (old.0, c) })
+        }
+    }
+    out
+}
+
+fn split_long(mut vs: Vec<bleedner.math.V3>, mut ts: Vec<[u32; 3]>, s: Seam) -> bool {
+    let middle: Map<u64, u32> = Map.new()
+    for t in ts {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3])
+            if a < b {
+                let (p, q) = (vs[a.to_u64()], vs[b.to_u64()])
+                let c = p.add(q).mul(0.5)
+                if p.to(q) > s.h * 1.45 && p.to(q) > s.wanted(c) * 1.45 {
+                    middle.insert(bleedner.math.ekey(a, b), vs.len().to_u32())
+                    vs.push(c)
+                }
+            }
+        }
+    }
+    let out: Vec<[u32; 3]> = bleedner.math.room(ts.len() * 2)
+    for t in ts {
+        let m: [u32; 3] = [std.u32.MAX; 3]
+        let n = 0u64
+        for k in 0..3 {
+            m[k] = middle.get_cloned(bleedner.math.ekey(t[k], t[(k + 1) % 3])) ?? std.u32.MAX
+            if m[k] != std.u32.MAX {
+                n += 1
+            }
+        }
+        if n == 0 {
+            out.push(t)
+        } else if n == 3 {
+            out.push([t[0], m[0], m[2]])
+            out.push([m[0], t[1], m[1]])
+            out.push([m[2], m[1], t[2]])
+            out.push([m[0], m[1], m[2]])
+        } else {
+            let k = 0u64
+            while m[k] == std.u32.MAX || n == 2 && m[(k + 1) % 3] == std.u32.MAX {
+                k += 1
+            }
+            let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3])
+            let x = m[k]
+            if n == 1 {
+                out.push([a, x, c])
+                out.push([x, b, c])
+            } else {
+                let y = m[(k + 1) % 3]
+                out.push([x, b, y])
+                if vs[a.to_u64()].to(vs[y.to_u64()]) < vs[x.to_u64()].to(vs[c.to_u64()]) {
+                    out.push([a, x, y])
+                    out.push([a, y, c])
+                } else {
+                    out.push([a, x, c])
+                    out.push([x, y, c])
+                }
+            }
+        }
+    }
+    ts = move out
+    !middle.is_empty()
+}
+
+fn around(n: u64, ts: Vec<[u32; 3]>) -> Vec<Vec<u32>> {
+    let out = bleedner.math.lists(n)
+    for i in 0..ts.len() {
+        for v in ts[i] {
+            out[v.to_u64()].push(i.to_u32())
+        }
+    }
+    out
+}
+
+fn join_short(mut vs: Vec<bleedner.math.V3>, mut ts: Vec<[u32; 3]>, old: Vec<bool>, s: Seam) {
+    let near = around(vs.len(), ts)
+    let held: Vec<bool> = bleedner.math.filled(vs.len(), false)
+    for i in 0..ts.len() {
+        for k in 0..3 {
+            let t = ts[i]
+            let (a, b) = (t[k], t[(k + 1) % 3])
+            let (ai, bi) = (a.to_u64(), b.to_u64())
+            if a == b || old[ai] || held[ai] || held[bi] {
+                continue
+            }
+            let (p, q) = (vs[ai], vs[bi])
+            if p.to(q) > s.h * 0.5 || s.gap(p) > s.k {
+                continue
+            }
+            let (mine, yours): (Vec<u32>, Vec<u32>) = (Vec.new(), Vec.new())
+            let fits = true
+            for j in near[ai] {
+                let u = ts[j.to_u64()]
+                let was = bleedner.uv.corners(vs, u)
+                let now = was
+                let has = false
+                for c in 0..3 {
+                    if u[c] == a {
+                        now[c] = q
+                    }
+                    has = has || u[c] == b
+                    if u[c] != a && u[c] != b && !mine.contains(u[c]) {
+                        mine.push(u[c])
+                    }
+                }
+                let (n0, n1) = (bleedner.math.tri_normal(was[0], was[1], was[2]), bleedner.math.tri_normal(now[0], now[1], now[2]))
+                if !has && (n0.norm().dot(n1.norm()) < 0.7 && n0.len() > s.h * s.h * 1e-3 || n1.len() <= s.h * s.h * 1e-3) {
+                    fits = false
+                }
+            }
+            for j in near[bi] {
+                for c in ts[j.to_u64()] {
+                    if c != a && c != b && !yours.contains(c) {
+                        yours.push(c)
+                    }
+                }
+            }
+            let both = 0u64
+            for c in mine {
+                if yours.contains(c) {
+                    both += 1
+                }
+            }
+            if !fits || both != 2 {
+                continue
+            }
+            for c in mine {
+                held[c.to_u64()] = true
+            }
+            for c in yours {
+                held[c.to_u64()] = true
+            }
+            held[ai] = true
+            held[bi] = true
+            for j in near[ai] {
+                let u = ts[j.to_u64()]
+                for c in 0..3 {
+                    if u[c] == a {
+                        u[c] = b
+                    }
+                }
+                ts[j.to_u64()] = u
+            }
+        }
+    }
+    ts.retain({ t => t[0] != t[1] && t[1] != t[2] && t[2] != t[0] })
+}
+
+fn has(t: [u32; 3], v: u32) -> bool {
+    t[0] == v || t[1] == v || t[2] == v
+}
+
+fn turn_edges(vs: Vec<bleedner.math.V3>, mut ts: Vec<[u32; 3]>, s: Seam) {
+    let sides = edge_sides(ts)
+    let near = around(vs.len(), ts)
+    let held: Vec<bool> = bleedner.math.filled(ts.len(), false)
+    for i in 0..ts.len() {
+        for k in 0..3 {
+            let t = ts[i]
+            let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3])
+            if held[i] || a > b {
+                continue
+            }
+            let d = (sides.get_cloned(bleedner.math.ekey(a, b)) ?? (std.u32.MAX, std.u32.MAX)).1
+            if d == std.u32.MAX || d == c || sides.contains(bleedner.math.ekey(c, d)) {
+                continue
+            }
+            let j = std.u64.MAX
+            for x in near[a.to_u64()] {
+                let u = ts[x.to_u64()]
+                if x.to_u64() != i && has(u, b) && has(u, d) {
+                    j = x.to_u64()
+                }
+            }
+            if j == std.u64.MAX || held[j] {
+                continue
+            }
+            let (p, q, r, o) = (vs[a.to_u64()], vs[b.to_u64()], vs[c.to_u64()], vs[d.to_u64()])
+            let (u, w) = (p.sub(r), q.sub(r))
+            let (x, y) = (p.sub(o), q.sub(o))
+            let wide = bleedner.elementary.acos(bleedner.math.clamp(u.norm().dot(w.norm()), -1.0, 1.0)) + bleedner.elementary.acos(bleedner.math.clamp(x.norm().dot(y.norm()), -1.0, 1.0))
+            if wide < bleedner.math.PI * 1.02 || s.gap(p.add(q).mul(0.5)) > s.k {
+                continue
+            }
+            let (n0, n1) = (bleedner.math.tri_normal(p, q, r).norm(), bleedner.math.tri_normal(q, p, o).norm())
+            let (m0, m1) = (bleedner.math.tri_normal(r, p, o), bleedner.math.tri_normal(r, o, q))
+            let n = n0.add(n1).norm()
+            if n0.dot(n1) < 0.5 || m0.norm().dot(n) < 0.5 || m1.norm().dot(n) < 0.5 {
+                continue
+            }
+            ts[i] = [c, a, d]
+            ts[j] = [c, d, b]
+            held[i] = true
+            held[j] = true
+            for v in [a, b, c, d] {
+                for z in near[v.to_u64()] {
+                    held[z.to_u64()] = true
+                }
+            }
+        }
+    }
+}
+
+fn clean(m: bleedner.mesh.Mesh) -> bool {
+    let many: Map<u64, u32> = Map.new()
+    for t in m.tri_mesh().1 {
+        for k in 0..3 {
+            let key = bleedner.math.ekey(t[k], t[(k + 1) % 3])
+            let n = many.get_cloned(key) ?? 0u32
+            if n == 2 {
+                return false
+            }
+            many.insert(key, n + 1)
+        }
+    }
+    true
+}
+
+pub fn seam(a: bleedner.mesh.Mesh, b: bleedner.mesh.Mesh, r: f64) -> Result<bleedner.mesh.Mesh, str> needs { std.tasks.Tasks } {
+    if a.faces.is_empty() || b.faces.is_empty() {
+        return .Err("blend: needs two parts with faces: body | blend(arm, r=0.1)")
+    }
+    if a.faces.len() + b.faces.len() > 60000 {
+        return .Err("blend: the parts have more than 60000 faces; | decimate(faces=5000) them first, or use smooth_add()")
+    }
+    let u = bleedner.csg.boolean(a, b, bleedner.csg.Op.Union)
+    let (lo, hi) = u.bbox()
+    let size = hi.sub(lo).len()
+    if r < size * 2e-3 {
+        return .Err("blend: r= is too small to see on parts ${bleedner.edit.short(size, 3)} across; write r=${bleedner.edit.short(size * 0.04, 3)} or so")
+    }
+    let s = Seam { a: bleedner.strands.Ground.of(a), b: bleedner.strands.Ground.of(b), k: r * 2.0, h: r, size }
+    if s.a.bare() || s.b.bare() {
+        return .Err("blend: one of the parts is thinner than a line, so it has no surface to join; make it thicker")
+    }
+    bleedner.mesh.weld(mut u, size * 1e-7)
+    let met = false
+    for p in u.verts {
+        met = met || s.a.find(p, 0.0).0 < size * 1e-6 && s.b.find(p, 0.0).0 < size * 1e-6
+    }
+    if !met {
+        return .Err("blend: the two parts do not meet; move one until they overlap")
+    }
+    let apart = bleedner.mesh.shells(a) + bleedner.mesh.shells(b)
+    let shared = a.volume() + b.volume() - u.volume()
+    if clean(a) && clean(b) && (!clean(u) || bleedner.mesh.shells(u) >= apart && shared.abs() < size * size * size * 1e-9) {
+        return .Err("blend: the two parts only touch along an edge or at a corner; move one until they overlap by about ${bleedner.edit.short(r, 3)}")
+    }
+    let (sheet_a, sheet_b) = (a.mat.view().has_uv(), b.mat.view().has_uv())
+    let pictured = sheet_a && a.mat.view().ti != [0u8; 6]
+    if pictured && !sheet_b {
+        return .Err("blend: the first part wears its picture by UVs and the second has none; write the second with | unwrap(), or blend() first and unwrap() after it")
+    }
+    let crossed = false
+    let tries = 0u64
+    while tries < 6 {
+        let last = tries == 5 || s.h < size * 1e-3
+        if last {
+            s.h = r
+            s.k = r * 2.0
+            tries = 5
+        }
+        let out = s.grown(u, last)?
+        if out.1 && tries == 0 {
+            crossed = !bleedner.strands.Ground.of(u).crossings(1e-4).is_empty()
+        }
+        if !out.1 || crossed {
+            return finished(out.0, u, a, b, pictured)
+        }
+        s.h = s.h * 0.65
+        s.k = s.h * 2.0
+        tries += 1
+    }
+    .Err("blend: the parts overlap too little for a round of r=${bleedner.edit.short(r, 3)}, which would run through itself; move one further into the other, or write a smaller r=")
+}
+
+fn Seam.grown(s: Seam, u: bleedner.mesh.Mesh, hard: bool) -> Result<(bleedner.mesh.Mesh, bool), str> {
+    let size = s.size
+    let (vs, ts) = u.tri_mesh()
+    let old: Vec<bool> = bleedner.math.room(vs.len())
+    for p in vs {
+        let on_both = s.a.find(p, 0.0).0 < size * 1e-6 && s.b.find(p, 0.0).0 < size * 1e-6
+        old.push(!on_both)
+    }
+    for round in 0..7 {
+        join_short(mut vs, mut ts, old, s)
+        let more = split_long(mut vs, mut ts, s)
+        while old.len() < vs.len() {
+            old.push(false)
+        }
+        turn_edges(vs, mut ts, s)
+        if !more && round > 1 {
+            break
+        }
+        if ts.len() > 400000 {
+            return .Err("blend: r= is too small for how long the seam is; write a larger r=")
+        }
+    }
+    let moves: Vec<bool> = bleedner.math.room(vs.len())
+    for i in 0..vs.len() {
+        moves.push(s.gap(vs[i]) < s.k)
+        if moves[i] {
+            vs[i] = s.onto(vs[i])
+        }
+    }
+    for _ in 0..5 {
+        let (sum, count): (Vec<bleedner.math.V3>, Vec<f64>) = (bleedner.math.filled(vs.len(), bleedner.math.V3.zero()), bleedner.math.filled(vs.len(), 0.0))
+        let normals = bleedner.math.filled(vs.len(), bleedner.math.V3.zero())
+        for t in ts {
+            let c = bleedner.uv.corners(vs, t)
+            let n = bleedner.math.tri_normal(c[0], c[1], c[2])
+            for k in 0..3 {
+                let i = t[k].to_u64()
+                sum[i] = sum[i].add(c[(k + 1) % 3])
+                count[i] = count[i] + 1.0
+                normals[i] = normals[i].add(n)
+            }
+        }
+        for i in 0..vs.len() {
+            if moves[i] && !old[i] && count[i] > 0.0 {
+                let n = normals[i].norm()
+                let d = sum[i].mul(1.0 / count[i]).sub(vs[i])
+                vs[i] = s.onto(vs[i].add(d.sub(n.mul(d.dot(n))).mul(0.6)))
+            }
+        }
+        turn_edges(vs, mut ts, s)
+    }
+    let out = bleedner.mesh.Mesh.new()
+    out.verts = vs
+    for t in ts {
+        out.tri(t[0], t[1], t[2])
+    }
+    let bad = s.untangle(mut out, moves, hard)
+    .Ok((out, bad))
+}
+
+fn Seam.untangle(s: Seam, mut m: bleedner.mesh.Mesh, moves: Vec<bool>, hard: bool) -> bool {
+    let ts: Vec<[u32; 3]> = bleedner.math.room(m.faces.len())
+    for f in m.faces {
+        ts.push([f[0], f[1], f[2]])
+    }
+    let near = around(m.verts.len(), ts)
+    for round in 0..16 {
+        let found = bleedner.strands.Ground.over(m.verts.clone(), ts.clone()).crossings(1e-4)
+        if found.is_empty() {
+            return false
+        }
+        if !hard && round == 0 && found.len() > 24 {
+            return true
+        }
+        let loose: Vec<bool> = bleedner.math.filled(m.verts.len(), false)
+        for c in found {
+            for v in c {
+                for j in near[v.to_u64()] {
+                    for w in ts[j.to_u64()] {
+                        loose[w.to_u64()] = moves[w.to_u64()]
+                    }
+                }
+            }
+        }
+        for _ in 0..3 {
+            let was = m.verts.clone()
+            for i in 0..was.len() {
+                if loose[i] {
+                    let (sum, n): (bleedner.math.V3, f64) = (bleedner.math.V3.zero(), 0.0)
+                    for j in near[i] {
+                        for w in ts[j.to_u64()] {
+                            if w.to_u64() != i {
+                                sum = sum.add(was[w.to_u64()])
+                                n += 1.0
+                            }
+                        }
+                    }
+                    m.verts[i] = was[i].lerp(sum.mul(1.0 / n), 0.5)
+                }
+            }
+        }
+    }
+    true
+}
+
+fn finished(move out: bleedner.mesh.Mesh, u: bleedner.mesh.Mesh, a: bleedner.mesh.Mesh, b: bleedner.mesh.Mesh, pictured: bool) -> Result<bleedner.mesh.Mesh, str> {
+    bleedner.csg.drop_unused(mut out)
+    if bleedner.mesh.is_watertight(u) && !bleedner.mesh.is_watertight(out) || clean(u) && !clean(out) {
+        return .Err("blend: the seam did not close; write another r=, or smooth_add() for these two")
+    }
+    out.look_of(a)
+    if out.smooth == 0.0 {
+        out.smooth = 60.0
+    }
+    if a.mat.view().has_uv() || b.mat.view().has_uv() && a.mat.view().ti == [0u8; 6] {
+        let uv = if pictured { spread_over(out, a, b) } else { bleedner.unwrap.unwrap(out, 45.0, 0.01) }
+        let look = out.mat.view_of_mut()
+        look[0].take_uv(.None, uv)
+    }
+    .Ok(out)
+}
+
+struct Sheet {
+    soup: Vec<bleedner.math.V3>,
+    g: bleedner.strands.Ground,
+}
+
+fn Sheet.of(m: bleedner.mesh.Mesh) -> Sheet {
+    let soup: Vec<bleedner.math.V3> = Vec.new()
+    m.soup(mut soup)
+    let vs: Vec<bleedner.math.V3> = Vec.new()
+    let ts: Vec<[u32; 3]> = Vec.new()
+    for i in 0..soup.len() / 6 {
+        let k = vs.len().to_u32()
+        ts.push([k, k + 1, k + 2])
+        for c in 0..3 {
+            vs.push(soup[i * 6 + c])
+        }
+    }
+    Sheet { soup, g: bleedner.strands.Ground.over(vs, ts) }
+}
+
+fn spread_over(m: bleedner.mesh.Mesh, a: bleedner.mesh.Mesh, b: bleedner.mesh.Mesh) -> Vec<bleedner.math.V3> {
+    let (x, y) = (Sheet.of(a), Sheet.of(b))
+    let (vs, ts) = m.tri_mesh()
+    let out: Vec<bleedner.math.V3> = bleedner.math.room(ts.len() * 6)
+    for t in ts {
+        let c = bleedner.uv.corners(vs, t)
+        let middle = c[0].add(c[1]).add(c[2]).mul(1.0 / 3.0)
+        let (f, h) = (x.g.find(middle, std.f64.INFINITY), y.g.find(middle, std.f64.INFINITY))
+        let s: view Sheet = if f.0 <= h.0 { x } else { y }
+        let i = if f.0 <= h.0 { f.2 } else { h.2 } * 6
+        let (p, e, d) = (s.soup[i], s.soup[i + 1].sub(s.soup[i]), s.soup[i + 2].sub(s.soup[i]))
+        let n = e.cross(d)
+        let own = bleedner.math.tri_normal(c[0], c[1], c[2]).norm()
+        let at = if f.0 <= h.0 { f.1 } else { h.1 }
+        for q in c {
+            out.push(q)
+        }
+        for q in c {
+            let off = q.sub(middle)
+            let flat = at.sub(p).add(bleedner.mesh.turn(off, own, n.norm()).norm().mul(off.len()))
+            let (v, w) = (flat.cross(d).dot(n) / n.len2(), e.cross(flat).dot(n) / n.len2())
+            out.push(s.soup[i + 3].mul(1.0 - v - w).add(s.soup[i + 4].mul(v)).add(s.soup[i + 5].mul(w)))
+        }
+    }
+    out
+}

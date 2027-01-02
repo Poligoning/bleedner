@@ -164,6 +164,7 @@ pub struct Material {
     pub sss: f64,
     pub sss_radius: bleedner.math.V3,
     pub sss_color: bleedner.math.V3,
+    pub boxes: u16,
     /// What few parts have. Kept here, a mesh is no larger for it.
     pub more: Option<More>,
 }
@@ -867,6 +868,7 @@ pub fn Material.default_mat() -> Material {
         sss: 0.0,
         sss_radius: bleedner.math.vf(0.003, 0.0015, 0.001),
         sss_color: bleedner.math.V3.zero(),
+        boxes: 0,
         more: .None,
     }
 }

@@ -515,15 +515,15 @@ pub fn unwrap(m: bleedner.mesh.Mesh, angle: f64, margin: f64) -> Vec<bleedner.ma
 /// `unwrap` in few and large pieces, which stretch a picture more.
 @inline(never)
 pub fn few(m: bleedner.mesh.Mesh, angle: f64, margin: f64) -> Vec<bleedner.math.V3> {
-    flats_by(m, angle, LOOSE).place(margin)
+    flats_by(m, angle, LOOSE, Set.new()).place(margin)
 }
 
 /// The pieces of m, cut where it turns more than `angle` degrees.
 @inline(never)
-pub fn flats(m: bleedner.mesh.Mesh, angle: f64) -> Flats { flats_by(m, angle, LIMIT) }
+pub fn flats(m: bleedner.mesh.Mesh, angle: f64) -> Flats { flats_by(m, angle, LIMIT, Set.new()) }
 
 @inline(never)
-fn flats_by(m: bleedner.mesh.Mesh, angle: f64, limit: f64) -> Flats {
+fn flats_by(m: bleedner.mesh.Mesh, angle: f64, limit: f64, cuts: Set<u64>) -> Flats {
     let pair = m.tri_mesh()
     let vs = pair.0
     let ts = pair.1
@@ -565,7 +565,7 @@ fn flats_by(m: bleedner.mesh.Mesh, angle: f64, limit: f64) -> Flats {
             let hh = order[i + 1]
             let a = dir[g / 3]
             let b = dir[hh / 3]
-            if net.vert(g) != net.vert(hh) && bleedner.math.fmin(a.len(), b.len()) > tiny && a.dot(b) >= tight * a.len() * b.len() {
+            if net.vert(g) != net.vert(hh) && bleedner.math.fmin(a.len(), b.len()) > tiny && a.dot(b) >= tight * a.len() * b.len() && (cuts.is_empty() || !cuts.contains(side_of(net.at(g), net.at(hh)))) {
                 net.twin[g] = hh.to_u32()
                 net.twin[hh] = g.to_u32()
             }
@@ -668,4 +668,183 @@ pub fn Flats.place(f: Flats, margin: f64) -> Vec<bleedner.math.V3> {
         t += 1
     }
     out
+}
+
+fn side_of(a: bleedner.math.V3, b: bleedner.math.V3) -> u64 {
+    let (p, q) = if (a.x, a.y, a.z) < (b.x, b.y, b.z) { (a, b) } else { (b, a) }
+    let zero = bleedner.math.V3.zero()
+    bleedner.rig.mix(bleedner.rig.mix(5, p.add(zero)), q.add(zero))
+}
+
+@inline(never)
+pub fn seams_named(m: bleedner.mesh.Mesh, name: str, mut cuts: Set<u64>) -> Result<(), str> {
+    let some = bleedner.ops.select_edges(m, bleedner.ops.sharp_edges(m), name)
+    if some.is_empty() {
+        return .Err(bleedner.text.cat3("unwrap: seams=", name.clone(), ": the part has no such edge. On a smooth side a seam goes by a point: seams=edges(along=z, near=(0, 1, 0))"))
+    }
+    for (a, b, _, _) in some {
+        let _ = cuts.insert(side_of(a, b))
+    }
+    .Ok(())
+}
+
+struct Web {
+    ends: Vec<(u32, u32)>,
+    way: Vec<bleedner.math.V3>,
+    from: Vec<u32>,
+    by: Vec<u32>,
+}
+
+const STRAIGHT: f64 = 0.7
+
+fn Web.on(w: Web, e: u64, at: u32, among: Vec<bool>) -> Option<u64> {
+    let d = w.out(e, at).neg()
+    let best: (f64, u64) = (STRAIGHT, std.u64.MAX)
+    for k in w.from[at.to_u64()].to_u64()..w.from[at.to_u64() + 1].to_u64() {
+        let o = w.by[k].to_u64()
+        let c = w.out(o, at).dot(d)
+        if o != e && among[o] && c > best.0 + 1e-9 {
+            best = (c, o)
+        }
+    }
+    if best.1 == std.u64.MAX { .None } else { .Some(best.1) }
+}
+
+fn Web.out(w: Web, e: u64, at: u32) -> bleedner.math.V3 {
+    if w.ends[e].0 == at { w.way[e] } else { w.way[e].neg() }
+}
+
+fn Web.line(w: Web, e: u64, among: Vec<bool>) -> Vec<u64> {
+    let got: Vec<u64> = [e].to_vec()
+    for side in 0..2 {
+        let (now, at) = (e, if side == 0 { w.ends[e].0 } else { w.ends[e].1 })
+        while w.on(now, at, among) is .Some(next) {
+            if got.contains(next) || w.on(next, at, among) != .Some(now) {
+                break
+            }
+            got.push(next)
+            at = if w.ends[next].0 == at { w.ends[next].1 } else { w.ends[next].0 }
+            now = next
+        }
+    }
+    got
+}
+
+@inline(never)
+pub fn seams_by(m: bleedner.mesh.Mesh, r: bleedner.inset.Rule, mut cuts: Set<u64>, mut notes: Vec<str>) -> Result<(), str> {
+    let w = Web { ends: Vec.new(), way: Vec.new(), from: bleedner.math.filled32(m.verts.len() + 1, 0u32), by: Vec.new() }
+    let mids: Vec<bleedner.math.V3> = Vec.new()
+    let sides = bleedner.ops.face_sides(m)
+    for i in 0..sides.len() {
+        let (a, b, _) = sides[i]
+        if i > 0 && sides[i - 1].0 == a && sides[i - 1].1 == b || a == b {
+            continue
+        }
+        let (p, q) = (m.verts[a.to_u64()], m.verts[b.to_u64()])
+        w.ends.push((a, b))
+        w.way.push(q.sub(p).norm())
+        mids.push(p.add(q).mul(0.5))
+        w.from[a.to_u64() + 1] += 1u32
+        w.from[b.to_u64() + 1] += 1u32
+    }
+    for i in 1..w.from.len() {
+        w.from[i] += w.from[i - 1]
+    }
+    let next = w.from.clone()
+    w.by = bleedner.math.filled32(w.ends.len() * 2, 0u32)
+    for e in 0..w.ends.len() {
+        for v in [w.ends[e].0.to_u64(), w.ends[e].1.to_u64()] {
+            w.by[next[v].to_u64()] = e.to_u32()
+            next[v] += 1u32
+        }
+    }
+    let fit = r.fitting(w.way, mids)?
+    if r.near.is_empty() {
+        let sharp: Set<u64> = Set.new()
+        for e in bleedner.ops.sharp_edges(m) {
+            let _ = sharp.insert(bleedner.math.ekey(e.a, e.b))
+        }
+        let some = false
+        for e in fit {
+            let (a, b) = w.ends[e]
+            if sharp.contains(bleedner.math.ekey(a, b)) {
+                some = true
+                let _ = cuts.insert(side_of(m.verts[a.to_u64()], m.verts[b.to_u64()]))
+            }
+        }
+        if !some {
+            return .Err(bleedner.text.cat3("unwrap: seams=: those edges lie on a smooth side: add near= to say which, as in near=", bleedner.inset.spot(mids[fit[0]]), ""))
+        }
+        return .Ok(())
+    }
+    let among = bleedner.math.filled(w.ends.len(), false)
+    for e in fit {
+        among[e] = true
+    }
+    let done = bleedner.math.filled(w.ends.len(), false)
+    let lines: Vec<Vec<u64>> = Vec.new()
+    let middles: Vec<bleedner.math.V3> = Vec.new()
+    for e in fit {
+        if done[e] {
+            continue
+        }
+        let line = w.line(e, among)
+        let sum = bleedner.math.V3.zero()
+        for i in line {
+            done[i] = true
+            sum = sum.add(mids[i])
+        }
+        middles.push(sum.mul(1.0 / line.len().to_f64()))
+        lines.push(line)
+    }
+    let (lo, hi) = m.bbox()
+    let hit = r.nearest(middles, hi.to(lo), mut notes, |k, p| {
+        let best = std.f64.INFINITY
+        for i in lines[k] {
+            best = bleedner.math.fmin(best, bleedner.inset.line_off(p, m.verts[w.ends[i].0.to_u64()], m.verts[w.ends[i].1.to_u64()]))
+        }
+        best
+    })
+    let every = bleedner.math.filled(w.ends.len(), true)
+    for k in 0..lines.len() {
+        if hit[k] {
+            for i in w.line(lines[k][0], every) {
+                let _ = cuts.insert(side_of(m.verts[w.ends[i].0.to_u64()], m.verts[w.ends[i].1.to_u64()]))
+            }
+        }
+    }
+    .Ok(())
+}
+
+@inline(never)
+pub fn sewn(m: bleedner.mesh.Mesh, angle: f64, margin: f64, few: bool, cuts: Set<u64>) -> Result<Vec<bleedner.math.V3>, str> {
+    let f = flats_by(m, angle, if few { LOOSE } else { LIMIT }, cuts)
+    let n = f.net.ts.len()
+    let of = bleedner.math.iota32(n.to_u32())
+    for h in 0..n * 3 {
+        if f.net.twin[h] != NONE {
+            let _ = bleedner.mesh.fuse(mut of, h / 3, f.net.tw(h) / 3)
+        }
+    }
+    let beside_a_seam: Set<u64> = Set.new()
+    for h in 0..n * 3 {
+        if angle >= 180.0 || cuts.contains(side_of(f.net.at(h), f.net.at(nx(h)))) {
+            let _ = beside_a_seam.insert(bleedner.mesh.find(mut of, h / 3))
+        }
+    }
+    let worst: (f64, u64) = (0.0, 0u64)
+    for h in 0..n * 3 {
+        let o = f.net.twin[h]
+        if o != NONE && f.net.piece[h / 3] != f.net.piece[o.to_u64() / 3] && f.net.piece[h / 3] > 0 && f.net.piece[o.to_u64() / 3] > 0 && beside_a_seam.contains(bleedner.mesh.find(mut of, h / 3)) {
+            let long = f.net.at(h).to(f.net.at(nx(h)))
+            if long > worst.0 * (1.0 + 1e-9) {
+                worst = (long, h)
+            }
+        }
+    }
+    if worst.0 > 0.0 {
+        let p = bleedner.inset.spot(f.net.at(worst.1).add(f.net.at(nx(worst.1))).mul(0.5))
+        return .Err(bleedner.text.cat5("unwrap: with these seams= a piece cannot be laid flat: cut it at ", p.clone(), " too, as in seams=[..., edges(near=", p, if few { ")]" } else { ")], or add few=true, which stretches more" }))
+    }
+    .Ok(f.place(margin))
 }

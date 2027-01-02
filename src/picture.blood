@@ -1,0 +1,1966 @@
+namespace bleedner.picture
+
+pub const NAMED: str = "detail:picture:"
+pub const MIDDLE: str = "/mid"
+
+pub const CONST: u8 = 0
+pub const X: u8 = 1
+pub const Y: u8 = 2
+pub const R: u8 = 3
+pub const ADD: u8 = 4
+pub const SUB: u8 = 5
+pub const MUL: u8 = 6
+pub const DIV: u8 = 7
+pub const FLOOR_DIV: u8 = 8
+pub const MOD: u8 = 9
+pub const POW: u8 = 10
+pub const MIN: u8 = 11
+pub const MAX: u8 = 12
+pub const ATAN2: u8 = 13
+pub const HYPOT: u8 = 14
+pub const SQRT: u8 = 15
+pub const SIN: u8 = 16
+pub const COS: u8 = 17
+pub const TAN: u8 = 18
+pub const ASIN: u8 = 19
+pub const ACOS: u8 = 20
+pub const ATAN: u8 = 21
+pub const ABS: u8 = 22
+pub const FLOOR: u8 = 23
+pub const CEIL: u8 = 24
+pub const ROUND: u8 = 25
+pub const TRUNC: u8 = 26
+pub const EXP: u8 = 27
+pub const LOG: u8 = 28
+pub const RAND: u8 = 29
+pub const EQUAL: u8 = 30
+pub const EASE: u8 = 31
+pub const PICK: u8 = 32
+pub const BLEND: u8 = 33
+pub const LESS: u8 = 34
+pub const LESS_EQ: u8 = 35
+pub const NOISE: u8 = 36
+pub const CELLS: u8 = 37
+pub const TRUTH: u8 = 38
+
+const TILE: u64 = 64
+const MOST_NODES: u64 = 20000
+const PI: f64 = 3.141592653589793
+const TAU: f64 = 6.283185307179586
+const BAND: f64 = 0.15
+const LOOSE: f64 = 0.35
+
+@derive(Copy)
+pub struct Node {
+    op: u8,
+    a: u32,
+    b: u32,
+    c: u32,
+    k: f64,
+    p: u32,
+    q: u32,
+}
+
+pub struct Tape {
+    pub nodes: Vec<Node>,
+    seen: Map<(u64, u64, u64), u32>,
+}
+
+pub fn Tape.new() -> Tape {
+    Tape { nodes: Vec.new(), seen: Map.new() }
+}
+
+pub fn Tape.full(t: Tape) -> bool {
+    t.nodes.len() > MOST_NODES
+}
+
+pub fn Tape.put(mut t: Tape, n: Node) -> u32 {
+    let key = (n.op.to_u64() | n.a.to_u64() << 8 | (n.p.to_u64() & 0xffffff) << 40, n.b.to_u64() | n.c.to_u64() << 32, n.k.to_bits() ^ n.q.to_u64() << 17)
+    if t.seen.lookup(key) is .Some(i) {
+        return i
+    }
+    let i = t.nodes.len().to_u32()
+    t.nodes.push(n)
+    t.seen.insert(key, i)
+    i
+}
+
+pub fn Tape.num(mut t: Tape, k: f64) -> u32 {
+    t.put(Node { op: CONST, a: 0, b: 0, c: 0, k: k + 0.0, p: 0, q: 0 })
+}
+
+pub fn Tape.place(mut t: Tape, op: u8) -> u32 {
+    t.put(Node { op, a: 0, b: 0, c: 0, k: 0.0, p: 0, q: 0 })
+}
+
+pub fn Tape.one(mut t: Tape, op: u8, a: u32) -> u32 {
+    t.put(Node { op, a, b: 0, c: 0, k: 0.0, p: 0, q: 0 })
+}
+
+pub fn Tape.two(mut t: Tape, op: u8, a: u32, b: u32) -> u32 {
+    if op == POW && t.nodes[b.to_u64()].op == CONST {
+        let k = t.nodes[b.to_u64()].k
+        if k == 2.0 {
+            return t.two(MUL, a, a)
+        }
+        if k == 3.0 {
+            let s = t.two(MUL, a, a)
+            return t.two(MUL, s, a)
+        }
+        if k == 0.5 {
+            return t.one(SQRT, a)
+        }
+    }
+    t.put(Node { op, a, b, c: 0, k: 0.0, p: 0, q: 0 })
+}
+
+pub fn Tape.pick(mut t: Tape, no: u32, yes: u32, c: u32) -> u32 {
+    t.put(Node { op: PICK, a: no, b: yes, c, k: 0.0, p: 0, q: 0 })
+}
+
+pub fn Tape.noise(mut t: Tape, op: u8, a: u32, b: u32, octaves: u64, seed: f64) -> u32 {
+    t.put(Node { op, a, b, c: octaves.to_u32(), k: seed, p: 0, q: 0 })
+}
+
+pub fn Tape.ramp(mut t: Tape, lo: u32, hi: u32, v: u32) -> u32 {
+    let up = t.two(SUB, v, lo)
+    let all = t.two(SUB, hi, lo)
+    let part = t.two(DIV, up, all)
+    t.one(EASE, part)
+}
+
+fn takes(op: u8) -> u64 {
+    if op <= R { 0 } else if op >= SQRT && op <= LOG || op == EASE || op == TRUTH { 1 } else if op == PICK || op == BLEND { 3 } else { 2 }
+}
+
+pub fn Tape.only(t: Tape, root: u32) -> Vec<Node> {
+    let used = bleedner.math.filled(t.nodes.len(), false)
+    used[root.to_u64()] = true
+    let i = root.to_u64() + 1
+    while i > 0 {
+        i -= 1
+        if used[i] {
+            let n = t.nodes[i]
+            let k = takes(n.op)
+            if k > 0 { used[n.a.to_u64()] = true }
+            if k > 1 { used[n.b.to_u64()] = true }
+            if k > 2 { used[n.c.to_u64()] = true }
+        }
+    }
+    let to = bleedner.math.filled32(t.nodes.len(), 0u32)
+    let out: Vec<Node> = Vec.new()
+    for i in 0..root.to_u64() + 1 {
+        if used[i] {
+            let n = t.nodes[i]
+            let k = takes(n.op)
+            if k > 0 { n.a = to[n.a.to_u64()] }
+            if k > 1 { n.b = to[n.b.to_u64()] }
+            if k > 2 { n.c = to[n.c.to_u64()] }
+            to[i] = out.len().to_u32()
+            out.push(n)
+        }
+    }
+    out
+}
+
+fn tape_of(prog: Vec<Node>) -> Tape {
+    let t = Tape.new()
+    for n in prog {
+        t.nodes.push(n)
+    }
+    t
+}
+
+fn Tape.with(mut t: Tape, root: u32, op: u8, by: u32, mut memo: Map<u32, u32>) -> u32 {
+    if memo.lookup(root) is .Some(i) {
+        return i
+    }
+    let n = t.nodes[root.to_u64()]
+    let out = if n.op == op {
+        by
+    } else {
+        let k = takes(n.op)
+        let m = n
+        if k > 0 { m.a = t.with(n.a, op, by, mut memo) }
+        if k > 1 { m.b = t.with(n.b, op, by, mut memo) }
+        if k > 2 { m.c = t.with(n.c, op, by, mut memo) }
+        if k == 0 { root } else { t.put(m) }
+    }
+    memo.insert(root, out)
+    out
+}
+
+fn Tape.slid(mut t: Tape, root: u32, op: u8, len: f64) -> u32 {
+    let at = t.place(op)
+    let k = t.num(len)
+    let by = t.two(SUB, at, k)
+    let memo: Map<u32, u32> = Map.new()
+    t.with(root, op, by, mut memo)
+}
+
+fn Tape.near_end(mut t: Tape, op: u8, len: f64) -> u32 {
+    let at = t.place(op)
+    let lo = t.num(len * (0.5 - BAND))
+    let hi = t.num(len * 0.5)
+    t.ramp(lo, hi, at)
+}
+
+fn Tape.fit(mut t: Tape, a: u32, op: u8, len: f64, s: f64, step: f64, most: f64) -> Option<u32> {
+    let n = (s / step).round()
+    if n == 0.0 || (n * step - s).abs() > most * s.abs() {
+        return .None
+    }
+    if (n * step - s).abs() < 1e-9 * s.abs() {
+        return .Some(a)
+    }
+    let at = t.place(op)
+    let k = t.num((n * step - s) / len)
+    let more = t.two(MUL, at, k)
+    .Some(t.two(ADD, a, more))
+}
+
+fn Tape.seamless(mut t: Tape, root: u32, op: u8, len: f64) -> u32 {
+    let n = root.to_u64() + 1
+    let to = bleedner.math.filled32(n, 0u32)
+    let up = bleedner.math.filled(n, 0.0f64)
+    let no = std.f64.NAN
+    for i in 0..n {
+        let was = t.nodes[i]
+        let m = was
+        let k = takes(m.op)
+        let (sa, sb, sc) = (0.0f64, 0.0f64, 0.0f64)
+        let changed = false
+        if k > 0 {
+            m.a = to[was.a.to_u64()]
+            sa = up[was.a.to_u64()]
+            changed = m.a != was.a
+        }
+        if k > 1 {
+            m.b = to[was.b.to_u64()]
+            sb = up[was.b.to_u64()]
+            changed = changed || m.b != was.b
+        }
+        if k > 2 {
+            m.c = to[was.c.to_u64()]
+            sc = up[was.c.to_u64()]
+            changed = changed || m.c != was.c
+        }
+        let still = sa == 0.0 && sb == 0.0 && sc == 0.0
+        let s = if still { 0.0 } else { no }
+        let ready: Option<u32> = .None
+        if m.op == op {
+            s = len
+        } else if k == 0 || still {
+            s = 0.0
+        } else if m.op == ADD {
+            s = sa + sb
+        } else if m.op == SUB {
+            s = sa - sb
+        } else if m.op == MUL {
+            let (ka, kb) = (t.nodes[m.a.to_u64()], t.nodes[m.b.to_u64()])
+            s = if kb.op == CONST { sa * kb.k } else if ka.op == CONST { sb * ka.k } else { no }
+        } else if m.op == DIV {
+            let kb = t.nodes[m.b.to_u64()]
+            s = if kb.op == CONST && kb.k != 0.0 { sa / kb.k } else { no }
+        } else if m.op == MIN || m.op == MAX || m.op == LESS || m.op == LESS_EQ || m.op == EQUAL {
+            if (sa - sb).abs() <= 1e-9 * sa.abs() {
+                s = if m.op == MIN || m.op == MAX { sa } else { 0.0 }
+            }
+        } else if m.op == PICK || m.op == BLEND {
+            if sc == 0.0 && (sa - sb).abs() <= 1e-9 * sa.abs() {
+                s = sa
+            }
+        } else if m.op == MOD || m.op == FLOOR_DIV {
+            let kb = t.nodes[m.b.to_u64()]
+            if kb.op == CONST && kb.k != 0.0 && sa == sa {
+                if t.fit(m.a, op, len, sa, kb.k, 0.02) is .Some(a) {
+                    m.a = a
+                    changed = true
+                    s = if m.op == MOD { 0.0 } else { (sa / kb.k).round() }
+                }
+            }
+        } else if m.op == FLOOR || m.op == CEIL || m.op == ROUND || m.op == TRUNC {
+            if sa == sa && m.op != TRUNC && t.fit(m.a, op, len, sa, 1.0, 0.02) is .Some(a) {
+                m.a = a
+                changed = true
+                s = sa.round()
+            }
+        } else if m.op == SIN || m.op == COS || m.op == TAN {
+            if sa == sa && t.fit(m.a, op, len, sa, if m.op == TAN { PI } else { TAU }, 0.1) is .Some(a) {
+                m.a = a
+                changed = true
+                s = 0.0
+            }
+        } else if m.op == RAND {
+            if sb == 0.0 && sa == sa && sa == sa.round() {
+                let edge = t.num(len * -0.5)
+                let memo: Map<u32, u32> = Map.new()
+                let first = t.with(m.a, op, edge, mut memo)
+                let on = t.two(SUB, m.a, first)
+                let many = t.num(sa)
+                let part = t.two(DIV, on, many)
+                let turns = t.one(FLOOR, part)
+                let back = t.two(MUL, turns, many)
+                m.a = t.two(SUB, m.a, back)
+                changed = true
+                s = 0.0
+            }
+        } else if m.op == NOISE || m.op == CELLS {
+            s = 0.0
+            let done = false
+            if sa == sa && sb == sb && (sa == 0.0 || sb == 0.0) {
+                let first = sb == 0.0
+                let free = if first { m.p == 0 } else { m.q == 0 }
+                if free && t.fit(if first { m.a } else { m.b }, op, len, if first { sa } else { sb }, 1.0, LOOSE) is .Some(a) {
+                    let many = (if first { sa } else { sb }).round().abs().to_u32()
+                    if first {
+                        m.a = a
+                        m.p = many
+                    } else {
+                        m.b = a
+                        m.q = many
+                    }
+                    changed = true
+                    done = true
+                }
+            }
+            if !done {
+                let here = t.put(m)
+                let there = t.slid(here, op, len)
+                let by = t.near_end(op, len)
+                ready = .Some(t.put(Node { op: BLEND, a: here, b: there, c: by, k: 0.0, p: 0, q: 0 }))
+            }
+        }
+        to[i] = if ready is .Some(x) { x } else if changed { t.put(m) } else { i.to_u32() }
+        up[i] = s
+    }
+    let out = to[root.to_u64()]
+    if up[root.to_u64()] == 0.0 || t.joins(out, op, len) {
+        return out
+    }
+    let there = t.slid(out, op, len)
+    let by = t.near_end(op, len)
+    t.pick(out, there, by)
+}
+
+fn Tape.joins(t: Tape, root: u32, op: u8, len: f64) -> bool {
+    let prog = t.only(root)
+    let run = Run.new(prog)
+    let sides: [[f32; 256]; 2] = [[0.0f32; 256]; 2]
+    for k in 0..2 {
+        let at = len * (k.to_f64() - 0.5)
+        let hair = len * 1e-4 * (if k == 0 { 1.0 } else { -1.0 })
+        for j in 0..32 {
+            let other = (j.to_f64() - 15.5) / 16.0 * len * 0.61
+            let (x0, y0, dx, dy) = if op == X { (at + hair, other, 0.0f64, len / 4096.0) } else { (other, at + hair, len / 4096.0, 0.0f64) }
+            run.at(x0, y0, dx, dy, 8, 8)
+            for i in 0..8 {
+                sides[k][j * 8 + i] = run.value(if op == X { i * 8 } else { i })
+            }
+        }
+    }
+    for i in 0..256 {
+        if !((sides[0][i] - sides[1][i]).abs() < 0.02f32) {
+            return false
+        }
+    }
+    true
+}
+
+struct Run {
+    prog: Vec<Node>,
+    at_reg: Vec<u32>,
+    many: u64,
+    size: u64,
+    regs: Vec<f32>,
+    gap: Vec<f32>,
+}
+
+fn Run.new(move prog: Vec<Node>) -> Run {
+    let n = prog.len()
+    let last = bleedner.math.filled(n, 0u64)
+    for i in 0..n {
+        let m = prog[i]
+        let k = takes(m.op)
+        if k > 0 { last[m.a.to_u64()] = i }
+        if k > 1 { last[m.b.to_u64()] = i }
+        if k > 2 { last[m.c.to_u64()] = i }
+    }
+    last[n - 1] = n
+    let free: Vec<u32> = Vec.new()
+    let at_reg: Vec<u32> = Vec.new()
+    let many = 0u64
+    for i in 0..n {
+        let m = prog[i]
+        let r = many.to_u32()
+        if m.op != CONST && !free.is_empty() {
+            r = free.try_pop() ?? 0
+        } else {
+            many += 1
+        }
+        at_reg.push(r)
+        let k = takes(m.op)
+        let args = [m.a.to_u64(), m.b.to_u64(), m.c.to_u64()]
+        for j in 0..k {
+            let x = args[j]
+            let again = j > 0 && args[0] == x || j > 1 && args[1] == x
+            if last[x] == i && !again && prog[x].op != CONST {
+                free.push(at_reg[x])
+            }
+        }
+    }
+    Run { prog: move prog, at_reg, many, size: 0, regs: Vec.new(), gap: Vec.new() }
+}
+
+fn Run.value(r: Run, i: u64) -> f32 {
+    r.regs[r.at_reg[r.prog.len() - 1].to_u64() * r.size + i]
+}
+
+fn depth_of(prog: Vec<Node>) -> u64 {
+    let d: Vec<u64> = bleedner.math.room(prog.len())
+    for n in prog {
+        let k = takes(n.op)
+        let x = 0u64
+        if k > 0 { x = std.num.max(x, d[n.a.to_u64()]) }
+        if k > 1 { x = std.num.max(x, d[n.b.to_u64()]) }
+        if k > 2 { x = std.num.max(x, d[n.c.to_u64()]) }
+        d.push(if n.op == LESS || n.op == LESS_EQ { x + 1 } else { x })
+    }
+    std.num.min(d[d.len() - 1], 4)
+}
+
+fn jumps(op: u8) -> bool {
+    op == FLOOR || op == CEIL || op == ROUND || op == TRUNC || op == FLOOR_DIV || op == MOD || op == RAND || op == EQUAL
+}
+
+fn looks_of(prog: Vec<Node>) -> u64 {
+    let cost = 0u64
+    let jump = false
+    for n in prog {
+        jump = jump || jumps(n.op)
+        cost += if n.op == NOISE { 6 * n.c.to_u64() } else if n.op == CELLS { 40 } else if n.op == RAND || n.op == POW || n.op == EXP || n.op == LOG || n.op == ATAN2 { 8 } else { 1 }
+    }
+    if !jump { 1 } else if cost <= 40 { 4 } else if cost <= 160 { 3 } else { 2 }
+}
+
+@inline(always)
+fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+fn put8(v: simd<f32, 8>, mut to: Vec<f32>, at: u64) {
+    let part = to.items.slice_mut(at, at + 8)
+    std.simd.f32x8.store_slice(v, mut part, 0)
+}
+
+@inline(always)
+fn whole8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let t = std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(std.simd.f32x8.clamp(v, -1.0e9f32, 1.0e9f32)))
+    let f = std.simd.f32x8.select(t > v, t - all(1.0f32), t)
+    std.simd.f32x8.select(std.simd.f32x8.abs(v) < all(8388608.0f32), f, v)
+}
+
+@inline(always)
+fn ease8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let t = std.simd.f32x8.clamp(v, 0.0f32, 1.0f32)
+    t * t * (all(3.0f32) - t * all(2.0f32))
+}
+
+@inline(always)
+fn sine8(v: simd<f32, 8>, quarter: f32) -> simd<f32, 8> {
+    let n = whole8(v * all(0.31830987f32) + all(quarter + 0.5f32))
+    let m = n - all(quarter)
+    let x = v - m * all(3.140625f32)
+    x = x - m * all(0.0009676535898f32)
+    let odd = n - whole8(n * all(0.5f32)) * all(2.0f32)
+    let q = x * x
+    let p = all(2.6083159809786593541503e-06f32)
+    p = p * q - all(0.0001981069071916863322258f32)
+    p = p * q + all(0.00833307858556509017944336f32)
+    p = p * q - all(0.166666597127914428710938f32)
+    let s = x + x * q * p
+    s * (all(1.0f32) - odd * all(2.0f32))
+}
+
+@inline(always)
+@overflow(wrap)
+fn hash8(i: simd<f32, 8>, j: simd<f32, 8>, seed: u32) -> simd<u32, 8> {
+    let a = std.simd.f32x8.to_u32(std.simd.f32x8.clamp(i + all(1048576.0f32), 0.0f32, 4.0e6f32))
+    let b = std.simd.f32x8.to_u32(std.simd.f32x8.clamp(j + all(1048576.0f32), 0.0f32, 4.0e6f32))
+    let h = (a * std.simd.u32x8.splat(0x8da6_b343)) ^ (b * std.simd.u32x8.splat(0xd816_3841)) ^ std.simd.u32x8.splat(seed)
+    h = h ^ (h >> std.simd.u32x8.splat(15))
+    h = h * std.simd.u32x8.splat(0x2c1b_3c6d)
+    h = h ^ (h >> std.simd.u32x8.splat(12))
+    h = h * std.simd.u32x8.splat(0x297a_2d39)
+    h ^ (h >> std.simd.u32x8.splat(15))
+}
+
+@inline(always)
+fn halves8(h: simd<u32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    (std.simd.u32x8.to_f32(h & std.simd.u32x8.splat(0xffff)) * all(0.0000152587890625f32), std.simd.u32x8.to_f32(h >> std.simd.u32x8.splat(16)) * all(0.0000152587890625f32))
+}
+
+@inline(always)
+fn lap8(i: simd<f32, 8>, n: f32) -> simd<f32, 8> {
+    if n > 0.0f32 { i - whole8((i + all(0.5f32)) * all(1.0f32 / n)) * all(n) } else { i }
+}
+
+@inline(always)
+fn pull8(i: simd<f32, 8>, j: simd<f32, 8>, fx: simd<f32, 8>, fy: simd<f32, 8>, seed: u32) -> simd<f32, 8> {
+    let (a, b) = halves8(hash8(i, j, seed))
+    (a - all(0.5f32)) * fx + (b - all(0.5f32)) * fy
+}
+
+@inline(always)
+fn wave8(u: simd<f32, 8>, v: simd<f32, 8>, seed: u32, p: f32, q: f32) -> simd<f32, 8> {
+    let (i, j) = (whole8(u), whole8(v))
+    let (fx, fy) = (u - i, v - j)
+    let one = all(1.0f32)
+    let (i0, j0, i1, j1) = (lap8(i, p), lap8(j, q), lap8(i + one, p), lap8(j + one, q))
+    let sx = fx * fx * fx * (fx * (fx * all(6.0f32) - all(15.0f32)) + all(10.0f32))
+    let sy = fy * fy * fy * (fy * (fy * all(6.0f32) - all(15.0f32)) + all(10.0f32))
+    let a = pull8(i0, j0, fx, fy, seed)
+    let b = pull8(i1, j0, fx - one, fy, seed)
+    let c = pull8(i0, j1, fx, fy - one, seed)
+    let d = pull8(i1, j1, fx - one, fy - one, seed)
+    let top = a + (b - a) * sx
+    let low = c + (d - c) * sx
+    top + (low - top) * sy
+}
+
+@overflow(wrap)
+fn seed_of(k: f64, more: u64) -> u32 {
+    let h = (k + 0.0).to_bits() * 0x9e37_79b9_7f4a_7c15 + more * 0xd6e8_feb8_6659_fd93
+    h = (h ^ (h >> 32)) * 0xd6e8_feb8_6659_fd93
+    (h >> 32).to_u32()
+}
+
+const SPREAD_OF: [f32; 9] = [0.0, 2.1, 2.78, 3.1, 3.36, 3.45, 3.5, 3.54, 3.57]
+
+fn noise8(u: simd<f32, 8>, v: simd<f32, 8>, n: Node, seeds: [u32; 8]) -> simd<f32, 8> {
+    let sum = all(0.0f32)
+    let many = n.c.to_u64()
+    let (size, big) = (1.0f32, 1.0f32)
+    let most = 0.0f32
+    for o in 0..many {
+        let off = o.to_f32()
+        sum = sum + wave8(u * all(size) + all(off * 17.31f32), v * all(size) + all(off * 31.73f32), seeds[o], n.p.to_f32() * size, n.q.to_f32() * size) * all(big)
+        most += big
+        size *= 2.0f32
+        big *= 0.5f32
+    }
+    std.simd.f32x8.clamp(all(0.5f32) + sum * all(SPREAD_OF[many] / most), 0.0f32, 1.0f32)
+}
+
+fn cells8(u: simd<f32, 8>, v: simd<f32, 8>, n: Node, seed: u32) -> simd<f32, 8> {
+    let (i, j) = (whole8(u), whole8(v))
+    let (fx, fy) = (u - i, v - j)
+    let (p, q) = (n.p.to_f32(), n.q.to_f32())
+    let best = all(1.0e9f32)
+    let (mx, my) = (all(0.0f32), all(0.0f32))
+    let (gx, gy) = (all(0.0f32), all(0.0f32))
+    for k in 0..9 {
+        let (ox, oy) = (all((k % 3).to_f32() - 1.0f32), all((k / 3).to_f32() - 1.0f32))
+        let (a, b) = halves8(hash8(lap8(i + ox, p), lap8(j + oy, q), seed))
+        let (rx, ry) = (ox + a - fx, oy + b - fy)
+        let d = rx * rx + ry * ry
+        let near = d < best
+        best = std.simd.f32x8.select(near, d, best)
+        mx = std.simd.f32x8.select(near, rx, mx)
+        my = std.simd.f32x8.select(near, ry, my)
+        gx = std.simd.f32x8.select(near, ox, gx)
+        gy = std.simd.f32x8.select(near, oy, gy)
+    }
+    let edge = all(1.0e9f32)
+    for k in 0..25 {
+        if k == 12 {
+            continue
+        }
+        let (ox, oy) = (gx + all((k % 5).to_f32() - 2.0f32), gy + all((k / 5).to_f32() - 2.0f32))
+        let (a, b) = halves8(hash8(lap8(i + ox, p), lap8(j + oy, q), seed))
+        let (rx, ry) = (ox + a - fx, oy + b - fy)
+        let (wx, wy) = (rx - mx, ry - my)
+        let far = std.simd.f32x8.sqrt(std.simd.f32x8.max(wx * wx + wy * wy, all(1.0e-8f32)))
+        edge = std.simd.f32x8.min(edge, ((mx + rx) * wx + (my + ry) * wy) * all(0.5f32) / far)
+    }
+    std.simd.f32x8.clamp(edge * all(2.0f32), 0.0f32, 1.0f32)
+}
+
+fn single(op: u8, x: f64, y: f64) -> f64 {
+    match op {
+        POW => bleedner.elementary.powf(x, y),
+        ATAN2 => bleedner.elementary.atan2(x, y),
+        TAN => bleedner.elementary.tan(x),
+        ASIN => bleedner.elementary.asin(bleedner.math.clamp(x, -1.0, 1.0)),
+        ACOS => bleedner.elementary.acos(bleedner.math.clamp(x, -1.0, 1.0)),
+        ATAN => bleedner.elementary.atan(x),
+        EXP => bleedner.elementary.exp(x),
+        LOG => bleedner.elementary.ln(x),
+        RAND => bleedner.lang.rand((x + 0.001).floor(), (y + 0.001).floor()),
+        _ => 0.0,
+    }
+}
+
+fn each(op: u8, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(x)
+    let b = std.simd.f32x8.to_array(y)
+    for i in 0..8 {
+        a[i] = single(op, a[i].to_f64(), b[i].to_f64()).to_f32()
+    }
+    std.simd.f32x8.from_array(a)
+}
+
+fn Run.at(mut r: Run, x0: f64, y0: f64, dx: f64, dy: f64, w: u64, h: u64) {
+    let size = w * h
+    if r.size != size {
+        r.size = size
+        r.regs = bleedner.math.filled(r.many * size, 0.0f32)
+        r.gap = bleedner.math.filled((w + 16) * h, 0.0f32)
+        for i in 0..r.prog.len() {
+            if r.prog[i].op == CONST {
+                let (from, k) = (r.at_reg[i].to_u64() * size, r.prog[i].k.to_f32())
+                for j in from..from + size {
+                    r.regs[j] = k
+                }
+            }
+        }
+    }
+    for i in 0..r.prog.len() {
+        let n = r.prog[i]
+        if n.op == CONST {
+            continue
+        }
+        let to = r.at_reg[i].to_u64() * size
+        if n.op <= R {
+            for j in 0..h {
+                let y = y0 + j.to_f64() * dy
+                for k in 0..w {
+                    let x = x0 + k.to_f64() * dx
+                    r.regs[to + j * w + k] = (if n.op == X { x } else if n.op == Y { y } else { (x * x + y * y).sqrt() }).to_f32()
+                }
+            }
+            continue
+        }
+        let takes = takes(n.op)
+        let a = r.at_reg[n.a.to_u64()].to_u64() * size
+        let b = if takes > 1 { r.at_reg[n.b.to_u64()].to_u64() * size } else { a }
+        let c = if takes > 2 { r.at_reg[n.c.to_u64()].to_u64() * size } else { a }
+        if n.op == LESS || n.op == LESS_EQ {
+            r.edge(a, b, to, w, h, n.op == LESS)
+            continue
+        }
+        let seeds: [u32; 8] = [0; 8]
+        if n.op == NOISE || n.op == CELLS {
+            for o in 0..8 {
+                seeds[o] = seed_of(n.k, o)
+            }
+        }
+        let j = 0u64
+        while j < size {
+            let x = std.simd.f32x8.load_slice(r.regs, a + j)
+            let y = std.simd.f32x8.load_slice(r.regs, b + j)
+            let v = match n.op {
+                ADD => x + y,
+                SUB => x - y,
+                MUL => x * y,
+                DIV => x / y,
+                FLOOR_DIV => whole8(x / y),
+                MOD => x - y * whole8(x / y),
+                MIN => std.simd.f32x8.min(x, y),
+                MAX => std.simd.f32x8.max(x, y),
+                HYPOT => std.simd.f32x8.sqrt(x * x + y * y),
+                SQRT => std.simd.f32x8.sqrt(x),
+                SIN => sine8(x, 0.0f32),
+                COS => sine8(x, 0.5f32),
+                ABS => std.simd.f32x8.abs(x),
+                FLOOR => whole8(x),
+                CEIL => all(0.0f32) - whole8(all(0.0f32) - x),
+                ROUND => whole8(x + all(0.5f32)),
+                TRUNC => std.simd.f32x8.select(x < all(0.0f32), all(0.0f32) - whole8(all(0.0f32) - x), whole8(x)),
+                EQUAL => std.simd.f32x8.select(std.simd.f32x8.abs(x - y) <= std.simd.f32x8.max(std.simd.f32x8.abs(x), all(1.0f32)) * all(1.0e-5f32), all(1.0f32), all(0.0f32)),
+                EASE => ease8(x),
+                TRUTH => std.simd.f32x8.clamp(std.simd.f32x8.abs(x), 0.0f32, 1.0f32),
+                PICK | BLEND => {
+                    let t = std.simd.f32x8.clamp(std.simd.f32x8.load_slice(r.regs, c + j), 0.0f32, 1.0f32)
+                    let on = if n.op == PICK { x + (y - x) * t } else {
+                        let s = all(1.0f32) - t
+                        let half = all(0.5f32)
+                        std.simd.f32x8.clamp(half + ((x - half) * s + (y - half) * t) / std.simd.f32x8.sqrt(s * s + t * t), 0.0f32, 1.0f32)
+                    }
+                    std.simd.f32x8.select(t >= all(1.0f32), y, std.simd.f32x8.select(t > all(0.0f32), on, x))
+                }
+                NOISE => noise8(x, y, n, seeds),
+                CELLS => cells8(x, y, n, seeds[0]),
+                _ => each(n.op, x, y),
+            }
+            put8(v, mut r.regs, to + j)
+            j += 8
+        }
+    }
+}
+
+fn Run.edge(mut r: Run, a: u64, b: u64, to: u64, w: u64, h: u64, strict: bool) {
+    let row = w + 16
+    for j in 0..h {
+        let from = j * row
+        let i = 0u64
+        while i < w {
+            let d = std.simd.f32x8.load_slice(r.regs, b + j * w + i) - std.simd.f32x8.load_slice(r.regs, a + j * w + i)
+            put8(d, mut r.gap, from + 8 + i)
+            i += 8
+        }
+        r.gap[from + 7] = r.gap[from + 8]
+        r.gap[from + 8 + w] = r.gap[from + 7 + w]
+    }
+    let zero = all(0.0f32)
+    for j in 0..h {
+        let from = j * row + 8
+        let above = if j > 0 { from - row } else { from }
+        let below = if j + 1 < h { from + row } else { from }
+        let i = 0u64
+        while i < w {
+            let d = std.simd.f32x8.load_slice(r.gap, from + i)
+            let gx = std.simd.f32x8.min(std.simd.f32x8.abs(d - std.simd.f32x8.load_slice(r.gap, from + i - 1)), std.simd.f32x8.abs(std.simd.f32x8.load_slice(r.gap, from + i + 1) - d))
+            let gy = std.simd.f32x8.min(std.simd.f32x8.abs(d - std.simd.f32x8.load_slice(r.gap, above + i)), std.simd.f32x8.abs(std.simd.f32x8.load_slice(r.gap, below + i) - d))
+            let g = std.simd.f32x8.sqrt(gx * gx + gy * gy)
+            let hard = std.simd.f32x8.select(if strict { d > zero } else { d >= zero }, all(1.0f32), zero)
+            let soft = std.simd.f32x8.clamp(all(0.5f32) + d / std.simd.f32x8.max(g, all(1.0e-20f32)), 0.0f32, 1.0f32)
+            let v = std.simd.f32x8.select(g > std.simd.f32x8.abs(d) * all(1.0e-6f32), soft, hard)
+            put8(v, mut r.regs, to + j * w + i)
+            i += 8
+        }
+    }
+}
+
+pub fn number(t: Tape, root: u32) -> f64 {
+    let run = Run.new(t.only(root))
+    run.at(0.0, 0.0, 0.0, 0.0, 8, 1)
+    run.value(0).to_f64()
+}
+
+pub const FILL: u8 = 0
+pub const DISC: u8 = 1
+pub const BOX: u8 = 2
+pub const LINE: u8 = 3
+pub const SHAPE: u8 = 4
+pub const PICTURE: u8 = 5
+
+@derive(Copy)
+pub struct Place {
+    pub x: f64,
+    pub y: f64,
+    pub a: f64,
+    pub b: f64,
+    pub scale: f64,
+    pub turn: f64,
+    pub flip: bool,
+    pub alpha: f64,
+    pub from: u64,
+    pub to: u64,
+}
+
+pub struct Layer {
+    pub kind: u8,
+    pub color: bleedner.math.V3,
+    pub soft: f64,
+    pub places: Vec<Place>,
+    pub lines: Vec<Vec<(f64, f64)>>,
+    pub formula: Vec<Node>,
+    pub under: Vec<Picture>,
+}
+
+pub fn Layer.new(kind: u8) -> Layer {
+    Layer { kind, color: bleedner.math.V3.zero(), soft: 0.0, places: Vec.new(), lines: Vec.new(), formula: Vec.new(), under: Vec.new() }
+}
+
+pub struct Picture {
+    pub w: f64,
+    pub h: f64,
+    pub px: u64,
+    pub base: Option<bleedner.math.V3>,
+    pub round_x: bool,
+    pub round_y: bool,
+    pub layers: Vec<Layer>,
+}
+
+@overflow(wrap)
+fn mixed(h: u64, x: f64) -> u64 {
+    let v = (h ^ (x + 0.0).to_bits()) * 0x9e37_79b9_7f4a_7c15
+    (v ^ (v >> 29)) * 0xbf58_476d_1ce4_e5b9 ^ (v >> 32)
+}
+
+fn Picture.key(p: Picture, from: u64) -> u64 {
+    let h = from
+    for x in [p.w, p.h, p.px.to_f64(), if p.round_x { 1.0 } else { 0.0 }, if p.round_y { 1.0 } else { 0.0 }, p.layers.len().to_f64()] {
+        h = mixed(h, x)
+    }
+    if p.base is .Some(c) {
+        for x in [c.x, c.y, c.z] {
+            h = mixed(h, x)
+        }
+    }
+    for l in p.layers {
+        for x in [l.kind.to_f64(), l.color.x, l.color.y, l.color.z, l.soft, l.places.len().to_f64(), l.lines.len().to_f64(), l.formula.len().to_f64()] {
+            h = mixed(h, x)
+        }
+        for q in l.places {
+            for x in [q.x, q.y, q.a, q.b, q.scale, q.turn, if q.flip { 1.0 } else { 0.0 }, q.alpha, q.from.to_f64(), q.to.to_f64()] {
+                h = mixed(h, x)
+            }
+        }
+        for s in l.lines {
+            h = mixed(h, s.len().to_f64())
+            for (x, y) in s {
+                h = mixed(mixed(h, x), y)
+            }
+        }
+        for n in l.formula {
+            for x in [n.op.to_f64(), n.a.to_f64(), n.b.to_f64(), n.c.to_f64(), n.k, n.p.to_f64(), n.q.to_f64()] {
+                h = mixed(h, x)
+            }
+        }
+        for u in l.under {
+            h = u.key(h)
+        }
+    }
+    h
+}
+
+pub fn Picture.name(p: Picture) -> str {
+    bleedner.text.cat4(NAMED.clone(), p.key(1), "-", p.key(7))
+}
+
+pub fn Picture.size(p: Picture) -> (u64, u64) {
+    let most = bleedner.math.fmax(p.w, p.h)
+    let n = p.px.to_f64()
+    (std.num.max((p.w / most * n).round().to_u64(), 1), std.num.max((p.h / most * n).round().to_u64(), 1))
+}
+
+struct Sheet {
+    w: u64,
+    h: u64,
+    raw: Vec<u32>,
+}
+
+@derive(Copy)
+struct Mark {
+    x: f64,
+    y: f64,
+    a: f64,
+    b: f64,
+    cos: f64,
+    sin: f64,
+    scale: f64,
+    alpha: f64,
+    flip: f64,
+    from: u64,
+    to: u64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+struct Ready {
+    marks: Vec<Mark>,
+    there: Vec<Vec<u32>>,
+    lines: Vec<Vec<(f64, f64)>>,
+    formula: Vec<Node>,
+    looks: u64,
+    pad: u64,
+    sheets: Vec<Sheet>,
+}
+
+fn sorted_out(loops: Vec<Vec<(f64, f64)>>) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = Vec.new()
+    for i in 0..loops.len() {
+        let l = loops[i].clone()
+        let area = 0.0
+        let (px, py) = l[l.len() - 1]
+        for (x, y) in l {
+            area += px * y - x * py
+            px = x
+            py = y
+        }
+        let (x, y) = l[0]
+        let hole = false
+        for j in 0..loops.len() {
+            if j != i && bleedner.paint.inside([loops[j].clone()], x, y) > 0.0 {
+                hole = !hole
+            }
+        }
+        if (area < 0.0) != hole {
+            l.reverse()
+        }
+        out.push(move l)
+    }
+    out
+}
+
+fn ready(p: Picture, l: Layer, w: u64, h: u64) -> Ready needs { std.tasks.Tasks } {
+    let (s, t) = (w.to_f64() / p.w, h.to_f64() / p.h)
+    let (across, down) = ((w + TILE - 1) / TILE, (h + TILE - 1) / TILE)
+    let out = Ready { marks: Vec.new(), there: Vec.new(), lines: Vec.new(), formula: Vec.new(), looks: 1, pad: 0, sheets: Vec.new() }
+    for _ in 0..across * down {
+        out.there.push(Vec.new())
+    }
+    if !l.formula.is_empty() {
+        out.formula = l.formula.clone()
+        if p.round_x || p.round_y {
+            let tape = tape_of(l.formula)
+            let root = (l.formula.len() - 1).to_u32()
+            if p.round_x {
+                root = tape.seamless(root, X, p.w)
+            }
+            if p.round_y {
+                root = tape.seamless(root, Y, p.h)
+            }
+            out.formula = tape.only(root)
+        }
+        out.looks = looks_of(out.formula)
+        out.pad = depth_of(out.formula)
+    }
+    if l.kind == SHAPE {
+        out.lines = if l.places.len() > 0 && l.places[0].to - l.places[0].from == l.lines.len() { sorted_out(l.lines) } else { l.lines.clone() }
+    } else {
+        out.lines = l.lines.clone()
+    }
+    let widest = 0.0
+    for q in l.places {
+        let (cos, sin) = (bleedner.elementary.cos(bleedner.math.deg(q.turn)), bleedner.elementary.sin(bleedner.math.deg(q.turn)))
+        let m = Mark { x: (q.x + p.w * 0.5) * s, y: (p.h * 0.5 - q.y) * t, a: q.a * s, b: q.b * s, cos, sin, scale: q.scale * s, alpha: q.alpha, flip: if q.flip { -1.0 } else { 1.0 }, from: q.from, to: q.to, x0: 1e300, y0: 1e300, x1: -1e300, y1: -1e300 }
+        widest = bleedner.math.fmax(widest, m.a * 2.0)
+        if l.kind == LINE || l.kind == SHAPE {
+            for i in q.from..q.to {
+                for (x, y) in l.lines[i] {
+                    let (u, v) = m.out(x, y)
+                    m.x0 = bleedner.math.fmin(m.x0, u)
+                    m.y0 = bleedner.math.fmin(m.y0, v)
+                    m.x1 = bleedner.math.fmax(m.x1, u)
+                    m.y1 = bleedner.math.fmax(m.y1, v)
+                }
+            }
+        } else {
+            let (u, v) = (m.a * cos, m.b * sin)
+            let (g, k) = (m.a * sin, m.b * cos)
+            let (x, y) = if l.kind == DISC { ((u * u + v * v).sqrt(), (g * g + k * k).sqrt()) } else { (u.abs() + v.abs(), g.abs() + k.abs()) }
+            m.x0 = m.x - x
+            m.x1 = m.x + x
+            m.y0 = m.y - y
+            m.y1 = m.y + y
+        }
+        let r = 1.0 + if l.kind == LINE { m.a } else { 0.0 }
+        m.x0 -= r
+        m.y0 -= r
+        m.x1 += r
+        m.y1 += r
+        for j in 0..3 {
+            for i in 0..3 {
+                if i != 1 && !p.round_x || j != 1 && !p.round_y {
+                    continue
+                }
+                let c = m
+                let (ox, oy) = ((i.to_f64() - 1.0) * w.to_f64(), (j.to_f64() - 1.0) * h.to_f64())
+                c.x += ox
+                c.x0 += ox
+                c.x1 += ox
+                c.y += oy
+                c.y0 += oy
+                c.y1 += oy
+                if !(c.x1 > 0.0 && c.y1 > 0.0 && c.x0 < w.to_f64() && c.y0 < h.to_f64()) {
+                    continue
+                }
+                let k = out.marks.len().to_u32()
+                out.marks.push(c)
+                let (x0, x1) = (bleedner.math.fmax(c.x0, 0.0).to_u64() / TILE, std.num.min(bleedner.math.fmin(c.x1, 1e6).to_u64() / TILE, across - 1))
+                let (y0, y1) = (bleedner.math.fmax(c.y0, 0.0).to_u64() / TILE, std.num.min(bleedner.math.fmin(c.y1, 1e6).to_u64() / TILE, down - 1))
+                for y in y0..y1 + 1 {
+                    for x in x0..x1 + 1 {
+                        out.there[y * across + x].push(k)
+                    }
+                }
+            }
+        }
+    }
+    if l.kind == PICTURE {
+        let first = l.under[0].clone()
+        first.px = bleedner.math.clamp((widest * bleedner.math.fmax(1.0, first.h / first.w)).ceil(), 8.0, 2048.0).to_u64()
+        out.sheets.push(made(first))
+        while true {
+            let was: view Sheet = out.sheets[out.sheets.len() - 1]
+            if std.num.max(was.w, was.h) < 8 {
+                break
+            }
+            let next = halved(was)
+            out.sheets.push(move next)
+        }
+    }
+    out
+}
+
+fn Mark.out(m: Mark, x: f64, y: f64) -> (f64, f64) {
+    let (u, v) = (x * m.scale, y * m.scale)
+    (m.x + (u * m.cos - v * m.sin) * m.flip, m.y - (u * m.sin + v * m.cos))
+}
+
+fn halved(s: Sheet) -> Sheet {
+    let (w, h) = (std.num.max(s.w / 2, 1), std.num.max(s.h / 2, 1))
+    let out = Sheet { w, h, raw: bleedner.math.room(w * h) }
+    for y in 0..h {
+        for x in 0..w {
+            let sum: [f64; 4] = [0.0; 4]
+            for k in 0..4 {
+                let c = texel(s, std.num.min(x * 2 + k % 2, s.w - 1), std.num.min(y * 2 + k / 2, s.h - 1))
+                for i in 0..4 {
+                    sum[i] += c[i] * 0.25
+                }
+            }
+            let a = bleedner.math.fmax(sum[3], 1e-9)
+            out.raw.push(packed(sum[0] / a, sum[1] / a, sum[2] / a, sum[3]))
+        }
+    }
+    out
+}
+
+@inline(always)
+fn texel(s: Sheet, x: u64, y: u64) -> [f64; 4] {
+    let c = s.raw[y * s.w + x]
+    let a = (c >> 24).to_f64() / 255.0
+    let k = a / 255.0
+    [(c & 255).to_f64() * k, (c >> 8 & 255).to_f64() * k, (c >> 16 & 255).to_f64() * k, a]
+}
+
+@inline(always)
+fn packed(r: f64, g: f64, b: f64, a: f64) -> u32 {
+    byte_of(r) | byte_of(g) << 8 | byte_of(b) << 16 | byte_of(a) << 24
+}
+
+@inline(always)
+fn byte_of(x: f64) -> u32 {
+    (bleedner.math.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+}
+
+struct Brush {
+    one: Vec<f32>,
+    all: Vec<f32>,
+    face: [Vec<f32>; 4],
+    from: [Vec<f32>; 4],
+    sums: Vec<f32>,
+    segs: Vec<[f32; 4]>,
+}
+
+fn Brush.new() -> Brush {
+    let n = TILE * TILE
+    let none = bleedner.math.filled(n, 0.0f32)
+    Brush { one: none.clone(), all: none.clone(), face: [none.clone(), none.clone(), none.clone(), none.clone()], from: [none.clone(), none.clone(), none.clone(), none.clone()], sums: bleedner.math.filled((TILE + 2) * TILE, 0.0f32), segs: Vec.new() }
+}
+
+const STEPS: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+fn Brush.plain(mut b: Brush, m: Mark, box: bool, soft: f64, tx: f64, ty: f64, r: (u64, u64, u64, u64)) {
+    let (ha, hb) = (bleedner.math.fmax(m.a, 0.5), bleedner.math.fmax(m.b, 0.5))
+    let thin = (bleedner.math.fmin(m.a * 2.0, 1.0) * bleedner.math.fmin(m.b * 2.0, 1.0)).to_f32()
+    let (a, c) = (all(ha.to_f32()), all(hb.to_f32()))
+    let (ia, ic) = (all((1.0 / ha).to_f32()), all((1.0 / hb).to_f32()))
+    let (cos, sin) = (all(m.cos.to_f32()), all(m.sin.to_f32()))
+    let (one, half, zero) = (all(1.0f32), all(0.5f32), all(0.0f32))
+    let steps = std.simd.f32x8.from_array(STEPS)
+    let in_ = all(1.0e-6f32)
+    let fade = all(bleedner.math.fmax(soft * bleedner.math.fmin(ha, hb), 1e-3).to_f32())
+    for y in r.1..r.3 {
+        let dy = all((m.y - ty - y.to_f64() - 0.5).to_f32())
+        let x = r.0
+        while x < r.2 {
+            let dx = (all((tx + x.to_f64() + 0.5 - m.x).to_f32()) + steps) * all(m.flip.to_f32())
+            let (u, v) = (dx * cos + dy * sin, dy * cos - dx * sin)
+            let cover = if box {
+                let (ex, ey) = (std.simd.f32x8.abs(u) - a, std.simd.f32x8.abs(v) - c)
+                let hard = std.simd.f32x8.clamp(half - ex, 0.0f32, 1.0f32) * std.simd.f32x8.clamp(half - ey, 0.0f32, 1.0f32)
+                if soft > 0.0 { hard * ease8((zero - std.simd.f32x8.max(ex, ey)) / fade) } else { hard }
+            } else {
+                let (p, q) = (u * ia, v * ic)
+                let way = std.simd.f32x8.sqrt(p * p + q * q)
+                let (gp, gq) = (p * ia, q * ic)
+                let g = std.simd.f32x8.sqrt(gp * gp + gq * gq) / std.simd.f32x8.max(way, in_)
+                if soft > 0.0 {
+                    let h = g * half
+                    let lo = all(1.0f32 - soft.to_f32()) - h
+                    one - ease8((way - lo) / (one + h - lo))
+                } else {
+                    std.simd.f32x8.select(way < all(1.0e-4f32), one, std.simd.f32x8.clamp(half + (one - way) / std.simd.f32x8.max(g, in_), 0.0f32, 1.0f32))
+                }
+            }
+            let at = y * TILE + x
+            put8(cover * all(thin), mut b.one, at)
+            x += 8
+        }
+    }
+}
+
+fn Brush.pieces(mut b: Brush, m: Mark, lines: Vec<Vec<(f64, f64)>>, closed: bool, tx: f64, ty: f64) {
+    b.segs.clear()
+    for i in m.from..m.to {
+        let l: view Vec<(f64, f64)> = lines[i]
+        if l.is_empty() {
+            continue
+        }
+        let first = if closed || l.len() == 1 { l[l.len() - 1] } else { l[0] }
+        let (px, py) = m.out(first.0, first.1)
+        for k in (if closed || l.len() == 1 { 0u64 } else { 1u64 })..l.len() {
+            let (x, y) = m.out(l[k].0, l[k].1)
+            b.segs.push([(px - tx).to_f32(), (py - ty).to_f32(), (x - tx).to_f32(), (y - ty).to_f32()])
+            px = x
+            py = y
+        }
+    }
+}
+
+fn Brush.close_by(mut b: Brush, r: (u64, u64, u64, u64), reach: f32) {
+    let (cx, cy) = ((r.0 + r.2).to_f32() * 0.5f32, (r.1 + r.3).to_f32() * 0.5f32)
+    let (wx, wy) = ((r.2 - r.0).to_f32() * 0.5f32, (r.3 - r.1).to_f32() * 0.5f32)
+    let far = (wx * wx + wy * wy).sqrt()
+    let best = 1.0e30f32
+    for s in b.segs {
+        best = std.num.min(best, off(s, cx, cy))
+    }
+    let most = std.num.min(best + far * 2.0f32, reach + far) + 0.5f32
+    b.segs.retain({ s => off(s, cx, cy) <= most })
+}
+
+fn off(s: [f32; 4], x: f32, y: f32) -> f32 {
+    let (dx, dy) = (s[2] - s[0], s[3] - s[1])
+    let (px, py) = (x - s[0], y - s[1])
+    let n = dx * dx + dy * dy
+    let t = if n > 0.0f32 { std.num.max(0.0f32, std.num.min(1.0f32, (px * dx + py * dy) / n)) } else { 0.0f32 }
+    let (ex, ey) = (px - dx * t, py - dy * t)
+    (ex * ex + ey * ey).sqrt()
+}
+
+fn nearest8(segs: Vec<[f32; 4]>, x: f32, y: f32) -> simd<f32, 8> {
+    let steps = std.simd.f32x8.from_array(STEPS)
+    let best = all(1.0e30f32)
+    for s in segs {
+        let (dx, dy) = (s[2] - s[0], s[3] - s[1])
+        let n = dx * dx + dy * dy
+        let by = if n > 0.0f32 { 1.0f32 / n } else { 0.0f32 }
+        let px = all(x - s[0]) + steps
+        let py = all(y - s[1])
+        let t = std.simd.f32x8.clamp((px * all(dx) + py * all(dy)) * all(by), 0.0f32, 1.0f32)
+        let (ex, ey) = (px - all(dx) * t, py - all(dy) * t)
+        best = std.simd.f32x8.min(best, ex * ex + ey * ey)
+    }
+    std.simd.f32x8.sqrt(best)
+}
+
+fn Brush.stroke(mut b: Brush, m: Mark, soft: f64, r: (u64, u64, u64, u64)) {
+    let rr = bleedner.math.fmax(m.a, 0.5)
+    b.close_by(r, (rr + 1.0).to_f32())
+    let thin = all(bleedner.math.fmin(m.a * 2.0, 1.0).to_f32())
+    let lo = rr * (1.0 - soft) - 0.5
+    for y in r.1..r.3 {
+        let x = r.0
+        while x < r.2 {
+            let d = nearest8(b.segs, x.to_f32() + 0.5f32, y.to_f32() + 0.5f32)
+            let v = if soft > 0.0 { all(1.0f32) - ease8((d - all(lo.to_f32())) / all((rr + 0.5 - lo).to_f32())) } else { std.simd.f32x8.clamp(all((rr + 0.5).to_f32()) - d, 0.0f32, 1.0f32) }
+            let at = y * TILE + x
+            put8(v * thin, mut b.one, at)
+            x += 8
+        }
+    }
+}
+
+fn Brush.area(mut b: Brush, soft: f64, half: f64, r: (u64, u64, u64, u64)) {
+    let row = TILE + 2
+    for y in r.1..r.3 {
+        for x in 0..row {
+            b.sums[y * row + x] = 0.0f32
+        }
+    }
+    let wide = TILE.to_f32()
+    for s in b.segs {
+        let (x0, y0, x1, y1, way) = if s[1] < s[3] { (s[0], s[1], s[2], s[3], 1.0f32) } else { (s[2], s[3], s[0], s[1], -1.0f32) }
+        if !(y1 > y0) || y1 <= r.1.to_f32() || y0 >= r.3.to_f32() {
+            continue
+        }
+        let slope = (x1 - x0) / (y1 - y0)
+        let top = std.num.max(y0, r.1.to_f32())
+        let end = std.num.min(y1, r.3.to_f32())
+        let y = top.to_u64()
+        while y < r.3 && y.to_f32() < end {
+            let (ya, yb) = (std.num.max(top, y.to_f32()), std.num.min(end, y.to_f32() + 1.0f32))
+            let d = (yb - ya) * way
+            let (p, q) = (x0 + (ya - y0) * slope, x0 + (yb - y0) * slope)
+            let (xa, xb) = if p < q { (p, q) } else { (q, p) }
+            let at = y * row
+            y += 1
+            if xb <= 0.0f32 {
+                b.sums[at] += d
+                continue
+            }
+            if xa >= wide {
+                continue
+            }
+            if xa < 0.0f32 {
+                let f = (0.0f32 - xa) / (xb - xa)
+                b.sums[at] += d * f
+                d *= 1.0f32 - f
+                xa = 0.0f32
+            }
+            if xb > wide {
+                d *= (wide - xa) / (xb - xa)
+                xb = wide
+            }
+            let (i, k) = (xa.to_u64(), xb.ceil().to_u64())
+            if k <= i + 1 {
+                let m = (xa + xb) * 0.5f32 - i.to_f32()
+                b.sums[at + i] += d * (1.0f32 - m)
+                b.sums[at + i + 1] += d * m
+            } else {
+                let per = d / (xb - xa)
+                let before = 0.0f32
+                for c in i..k {
+                    let (u, v) = (std.num.max(xa, c.to_f32()), std.num.min(xb, c.to_f32() + 1.0f32))
+                    let part = (v - u) * per
+                    let m = (u + v) * 0.5f32 - c.to_f32()
+                    b.sums[at + c] += before + part * (1.0f32 - m)
+                    before = part * m
+                }
+                b.sums[at + k] += before
+            }
+        }
+    }
+    for y in r.1..r.3 {
+        let sum = 0.0f32
+        for x in 0..r.2 {
+            sum += b.sums[y * row + x]
+            b.one[y * TILE + x] = std.num.min(sum.abs(), 1.0f32)
+        }
+    }
+    if soft > 0.0 {
+        let fade = bleedner.math.fmax(soft * half, 1e-3).to_f32()
+        b.close_by(r, 1.0e30f32)
+        for y in r.1..r.3 {
+            let x = r.0
+            while x < r.2 {
+                let at = y * TILE + x
+                let d = nearest8(b.segs, x.to_f32() + 0.5f32, y.to_f32() + 0.5f32)
+                let v = std.simd.f32x8.load_slice(b.one, at) * ease8(d / all(fade))
+                put8(v, mut b.one, at)
+                x += 8
+            }
+        }
+    }
+}
+
+fn Brush.lay(mut b: Brush, color: [f32; 3], own: bool, clear: bool, r: (u64, u64, u64, u64)) {
+    let one = all(1.0f32)
+    for y in r.1..r.3 {
+        let x = r.0
+        while x < r.2 {
+            let at = y * TILE + x
+            let m = std.simd.f32x8.load_slice(b.one, at)
+            if clear {
+                let under = std.simd.f32x8.load_slice(b.face[3], at) * (one - m)
+                let sum = m + under
+                let by = std.simd.f32x8.max(sum, all(1.0e-9f32))
+                for k in 0..3 {
+                    let c = if own { std.simd.f32x8.load_slice(b.from[k], at) } else { all(color[k]) }
+                    let v = (c * m + std.simd.f32x8.load_slice(b.face[k], at) * under) / by
+                    put8(v, mut b.face[k], at)
+                }
+                put8(sum, mut b.face[3], at)
+            } else {
+                for k in 0..3 {
+                    let c = if own { std.simd.f32x8.load_slice(b.from[k], at) } else { all(color[k]) }
+                    let was = std.simd.f32x8.load_slice(b.face[k], at)
+                    put8(was + (c - was) * m, mut b.face[k], at)
+                }
+            }
+            x += 8
+        }
+    }
+}
+
+fn Brush.sample(mut b: Brush, m: Mark, sheets: Vec<Sheet>, tx: f64, ty: f64, r: (u64, u64, u64, u64)) {
+    let k = 0u64
+    while k + 1 < sheets.len() && sheets[k + 1].w.to_f64() >= m.a * 2.0 * 0.75 {
+        k += 1
+    }
+    let s: view Sheet = sheets[k]
+    let (ku, kv) = (s.w.to_f64() / (m.a * 2.0), s.h.to_f64() / (m.b * 2.0))
+    for y in r.1..r.3 {
+        for x in r.0..r.2 {
+            let (dx, dy) = ((tx + x.to_f64() + 0.5 - m.x) * m.flip, m.y - ty - y.to_f64() - 0.5)
+            let (u, v) = (dx * m.cos + dy * m.sin, dy * m.cos - dx * m.sin)
+            let at = y * TILE + x
+            let edge = bleedner.math.clamp(0.5 + m.a - u.abs(), 0.0, 1.0) * bleedner.math.clamp(0.5 + m.b - v.abs(), 0.0, 1.0)
+            b.one[at] = 0.0f32
+            if edge <= 0.0 {
+                continue
+            }
+            let (px, py) = (bleedner.math.clamp((u + m.a) * ku - 0.5, 0.0, (s.w - 1).to_f64()), bleedner.math.clamp((m.b - v) * kv - 0.5, 0.0, (s.h - 1).to_f64()))
+            let (i, j) = (px.to_u64(), py.to_u64())
+            let (fx, fy) = (px - i.to_f64(), py - j.to_f64())
+            let (i1, j1) = (std.num.min(i + 1, s.w - 1), std.num.min(j + 1, s.h - 1))
+            let (c0, c1, c2, c3) = (texel(s, i, j), texel(s, i1, j), texel(s, i, j1), texel(s, i1, j1))
+            let c: [f64; 4] = [0.0; 4]
+            for n in 0..4 {
+                let top = c0[n] + (c1[n] - c0[n]) * fx
+                let low = c2[n] + (c3[n] - c2[n]) * fx
+                c[n] = top + (low - top) * fy
+            }
+            let by = 1.0 / bleedner.math.fmax(c[3], 1e-9)
+            for n in 0..3 {
+                b.from[n][at] = (c[n] * by).to_f32()
+            }
+            b.one[at] = (c[3] * edge).to_f32()
+        }
+    }
+}
+
+fn Brush.weigh(mut b: Brush, mut run: Run, p: Picture, l: Ready, w: u64, h: u64, tx: u64, ty: u64, r: (u64, u64, u64, u64)) {
+    let (n, pad) = (l.looks, l.pad)
+    let (sx, sy) = (p.w / w.to_f64(), p.h / h.to_f64())
+    let (dx, dy) = (sx / n.to_f64(), sy / n.to_f64())
+    let step = if n == 1 { TILE } else if n == 2 { 32 } else { 16 }
+    let wide = (step * n + pad * 2 + 7) / 8 * 8
+    let high = step * n + pad * 2
+    let share = 1.0f32 / (n * n).to_f32()
+    let y = r.1 / step * step
+    while y < r.3 {
+        let x = r.0 / step * step
+        while x < r.2 {
+            let some = false
+            for j in y..y + step {
+                for i in x..x + step {
+                    some = some || b.one[j * TILE + i] > 0.0f32
+                }
+            }
+            if some {
+                let x0 = (tx + x).to_f64() * sx - p.w * 0.5 + (0.5 - pad.to_f64()) * dx
+                let y0 = p.h * 0.5 - (ty + y).to_f64() * sy - (0.5 - pad.to_f64()) * dy
+                run.at(x0, y0, dx, 0.0 - dy, wide, high)
+                let from = run.at_reg[run.prog.len() - 1].to_u64() * run.size
+                for j in 0..step {
+                    for i in 0..step {
+                        let sum = 0.0f32
+                        for v in 0..n {
+                            for u in 0..n {
+                                let f = run.regs[from + (pad + j * n + v) * wide + pad + i * n + u]
+                                if f > 0.0f32 {
+                                    sum += std.num.min(f, 1.0f32)
+                                }
+                            }
+                        }
+                        b.one[(y + j) * TILE + x + i] *= sum * share
+                    }
+                }
+            }
+            x += step
+        }
+        y += step
+    }
+}
+
+fn Brush.tile(mut b: Brush, p: Picture, all_ready: Vec<Ready>, mut runs: Vec<Run>, w: u64, h: u64, i: u64, j: u64) {
+    let n = TILE * TILE
+    let (tx, ty) = (i * TILE, j * TILE)
+    let whole = (0u64, 0u64, TILE, TILE)
+    let base = p.base ?? bleedner.math.V3.zero()
+    let clear = p.base.is_none()
+    for k in 0..3 {
+        let c = (if k == 0 { base.x } else if k == 1 { base.y } else { base.z }).to_f32()
+        for x in 0..n {
+            b.face[k][x] = c
+        }
+    }
+    for x in 0..n {
+        b.face[3][x] = if clear { 0.0f32 } else { 1.0f32 }
+    }
+    let index = j * ((w + TILE - 1) / TILE) + i
+    for q in 0..p.layers.len() {
+        let l: view Layer = p.layers[q]
+        let d: view Ready = all_ready[q]
+        let color = [l.color.x.to_f32(), l.color.y.to_f32(), l.color.z.to_f32()]
+        if l.kind == FILL {
+            for x in 0..n {
+                b.one[x] = l.places[0].alpha.to_f32()
+            }
+            if !d.formula.is_empty() {
+                b.weigh(mut runs[q], p, d, w, h, tx, ty, whole)
+            }
+            b.lay(color, false, clear, whole)
+            continue
+        }
+        if d.there[index].is_empty() {
+            continue
+        }
+        if l.kind != PICTURE {
+            for x in 0..n {
+                b.all[x] = 0.0f32
+            }
+        }
+        for k in d.there[index] {
+            let m: view Mark = d.marks[k.to_u64()]
+            let (fx, fy) = (tx.to_f64(), ty.to_f64())
+            let x0 = bleedner.math.clamp(m.x0 - fx, 0.0, 64.0).to_u64() / 8 * 8
+            let y0 = bleedner.math.clamp(m.y0 - fy, 0.0, 64.0).to_u64()
+            let x1 = (bleedner.math.clamp(m.x1 - fx, 0.0, 64.0).ceil().to_u64() + 7) / 8 * 8
+            let y1 = bleedner.math.clamp(m.y1 - fy, 0.0, 64.0).ceil().to_u64()
+            let r = (x0, y0, x1, y1)
+            if x0 >= x1 || y0 >= y1 {
+                continue
+            }
+            if l.kind == PICTURE {
+                for x in 0..n {
+                    b.one[x] = 0.0f32
+                }
+                b.sample(m, d.sheets, fx, fy, r)
+                for x in 0..n {
+                    b.one[x] *= m.alpha.to_f32()
+                }
+                if !d.formula.is_empty() {
+                    b.weigh(mut runs[q], p, d, w, h, tx, ty, r)
+                }
+                b.lay(color, true, clear, r)
+                continue
+            }
+            if l.kind == DISC || l.kind == BOX {
+                b.plain(m, l.kind == BOX, l.soft, fx, fy, r)
+            } else {
+                b.pieces(m, d.lines, l.kind == SHAPE, fx, fy)
+                if l.kind == LINE {
+                    b.stroke(m, l.soft, r)
+                } else {
+                    b.area(l.soft, bleedner.math.fmin(m.x1 - m.x0, m.y1 - m.y0) * 0.5 - 1.0, r)
+                }
+            }
+            let a = all(m.alpha.to_f32())
+            for y in y0..y1 {
+                let x = x0
+                while x < x1 {
+                    let at = y * TILE + x
+                    let was = std.simd.f32x8.load_slice(b.all, at)
+                    put8(was + (all(1.0f32) - was) * std.simd.f32x8.load_slice(b.one, at) * a, mut b.all, at)
+                    x += 8
+                }
+            }
+        }
+        if l.kind != PICTURE {
+            std.mem.swap(mut b.one, mut b.all)
+            if !d.formula.is_empty() {
+                b.weigh(mut runs[q], p, d, w, h, tx, ty, whole)
+            }
+            b.lay(color, false, clear, whole)
+        }
+    }
+}
+
+fn made(p: Picture) -> Sheet needs { std.tasks.Tasks } {
+    let (w, h) = p.size()
+    let plans: Vec<Ready> = Vec.new()
+    for l in p.layers {
+        plans.push(ready(p, l, w, h))
+    }
+    let out = Sheet { w, h, raw: bleedner.math.filled32(w * h, 0u32) }
+    let across = (w + TILE - 1) / TILE
+    std.tasks.par_for_chunks_mut(mut out.raw.items.slice_mut(0, w * h), w * TILE) { j, mut to =>
+        let b = Brush.new()
+        let runs: Vec<Run> = Vec.new()
+        for d in plans {
+            runs.push(Run.new(if d.formula.is_empty() { [Node { op: CONST, a: 0, b: 0, c: 0, k: 1.0, p: 0, q: 0 }] } else { d.formula.clone() }))
+        }
+        for i in 0..across {
+            b.tile(p, plans, mut runs, w, h, i, j)
+            for y in 0..to.len() / w {
+                for x in i * TILE..std.num.min(i * TILE + TILE, w) {
+                    let at = y * TILE + x - i * TILE
+                    to[y * w + x] = packed(b.face[0][at].to_f64(), b.face[1][at].to_f64(), b.face[2][at].to_f64(), b.face[3][at].to_f64())
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn hold(mut files: Vec<bleedner.read.Loaded>, w: (str, u64)) -> bool needs { std.tasks.Tasks } {
+    if !bleedner.text.starts(w.0, NAMED) || w.1 == 0 {
+        return false
+    }
+    let middle = bleedner.text.ends(w.0, MIDDLE)
+    let base = w.0[0..w.0.len() - (if middle { MIDDLE.len() } else { 0 })].clone()
+    let from = std.u64.MAX
+    for i in 0..files.len() {
+        if files[i].how == w.1 && files[i].path == w.0 && files[i].im.is_some() {
+            return true
+        }
+        if files[i].how == 0 && files[i].path == base && files[i].recipe.is_some() {
+            from = i
+        }
+    }
+    if from == std.u64.MAX {
+        return false
+    }
+    let .Some(p) = files[from].recipe else { return false }
+    let s = made(p)
+    files.retain(|f| f.how != w.1 || f.path != w.0)
+    let f = bleedner.read.Loaded.new(w.0)
+    f.how = w.1
+    let im = bleedner.mesh.Img.default()
+    im.w = s.w
+    im.h = s.h
+    im.raw = bleedner.math.room<u32>(s.w * s.h)
+    let (ox, oy) = if middle { (s.w / 2, s.h / 2) } else { (0u64, 0u64) }
+    let color = w.1 & 1 == 1
+    bleedner.uv.tones(mut im, color)
+    let much: [u64; 3] = [0; 3]
+    for y in 0..s.h {
+        let last = 0u32
+        let row = (y + oy) % s.h * s.w
+        for x in 0..s.w {
+            let c = s.raw[row + (x + ox) % s.w]
+            let a = c >> 24
+            if a > 0 {
+                last = c & 0xff_ffff
+            }
+            im.raw.push(if color { last | a << 24 } else { c & 0xff_ffff })
+            if a < 255 {
+                let k: u64 = if a < 32 { 0 } else if a < 224 { 1 } else { 2 }
+                much[k] += 1
+            }
+        }
+    }
+    if color && much != [0u64; 3] {
+        im.cut = if much[1] * 4 > much[0] { 2 } else { 1 }
+        let a = bleedner.mesh.Img.default()
+        a.w = im.w
+        a.h = im.h
+        a.raw = bleedner.math.room<u32>(im.raw.len())
+        for c in im.raw {
+            a.raw.push((c >> 24) * 65793u32)
+        }
+        bleedner.uv.tones(mut a, false)
+        f.alpha = .Some(a)
+    }
+    if w.1 & 2 == 2 {
+        bleedner.uv.shrink(mut im)
+    }
+    f.im = .Some(im)
+    files.push(move f)
+    true
+}
+
+const MOST_PLACES: u64 = 200000
+const MOST_POINTS: u64 = 1000000
+
+fn numbers(v: bleedner.lang.Value, n: u64, what: str) -> Result<Vec<f64>, str> {
+    if v is bleedner.lang.Value.Num(x) {
+        return .Ok(bleedner.math.filled(n, x))
+    }
+    let out: Vec<f64> = Vec.new()
+    if bleedner.lang.value_is_list(v) {
+        for i in 0..bleedner.lang.list_len(v) {
+            if bleedner.lang.item_of(v, i) is bleedner.lang.Value.Num(x) {
+                out.push(x)
+            }
+        }
+    }
+    if out.len() != n || bleedner.lang.list_len(v) != n {
+        return .Err(uneven(v, n, what))
+    }
+    .Ok(out)
+}
+
+fn uneven(v: bleedner.lang.Value, n: u64, what: str) -> str {
+    if bleedner.lang.value_is_list(v) && bleedner.lang.list_len(v) != n {
+        bleedner.text.cat7("paint: ", what.clone(), "= has ", bleedner.lang.list_len(v), " numbers for ", n, if n == 1 { " place" } else { " places" })
+    } else {
+        bleedner.text.cat3("paint: ", what.clone(), "= is a number, or a list with one for each place")
+    }
+}
+
+fn sizes(v: bleedner.lang.Value, n: u64, mut notes: Vec<str>) -> Result<Vec<(f64, f64)>, str> {
+    let out: Vec<(f64, f64)> = Vec.new()
+    match v {
+        bleedner.lang.Value.Num(x) => { out = bleedner.math.filled(n, (x, x)) }
+        bleedner.lang.Value.V2(a, b) => {
+            out = bleedner.math.filled(n, (a, b))
+            if n == 2 {
+                notes.push("paint: size=(a, b) is the width and height of both places; size=[(a, a), (b, b)] gives each its own")
+            }
+        }
+        _ => {
+            if !bleedner.lang.value_is_list(v) || bleedner.lang.list_len(v) != n {
+                return .Err(uneven(v, n, "size"))
+            }
+            for i in 0..n {
+                match bleedner.lang.item_of(v, i) {
+                    bleedner.lang.Value.Num(x) => out.push((x, x)),
+                    bleedner.lang.Value.V2(a, b) => out.push((a, b)),
+                    _ => return .Err("paint: size= is how wide it is, (width, height), or a list with one for each place"),
+                }
+            }
+        }
+    }
+    for (a, b) in out {
+        if !(a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
+            return .Err("paint: size= is how wide it is, above 0")
+        }
+    }
+    .Ok(out)
+}
+
+fn points(v: bleedner.lang.Value) -> Option<Vec<(f64, f64)>> {
+    if v is bleedner.lang.Value.V2(x, y) {
+        return .Some([(x, y)])
+    }
+    let n = bleedner.lang.list_len(v)
+    if !bleedner.lang.value_is_list(v) || n == 0 {
+        return .None
+    }
+    let out: Vec<(f64, f64)> = bleedner.math.room(n)
+    if n == 2 && bleedner.lang.item_of(v, 0) is bleedner.lang.Value.Num(x) && bleedner.lang.item_of(v, 1) is bleedner.lang.Value.Num(y) {
+        return .Some([(x, y)])
+    }
+    for i in 0..n {
+        match bleedner.lang.item_of(v, i) {
+            bleedner.lang.Value.V2(x, y) => out.push((x, y)),
+            bleedner.lang.Value.V3(x, y, z) if z == 0.0 => out.push((x, y)),
+            bleedner.lang.Value.List(xs) if xs.len() == 2 => {
+                if xs[0] is bleedner.lang.Value.Num(x) && xs[1] is bleedner.lang.Value.Num(y) {
+                    out.push((x, y))
+                } else {
+                    return .None
+                }
+            }
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+fn all_finite(ls: Vec<Vec<(f64, f64)>>) -> bool {
+    for l in ls {
+        for (x, y) in l {
+            if !x.is_finite() || !y.is_finite() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn end_of(v: bleedner.lang.Value, name: str) -> Result<(f64, f64), str> {
+    match v {
+        bleedner.lang.Value.Num(y) if y.is_finite() => .Ok((std.f64.NAN, y)),
+        bleedner.lang.Value.V2(x, y) if x.is_finite() && y.is_finite() => .Ok((x, y)),
+        _ => .Err(bleedner.text.cat3("paint: ", name.clone(), "= on a picture is a height or a point (x, y)")),
+    }
+}
+
+const SIGNS: str = "<>=#%*\"$[]|@^~_"
+const SIGN_ROWS: str = "248@842842124800O0O00::O:O::IJ248;C04E>E40:::00004?D>5N4>88888>>22222>4444444>AGEG@>4:A0000008E200000000O"
+
+fn sign(c: u32) -> Option<u64> {
+    for i in 0..SIGNS.len() {
+        if SIGNS.byte(i).to_u32() == c {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn strokes(s: str) -> Option<Vec<Vec<(f64, f64)>>> {
+    let n = 0u64
+    for c in s.chars() {
+        if c != 32u32 && bleedner.mesh.glyph(c, false).0 == 99 && sign(c).is_none() {
+            return .None
+        }
+        n += 1
+    }
+    if n == 0 {
+        return .None
+    }
+    let out: Vec<Vec<(f64, f64)>> = Vec.new()
+    let left = 1.0 - n.to_f64() * 3.0
+    for c in s.chars() {
+        let (k, mark) = bleedner.mesh.glyph(c, false)
+        let rows: [u64; 14] = [0; 14]
+        for r in 0..12 {
+            if k < 99 {
+                rows[r + 1] = (if r < 3 { bleedner.mesh.MARKS.byte(mark * 5 + r) } else if r < 10 { bleedner.mesh.FONT.byte(k * 7 + r - 3) } else { bleedner.mesh.MARKS.byte(mark * 5 + r - 7) }).to_u64() - 48
+            } else if sign(c) is .Some(at) && r > 2 && r < 10 {
+                rows[r + 1] = SIGN_ROWS.byte(at * 7 + r - 3).to_u64() - 48
+            }
+        }
+        for r in 1..13 {
+            for i in 0..5 {
+                if !lit(rows, r, i) {
+                    continue
+                }
+                let here = ((left + i.to_f64()) / 7.0, (7.0 - r.to_f64()) / 7.0)
+                let alone = true
+                for (di, dr) in [(1i64, 0i64), (0, 1), (1, 1), (-1, 1), (-1, 0), (0, -1), (-1, -1), (1, -1)] {
+                    let (j, q) = (i.to_i64() + di, r.to_i64() + dr)
+                    if j < 0 || j > 4 || q < 0 || q > 13 || !lit(rows, q.to_u64(), j.to_u64()) {
+                        continue
+                    }
+                    if di != 0 && dr != 0 && (lit(rows, r, j.to_u64()) || lit(rows, q.to_u64(), i)) {
+                        continue
+                    }
+                    alone = false
+                    if dr > 0 || dr == 0 && di > 0 {
+                        out.push([here, ((left + j.to_f64()) / 7.0, (7.0 - q.to_f64()) / 7.0)])
+                    }
+                }
+                if alone {
+                    out.push([here])
+                }
+            }
+        }
+        left += 6.0
+    }
+    .Some(out)
+}
+
+fn lit(rows: [u64; 14], r: u64, i: u64) -> bool {
+    rows[r] & (16u64 >> i) != 0
+}
+
+pub fn Picture.blank() -> Picture {
+    Picture { w: 1.0, h: 1.0, px: 8, base: .None, round_x: false, round_y: false, layers: Vec.new() }
+}
+
+pub fn Picture.new(mut a: bleedner.lang.Args, mut notes: Vec<str>) -> Result<Picture, str> {
+    let w = a.req(0, "w")
+    let h = a.num(1, "h", w)
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        return .Err("picture: w and h are how wide and high it is in the units of the script, above 0")
+    }
+    let px = a.num(99, "px", 1024.0)
+    if !(px >= 8.0) || px != px.floor() {
+        return .Err("picture: px= is how many pixels the longer side has, 8 to 1024, the most that Roblox takes")
+    }
+    if px > 1024.0 {
+        notes.push("picture: px= is 1024 at most, which is the most that Roblox takes, so that is what it has")
+        px = 1024.0
+    }
+    let base = if a.has("color") {
+        Option.Some(shown(a.col(99, "color", bleedner.math.V3.zero())))
+    } else {
+        Option.None<bleedner.math.V3>
+    }
+    let (rx, ry) = (false, false)
+    if a.get(99, "tile") is .Some(v) {
+        let k = match v {
+            bleedner.lang.Value.Num(x) => if x != 0.0 { 2u64 } else { 3u64 },
+            _ => bleedner.text.which(bleedner.lang.word(v), "x y true false"),
+        }
+        if k > 3 {
+            return .Err("picture: tile= is true, or x or y for one way only")
+        }
+        rx = k == 0 || k == 2
+        ry = k == 1 || k == 2
+    }
+    .Ok(Picture { w, h, px: px.to_u64(), base, round_x: rx, round_y: ry, layers: Vec.new() })
+}
+
+fn shown(c: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(bleedner.render.srgb(c.x), bleedner.render.srgb(c.y), bleedner.render.srgb(c.z))
+}
+
+pub fn Picture.paint(mut p: Picture, mut a: bleedner.lang.Args, move formula: Vec<Node>, letters: Option<Vec<Vec<(f64, f64)>>>, mut notes: Vec<str>) -> Result<(), str> {
+    let other: Option<Picture> = match a.get(1, "picture") {
+        .Some(bleedner.lang.Value.Pic(x)) => .Some(x.get()),
+        .Some(bleedner.lang.Value.Str(f)) if f.starts_with("#") => return .Err(bleedner.text.cat3("paint: a colour goes into color=\"", f.clone(), "\"")),
+        .Some(bleedner.lang.Value.Str(_)) => return .Err("paint: a file goes on a part, part | paint(\"eye.png\", at=, size=); on a picture goes another picture()"),
+        .Some(_) => return .Err("paint: what goes on a picture is another picture(), or color= with at=, line=, shape=, text= or where="),
+        .None => .None,
+    }
+    let (shape, line, text, fade) = (a.has("shape"), a.has("line"), a.has("text"), a.has("from") || a.has("to"))
+    let kinds = (if other.is_some() { 1u64 } else { 0u64 }) + (if shape { 1u64 } else { 0u64 }) + (if line { 1u64 } else { 0u64 }) + (if text { 1u64 } else { 0u64 }) + if fade { 1u64 } else { 0u64 }
+    if kinds > 1 {
+        return .Err("paint: one thing at a time, a picture, shape=, line=, text= or from= and to=: add a paint() for each")
+    }
+    let l = Layer.new(FILL)
+    l.formula = formula
+    if other.is_none() {
+        if !a.has("color") {
+            return .Err("paint: needs color=, (r, g, b) or \"#rrggbb\"")
+        }
+        l.color = shown(a.col(99, "color", l.color))
+    }
+    let plain = Place { x: 0.0, y: 0.0, a: 0.0, b: 0.0, scale: 1.0, turn: 0.0, flip: false, alpha: 1.0, from: 0, to: 0 }
+    let placed = a.has("at") || a.has("size") || a.has("rot") || a.has("soft") || a.has("form")
+    if fade || kinds == 0 && !placed {
+        if fade {
+            let (.Some(u), .Some(v)) = (a.get(99, "from"), a.get(99, "to")) else { return .Err("paint: from= and to= go together: nothing at from=, all of it from to= on") }
+            let (f, t) = (end_of(u, "from")?, end_of(v, "to")?)
+            let (fx, tx) = (if f.0 == f.0 { f.0 } else if t.0 == t.0 { t.0 } else { 0.0 }, if t.0 == t.0 { t.0 } else if f.0 == f.0 { f.0 } else { 0.0 })
+            let (wx, wy) = (tx - fx, t.1 - f.1)
+            let n = wx * wx + wy * wy
+            if !(n > 1e-18) {
+                return .Err("paint: from= and to= must differ")
+            }
+            let tape = tape_of(l.formula)
+            let (x, y) = (tape.place(X), tape.place(Y))
+            let (kx, ky, off, zero, one) = (tape.num(wx / n), tape.num(wy / n), tape.num((fx * wx + f.1 * wy) / n), tape.num(0.0), tape.num(1.0))
+            let (ax, ay) = (tape.two(MUL, x, kx), tape.two(MUL, y, ky))
+            let along = tape.two(ADD, ax, ay)
+            let from = tape.two(SUB, along, off)
+            let low = tape.two(MAX, from, zero)
+            let root = tape.two(MIN, low, one)
+            if !l.formula.is_empty() {
+                root = tape.two(MUL, root, (l.formula.len() - 1).to_u32())
+            }
+            l.formula = tape.only(root)
+        }
+        let q = plain
+        if a.get(99, "alpha") is .Some(v) {
+            q.alpha = numbers(v, 1, "alpha")?[0]
+        }
+        l.places.push(q)
+    } else if line {
+        l.kind = LINE
+        let v = a.give(99, "line") ?? bleedner.lang.Value.None
+        if points(v) is .Some(one) && one.len() > 1 {
+            l.lines.push(one)
+        } else {
+            for i in 0..(if bleedner.lang.value_is_list(v) { bleedner.lang.list_len(v) } else { 0 }) {
+                let .Some(one) = points(bleedner.lang.item_of(v, i)) else { return .Err("paint: line= is a list of points on the picture, [(x, y), ...], or a list of such lines") }
+                l.lines.push(one)
+            }
+        }
+        if l.lines.is_empty() || !all_finite(l.lines) {
+            return .Err("paint: line= is a list of points on the picture, [(x, y), ...], or a list of such lines")
+        }
+        let n = l.lines.len()
+        if a.has("at") {
+            return .Err("paint: line= says where it is, without at=")
+        }
+        let wide = match a.get(99, "size") {
+            .Some(v) => numbers(v, n, "size")?,
+            .None => return .Err("paint: line= needs size=, how wide it is"),
+        }
+        for i in 0..n {
+            if !(wide[i] > 0.0 && wide[i].is_finite()) {
+                return .Err("paint: size= is how wide it is, above 0")
+            }
+            let q = plain
+            q.a = wide[i] * 0.5
+            q.from = i
+            q.to = i + 1
+            l.places.push(q)
+        }
+    } else {
+        let at = match a.give(99, "at") {
+            .Some(v) => match points(v) {
+                .Some(x) => x,
+                .None => return .Err("paint: at= on a picture is (x, y) or a list of them"),
+            },
+            .None => [(0.0f64, 0.0f64)].to_vec(),
+        }
+        if !all_finite([at.clone()]) {
+            return .Err("paint: at= on a picture is (x, y) or a list of them")
+        }
+        let n = at.len()
+        let size: Vec<(f64, f64)> = match a.give(99, "size") {
+            .Some(v) => if shape || text { numbers(v, n, "size")?.map({ x => (x, x) }) } else { sizes(v, n, mut notes)? },
+            .None => if shape { bleedner.math.filled(n, (1.0, 1.0)) } else if other is .Some(o) { bleedner.math.filled(n, (o.w, o.h)) } else { return .Err(if text { "paint: text= needs size=, how high its capitals are" } else { "paint: needs size=, how wide it is, or (width, height)" }) },
+        }
+        let turn = match a.give(99, "rot") { .Some(v) => numbers(v, n, "rot")?, .None => bleedner.math.filled(n, 0.0) }
+        if shape {
+            l.kind = SHAPE
+            l.lines = bleedner.lang.loops_of(a.give(99, "shape") ?? bleedner.lang.Value.None) ?? Vec.new()
+            if l.lines.is_empty() || l.lines.any({ x => x.len() < 3 }) || !all_finite(l.lines) {
+                return .Err("paint: shape= is a loop of 3 points or more, [(x, y), ...], or a list of loops. (0, 0) comes to at=")
+            }
+        } else if text {
+            if letters is .Some(x) {
+                l.kind = SHAPE
+                l.lines = x.clone()
+            } else {
+                l.kind = LINE
+                l.lines = match strokes(a.word(99, "text", "")) {
+                    .Some(x) => x,
+                    .None => return .Err("paint: text= takes the letters A-Z, digits and the signs of ASCII; for others add font=\"file.ttf\""),
+                }
+            }
+        } else if other.is_some() {
+            l.kind = PICTURE
+        } else {
+            l.kind = if a.choice(99, "form", 0, "spot box") == 1 { BOX } else { DISC }
+        }
+        let many = l.lines.len()
+        for i in 0..n {
+            let q = plain
+            q.x = at[i].0
+            q.y = at[i].1
+            q.turn = turn[i]
+            q.to = many
+            let (w, h) = size[i]
+            if l.kind == DISC || l.kind == BOX || l.kind == PICTURE {
+                q.a = w * 0.5
+                q.b = h * 0.5
+                if other is .Some(o) && w == h && a.has("size") {
+                    q.b = w * 0.5 * o.h / o.w
+                }
+            } else {
+                q.scale = w
+                q.a = w * 0.5 / 7.0
+            }
+            l.places.push(q)
+        }
+    }
+    if l.kind != FILL {
+        if l.kind != PICTURE {
+            l.soft = a.num(99, "soft", 0.0)
+            if !(l.soft >= 0.0 && l.soft <= 1.0) {
+                return .Err("paint: soft= is from 0, a sharp edge, to 1")
+            }
+        }
+        let n = l.places.len()
+        if a.give(99, "alpha") is .Some(v) {
+            let al = numbers(v, n, "alpha")?
+            for i in 0..n {
+                l.places[i].alpha = al[i]
+            }
+        }
+        if a.get(99, "mirror") is .Some(v) {
+            let k = bleedner.text.which(bleedner.lang.word(v), "x y")
+            if k > 1 {
+                return .Err("paint: mirror= on a picture is x or y: x puts the same on the other side of x = 0")
+            }
+            for i in 0..n {
+                let q = l.places[i]
+                q.flip = true
+                if k == 0 {
+                    q.x = 0.0 - q.x
+                } else {
+                    q.y = 0.0 - q.y
+                    q.turn += 180.0
+                }
+                l.places.push(q)
+            }
+        }
+    }
+    let count = 0u64
+    for s in l.lines {
+        count += s.len()
+    }
+    if l.places.len() > MOST_PLACES || count > MOST_POINTS {
+        return .Err("paint: 200000 places and 1000000 points at most in one paint()")
+    }
+    for q in l.places {
+        if !(q.alpha >= 0.0 && q.alpha <= 1.0) {
+            return .Err("paint: alpha= is from 0 to 1")
+        }
+        if !q.turn.is_finite() {
+            return .Err("paint: rot= is in degrees")
+        }
+    }
+    if other is .Some(o) {
+        l.under.push(o.clone())
+    }
+    p.layers.push(move l)
+    .Ok(())
+}

@@ -1,0 +1,192 @@
+namespace bleedner.weights
+
+pub const OPS: str = "weight"
+
+const EXAMPLE: str = "; write part | bind(pose) | weight(\"jaw\", at=(0,-0.5,0), r=0.2, by=1)"
+
+pub fn apply(name: str, m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args) -> Result<bleedner.mesh.Mesh, str> needs { std.tasks.Tasks } {
+    let word = a.word(1, "bone", "")
+    let at = match a.get(2, "at") {
+        .Some(bleedner.lang.Value.V3(x, y, z)) => bleedner.math.v3(x, y, z),
+        .Some(_) => return .Err(bleedner.text.cat3(name.clone(), ": at= must be one point (x, y, z)", EXAMPLE.clone())),
+        .None => return .Err(bleedner.text.cat3(name.clone(), ": missing at=, the point of the part at rest to work at", EXAMPLE.clone())),
+    }
+    if a.get(3, "r").is_none() {
+        return .Err(bleedner.text.cat3(name.clone(), ": missing r=, how far from at= it reaches", EXAMPLE.clone()))
+    }
+    let (r, by, soft) = (a.num(3, "r", 1.0), a.num(4, "by", 1.0), a.num(99, "soft", 1.0))
+    let mirror = mirrored(name, mut a)?
+    if !a.bad.is_empty() {
+        return .Err(a.bad.clone())
+    }
+    if word.is_empty() {
+        return .Err(bleedner.text.cat3(name.clone(), ": missing the name of the bone", EXAMPLE.clone()))
+    }
+    if !at.len().is_finite() || !r.is_finite() || r <= 0.0 {
+        return .Err(bleedner.text.cat3(name.clone(), ": at= and r= must be finite, and r= above 0", EXAMPLE.clone()))
+    }
+    if !(by >= 0.0 && by <= 1.0) {
+        return .Err(bleedner.text.cat2(name.clone(), ": by= goes from 0, where the bone lets go, to 1, where it alone holds the place"))
+    }
+    if !(soft >= 0.1 && soft <= 1.0) {
+        return .Err(bleedner.text.cat2(name.clone(), ": soft= goes from 0.1, full strength almost to the rim, to 1, fading from the middle on"))
+    }
+    let .Some(bind) = m.mat.view().bind() else {
+        return .Err(bleedner.text.cat3(name.clone(), ": the part has no bones yet, bind() it first", EXAMPLE.clone()))
+    }
+    let bleedner.lang.Value.Rig(held) = bind.rig else { return .Ok(m.dup()) }
+    let rig = held.get()
+    let bone = bleedner.lang.bone_at(rig, name, word)?
+    if m.verts.is_empty() {
+        return .Ok(m.dup())
+    }
+    if bind.rest.len() != m.verts.len() || bind.mark != bleedner.rig.mark(m.verts, 0) {
+        return .Err(bleedner.text.cat2(name.clone(), ": the part was changed after bind(); write weight() right after it: part | ... | bind(pose) | weight(...)"))
+    }
+    let rest = m.dup()
+    for i in 0..rest.verts.len() {
+        rest.verts[i] = bind.rest[i].p
+    }
+    let (lo, hi) = rest.bbox()
+    let size = hi.sub(lo).len()
+    let stroke = bleedner.sculpt.Stroke { op: bleedner.sculpt.STRETCH, r, soft, by: bleedner.math.V3.splat(by), along_normal: false, axis: 3, split: false }
+    let hold = Hold { tris: rest.tri_mesh(), twin: bleedner.sculpt.twins(rest.verts), normals: normals(rest), stroke, size }
+    let here = hold.strengths(name, rest, at)?
+    let there: Vec<f64> = Vec.new()
+    let other = bone
+    if mirror {
+        other = other_side(name, rig, bone, size)?
+        there = hold.strengths(name, rest, bleedner.sculpt.over_plane(at, 0))?
+    }
+    let halves = rig.file.is_empty() || bind.rest.any({ v => v.s.b[0].to_u64() >= rig.bones.len() })
+    let key = bleedner.rig.mix(bleedner.rig.mix(bind.key, at), bleedner.math.v3(r, by, soft))
+    key = bleedner.rig.mix(key, bleedner.math.v3(bone.to_f64(), other.to_f64(), if mirror { 1.0 } else { 0.0 }))
+    let now = bind.rest.clone()
+    for i in 0..now.len() {
+        let (f, g) = (here[i], if mirror { there[i] } else { 0.0 })
+        if f <= 0.0 && g <= 0.0 {
+            continue
+        }
+        let share = if other == bone { now[i].s.held(rig, [(bone, bleedner.math.fmax(f, g))], by, halves) } else { now[i].s.held(rig, [(bone, f), (other, g)], by, halves) }
+        let .Some(s) = share else {
+            return .Err(bleedner.text.cat4(name.clone(), ": '", word.clone(), "' holds this place alone and has no bone above it to take over; give the place to another bone with by=1"))
+        }
+        now[i].s = s
+    }
+    let out = m.dup()
+    out.hold()
+    bleedner.rig.bend(mut out, key, move now, bind.rig.clone())
+    .Ok(out)
+}
+
+fn mirrored(name: str, mut a: bleedner.lang.Args) -> Result<bool, str> {
+    match a.get(99, "mirror") {
+        .None => .Ok(false),
+        .Some(bleedner.lang.Value.Num(x)) if x == 0.0 || x == 1.0 => .Ok(x == 1.0),
+        .Some(bleedner.lang.Value.Sym(w)) | .Some(bleedner.lang.Value.Str(w)) if bleedner.text.among(w, "x true True false False") => .Ok(bleedner.text.among(w, "x true True")),
+        .Some(_) => .Err(bleedner.text.cat2(name.clone(), ": mirror= is true, for the other side of x = 0 with the bone of that side")),
+    }
+}
+
+fn other_side(name: str, rig: bleedner.rig.Rig, bone: u64, size: f64) -> Result<u64, str> {
+    let known = rig.known(bone)
+    let stem = known[0..known.len() - std.num.min(known.len(), 2)].clone()
+    let twin: str = if bleedner.text.ends(known, "_l") { bleedner.text.cat2(stem, "_r") } else if bleedner.text.ends(known, "_r") { bleedner.text.cat2(stem, "_l") } else { "" }
+    if !twin.is_empty() && rig.find(twin, false) is .Some(i) {
+        return .Ok(i)
+    }
+    if twin.is_empty() && rig.get(bone).head.x.abs() < size * 0.01 {
+        return .Ok(bone)
+    }
+    .Err(bleedner.text.cat4(name.clone(), ": mirror= finds no bone of the other side for '", known, "'; leave it out and write a second weight() with the name of that bone"))
+}
+
+fn normals(m: bleedner.mesh.Mesh) -> Vec<bleedner.math.V3> {
+    let out = bleedner.math.filled(m.verts.len(), bleedner.math.V3.zero())
+    for f in m.faces {
+        let p = m.verts[f[0].to_u64()]
+        let n = bleedner.math.V3.zero()
+        for k in 1..f.len() - 1 {
+            n = n.add(m.verts[f[k].to_u64()].sub(p).cross(m.verts[f[k + 1].to_u64()].sub(p)))
+        }
+        for v in f {
+            out[v.to_u64()] = out[v.to_u64()].add(n)
+        }
+    }
+    out
+}
+
+struct Hold {
+    tris: (Vec<bleedner.math.V3>, Vec<[u32; 3]>),
+    twin: Vec<u32>,
+    normals: Vec<bleedner.math.V3>,
+    stroke: bleedner.sculpt.Stroke,
+    size: f64,
+}
+
+fn Hold.touch(h: Hold, name: str, at: bleedner.math.V3) -> Result<bleedner.sculpt.Touch, str> {
+    let near = bleedner.sculpt.surface_point(h.tris, at)
+    let off = near.to(at)
+    let (told, point) = (bleedner.sculpt.told(off), bleedner.sculpt.told_point(at))
+    let inside = bleedner.sculpt.within(h.tris, at)
+    if inside && off > h.stroke.r * 0.8 {
+        return .Err(bleedner.text.cat8(name.clone(), ": at=", point, " is ", told, " inside the part, so r= reaches too little of it; write r=", bleedner.sculpt.told(off * 1.5), " or more"))
+    }
+    if !inside && off > bleedner.math.fmax(h.stroke.r, h.size * 0.15) {
+        return .Err(bleedner.text.cat7(name.clone(), ": at=", point, " is ", told, " away from the part as it stands at rest; its nearest point is at=", bleedner.sculpt.told_point(near)))
+    }
+    let none = bleedner.math.V3.zero()
+    .Ok(bleedner.sculpt.Touch { at: if inside { at } else { near }, normal: none, by: none, deep: if inside { off } else { 0.0 } })
+}
+
+fn Hold.strengths(h: Hold, name: str, m: bleedner.mesh.Mesh, at: bleedner.math.V3) -> Result<Vec<f64>, str> {
+    let t = h.touch(name, at)?
+    let count = m.verts.len()
+    let out: Vec<f64> = bleedner.math.room(count)
+    let (seed, least) = (0u64, std.f64.INFINITY)
+    for i in 0..count {
+        let d = m.verts[i].to(t.at)
+        out.push(bleedner.sculpt.strength(d, h.stroke, t))
+        if d < least {
+            seed = i
+            least = d
+        }
+    }
+    if out[seed] <= 0.0 {
+        return .Err(bleedner.text.cat6(name.clone(), ": the part has no points within r= of at=", bleedner.sculpt.told_point(at), "; write r=", bleedner.sculpt.told(least * 2.0), " or more, or give it more points with remesh() before bind()"))
+    }
+    let group: Vec<u32> = bleedner.math.iota(count).map { k => k.to_u32() }
+    for f in m.faces {
+        if f.any({ v => out[v.to_u64()] > 0.0 }) {
+            for v in f {
+                bleedner.mesh.unite(mut group, h.twin[f[0].to_u64()].to_u64(), h.twin[v.to_u64()].to_u64())
+            }
+        }
+    }
+    let nearest: Vec<u32> = bleedner.math.filled32(count, std.u32.MAX)
+    for i in 0..count {
+        if out[i] > 0.0 {
+            let g = bleedner.mesh.find(mut group, h.twin[i].to_u64())
+            if nearest[g] == std.u32.MAX || m.verts[i].to(t.at) < m.verts[nearest[g].to_u64()].to(t.at) {
+                nearest[g] = i.to_u32()
+            }
+        }
+    }
+    let own = bleedner.mesh.find(mut group, h.twin[seed].to_u64())
+    for g in 0..count {
+        if nearest[g] == std.u32.MAX {
+            continue
+        }
+        let i = nearest[g].to_u64()
+        let faces_it = m.verts[i].sub(t.at).dot(h.normals[i]) <= 0.0
+        if g == own || !faces_it || bleedner.sculpt.within(h.tris, m.verts[i].add(h.normals[i].norm().mul(h.size * 1e-4))) {
+            nearest[g] = std.u32.MAX
+        }
+    }
+    for i in 0..count {
+        if out[i] > 0.0 && nearest[bleedner.mesh.find(mut group, h.twin[i].to_u64())] != std.u32.MAX {
+            out[i] = 0.0
+        }
+    }
+    .Ok(out)
+}

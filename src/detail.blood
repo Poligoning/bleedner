@@ -13,7 +13,7 @@ fn fine(m: bleedner.mesh.Mesh) -> Bvh needs { std.tasks.Tasks } {
     while i < n {
         let p0 = sh.at(i * 3)
         tris.push(Tri { p0, e1: sh.at(i * 3 + 1).sub(p0), e2: sh.at(i * 3 + 2).sub(p0) })
-        attrs.push(TriAttr { n0: sh.nrm[i * 3], n1: sh.nrm[i * 3 + 1], n2: sh.nrm[i * 3 + 2], mat: 0, edge: std.u32.MAX })
+        attrs.push(TriAttr { n0: sh.nrm[i * 3], n1: sh.nrm[i * 3 + 1], n2: sh.nrm[i * 3 + 2], mat: 0, edge: i.to_u32() })
         i += 1
     }
     let b = Bvh.new(move tris, move attrs)
@@ -39,45 +39,21 @@ pub fn detail(low: bleedner.mesh.Mesh, high: bleedner.mesh.Mesh, size: u64, reac
         much += (bleedner.math.clamp(hi.x, 0.0, 1.0) - bleedner.math.clamp(lo.x, 0.0, 1.0)) * (bleedner.math.clamp(hi.y, 0.0, 1.0) - bleedner.math.clamp(lo.y, 0.0, 1.0)) * w * w
         t += 1
     }
-    if much > 1e9 {
+    if much > MUCH {
         return bleedner.mesh.Img.default()
     }
     let bvh = fine(high)
-    // Whose each pixel is: of the triangle that has its middle.
-    let whose = bleedner.math.filled32(size * size, std.u32.MAX)
-    let t = 0u64
-    while t < n && sh.uv.len() >= n * 3 {
-        let (a, b, c) = (sh.uv[t * 3], sh.uv[t * 3 + 1], sh.uv[t * 3 + 2])
-        if a.z * b.z * c.z > 0.0 {
-            let lo = a.min(b).min(c)
-            let hi = a.max(b).max(c)
-            let x1 = std.num.min(bleedner.math.clamp(hi.x * w, 0.0, w).ceil().to_u64(), size)
-            let y = bleedner.math.clamp((1.0 - hi.y) * w, 0.0, w).to_u64()
-            let y1 = std.num.min(bleedner.math.clamp((1.0 - lo.y) * w, 0.0, w).ceil().to_u64(), size)
-            let x0 = bleedner.math.clamp(lo.x * w, 0.0, w).to_u64()
-            while y < y1 {
-                let x = x0
-                while x < x1 {
-                    let (u, v) = spot(a, b, c, (x.to_f64() + 0.5) / w, 1.0 - (y.to_f64() + 0.5) / w)
-                    if u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9 {
-                        whose[y * size + x] = t.to_u32()
-                    }
-                    x += 1
-                }
-                y += 1
-            }
-        }
-        t += 1
-    }
+    let whose = owners(sh, size)
     let px = bleedner.math.filled(size * size * 3, 128u8)
     std.tasks.par_for_chunks_mut(mut px.items.slice_mut(0, size * size * 3), size * 3) { y, mut to =>
         let tr = bleedner.math.V3.splat(1.0)
         let stack: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+        let seen: Vec<Look> = Vec.new()
         let x = 0u64
         while x < size {
             let t = whose[y * size + x]
             if t != std.u32.MAX {
-                let q = slopes(bvh, sh, t.to_u64(), x.to_f64() / w, 1.0 - y.to_f64() / w, 1.0 / w, reach, mut tr, mut stack)
+                let q = slopes(bvh, sh, t.to_u64(), x.to_f64() / w, 1.0 - y.to_f64() / w, 1.0 / w, reach, .None, mut seen, mut tr, mut stack)
                 to[x * 3] = (q.x * 127.5 + 128.0).to_u8()
                 to[x * 3 + 1] = (q.y * 127.5 + 128.0).to_u8()
                 to[x * 3 + 2] = (q.z * 127.5 + 128.0).to_u8()
@@ -113,6 +89,38 @@ pub fn detail(low: bleedner.mesh.Mesh, high: bleedner.mesh.Mesh, size: u64, reac
     im
 }
 
+/// Whose each pixel is: of the triangle that has its middle.
+fn owners(sh: bleedner.export.Shaded, size: u64) -> Vec<u32> {
+    let n = sh.idx.len() / 3
+    let w = size.to_f64()
+    let whose = bleedner.math.filled32(size * size, std.u32.MAX)
+    let t = 0u64
+    while t < n && sh.uv.len() >= n * 3 {
+        let (a, b, c) = (sh.uv[t * 3], sh.uv[t * 3 + 1], sh.uv[t * 3 + 2])
+        if a.z * b.z * c.z > 0.0 {
+            let lo = a.min(b).min(c)
+            let hi = a.max(b).max(c)
+            let x1 = std.num.min(bleedner.math.clamp(hi.x * w, 0.0, w).ceil().to_u64(), size)
+            let y = bleedner.math.clamp((1.0 - hi.y) * w, 0.0, w).to_u64()
+            let y1 = std.num.min(bleedner.math.clamp((1.0 - lo.y) * w, 0.0, w).ceil().to_u64(), size)
+            let x0 = bleedner.math.clamp(lo.x * w, 0.0, w).to_u64()
+            while y < y1 {
+                let x = x0
+                while x < x1 {
+                    let (u, v) = spot(a, b, c, (x.to_f64() + 0.5) / w, 1.0 - (y.to_f64() + 0.5) / w)
+                    if u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9 {
+                        whose[y * size + x] = t.to_u32()
+                    }
+                    x += 1
+                }
+                y += 1
+            }
+        }
+        t += 1
+    }
+    whose
+}
+
 /// Where (u, v) is between the corners a, b and c of a picture's triangle: how far toward b and toward c.
 fn spot(a: bleedner.math.V3, b: bleedner.math.V3, c: bleedner.math.V3, u: f64, v: f64) -> (f64, f64) {
     let p = b.sub(a)
@@ -127,7 +135,7 @@ fn spot(a: bleedner.math.V3, b: bleedner.math.V3, c: bleedner.math.V3, u: f64, v
 
 /// The normal that the pixel from (u, v) on, `wide` across, is to have on triangle t: the mean of four points.
 @inline(never)
-fn slopes(bvh: Bvh, sh: bleedner.export.Shaded, t: u64, u: f64, v: f64, wide: f64, reach: f64, mut tr: bleedner.math.V3, mut stack: [(u32, f32); 512]) -> bleedner.math.V3 {
+fn slopes(bvh: Bvh, sh: bleedner.export.Shaded, t: u64, u: f64, v: f64, wide: f64, reach: f64, dress: Option<view Dress>, mut seen: Vec<Look>, mut tr: bleedner.math.V3, mut stack: [(u32, f32); 512]) -> bleedner.math.V3 {
     let (a, b, c) = (sh.uv[t * 3], sh.uv[t * 3 + 1], sh.uv[t * 3 + 2])
     let p0 = sh.at(t * 3)
     let e1 = sh.at(t * 3 + 1).sub(p0)
@@ -139,6 +147,7 @@ fn slopes(bvh: Bvh, sh: bleedner.export.Shaded, t: u64, u: f64, v: f64, wide: f6
     let du = e1.mul(q.y).sub(e2.mul(p.y)).mul(s).norm()
     let dv = e2.mul(p.x).sub(e1.mul(q.x)).mul(s).norm()
     let sum = bleedner.math.V3.zero()
+    let texel = (e1.cross(e2).len() / bleedner.math.fmax((p.x * q.y - q.x * p.y).abs(), 1e-300)).sqrt() * wide
     let k = 0u64
     while k < 4 {
         let (x0, y0) = spot(a, b, c, u + wide * (0.25 + 0.5 * (k & 1).to_f64()), v - wide * (0.25 + 0.5 * (k >> 1).to_f64()))
@@ -151,10 +160,16 @@ fn slopes(bvh: Bvh, sh: bleedner.export.Shaded, t: u64, u: f64, v: f64, wide: f6
         let want = n
         if bvh.traverse(at.add(n.mul(reach)), n.neg(), reach * 2.0, .None, mut tr, mut stack) is .Some(h) {
             let f: view TriAttr = bvh.attrs[h.tri]
-            let m = f.n0.mul(1.0 - h.u - h.v).add(f.n1.mul(h.u)).add(f.n2.mul(h.v)).norm()
+            let m = f.at(h.u, h.v)
             // What is seen from behind says nothing.
-            if m.dot(n) > 0.05 {
+            if m.dot(n) > FACING {
                 want = m
+                if dress is .Some(w) {
+                    let near = Kept.new()
+                    let l = w.skin.at(mut near, w.imgs, f.edge.to_u64(), h.u, h.v, texel)
+                    want = if l.bumped.dot(n) > FACING { l.bumped } else { m }
+                    seen.push(l)
+                }
             }
         }
         // want = n * z + du * x + dv * y, up to its length.
@@ -168,4 +183,712 @@ fn slopes(bvh: Bvh, sh: bleedner.export.Shaded, t: u64, u: f64, v: f64, wide: f6
         }
     }
     sum.norm()
+}
+
+const MUCH: f64 = 1e9
+const PROBES: u64 = 20000
+const FACING: f64 = 0.05
+const LOOKED: str = "detail:"
+
+struct Dress {
+    skin: Skin,
+    imgs: view Vec<bleedner.mesh.Img>,
+}
+
+@inline(always)
+fn TriAttr.at(f: TriAttr, u: f64, v: f64) -> bleedner.math.V3 {
+    f.n0.mul(1.0 - u - v).add(f.n1.mul(u)).add(f.n2.mul(v)).norm()
+}
+
+fn scattered(i: u64) -> (f64, f64) {
+    if i == 0 {
+        return (1.0 / 3.0, 1.0 / 3.0)
+    }
+    let u = (i.to_f64() * 0.7548776662466927).fract()
+    let v = (i.to_f64() * 0.5698402909980532).fract()
+    if u + v > 1.0 { (1.0 - u, 1.0 - v) } else { (u, v) }
+}
+
+@inline(never)
+pub fn touches(low: bleedner.mesh.Mesh, high: bleedner.mesh.Mesh, reach: f64) -> bool needs { std.tasks.Tasks } {
+    let sh = bleedner.export.shade_all(low)
+    let bvh = fine(high)
+    let tr = bleedner.math.V3.splat(1.0)
+    let stack: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+    let n = sh.idx.len() / 3
+    let many = std.num.max(std.num.min(PROBES / std.num.max(n, 1), 64), 1)
+    for i in 0..n * many {
+        let t = i / many * 3
+        let (u, v) = scattered(i % many)
+        let way = sh.nrm[t].mul(1.0 - u - v).add(sh.nrm[t + 1].mul(u)).add(sh.nrm[t + 2].mul(v)).norm()
+        let p = sh.at(t).mul(1.0 - u - v).add(sh.at(t + 1).mul(u)).add(sh.at(t + 2).mul(v))
+        if bvh.traverse(p.add(way.mul(reach)), way.neg(), reach * 2.0, .None, mut tr, mut stack) is .Some(h) && bvh.attrs[h.tri].at(h.u, h.v).dot(way) > FACING {
+            return true
+        }
+    }
+    false
+}
+
+@inline(never)
+pub fn crowded(m: bleedner.mesh.Mesh, size: f64) -> bool {
+    let sh = bleedner.export.shade(m)
+    let much = 0.0
+    let t = 0u64
+    while t + 2 < sh.uv.len() {
+        let lo = sh.uv[t].min(sh.uv[t + 1]).min(sh.uv[t + 2])
+        let hi = sh.uv[t].max(sh.uv[t + 1]).max(sh.uv[t + 2])
+        much += (bleedner.math.clamp(hi.x, 0.0, 1.0) - bleedner.math.clamp(lo.x, 0.0, 1.0)) * (bleedner.math.clamp(hi.y, 0.0, 1.0) - bleedner.math.clamp(lo.y, 0.0, 1.0)) * size * size
+        t += 3
+    }
+    much > MUCH
+}
+
+@inline(never)
+pub fn hold_place(mut files: Vec<bleedner.read.Loaded>, w: (str, u64)) needs { std.tasks.Tasks } {
+    if bleedner.picture.hold(mut files, w) {
+        return
+    }
+    if !bleedner.text.starts(w.0, LOOKED) || w.1 == 0 {
+        return
+    }
+    let base = w.0[0..bleedner.text.find(w.0, "/", 0) ?? w.0.len()].clone()
+    let made = false
+    let ours = false
+    for f in files {
+        ours = ours || f.how == 0 && f.path == base && f.shades.len() == 2
+        made = made || f.how == w.1 && f.path == w.0 && f.im.is_some()
+    }
+    if !ours || made {
+        return
+    }
+    files.retain(|f| f.how != w.1 || f.path != w.0)
+    let f = bleedner.read.Loaded.new(w.0)
+    f.how = w.1
+    let im = bleedner.mesh.Img.default()
+    im.w = 1
+    im.h = 1
+    im.raw = [0xff00_0000u32]
+    f.im = .Some(im)
+    files.push(move f)
+}
+
+@inline(never)
+pub fn bake_looks(mut sc: bleedner.lang.Scene, mut files: Vec<bleedner.read.Loaded>) needs { std.tasks.Tasks } {
+    for k in 0..files.len() {
+        if files[k].how != 0 || files[k].shades.len() != 2 || !bleedner.text.starts(files[k].path, LOOKED) {
+            continue
+        }
+        let base = files[k].path.clone()
+        let at: [u64; 4] = [0; 4]
+        for i in 0..sc.tex.len() {
+            for j in 0..4 {
+                if sc.tex[i] == look_name(base, j) {
+                    at[j] = i + 1
+                }
+            }
+        }
+        if at[0] == 0 || at[0] > sc.images.len() {
+            continue
+        }
+        if sc.images[at[0] - 1].w < 16 {
+            let low = files[k].shades[0].1.clone()
+            let high: view bleedner.mesh.Mesh = files[k].shades[1].1
+            let (made, mat) = worn(mut sc, low, high, files[k].shades[0].0, std.f64.from_bits(files[k].shades[1].0), at)
+            let j = 0u64
+            for im in move made {
+                if at[j] > 0 {
+                    sc.images[at[j] - 1] = move im
+                }
+                j += 1
+            }
+            files[k].shades[0].1.mat = Box.new(mat)
+        }
+        let done = files[k].shades[0].1.mat.get()
+        for i in 0..sc.parts.len() {
+            take_look(mut sc.parts[i].1, done, at[0])
+        }
+        let glb = std.mem.take(mut sc.glb_instances)
+        if move glb is .Some(g) {
+            for i in 0..g.placements.len() {
+                let p = std.mem.replace(mut g.placements[i], .None)
+                if move p is .Some(x) {
+                    take_look(mut x.source, done, at[0])
+                    g.placements[i] = .Some(move x)
+                }
+            }
+            sc.glb_instances = .Some(move g)
+        }
+        for j in 0..files.len() {
+            if files[j].how == 0 && files[j].shades.len() == 2 && bleedner.text.starts(files[j].path, LOOKED) {
+                take_look(mut files[j].shades[1].1, done, at[0])
+            }
+        }
+    }
+}
+
+fn take_look(mut m: bleedner.mesh.Mesh, done: bleedner.mesh.Material, picture: u64) {
+    let t = m.mat.view()
+    if t.gl == 0 || t.ti[0].to_u64() != picture {
+        return
+    }
+    let mb = m.mat.view_of_mut()
+    mb[0].color = done.color
+    mb[0].roughness = done.roughness
+    mb[0].metallic = done.metallic
+    mb[0].emissive = done.emissive
+    mb[0].emission_strength = done.emission_strength
+    for q in 0..6 {
+        if done.ti[q] == 0 {
+            mb[0].ti[q] = 0u8
+        }
+    }
+}
+
+pub fn look_name(base: str, j: u64) -> str {
+    bleedner.text.cat2(base.clone(), ["", "/gloss", "/normal", "/glow"][j].clone())
+}
+
+fn worn(mut sc: bleedner.lang.Scene, low: bleedner.mesh.Mesh, high: bleedner.mesh.Mesh, size: u64, reach: f64, at: [u64; 4]) -> (Vec<bleedner.mesh.Img>, bleedner.mesh.Material) needs { std.tasks.Tasks } {
+    let fine_one = high.clone()
+    let own_shade = shade_of(high.mat.view())
+    let slot = NO_SPACE
+    let held = bleedner.mesh.Img.default()
+    if own_shade is .Some(much) {
+        for i in 0..std.num.min(sc.tex.len(), sc.images.len()) {
+            if sc.tex[i] == SHADES {
+                slot = i
+            }
+        }
+        if slot != NO_SPACE {
+            let mb = fine_one.mat.view_of_mut()
+            put_shade(mut mb[0], much, (slot + 1).to_u8(), 1)
+            let alone = bleedner.lang.Scene.new()
+            alone.set_part("fine", fine_one.clone(), .None, false)
+            let (space, stand) = standing(fine_one)
+            held = std.mem.replace(mut sc.images[slot], shadows(alone, [0u64].to_vec(), [space].to_vec(), [stand].to_vec()))
+        }
+    }
+    let sh = bleedner.export.shade_all(low)
+    let bvh = fine(high)
+    let whose = owners(sh, size)
+    let cells = bleedner.math.filled(size * size, [0.0f32; 12])
+    let dress = Dress { skin: Skin.new(sc, fine_one), imgs: sc.images }
+    std.tasks.par_for_chunks_mut(mut cells.items.slice_mut(0, size * size), size) { y, mut to =>
+        let tr = bleedner.math.V3.splat(1.0)
+        let stack: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+        let seen: Vec<Look> = Vec.new()
+        let w = size.to_f64()
+        for x in 0..size {
+            let t = whose[y * size + x]
+            if t == std.u32.MAX {
+                continue
+            }
+            seen.clear()
+            let q = slopes(bvh, sh, t.to_u64(), x.to_f64() / w, 1.0 - y.to_f64() / w, 1.0 / w, reach, .Some(dress), mut seen, mut tr, mut stack)
+            if seen.is_empty() {
+                continue
+            }
+            let (base, emit, rough, metal) = (bleedner.math.V3.zero(), bleedner.math.V3.zero(), 0.0f64, 0.0f64)
+            for l in seen {
+                base = base.add(l.base)
+                emit = emit.add(l.emit)
+                rough += l.rough
+                metal += l.metal
+            }
+            let k = 1.0 / seen.len().to_f64()
+            to[x] = [(base.x * k).to_f32(), (base.y * k).to_f32(), (base.z * k).to_f32(), (rough * k).to_f32(), (metal * k).to_f32(), q.x.to_f32(), q.y.to_f32(), q.z.to_f32(), (emit.x * k).to_f32(), (emit.y * k).to_f32(), (emit.z * k).to_f32(), 1.0f32]
+        }
+    }
+    let on: Vec<u8> = bleedner.math.room(size * size)
+    let peak: f64 = 0.0
+    for c in cells {
+        on.push(if c[11] > 0.0f32 { 1u8 } else { 0u8 })
+        peak = bleedner.math.fmax(peak, bleedner.math.fmax(c[8].to_f64(), bleedner.math.fmax(c[9].to_f64(), c[10].to_f64())))
+    }
+    let look = high.mat.view()
+    let bare = [look.color.x.to_f32(), look.color.y.to_f32(), look.color.z.to_f32(), look.roughness.to_f32(), look.metallic.to_f32(), 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if !on.contains(1u8) {
+        for c in mut cells {
+            c = bare
+        }
+    }
+    let from = if on.contains(1u8) { bleedner.bake.nearest(on, size) } else { bleedner.math.iota32((size * size).to_u32()) }
+    let bytes = bleedner.bake.Bytes.new()
+    let px: [Vec<u8>; 4] = [Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>()]
+    for c in cells {
+        for a in 0..3 {
+            px[0].push(bytes.of(c[a].to_f64()))
+            px[2].push((c[5 + a].to_f64() * 127.5 + 128.0).to_u8())
+            px[3].push(if peak > 0.0 { bytes.of(c[8 + a].to_f64() / peak) } else { 0u8 })
+        }
+        px[1].push(255u8)
+        px[1].push(bleedner.export.level(c[3].to_f64(), false))
+        px[1].push(bleedner.export.level(c[4].to_f64(), false))
+    }
+    let mat = low.mat.get()
+    let first = cells[on.find_index { x => x == 1u8 } ?? 0]
+    let keeps = [!bleedner.bake.even(px[0], on, 3), !bleedner.bake.even(px[1], on, 3), true, peak > 0.0]
+    mat.color = if keeps[0] { bleedner.math.V3.splat(1.0) } else { bleedner.math.v3(first[0].to_f64(), first[1].to_f64(), first[2].to_f64()) }
+    mat.roughness = if keeps[1] { 1.0 } else { first[3].to_f64() }
+    mat.metallic = if keeps[1] { 1.0 } else { first[4].to_f64() }
+    mat.emissive = bleedner.math.V3.splat(if peak > 0.0 { 1.0 } else { 0.0 })
+    mat.emission_strength = if peak > 0.0 { peak } else { 1.0 }
+    mat.ti = [0u8; 6]
+    let out: Vec<bleedner.mesh.Img> = Vec.new()
+    for j in 0..4 {
+        bleedner.bake.spread(mut px[j], from, 3)
+        let im = bleedner.mesh.Img.default()
+        im.w = size
+        im.h = size
+        im.raw = bleedner.math.room<u32>(size * size)
+        for i in 0..size * size {
+            im.raw.push(px[j][i * 3].to_u32() | px[j][i * 3 + 1].to_u32() << 8 | px[j][i * 3 + 2].to_u32() << 16 | 0xff00_0000u32)
+        }
+        bleedner.uv.tones(mut im, j == 0 || j == 3)
+        bleedner.uv.shrink(mut im)
+        out.push(move im)
+        if keeps[j] {
+            mat.ti[[0u64, 1, 4, 5][j]] = at[j].to_u8()
+        }
+    }
+    if slot != NO_SPACE {
+        sc.images[slot] = move held
+    }
+    (out, mat)
+}
+
+pub const SHADES: str = "shade:"
+pub const SHADE: u8 = 4
+const RAYS: u64 = 64
+const GRAINS: f64 = 80000.0
+const WORDS: u64 = 5
+const HEAD: u64 = 11
+
+@derive(Copy)
+struct Speck {
+    p: bleedner.math.V3,
+    n: bleedner.math.V3,
+    face: bleedner.math.V3,
+    size: f64,
+    dark: f64,
+}
+
+struct Shady {
+    part: u64,
+    space: u64,
+    much: f64,
+    reach: f64,
+    area: f64,
+    sh: bleedner.export.Shaded,
+}
+
+pub fn shade_of(mt: bleedner.mesh.Material) -> Option<f64> {
+    if mt.more is .Some(x) {
+        for o in x.over {
+            if o.kind == bleedner.mesh.OVER_PAINT && o.marks[0].kind == SHADE {
+                return .Some(o.marks[0].alpha)
+            }
+        }
+    }
+    .None
+}
+
+pub fn marked(mt: bleedner.mesh.Material) -> bool {
+    if mt.more is .Some(x) { x.over.any(|o| o.kind == bleedner.mesh.OVER_PAINT && o.marks[0].kind != SHADE) } else { false }
+}
+
+pub fn only_shaded(mt: bleedner.mesh.Material) -> bool {
+    shade_of(mt).is_some() && !marked(mt) && mt.ti == [0u8; 6]
+}
+
+@inline(never)
+pub fn put_shade(mut mt: bleedner.mesh.Material, much: f64, ti: u8, number: u64) {
+    let old: Option<bleedner.mesh.More> = std.mem.replace(mut mt.more, .None)
+    if move old is .Some(x) {
+        x.over.retain(|o| o.kind != bleedner.mesh.OVER_PAINT || o.marks[0].kind != SHADE)
+        x.atlas = .None
+        mt.more = .Some(move x)
+    }
+    let mat = bleedner.mesh.Material.default_mat()
+    mat.ti[0] = ti
+    mt.put_over(bleedner.mesh.Over { mat: move mat, kind: bleedner.mesh.OVER_PAINT, much: 1.0, size: 1.0, marks: [bleedner.paint.Mark.new(SHADE, number.to_f64(), 0.0, much)].to_vec() })
+}
+
+fn standing(m: bleedner.mesh.Mesh) -> (u64, bleedner.mesh.Mesh) {
+    let out = bleedner.mesh.Mesh { verts: m.verts.clone(), faces: m.faces.clone(), mat: Box.new(bleedner.mesh.Material.default_mat()), smooth: m.smooth, pivot: .None }
+    if m.mat.view().bind() is .Some(b) && b.rest.len() == m.verts.len() {
+        for i in 0..b.rest.len() {
+            out.verts[i] = b.rest[i].p
+        }
+        return (bleedner.rig.key(b.rig, 1, false) | 1, out)
+    }
+    (0, out)
+}
+
+fn throws_shade(mt: bleedner.mesh.Material) -> bool {
+    mt.transmission < 0.3 && mt.alpha > 0.5 && mt.cut == 0.0
+}
+
+@inline(never)
+pub fn cast_shades(mut sc: bleedner.lang.Scene, mut files: Vec<bleedner.read.Loaded>, how: u64) needs { std.tasks.Tasks } {
+    let on: Vec<u64> = Vec.new()
+    let spaces: Vec<u64> = Vec.new()
+    let stands: Vec<bleedner.mesh.Mesh> = Vec.new()
+    let key = 29u64
+    for i in 0..sc.parts.len() {
+        let m = sc.parts[i].1
+        let much = shade_of(m.mat.view())
+        let throws = sc.shown(sc.parts[i].0) && throws_shade(m.mat.view())
+        if m.faces.is_empty() || much.is_none() && !throws {
+            spaces.push(NO_SPACE)
+            stands.push(bleedner.mesh.Mesh.new())
+            continue
+        }
+        if much.is_some() {
+            on.push(i)
+        }
+        let (space, x) = standing(m)
+        key = bleedner.rig.mix(key, bleedner.math.v3(std.f64.from_bits(space >> 2), i.to_f64(), if much.is_some() { 2.0 } else { 0.0 } + if throws { 1.0 } else { 0.0 }))
+        key = bleedner.rig.mix(key, bleedner.math.v3(x.smooth, x.verts.len().to_f64(), x.faces.len().to_f64()))
+        for p in x.verts {
+            key = bleedner.rig.mix(key, p)
+        }
+        for f in x.faces {
+            key = bleedner.rig.mix(key, bleedner.math.v3(f[0].to_f64(), f[1].to_f64(), f[2].to_f64()))
+        }
+        spaces.push(space)
+        stands.push(x)
+    }
+    let ti = bleedner.lang.picture(SHADES, mut sc.tex)
+    for k in 0..on.len() {
+        let much = shade_of(sc.parts[on[k]].1.mat.view()) ?? 0.0
+        let mb = sc.parts[on[k]].1.mat.view_of_mut()
+        put_shade(mut mb[0], much, ti, k + 1)
+    }
+    let glb = std.mem.take(mut sc.glb_instances)
+    if move glb is .Some(g) {
+        for i in on {
+            if i < g.placements.len() {
+                g.placements[i] = .None
+            }
+        }
+        sc.glb_instances = .Some(move g)
+    }
+    for f in files {
+        if f.path == SHADES && f.how == how && f.key == key && f.im.is_some() {
+            return
+        }
+    }
+    files.retain(|f| f.path != SHADES)
+    let file = bleedner.read.Loaded.new(SHADES)
+    file.how = how
+    file.key = key
+    file.im = .Some(shadows(sc, on, spaces, stands))
+    files.push(move file)
+}
+
+const NO_SPACE: u64 = std.u64.MAX
+
+@inline(never)
+fn shadows(sc: bleedner.lang.Scene, on: Vec<u64>, spaces: Vec<u64>, stands: Vec<bleedner.mesh.Mesh>) -> bleedner.mesh.Img needs { std.tasks.Tasks } {
+    let todo: Vec<u64> = Vec.new()
+    for i in on {
+        if !todo.contains(spaces[i]) {
+            todo.push(spaces[i])
+        }
+    }
+    let all: Vec<Shady> = Vec.new()
+    let rooms: Vec<(Bvh, Vec<bool>)> = Vec.new()
+    let load = 0.0
+    for s in 0..todo.len() {
+        let (tris, attrs, closed): (Vec<Tri>, Vec<TriAttr>, Vec<bool>) = (Vec.new(), Vec.new(), Vec.new())
+        let lo = bleedner.math.V3.splat(1e300)
+        let hi = lo.neg()
+        let from = all.len()
+        for i in 0..stands.len() {
+            if spaces[i] != todo[s] {
+                continue
+            }
+            let sh = bleedner.export.shade_all(stands[i])
+            let (a, b) = bleedner.mesh.extent(stands[i].verts)
+            lo = lo.min(a)
+            hi = hi.max(b)
+            let whole = 0.0
+            let volume = 0.0
+            let k = 0u64
+            while k + 2 < sh.idx.len() {
+                let p = [sh.at(k), sh.at(k + 1), sh.at(k + 2)]
+                whole += bleedner.math.tri_normal(p[0], p[1], p[2]).len() * 0.5
+                volume += p[0].sub(a).dot(p[1].sub(a).cross(p[2].sub(a)))
+                if sc.shown(sc.parts[i].0) && throws_shade(sc.parts[i].1.mat.view()) {
+                    tris.push(Tri { p0: p[0], e1: p[1].sub(p[0]), e2: p[2].sub(p[0]) })
+                    attrs.push(TriAttr { n0: sh.nrm[k], n1: sh.nrm[k + 1], n2: sh.nrm[k + 2], mat: closed.len().to_u32(), edge: std.u32.MAX })
+                }
+                k += 3
+            }
+            closed.push(volume > 0.0 && !bleedner.mesh.is_open(stands[i]))
+            if on.contains(i) {
+                all.push(Shady { part: i, space: s, much: shade_of(sc.parts[i].1.mat.view()) ?? 0.0, reach: a.to(b), area: whole, sh: move sh })
+            }
+        }
+        for k in from..all.len() {
+            all[k].reach = (all[k].reach * lo.to(hi)).sqrt() * 0.16
+            load += all[k].area / bleedner.math.fmax(all[k].reach * all[k].reach, 1e-300)
+        }
+        let bvh = Bvh.new(move tris, move attrs)
+        bvh.build_on(0, false, std.tasks.Tasks.width(), bleedner.math.filled(closed.len(), true))
+        rooms.push((move bvh, move closed))
+    }
+    all.sort_by_key(|x| x.part)
+    let step = bleedner.math.clamp((load / GRAINS).sqrt(), 1.0 / 30.0, 0.25)
+    let im = bleedner.mesh.Img.default()
+    im.raw = bleedner.math.filled32(all.len(), 0u32)
+    for k in 0..all.len() {
+        let x: view Shady = all[k]
+        let gap = x.reach * step
+        let specks = strewn(x.sh, gap)
+        cast(rooms[x.space].0, rooms[x.space].1, x.reach, mut specks)
+        im.raw[k] = im.raw.len().to_u32()
+        packed(specks, gap * 2.5, mut im.raw)
+    }
+    im.w = im.raw.len()
+    im.h = 1
+    im
+}
+
+fn strewn(sh: bleedner.export.Shaded, gap: f64) -> Vec<Speck> {
+    let out: Vec<Speck> = Vec.new()
+    let n = sh.idx.len() / 3
+    let owed = 0.5
+    for t in 0..n {
+        let p = [sh.at(t * 3), sh.at(t * 3 + 1), sh.at(t * 3 + 2)]
+        let d = bleedner.math.tri_normal(p[0], p[1], p[2])
+        if !(d.len2() > 0.0) {
+            continue
+        }
+        let share = d.len() * 0.5 / (gap * gap)
+        owed += share
+        let many = owed.floor()
+        owed -= many
+        let size = 1.0
+        if many == 0.0 && n <= 20000 {
+            many = 1.0
+            size = bleedner.math.fmax(share, 1e-4)
+        }
+        let face = d.norm()
+        for _ in 0..many.to_u64() {
+            let i = out.len().to_f64()
+            let u = (i * 0.7548776662466927).fract()
+            let v = (i * 0.5698402909980532).fract()
+            if size < 1.0 {
+                u = 1.0 / 3.0
+                v = 1.0 / 3.0
+            } else if u + v > 1.0 {
+                u = 1.0 - u
+                v = 1.0 - v
+            }
+            let at = p[0].add(p[1].sub(p[0]).mul(u)).add(p[2].sub(p[0]).mul(v))
+            out.push(Speck { p: at, n: sh.nrm[t * 3].mul(1.0 - u - v).add(sh.nrm[t * 3 + 1].mul(u)).add(sh.nrm[t * 3 + 2].mul(v)).norm(), face, size, dark: 0.0 })
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+fn mirrored(i: u64) -> f64 {
+    let (x, half, out) = (i, 0.5f64, 0.0f64)
+    while x > 0 {
+        out += half * (x & 1).to_f64()
+        half *= 0.5
+        x >>= 1
+    }
+    out
+}
+
+@inline(never)
+fn cast(bvh: Bvh, closed: Vec<bool>, reach: f64, mut specks: Vec<Speck>) needs { std.tasks.Tasks } {
+    let n = specks.len()
+    if bvh.tris.is_empty() || n == 0 {
+        return
+    }
+    let each = 256u64
+    std.tasks.par_for_chunks_mut(mut specks.items.slice_mut(0, n), each) { k, mut to =>
+        let tr = bleedner.math.V3.splat(1.0)
+        let stack: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+        for i in 0..to.len() {
+            let s = to[i]
+            let number = (k * each + i).to_f64()
+            let (a, b) = ((number * 0.7548776662466927).fract(), (number * 0.5698402909980532).fract())
+            let from = s.p.add(s.face.mul(reach * 1e-4))
+            let (dark, within) = (0.0f64, 0u64)
+            for r in 0..RAYS {
+                let d = cosine_sample(s.face, ((r.to_f64() + 0.5) / RAYS.to_f64() + a).fract(), (mirrored(r) + b).fract())
+                if bvh.traverse(from, d, reach, .None, mut tr, mut stack) is .Some(h) {
+                    let t: view Tri = bvh.tris[h.tri]
+                    if closed[bvh.attrs[h.tri].mat.to_u64()] && t.e1.cross(t.e2).dot(d) > 0.0 {
+                        within += 1
+                    } else {
+                        let far = h.t / reach
+                        dark += 1.0 - far * far
+                    }
+                }
+            }
+            to[i].dark = if within * 8 > RAYS { -1.0 } else { dark / RAYS.to_f64() }
+        }
+    }
+}
+
+@inline(never)
+fn packed(specks: Vec<Speck>, wide: f64, mut out: Vec<u32>) {
+    let ps: Vec<bleedner.math.V3> = Vec.new()
+    for s in specks {
+        if s.dark >= 0.0 {
+            ps.push(s.p)
+        }
+    }
+    if ps.is_empty() || !(wide > 0.0 && wide.is_finite()) {
+        for _ in 0..HEAD {
+            out.push(0u32)
+        }
+        return
+    }
+    let (lo, hi) = bleedner.mesh.extent(ps)
+    let base = lo.sub(bleedner.math.V3.splat(wide))
+    let span = hi.sub(base)
+    let most = (ps.len() * 8 + 64).to_f64()
+    let cell = bleedner.math.fmax(wide, span.max_comp() / most)
+    while ((span.x / cell).floor() + 2.0) * ((span.y / cell).floor() + 2.0) * ((span.z / cell).floor() + 2.0) > most {
+        cell *= 1.25
+    }
+    let size = [(span.x / cell).to_u64() + 2, (span.y / cell).to_u64() + 2, (span.z / cell).to_u64() + 2]
+    for x in [base.x, base.y, base.z, cell] {
+        out.push((x.to_bits() & 0xffff_ffff).to_u32())
+        out.push((x.to_bits() >> 32).to_u32())
+    }
+    for n in size {
+        out.push(n.to_u32())
+    }
+    let keys: Vec<u64> = Vec.new()
+    let some: Vec<u64> = Vec.new()
+    for i in 0..specks.len() {
+        if specks[i].dark >= 0.0 {
+            let q = specks[i].p.sub(base).mul(1.0 / cell)
+            keys.push((q.z.to_u64() * size[1] + q.y.to_u64()) * size[0] + q.x.to_u64())
+            some.push(i)
+        }
+    }
+    let order = bleedner.math.sort_order(keys)
+    let cells = size[0] * size[1] * size[2]
+    let at = 0u64
+    for c in 0..cells + 1 {
+        while at < order.len() && keys[order[at]] < c {
+            at += 1
+        }
+        out.push(at.to_u32())
+    }
+    for k in order {
+        let s: view Speck = specks[some[k]]
+        let q = s.p.sub(base).mul(1.0 / cell)
+        out.push(q.x.to_f32().to_bits())
+        out.push(q.y.to_f32().to_bits())
+        out.push(q.z.to_f32().to_bits())
+        out.push(ten(s.n.x) | ten(s.n.y) << 10 | ten(s.n.z) << 20)
+        out.push((s.dark * 65535.0).round().to_u32() | bleedner.math.fmax((s.size * 65535.0).round(), 1.0).to_u32() << 16)
+    }
+}
+
+fn ten(x: f64) -> u32 { (bleedner.math.clamp(x, -1.0, 1.0) * 511.0 + 512.0).round().to_u32() }
+
+fn real(w: u32) -> f64 { std.f32.from_bits(w).to_f64() }
+
+fn whole_real(w: view Vec<u32>, i: u64) -> f64 { std.f64.from_bits(w[i].to_u64() | w[i + 1].to_u64() << 32) }
+
+@inline(never)
+pub fn darkness(im: bleedner.mesh.Img, number: u64, p: bleedner.math.V3, n: bleedner.math.V3) -> f64 {
+    let w: view Vec<u32> = im.raw
+    if number == 0 || number > w.len() {
+        return 0.0
+    }
+    let at = w[number - 1].to_u64()
+    let cell = whole_real(w, at + 6)
+    if cell <= 0.0 {
+        return 0.0
+    }
+    let q = p.sub(bleedner.math.v3(whole_real(w, at), whole_real(w, at + 2), whole_real(w, at + 4))).mul(1.0 / cell)
+    for far in 1u64..4 {
+        let (sum, all) = gathered(w, at, q, n, far)
+        if all > 1e-5 {
+            let x = 1.0 - sum / all
+            return 1.0 - x * x
+        }
+    }
+    0.0
+}
+
+@inline(always)
+fn gathered(w: view Vec<u32>, at: u64, q: bleedner.math.V3, n: bleedner.math.V3, far: u64) -> (f64, f64) {
+    let size = [w[at + 8].to_u64(), w[at + 9].to_u64(), w[at + 10].to_u64()]
+    let first = at + HEAD
+    let rows = first + size[0] * size[1] * size[2] + 1
+    let lo: [u64; 3] = [0; 3]
+    let hi: [u64; 3] = [0; 3]
+    for k in 0..3 {
+        let c = q.axis(k).floor()
+        lo[k] = bleedner.math.clamp(c - far.to_f64(), 0.0, size[k].to_f64()).to_u64()
+        hi[k] = bleedner.math.clamp(c + far.to_f64() + 1.0, 0.0, size[k].to_f64()).to_u64()
+    }
+    let r2 = (far * far).to_f64()
+    let (sum, all) = (0.0f64, 0.0f64)
+    if lo[0] >= hi[0] {
+        return (0.0, 0.0)
+    }
+    for z in lo[2]..hi[2] {
+        for y in lo[1]..hi[1] {
+            let row = first + (z * size[1] + y) * size[0]
+            for i in w[row + lo[0]].to_u64()..w[row + hi[0]].to_u64() {
+                let s = rows + i * WORDS
+                let d = q.sub(bleedner.math.v3(real(w[s]), real(w[s + 1]), real(w[s + 2])))
+                let l2 = d.len2()
+                if l2 >= r2 {
+                    continue
+                }
+                let c = w[s + 3]
+                let m = bleedner.math.v3((c & 1023).to_f64() - 512.0, (c >> 10 & 1023).to_f64() - 512.0, (c >> 20).to_f64() - 512.0).mul(1.0 / 511.0)
+                let turn = if far == 1 { (m.dot(n) - 0.3) / 0.7 } else { 1.05 + m.dot(n) }
+                if turn <= 0.0 {
+                    continue
+                }
+                let k = 1.0 - l2 / r2
+                let off = d.dot(m)
+                let level = if far == 1 { 1.0 - off * off * 6.0 / r2 } else { 1.0 }
+                if level <= 0.0 {
+                    continue
+                }
+                let weight = k * k * turn * turn * level * (w[s + 4] >> 16).to_f64() / 65535.0
+                sum += weight * (w[s + 4] & 65535).to_f64() / 65535.0
+                all += weight
+            }
+        }
+    }
+    (sum, all)
+}
+
+pub fn shaded(c: bleedner.math.V3, o: bleedner.mesh.Over, imgs: Vec<bleedner.mesh.Img>, p: bleedner.math.V3, n: bleedner.math.V3) -> bleedner.math.V3 {
+    let ti = o.mat.ti[0].to_u64()
+    if ti == 0 || ti > imgs.len() {
+        return c
+    }
+    let k: view bleedner.paint.Mark = o.marks[0]
+    dimmed(c, k.alpha * darkness(imgs[ti - 1], k.wide.to_u64(), k.frame.point(p), k.normal(n)))
+}
+
+fn dimmed(c: bleedner.math.V3, k: f64) -> bleedner.math.V3 {
+    if k <= 0.0 {
+        return c
+    }
+    let most = bleedner.math.fmax(c.max_comp(), 1e-9)
+    let left = bleedner.math.fmax(1.0 - k, 0.0)
+    let by = bleedner.elementary.powf(left, 1.2)
+    let hue = bleedner.elementary.powf(left, 0.5)
+    c.mul(by).hadamard(bleedner.math.v3(mixed_by(hue, 1.0, c.x / most), mixed_by(hue, 1.0, c.y / most), mixed_by(hue, 1.0, c.z / most)))
 }

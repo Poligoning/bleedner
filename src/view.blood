@@ -788,7 +788,8 @@ fn cover_of(parts: Vec<bleedner.mesh.Mesh>, o: bleedner.cli.Opts, k: f64) -> Vec
         let some: Vec<Vec<bleedner.collide.Block>> = Vec.new()
         let j = r
         while j < firsts.len() {
-            some.push(bleedner.collide.cover(parts[firsts[j]], std.num.max(o.roblox.most, 1), k, o.roblox.ramps))
+            let most = bleedner.collide.most(parts[firsts[j]], std.num.max(o.roblox.most, 1))
+            some.push(if most == 0 { Vec.new() } else { bleedner.collide.cover(parts[firsts[j]], most, k, o.roblox.ramps) })
             j += many
         }
         some

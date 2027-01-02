@@ -23,16 +23,17 @@ const WIDEST: u64 = 1600
 const EACH: u64 = 800
 
 const ABOUT: str = r#"Bleedner makes 3D models from short scripts: props, buildings, maps and animated characters for Roblox and other games. The loop:
-1. guide, once, with all topics of the job: "language, roblox, materials" for a prop, and kit for buildings, characters and rig for what walks, people for humans.
-2. edit with script: writes NAME.pipe and checks it. Give views ["front","right","back","iso"] to see it in the same answer.
+1. guide, once, with all topics of the job: "language, picture, roblox" for a prop, which is all it needs, and kit for buildings, characters and rig for what walks, people for humans.
+2. edit with script: writes NAME.pipe and checks it. Give budget with the first one if there is a limit of triangles: each answer then says how far over you are and what to cut. Give views ["front","right","back","iso"] to see it in the same answer.
 3. Mend with edit and edits, never by sending the whole script again. focus shows small parts close up.
 4. If there is a picture to match, render with reference after each change of shape.
 5. For a clip, motion after each change: it says in numbers where hands and feet are, what your last edit did and what looks wrong. Write what you want as # goal lines.
-6. Before the end look from several sides and up close, at clips with render and clip, and with collision at what players walk on or through; hide takes a roof off.
-7. export the file, with roblox, budget and views.
-For Roblox begin the script with units("stud"); otherwise numbers are metres. A warning is to be mended unless it says fine if meant."#
+6. When the shape is right, paint the surface: a picture() for each main material, and marks, worn edges and shade() on the parts, as the guide says. Write this in the first version already if you can.
+7. Then look from front, right, back and iso and up close, as its harshest critic: mend what looks flat, stuck on, angular or bare, and add a layer to the plainest part. Look at clips with render and clip, and with collision at what players walk on or through; hide takes a roof off.
+8. export the file, with roblox, budget and views.
+For Roblox begin the script with units("stud"); otherwise numbers are metres. A warning is to be mended unless it says fine. edit and check give those of the export too: mend them before it, and export again only for a fault that shows or breaks something."#
 
-const TOOLS: str = r#"[{"name":"guide","description":"How to write scripts. Read it before the first one, with all topics that the job needs in one call.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","description":"One or more, as in \"language, roblox, materials\". language (shapes, operations, looks; also without a topic), roblox, materials, kit (walls, roofs, stairs), characters (skeleton and clips), people, rig, anim, scene (lights, camera), files (use), or an operation such as bevel"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"edit","description":"Writes a script into the folder and checks it, in one call; with views or focus the answer also has a picture. Give script for a new file, and edits for every change after that. All edits are made or none. A script with errors is saved too, to be mended by the next edit.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The script, such as crate.pipe"},"edits":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false},"description":"One after the other. old has to be in the file exactly once"},"script":{"type":"string","description":"The whole text, for a new file"},"views":{"type":"array","items":{"type":"string"},"description":"A picture from these sides: iso, front, back, left, right, top"},"focus":{"type":"array","items":{"type":"string"},"description":"Names of parts to show close up"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"The most triangles you want"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"check","description":"Runs a script: all errors at once, or each part with triangles, whether it is closed (WT=ok), volume and box. Writes nothing.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"script":{"type":"string","description":"In place of file: a text to try, which is not kept"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"As in edit"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"render","description":"A picture of a script's model.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"script":{"type":"string","description":"In place of file: a text to try"},"views":{"type":"array","items":{"type":"string"},"description":"From these sides, side by side: iso, front, back, left, right, top. Without it the script's own camera, or iso"},"camera":{"type":"array","items":{"type":"number"},"description":"From a point at a point, as inside a room: [x,y,z, x,y,z]"},"reference":{"type":"string","description":"A PNG or JPEG in the folder to match, seen from the one side in views: shows both laid over each other, and tells where the outline is off and the colours"},"crop":{"type":"array","items":{"type":"number"},"description":"Part of the reference: [left,top,right,bottom], 0 to 1"},"focus":{"type":"array","items":{"type":"string"},"description":"Names of parts to show close up"},"only":{"type":"array","items":{"type":"string"},"description":"Names of parts to show alone"},"hide":{"type":"array","items":{"type":"string"},"description":"Names of parts to leave out, such as a roof"},"clip":{"type":"string","description":"A clip, at several times side by side"},"times":{"type":"array","items":{"type":"number"},"description":"With clip: the seconds to show, else 6 even steps"},"collision":{"type":"boolean","description":"Draw the Roblox collision boxes over it"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With collision: as in export"},"width":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, of each view if several"},"height":{"type":"integer","minimum":64,"maximum":1600,"description":"As width"},"good":{"type":"boolean","description":"Trace light and shadows: slower"},"gpu":{"type":"boolean","description":"Use the graphics card"},"save":{"type":"string","description":"Keep it as this PNG"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"motion","description":"What a clip does to its skeleton, in words and fast: where hands, feet and a weapon's tip are at the moments that matter, troubles, and what is different since the last call. Use it after every change of a clip, before render. It judges goals in the script: # goal slash: tip fastest at 0.32; foot_l planted 0 to 0.4","inputSchema":{"type":"object","properties":{"file":{"type":"string"},"script":{"type":"string","description":"In place of file"},"clip":{"type":"string"},"times":{"type":"array","items":{"type":"number"},"description":"Seconds to look at, else those it finds"},"of":{"type":"string","description":"The part whose skeleton is meant, if there are several"},"how":{"type":"string","description":"A bone, or tip: tells instead which way each joint moves it at times"},"since":{"type":"string","description":"An older script to compare with, else the last call"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"export","description":"Writes the model of a script to a file, in place of an older one, all of it or nothing.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"out":{"type":"string","description":"Such as crate.glb: glb, obj, stl, 3mf, step, usdz, ply and others, by the ending"},"roblox":{"type":"boolean","description":"For Roblox Studio: glb or obj in studs, patterns as pictures, and a .luau beside it for colours, anchors and collision boxes"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"With roblox: the most triangles of the whole file. Parts are simplified where it shows least"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With roblox: the most collision boxes of a part, 16 if not given, 0 for none"},"texture":{"type":"integer","minimum":16,"maximum":4096,"description":"With roblox: pixels a side of each picture. 256 is quick to try"},"views":{"type":"array","items":{"type":"string"},"description":"A picture of the written file from these sides"}},"required":["file","out"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"inspect","description":"Measures a model file in the folder, or gives the text of a .pipe script.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The file"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
+const TOOLS: str = r#"[{"name":"guide","description":"How to write scripts. Read it before the first one, with all topics that the job needs in one call.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","description":"One or more, as in \"language, picture, roblox\". language (shapes, operations), picture (textures, marks, wear), roblox, materials (water, fur, ready patterns), tree, kit (walls, roofs, stairs), characters (skeleton and clips), people, rig, anim, scene (lights, camera), files (use), or an operation such as bevel"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"edit","description":"Writes a script into the folder and checks it, in one call; with views or focus the answer also has a picture. Give script for a new file, and edits for every change after that. All edits are made or none. A script with errors is saved too, to be mended by the next edit.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The script, such as crate.pipe"},"edits":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false},"description":"One after the other. old has to be in the file exactly once"},"script":{"type":"string","description":"The whole text, for a new file"},"views":{"type":"array","items":{"type":"string"},"description":"A picture from these sides: iso, front, back, left, right, top"},"focus":{"type":"array","items":{"type":"string"},"description":"Names of parts to show close up"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"The most triangles. Give it with the first edit"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"check","description":"Runs a script: all errors at once, or each part with triangles, whether it is closed (WT=ok), volume and box. Writes nothing.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"script":{"type":"string","description":"In place of file: a text to try, which is not kept"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"As in edit"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"render","description":"A picture of a script's model.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"script":{"type":"string","description":"In place of file: a text to try"},"views":{"type":"array","items":{"type":"string"},"description":"From these sides, side by side: iso, front, back, left, right, top. Without it the script's own camera, or iso"},"camera":{"type":"array","items":{"type":"number"},"description":"From a point at a point, as inside a room: [x,y,z, x,y,z]"},"reference":{"type":"string","description":"A PNG or JPEG in the folder to match, seen from the one side in views: shows both laid over each other, and tells where the outline is off and the colours"},"crop":{"type":"array","items":{"type":"number"},"description":"Part of the reference: [left,top,right,bottom], 0 to 1"},"focus":{"type":"array","items":{"type":"string"},"description":"Names of parts to show close up"},"only":{"type":"array","items":{"type":"string"},"description":"Names of parts to show alone"},"hide":{"type":"array","items":{"type":"string"},"description":"Names of parts to leave out, such as a roof"},"clip":{"type":"string","description":"A clip, at several times side by side"},"times":{"type":"array","items":{"type":"number"},"description":"With clip: the seconds to show, else 6 even steps"},"collision":{"type":"boolean","description":"Draw the Roblox collision boxes over it"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With collision: as in export"},"width":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, of each view if several"},"height":{"type":"integer","minimum":64,"maximum":1600,"description":"As width"},"good":{"type":"boolean","description":"Trace light and shadows: slower"},"gpu":{"type":"boolean","description":"Use the graphics card"},"save":{"type":"string","description":"Keep it as this PNG"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"motion","description":"What a clip does to its skeleton, in words and fast: where hands, feet and a weapon's tip are at the moments that matter, troubles, and what is different since the last call. Use it after every change of a clip, before render. It judges goals in the script: # goal slash: tip fastest at 0.32; foot_l planted 0 to 0.4","inputSchema":{"type":"object","properties":{"file":{"type":"string"},"script":{"type":"string","description":"In place of file"},"clip":{"type":"string"},"times":{"type":"array","items":{"type":"number"},"description":"Seconds to look at, else those it finds"},"of":{"type":"string","description":"The part whose skeleton is meant, if there are several"},"how":{"type":"string","description":"A bone, or tip: tells instead which way each joint moves it at times"},"since":{"type":"string","description":"An older script to compare with, else the last call"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"export","description":"Writes the model of a script to a file, in place of an older one, all of it or nothing.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"out":{"type":"string","description":"Such as crate.glb: glb, obj, stl, 3mf, step, usdz, ply and others, by the ending"},"roblox":{"type":"boolean","description":"For Roblox Studio: glb or obj in studs, patterns as pictures, and a .luau beside it for colours, anchors and collision boxes"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"With roblox: the most triangles of the whole file. Parts are simplified where it shows least"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With roblox: the most collision boxes of a part, 16 if not given, 0 for none"},"texture":{"type":"integer","minimum":16,"maximum":4096,"description":"With roblox: pixels a side of each picture. 256 is quick to try"},"views":{"type":"array","items":{"type":"string"},"description":"A picture of the written file from these sides"}},"required":["file","out"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"inspect","description":"Measures a model file in the folder, or gives the text of a .pipe script.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The file"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
 
 struct Server {
     /// The folder, without links in its path, and this program.
@@ -50,6 +51,10 @@ struct Known {
     parts: Vec<str>,
     apart: str,
     budget: u64,
+    seen: str,
+    sides: Vec<str>,
+    told: Vec<str>,
+    roblox: bool,
     /// For each clip that motion told of: its name, the script then, and the one before that.
     clips: Vec<(str, str, str)>,
 }
@@ -343,6 +348,26 @@ fn Given.camera(g: Given) -> Result<Option<str>, str> {
 }
 
 /// An argument that the tool does not know.
+fn Given.sides(g: Given) -> Vec<str> {
+    if field(g.s, "views") is .Some(v) && v != "null" {
+        return views_of(v).ok() ?? Vec.new()
+    }
+    let r: Result<Option<str>, str> = g.text("view")
+    if (r.ok() ?? .None) is .Some(one) { [one].to_vec() } else { ["iso"].to_vec() }
+}
+
+fn Known.look(mut k: Known, script: str, sides: Vec<str>) {
+    if k.seen != script {
+        k.seen = script.clone()
+        k.sides.clear()
+    }
+    for x in sides {
+        if !k.sides.contains(x) {
+            k.sides.push(x.clone())
+        }
+    }
+}
+
 fn Given.stranger(g: Given, known: [str]) -> Option<str> {
     let r: Result<Option<str>, std.json.Bad> = try {
         let c = std.json.Cursor.new(g.s)
@@ -534,7 +559,7 @@ fn Server.known(mut s: Server, path: str) -> u64 {
     if s.files.len() >= KNOWN {
         let _ = s.files.remove(0) catch { std.NotFound => return 0 }
     }
-    s.files.push(Known { path: path.clone(), text: "", parts: Vec.new(), apart: "", budget: 0, clips: Vec.new() })
+    s.files.push(Known { path: path.clone(), text: "", parts: Vec.new(), apart: "", budget: 0, seen: "", sides: Vec.new(), told: Vec.new(), roblox: false, clips: Vec.new() })
     s.files.len() - 1
 }
 
@@ -879,6 +904,7 @@ fn between(l: str, a: str, b: str) -> Option<str> {
 
 struct Piece {
     name: str,
+    of: str,
     tris: u64,
     boxes: u64,
     size: [f64; 3],
@@ -898,7 +924,8 @@ fn piece_of(l: str) -> Option<Piece> {
         size[i] = x
     }
     let boxes = whole_number(between(l, " triangles, ", " collision box") ?? "") ?? 0
-    .Some(Piece { name: std.text.join(words[0..at].to_vec(), " "), tris, boxes, size })
+    let name = std.text.join(words[0..at].to_vec(), " ")
+    .Some(Piece { name: name.clone(), of: name, tris, boxes, size })
 }
 
 fn corners(l: str) -> Option<([f64; 3], [f64; 3])> {
@@ -927,7 +954,7 @@ fn in_studs(parts: Vec<str>, pieces: Vec<Piece>) -> str {
             hi[i] = hi[i].max(b[i])
         }
         for p in pieces {
-            if b[0] - a[0] > best && l.starts_with("- ${p.name}: ") {
+            if b[0] - a[0] > best && l.starts_with("- ${p.of}: ") {
                 best = b[0] - a[0]
                 scale = p.size[0] / best
             }
@@ -967,19 +994,25 @@ struct Report {
     errors: Vec<str>,
     apart: Vec<(str, str)>,
     open: Vec<(u64, str, str)>,
+    closed: Vec<(u64, str)>,
+    thin: Vec<(str, str)>,
+    flat: Vec<(str, str)>,
+    fit: str,
     parts: Vec<str>,
     count: u64,
     tris: u64,
     tally: Vec<(u64, str)>,
     pieces: Vec<Piece>,
+    written: Option<(u64, u64)>,
     fewer: Vec<(str, str)>,
     /// Parts that have another name in the file, with that one.
     renamed: Vec<str>,
+    plain: str,
     rest: Vec<str>,
 }
 
 fn read_report(lines: Vec<str>, room: str, gpu: bool) -> Report {
-    let r = Report { errors: Vec.new(), apart: Vec.new(), open: Vec.new(), parts: Vec.new(), count: 0, tris: 0, tally: Vec.new(), pieces: Vec.new(), fewer: Vec.new(), renamed: Vec.new(), rest: Vec.new() }
+    let r = Report { errors: Vec.new(), apart: Vec.new(), open: Vec.new(), closed: Vec.new(), thin: Vec.new(), flat: Vec.new(), fit: "", parts: Vec.new(), count: 0, tris: 0, tally: Vec.new(), pieces: Vec.new(), written: .None, fewer: Vec.new(), renamed: Vec.new(), plain: "", rest: Vec.new() }
     for raw in lines {
         let l = told(raw.replace("$room/script.pipe", "the script"))
         if l.is_empty() || l.starts_with("wrote ") && l.contains(room) {
@@ -991,7 +1024,17 @@ fn read_report(lines: Vec<str>, room: str, gpu: bool) -> Report {
             r.apart.push((l, "$name $n (line $line)"))
         } else if l.starts_with("warning: roblox: ") && between(l, " boxes leave ", "% of it without collision") is .Some(n) {
             let name = between(l, "warning: roblox: ", ": ") ?? ""
-            r.open.push((whole_number(n) ?? 0, l, "$name $n%"))
+            if l.ends_with(" No gap in it lets a player through") {
+                r.closed.push((whole_number(n) ?? 0, "$name $n%"))
+            } else {
+                r.open.push((whole_number(n) ?? 0, l, "$name $n%"))
+            }
+        } else if between(l, "warning: roblox: ", " is only ") is .Some(name) && between(l, " is only ", " studs thick") is .Some(n) {
+            r.thin.push((l, "$name $n"))
+        } else if between(l, "warning: roblox: ", " has no thickness") is .Some(name) {
+            r.flat.push((l, name))
+        } else if l.starts_with("to fit, about: ") {
+            r.fit = l
         } else if l.starts_with("warning: ") || l.starts_with("error: ") {
             r.errors.push(l)
         } else if l.starts_with("OK [") && bleedner.text.find(l, "ms] parts=", 0) is .Some(k) {
@@ -1013,17 +1056,31 @@ fn read_report(lines: Vec<str>, room: str, gpu: bool) -> Report {
                 }
             }
         } else if l.starts_with("roblox: ") && piece_of(l) is .Some(p) {
+            if l.contains(" triangles, made of ") {
+                r.rest.push("${p.name} in the file is ${l[(bleedner.text.find(l, " made of ", 0) ?? 0) + 9..l.len()]}")
+            }
             r.pieces.push(p)
         } else if l.starts_with("roblox: ") && between(l, "roblox: ", " simplified from ") is .Some(name) {
             r.fewer.push((l, l.replace("roblox: $name simplified from ", "$name ")))
         } else if l.starts_with("roblox: ") && between(l, "roblox: ", " is named ") is .Some(name) {
             r.renamed.push("$name ${l[name.len() + 18..l.len()]}")
+        } else if l.starts_with("one flat colour: ") {
+            r.plain = l
         } else if l.starts_with("roblox: ") && l.contains(" MeshParts, ") {
-            continue
+            if whole_number(between(l, "roblox: ", " MeshParts, ") ?? "") is .Some(n) && whole_number(between(l, " MeshParts, ", " collision box") ?? "") is .Some(boxes) {
+                r.written = .Some((n, boxes))
+            }
         } else if !gpu && l.contains("render ") && l.contains(" spp=") && l.contains(" bounces=") {
             continue
         } else {
             r.rest.push(l)
+        }
+    }
+    for p in mut r.pieces {
+        for n in r.renamed {
+            if n.ends_with(" ${p.name}") {
+                p.of = n[0..n.len() - p.name.len() - 1].clone()
+            }
         }
     }
     r
@@ -1037,7 +1094,19 @@ fn with_tris(l: str, tally: Vec<(u64, str)>) -> str {
             return l.replace(": F=$faces ", ": F=$faces tris=${t.0}${if name.contains("..") { " in all" } else { "" }} ")
         }
     }
-    l.clone()
+    if tally.is_empty() || name.contains("..") || tally.any(|t| in_group(name, t.1)) {
+        return l.clone()
+    }
+    "$l NOT SHOWN: a later part is made from it"
+}
+
+fn in_group(name: str, group: str) -> bool {
+    let .Some(k) = bleedner.text.find(group, "..", 0) else { return false }
+    let n = k
+    while n > 0 && group.byte(n - 1) >= 48u8 && group.byte(n - 1) <= 57u8 {
+        n -= 1
+    }
+    name.len() > n && name.starts_with(group[0..n].clone()) && whole_number(name[n..name.len()]).is_some()
 }
 
 fn news(before: Vec<str>, now: Vec<str>, all: bool) -> Vec<str> {
@@ -1084,24 +1153,127 @@ fn Report.in_pieces(r: Report) -> str {
 
 fn many(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
 
+fn seconds_of(all: Vec<(str, str)>) -> str {
+    let out: Vec<str> = Vec.new()
+    for a in all {
+        out.push(a.1.clone())
+    }
+    std.text.join(out, ", ")
+}
+
 fn Report.heading(r: Report, apart: str) -> Vec<str> {
     let out = r.errors.clone()
     let now = r.in_pieces()
     if !now.is_empty() {
         out.push(if now == apart { "warning: in separate pieces: the same parts as before" } else { now })
     }
-    if r.open.len() == 1 {
-        out.push(r.open[0].1.clone())
-    } else if r.open.len() > 1 {
-        let open = r.open.clone()
-        open.sort_by(|a, b| b.0.cmp(a.0))
-        let all: Vec<str> = Vec.new()
-        for a in open {
-            all.push(a.2.clone())
+    if r.thin.len() == 1 {
+        out.push(r.thin[0].0.clone())
+    } else if r.thin.len() > 1 {
+        out.push("warning: under 0.05 studs thick, so they may flicker or vanish: ${seconds_of(r.thin)}. Make them 0.05 or more, or join each to another part")
+    }
+    if r.flat.len() == 1 {
+        out.push(r.flat[0].0.clone())
+    } else if r.flat.len() > 1 {
+        out.push("warning: without thickness, so they show from one side only: ${seconds_of(r.flat)}. Make them solid with solidify()")
+    }
+    let open = r.open.clone()
+    open.sort_by(|a, b| b.0.cmp(a.0))
+    let some: Vec<(str, str)> = Vec.new()
+    for a in open {
+        if r.open.len() == 1 || a.1.contains(". A player ") && out.len() < r.errors.len() + 6 {
+            out.push(a.1.clone())
+        } else {
+            some.push((a.1.clone(), a.2.clone()))
         }
-        out.push("warning: this much of them has no collision: ${std.text.join(all, ", ")}. Fine for trim; raise collide, or split a part that players stand on or bump into")
+    }
+    if !some.is_empty() {
+        out.push("warning: this much of them has no collision: ${seconds_of(some)}. Fine for trim; raise collide, or split a part that players stand on or bump into")
+    }
+    if !r.closed.is_empty() {
+        let closed = r.closed.clone()
+        closed.sort_by(|a, b| b.0.cmp(a.0))
+        out.push("partly without collision: ${largest_names(closed, 4)}. Fine, for no player gets through; else raise collide")
     }
     out
+}
+
+fn largest_names(all: Vec<(u64, str)>, most: u64) -> str {
+    let out: Vec<str> = Vec.new()
+    for i in 0..std.num.min(all.len(), most) {
+        out.push(all[i].1.clone())
+    }
+    "${std.text.join(out, ", ")}${if all.len() > most { " and ${all.len() - most} more" } else { "" }}"
+}
+
+const OFF: str = " is not on the part, so the mark is at the nearest place of it, "
+
+fn unnumbered(l: str) -> str {
+    let parts = l[0..bleedner.text.find(l, OFF, 0) ?? l.len()].clone().split("line ")
+    for i in 1..parts.len() {
+        let k: u64 = 0
+        while k < parts[i].len() && parts[i].byte(k) >= 48u8 && parts[i].byte(k) <= 57u8 {
+            k += 1
+        }
+        parts[i] = parts[i][k..parts[i].len()].clone()
+    }
+    std.text.join(parts, "line ")
+}
+
+fn warns(l: str) -> bool { l.starts_with("warning: ") && !l.ends_with(": the same parts as before") }
+
+fn repeats(l: str) -> bool {
+    warns(l) || l.starts_with("roblox: ") || l.starts_with("partly without collision: ") || l.starts_with("simplified for the budget: ") || l.starts_with("to fit, about: ")
+}
+
+fn fold(mut lines: Vec<str>, told: Vec<str>) -> u64 {
+    let left: Vec<str> = Vec.new()
+    let same: u64 = 0
+    for l in lines {
+        if repeats(l) && told.contains(unnumbered(l)) {
+            same += if warns(l) { 1 } else { 0 }
+        } else {
+            left.push(l.clone())
+        }
+    }
+    lines = left
+    same
+}
+
+fn marks_off(mut lines: Vec<str>) {
+    let (left, all): (Vec<str>, Vec<str>) = (Vec.new(), Vec.new())
+    for l in lines {
+        if between(l, "warning: ", ": paint: ") is .Some(line) && between(l, ": paint: ", OFF) is .Some(at) {
+            all.push("$line $at")
+        } else {
+            left.push(l.clone())
+        }
+    }
+    if all.len() > 1 {
+        left.push("warning: paint: not on the part, so each mark is at the nearest place of it: ${std.text.join(all, "; ")}")
+        lines = left
+    }
+}
+
+test "what was said before is not said again" {
+    let told = [unnumbered("warning: line 3: a floats"), unnumbered("roblox: b is odd")].to_vec()
+    let lines = ["warning: line 12: a floats", "OK, 1 part", "roblox: b is odd", "error: line 3: a floats"].to_vec()
+    assert fold(mut lines, told) == 1
+    assert lines == ["OK, 1 part", "error: line 3: a floats"].to_vec()
+    lines = ["warning: line 12: b floats", "parts as before"].to_vec()
+    assert fold(mut lines, told) == 0
+    assert lines == ["warning: line 12: b floats", "parts as before"].to_vec()
+}
+
+test "marks beside the part are one line" {
+    let one = "warning: line 7: paint: (0, 1, 2)${OFF}(0, 1, 1)"
+    assert unnumbered(one) == "warning: line : paint: (0, 1, 2)"
+    let lines = [one.clone(), "warning: a floats"].to_vec()
+    marks_off(mut lines)
+    assert lines == [one.clone(), "warning: a floats"].to_vec()
+    lines.push("warning: line 8: paint: (3, 1, 2)${OFF}(2, 1, 1)")
+    marks_off(mut lines)
+    assert lines == ["warning: a floats", "warning: paint: not on the part, so each mark is at the nearest place of it: line 7 (0, 1, 2); line 8 (3, 1, 2)"].to_vec()
 }
 
 fn Server.call(mut s: Server, name: str, given: str, known: [str]) -> Result<Answer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -1365,7 +1537,7 @@ fn filled(parts: Vec<str>, pieces: Vec<Piece>) -> str {
             continue
         }
         for l in parts {
-            if !l.starts_with("- ${p.name}: ") || !l.contains(" pieces=") {
+            if !l.starts_with("- ${p.of}: ") || !l.contains(" pieces=") {
                 continue
             }
             let .Some((a, b)) = corners(l) else { continue }
@@ -1471,6 +1643,25 @@ fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note:
         args.push("--out")
         args.push(std.path.join(made, bleedner.text.leaf(out)))
     }
+    if name == "edit" || name == "check" {
+        let most = wanted ?? 0
+        let ahead = most > 0 || script.contains("units(\"stud\")")
+        if !known.is_empty() {
+            let i = s.known(known)
+            if most == 0 {
+                most = s.files[i].budget
+            }
+            ahead = ahead || most > 0 || s.files[i].roblox
+        }
+        if ahead {
+            args.push("--roblox")
+            args.push("--gaps")
+        }
+        if most > 0 {
+            args.push("--budget")
+            args.push("$most")
+        }
+    }
     let hide: Vec<str> = if name == "render" { g.names("hide")? } else { Vec.new() }
     let text = script.clone()
     for x in hide {
@@ -1497,8 +1688,11 @@ fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note:
     let budget = wanted ?? 0
     let before: Vec<str> = Vec.new()
     let apart = ""
+    let told: Vec<str> = Vec.new()
     if !known.is_empty() {
         let i = s.known(known)
+        told = s.files[i].told.clone()
+        s.files[i].roblox = s.files[i].roblox || roblox
         if budget > 0 {
             s.files[i].budget = budget
         } else {
@@ -1510,6 +1704,12 @@ fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note:
             s.files[i].apart = r.in_pieces()
         }
     }
+    let said_now: Vec<str> = Vec.new()
+    for l in r.errors {
+        said_now.push(unnumbered(l))
+    }
+    let same: u64 = if name == "check" || !said.well { 0 } else { fold(mut r.errors, told) }
+    marks_off(mut r.errors)
     let lines = r.heading(if name == "check" { "" } else { apart })
     if !said.well {
         if name == "edit" {
@@ -1532,11 +1732,10 @@ fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note:
     if name == "export" {
         let files = deliver(s, std.path.join(room, "out"), std.path.parent_in(std.path.host_flavor(), out) catch { std.NotFound => s.dir.clone() })?
         let tris: u64 = 0
-        let boxes: u64 = 0
+        let (count, boxes) = r.written ?? (r.count, 0u64)
         let each: Vec<(u64, str)> = Vec.new()
         for p in r.pieces {
             tris += p.tris
-            boxes += p.boxes
             each.push((p.tris, p.name.clone()))
         }
         if !roblox {
@@ -1548,8 +1747,8 @@ fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note:
         if !blocked.is_empty() {
             lines.push(blocked)
         }
-        lines.push("wrote ${std.text.join(files, " and ")}: ${many(r.count, "part")}, $tris triangles${against(tris, budget)}${if !roblox { "" } else if boxes == 1 { ", 1 collision box" } else { ", $boxes collision boxes" }}${if size.is_empty() { "" } else { ", $size" }}")
-        if each.len() > 1 {
+        lines.push("wrote ${std.text.join(files, " and ")}: ${many(count, "part")}, $tris triangles${against(tris, budget)}${if !roblox { "" } else if boxes == 1 { ", 1 collision box" } else { ", $boxes collision boxes" }}${if size.is_empty() { "" } else { ", $size" }}")
+        if each.len() > 1 && (budget == 0 || tris > budget) {
             lines.push("most triangles: ${largest(each, 6)}")
         }
         if roblox && wanted.is_none() && budget > 0 && tris > budget {
@@ -1567,7 +1766,7 @@ fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note:
     } else {
         lines.push(if hide.is_empty() { "OK, ${many(r.count, "part")}, ${r.tris} triangles${against(r.tris, budget)}" } else { "OK, without ${std.text.join(hide, ", ")}" })
         if budget > 0 && r.tris > budget && name != "render" {
-            lines.push("most triangles: ${largest(r.tally, 6)}")
+            lines.push(if r.fit.is_empty() { "most triangles: ${largest(r.tally, 6)}" } else { r.fit.clone() })
         }
     }
     let told_already = name == "export" && !before.is_empty() || !hide.is_empty()
@@ -1582,13 +1781,53 @@ fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note:
     for l in r.rest {
         lines.push(l.clone())
     }
+    if name == "export" {
+        if !r.plain.is_empty() {
+            lines.push(r.plain.clone())
+        }
+        let looked = known.is_empty() || sides.len() > 1
+        if !looked {
+            let i = s.known(known)
+            looked = s.files[i].seen == script && s.files[i].sides.len() > 1
+        }
+        if !looked {
+            lines.push("nobody has looked at this from several sides since the last change: render with views front, right, back and iso, and export again if something is to be mended")
+        }
+    }
     if roblox {
         let leaf = bleedner.text.leaf(out)
         lines.push("in Studio: import $leaf, then paste ${leaf[0..leaf.len() - 4]}.luau into the command bar")
     }
-    if !known.is_empty() && !told_already {
+    if !known.is_empty() {
         let i = s.known(known)
-        s.files[i].parts = parts
+        if !told_already {
+            s.files[i].parts = parts
+        }
+        if name != "render" {
+            let kept: Vec<str> = Vec.new()
+            for l in told {
+                if !warns(l) && (r.fit.is_empty() || !l.starts_with("to fit, about: ")) {
+                    kept.push(l.clone())
+                }
+            }
+            s.files[i].told = kept
+        }
+        for l in lines {
+            if repeats(l) {
+                said_now.push(unnumbered(l))
+            }
+        }
+        for l in said_now {
+            if !s.files[i].told.contains(l) {
+                s.files[i].told.push(l.clone())
+            }
+        }
+        if name != "check" {
+            same += fold(mut lines, told)
+        }
+    }
+    if same > 0 {
+        lines.push("${many(same, "warning")} as before: check tells all")
     }
     if !sides.is_empty() {
         let made = std.path.join(std.path.join(room, "out"), bleedner.text.leaf(out))
@@ -1597,6 +1836,10 @@ fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note:
         if !drawn {
             lines.push("the file is written, but there is no picture of it: use render")
         }
+    }
+    if drawn && !known.is_empty() {
+        let i = s.known(known)
+        s.files[i].look(script, if name == "export" { sides } else { g.sides() })
     }
     let a = Answer { text: "$notes${text_of(lines)}", bad: false, image: Vec.new() }
     if drawn {

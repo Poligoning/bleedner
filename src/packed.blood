@@ -217,8 +217,9 @@ pub const MESSAGES: str = r####"smooth: needs two parts, a radius above 0 and a 
 
 
 /// `spec.txt`, the language reference.
-pub const SPEC_TEXT: str = r####"Bleedner-Pipe (Sculta-Pipe compatible): Z up, metres, degrees, # comments. More: bleedner spec characters|people|rig|anim|scene|materials|kit|roblox|files|sculta|cli|all
+pub const SPEC_TEXT: str = r####"Bleedner-Pipe (Sculta-Pipe compatible): Z up, metres, degrees, # comments. More: bleedner spec characters|people|rig|anim|scene|picture|materials|tree|kit|roblox|files|sculta|cli|all
 name = shape(...) | op(...) | ...  (a line starting with | + * / or & goes on; _name: not exported)
+ A part that a later part is made from is not shown or exported either. To keep both: _wing = ...; wing_r = _wing; wing_l = _wing | scale(-1,1,1)
  use("props.pipe") on a line of its own: the functions, variables and parts of another script, by name: a = crate | move(2,0,0). See spec files
  x = 0.5; def f(a, b=a*2) = expr; def leg(h) = { w = h/8; box(w,w,h) }: names of its own, one a line or with ; between, then the value; [e for i in range(n) if c]; a if c else b (b | op is b's alone); L[-1] L[::-1]; points (x,y,z). Otherwise as in Python (x in (1,2), f(*xs), a, b = b, a), without blocks, methods, lambda, f"" and +=
  + - * / // % ** sqrt sin cos tan (of radians: sin(radians(90)) is 1) asin acos atan atan2 exp log pow int float abs floor ceil round min max len sum range linspace zip str pi radians degrees
@@ -237,6 +238,16 @@ Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a&b) mirror(x|y|z,keep=true)
   at= goes to the nearest surface (stretch: also inside); mirror=true does the other side of x=0 too (or y, z); soft=0.1..1: 0.1 is strong up to the rim; by=-0.03 dents
   Coarse faces are split there first, so a box will do; split=false keeps the topology. Then smooth(80). Before morph(), paint() and a posed bind()
   head = icosphere(0.5,4) | stretch(at=(0,0,-0.4),r=0.6,by=(0.8,0.9,1)) | pull(at=(0.2,-0.4,0),r=0.17,by=(0,0.06,0),mirror=true) | pull(at=(0,-0.45,-0.18),r=0.06,by=(0,-0.03,0)) | smooth(80)
+ symmetrize(x): keeps the +x half, mirrors it to -x, welded ("-x" in quotes keeps the other): head = icosphere(0.5,4) | pull(at=(0.2,-0.4,0),r=0.17,by=(0,0.06,0)) | symmetrize(x)
+ hull(): convex hull of a part, a list of parts or 4+ points, for stones and gems; unwrap() after it: rock = [(rand(i),rand(i+50),rand(i+90)) for i in range(16)] | hull() | flat()
+ shrinkwrap(onto,offset=0): lays a plate, strap or belt on a body, thickness kept, split as needed; start it just outside: plate = box(0.3,0.03,0.3) | move(0,-0.33,0) | shrinkwrap(body)
+ loopcut(x|y|z,n=1): n rings across, same shape, before deform() or pull(): box(0.2,0.2,1.2) | loopcut(z,n=8) | deform(bend,z,60); loopcut(edges(near=(0.1,-0.1,0)),n=3) follows the faces
+ strand([(x,y,z),...],width=,thickness=,shape=lock|horn|blade|leaf|petal|scale|feather): a tapered lock, horn, claw or leaf from root to tip
+ strands(part,shape=,length=,width=,lift=0..90,bend=,from=point|dir=,where=box(..)|top,count=,seed=): covers a part with them; (a,b) = at the start, at the far end: hair = strands(head,where=box(2,2,1,at=(0,0.4,0.6)),length=(0.5,0.35),lift=(35,10))
+ branches(height|[points],r=,levels=3,split=3,spread=42,bend=0.3,roots=0,seed=): tree, antler or coral as one mesh; tips(part): its sharp ends, for at=
+ A lock is about 50 triangles, a leaf 15, a petal 24: count= keeps the budget. A whole tree, as a recipe: spec tree
+ body | blend(arm,r=0.1): grows a limb or nose out of a body, few triangles; smooth_add remeshes all of it
+ collide("none"|"box"|N): the collision boxes of this part in Roblox, else up to 16: leaves = leaves | collide("none"); trunk = trunk | collide(8)
  shell(t,open_top=true,open_bottom=false) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
  2D: extrude2d(rect2d(60,40) | fillet2d(6) | cut2d(circle2d(5)), 0,5)
  More, each explained by bleedner spec NAME: slot2d regpoly2d offset2d union2d chamfer2d solidify gear thread loft sheet drape mesh bezier nurbs deform inst group pivot join inset bisect remesh decimate detail unwrap smooth_add smooth_cut terrain volume bbox section clearance print assert drop
@@ -249,6 +260,10 @@ Look: mat("preset"|color=(r,g,b),metallic=,roughness=) (for many parts: _skin = 
 Check: bleedner eval --check f.pipe: warnings, also of parts that float, flicker (faces in one plane), are hidden or too thin, and with --out f.glb of skin that tears or parts that come off in a clip, with what to write: mend them unless meant so; per part F faces, WT watertight, pieces if not 1, g genus if not 0, vol, bbox. bleedner view f.pipe: live view
  Look: -q (no report) --preview --views front,right,back,iso (in one picture) --render f.png. Final: -q --render f.png --out f.glb|.stl|.obj|.3mf (only the last part; --scene: all)
  User wants it fast or quick, or a draft of a video: add --fast (drawn, no ray tracing), and tell them so. Final or photoreal: leave it out
+Finish, what tells a good model from a plain one:
+ Shape first: a clear outline, then middle forms (rims, straps, folds, knuckles), small ones last. Bevel or round what light catches, sink parts into each other so that nothing looks stuck on, no flat strips where there is volume, and vary size, tilt and spacing of what repeats
+ Then the surface, a pass of its own, which makes half of the look: paint it yourself with picture(), a texture for each main material with grain, wear, seams or ornament, then marks on the parts themselves. Recipes and all words: spec picture. One colour from mat() looks like plastic
+ Last, look at the plainest large part and give it one more layer of small shapes and one of surface
 Pitfalls: cyl(1,2) spans z -1..1. A cutter must pass right through or it leaves a skin.
  Solids touching only along an edge leak: overlap them. Cut a hollow body's cavity after adding its handle.
 Example:
@@ -268,15 +283,18 @@ mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=,
  shader=floortiles|walltiles|concrete|panels|paper|floorboards|plaster|wornpaint|awning: the same for built places, in real sizes: mat("floor", shader="floortiles"). color2= joints, bars, second stripe
   floortiles square, walltiles oblong, staggered. paper: lit from within (emission=1.5, 0: not), grid=0.25 wooden bars that far apart. concrete, panels: grime=0..1 streaks, scratches. floorboards: plank=m. wornpaint: on=metal|wood|concrete, grime=0..1 how worn, color2= what is under it. Plain woven cloth is mat("fabric")
 part | paint(...): a mark at one place of a part, no UVs needed; several in order, the last on top; in renders, GLB and Roblox exports. After shape changes, mirror() and array(), before bind()
- spot: paint(color="#ff6f7a", at=(x,y,z)|[places], size=m, soft=0..1, alpha=0..1); line on the surface: line=[(x,y,z),...] in place of at=
+part | shade(0.5): soft shadow in creases and where parts meet, in the colour, 0..1; in renders, GLB and Roblox. On every part of a prop, after shape changes and sculpting
+ spot: paint(color="#ff6f7a", at=(x,y,z)|[places], size=m, soft=0..1, alpha=0..1); line on the surface: line=[(x,y,z),...]|[lines] in place of at= (4096 points or places at most)
+ size=(w,h), form=box, rot=, text="07" (size=height, font=) as on a picture(); lists in size=, rot=, alpha= go with the places or lines
  gradient: paint(color="#ff66b8", from=1.2, to=0.8): none at from=, all from to= on; heights or points
- picture: paint("eye.png", at=(0.17,0,1), size=0.2, side=front, mirror=x), clear parts stay clear; flat shape: shape=[(x,y),...] with color=, at=
+ own textures: wood = picture(4,1,color="#8a5330",tile=true) | paint(color="#4a2915",where=fbm(x*0.8,y*9) > 0.55), then mat(texture=wood); labels, faces and patterns too: spec picture
+ picture: paint("eye.png"|picture(), at=(0.17,0,1), size=0.2, side=front, mirror=x), clear parts stay clear; flat shape: shape=[(x,y),...] with color=, at=
  side=front|back|left|right|top|bottom|(x,y,z): put on as seen from there, so the depth in at= does not matter; mirror=x: also on the other side of x=0
 part | over(name, where="patches", much=0.5, size=m, color=, shader=, ...): a second material, as in mat() but without pictures, over that of the part, up to three. where: patches, edges (worn), gaps (between stones), up (what faces up), top, bottom
  door | mat("green_paint") | over("rust", shader="rust", where="edges") | over("moss", color="#5a5c33", where="bottom", much=0.2)
  mat("water"): ior 1.33, color= is what 1 m of it lets through (depth=m); add shader="ripple", scale=3, bump=8 for waves; sink it into its basin so no faces coincide
  clearcoat_tex= replaces clearcoat with boxed linear luminance (0..1, not in GLB)
- texture="f.hdr"|"f.png"|"f.jpg" (its alpha cuts holes), rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints, emissive= lights the picture (signs, screens)
+ texture="f.hdr"|"f.png"|"f.jpg"|picture() (its alpha cuts holes), rough_tex=, bump_tex=, tscale=tile m: photo maps boxed on in world space (tools/totex.py makes them); color= tints, emissive= lights the picture (signs, screens)
   A part with UVs (loaded, unwrap(), t=0) has them on by those, and in the GLB, also normal_tex= (OpenGL, bump= strength); tscale= or uv=false boxes them on. Without UVs normal_tex= or uv=true lays them round round parts (sphere, cyl, cone, torus, revolve, tube, sweep) with no seam, in tiles of about tscale=, and boxes them on others. PNG and JPEG colour is sRGB, the rest linear
  round=m: edges shade as if rounded by m (render(round=) for all); by default a little, 0: sharp
  wear=0..1 smudges (presets are a little uneven and fabric is woven; wear=0: spotless); dirt=0..1 grime in crevices; aniso=0..1 brushed metal, brush=spun|sunburst grooves round|out from the vertical axis, grooves=0..1 how much they show as lines (1; for Roblox only if said); rough_var=0..1 uneven gloss; edge=(r,g,b) metal grazing tint; plank=m wood boards m wide; vary=0..1 how much copies and alike pieces of a join differ (3 or more; 0: not)
@@ -288,6 +306,51 @@ part | fur(length=m, density=1, thick=m, lift=0.5, clump=0.5, curl=0, jitter=0.4
  lie= the way it lies, lift=0 flat..1 on end, clump= in locks, curl=, jitter= how uneven: 0..1. density=1 hides the skin (to 20). Without color= each strand has the colour of the skin under it (texture and shader too); tip= the colour at its end
  grass: fur(length=0.05, thick=0.0015, density=0.6, lift=0.9, jitter=0.7, tip=); carpet: lift=1, curl=0.5; plush: length=0.01, lift=0.8, clump=0.8. It follows bind() and rot(); render on the CPU
  export=true: files get about 20000 of the strands too, thicker, as closed tubes (export=N: about N, 100000 for all parts); without it they have the bare part
+@picture
+A texture painted in the script. One for each main material, in the colours of the job, 4 to 7 layers from large and soft to small and sharp:
+wood = picture(4, 2, color="#8f5c33", tile=true)
+ | paint(color="#54301a", alpha=0.8, where=smoothstep(0.4,0.75,fbm(x*0.7,y*12)))
+ | paint(color="#c48d55", alpha=0.4, where=smoothstep(0.5,0.8,fbm(x*0.4+7,y*5)))
+ | paint(color="#2a160a", alpha=0.45, where=noise(3.1,floor(y*2)*5.3))
+ | paint(color="#3a1f0e", at=[(rand(i)*4-2,rand(i,1)*2-1) for i in range(6)], size=(0.2,0.09), soft=0.8)
+ | paint(color="#1d0f06", where=abs(y%0.5-0.25) > 0.235)
+iron = picture(2, color="#565b63", tile=true)
+ | paint(color="#7d838d", alpha=0.6, where=smoothstep(0.4,0.8,fbm(x*2,y*2)))
+ | paint(color="#7d4522", alpha=0.8, where=smoothstep(0.6,0.75,fbm(x*2,y*2,6,4)))
+ | paint(color="#b9bec6", alpha=0.4, line=[[(a,b),(a+rand(i,2)*0.3,b+rand(i,3)*0.1)] for i in range(40) for a in [rand(i)*2-1] for b in [rand(i,1)*2-1]], size=0.008)
+enamel = picture(4, color="#2f6fb0", tile=true)
+ | paint(color="#16324f", where=max(abs(x%2-1),abs(y%2-1)) > 0.985)
+ | paint(color="#b4bac0", where=smoothstep(0.74,0.76,fbm(x*3,y*3,6,2)))
+ | paint(color="#3b2a1c", alpha=0.35, where=smoothstep(0.5,0.9,fbm(x*5,y*0.5,4,8)))
+scales = picture(3, color="#5d8f6a", tile=true)
+ | paint(color="#3c6650", where=smoothstep(0.15,0.02,cells(x*6,y*6)))
+ | paint(color="#a9c98a", alpha=0.6, where=smoothstep(0.55,0.7,fbm(x*1.3,y*1.3)))
+label = picture(1.6, 0.8) | paint(color="#f2e9d2", text="A-07", size=0.5)
+Put on, with what only the part knows: worn edges, light and dark, marks, soft shadow:
+ def planks(m) = m | mat("wood",texture=wood,roughness=0.8) | over("worn",color="#c79a68",where="edges",much=0.3) | shade(0.5)
+ door = planks(box(3,0.3,5)) | paint(color="#1d1008",from=-1.5,to=-2.5,alpha=0.6) | paint(label,at=(0,-0.15,1),side=front)
+Words:
+ picture(w, h=w, color=, tile=false|true|x|y, px=1024 (the most)): w x h units, (0,0) in its middle, x right, y up. Without color= it is clear: for decals. tile=true repeats without seams by itself, shapes and noise too
+ p | paint(...): one layer, the last on top. color= with one of these, each with alpha=, soft=0..1, mirror=x:
+  at=(x,y)|[places], size=d|(w,h), rot=, form=box: spots, ellipses, oblongs; lists in size=, rot=, alpha= go with the places. No at=: the middle
+  line=[(x,y),...]|[lines], size=width; shape=[(x,y),...] round (0,0), at=, rot=, size=times; text="07", at=, size=height, font="f.ttf"; from=(x,y), to=(x,y): gradient; nothing else: all of it
+  paint(other, at=, size=width, rot=): a picture on it, as a stamp
+  where=formula: how much in each pixel, 0..1, alone or within a shape. x, y, r (from the middle) are its place; + - * / % **, conditions, and or not, a if c else b, sin sqrt abs min max hypot atan2 ..., your def functions, sum() and max() of lists
+   noise(x,y,seed=0) fbm(x,y,octaves=4,seed=0): mostly 0.3..0.7, lumps of 1: x*5 makes them 1/5; over 0.6 is a quarter of it, over 0.75 a few spots. cells(x,y,seed=0): 0 at joints, higher inside. smoothstep(lo,hi,v): soft edge, lo > hi turns it round
+ part | mat(texture=p), rough_tex=, bump_tex=, normal_tex= too: a unit of p is a unit of the part, its middle at the origin; tscale=m: w becomes m. Clear places are holes
+  uv=true on round parts (bowl, can, ball, ring): round it, w = the girth, its middle in front; up it by height, inside as outside: the bottom edge at the foot, so y lies y + h/2 above it. picture(girth, height) covers it once:
+   bowl = revolve([(0.5,0),(1.4,0.5),(1.6,1.3),(1.5,1.3),(1.2,0.5),(0,0.3)]) | mat("glaze", uv=true, texture=picture(10,1.3,color="#efe3c8") | paint(color="#a5282a", where=abs(y-0.5) < 0.06) | paint(color="#22407a", at=[(i-4.5,0.15) for i in range(10)], size=0.5))
+  Parts with unwrap() or mesh(...,uvs=) by their UVs, all others boxed on from all sides
+ part | paint(p, at=(x,y,z), side=front|back|left|right|top|bottom): in one place, as large as it is, or size=; for faces, eyes, labels, ornament
+ part | paint(color=, at=(x,y,z)|[places], size=, soft=) and line=, text=, rot= as on a picture, but with points (x,y,z) on the part; from=z, to=z a gradient from none to all; mirror=x. After shape changes, mirror() and array(), before bind()
+ part | over(name, color=, where="edges"|"patches"|"gaps"|"up"|"top"|"bottom", much=0..1): a second material, up to three
+ Glass: mat("glass"); a glow: mat("lamp",color=,emissive=(r,g,b),emission=5). Water, fur, ready patterns (brick, tiles, windows): spec materials
+@tree
+A tree h high with a thick, wound trunk, 5500 triangles:
+ trunk = branches(0.84*h, r=h/15, roots=6, spread=60, seed=4) | mat("bark", shader="bark", color="#8a5a48", scale=12/h)
+ _puff = icosphere(h/25,1) | scale(4.2,4.2,3.1)
+ crown = join(*[_puff | move(*p) for p in tips(trunk)]) | smooth(180) | mat("crown", color="#5f9440") | paint(color="#35602c", from=0.7*h, to=0.44*h)
+ leaves = strands(crown, shape="leaf", length=h/10, width=h/18, count=230) | mat("leaf", color="#86b552") | paint(color="#47752f", from=0.72*h, to=0.44*h)
 @scene
 light(kind, at=|[points], dir=|look=, color=, power=W, radius=, angle=deg, blend=, size=m|(w,h) area w across, h up) sun(dir, strength=); camera(at, look, fov=40, aperture=, focus=, ortho=false)
  a sun shines along dir=, power=3; others need 10 W at 0.5 m, 40 at 1 m, 1000 at 5 m; keep them outside solids
@@ -357,6 +420,9 @@ p = jiggle(p,["tail","ear_l"],stiffness=3,damping=0.2): these bones and those af
 bone(pose,"hand_l",along=0): the point of a posed bone, 0 its joint, 1 its end
 part | bind(pose): bends the part, modelled around the skeleton at rest, with automatic weights: best for one closed mesh (remesh() makes one). bind(pose,"head") or a list: with those bones only (eyes, hats)
  bind after every change of shape; smooth() and mat() can follow
+part | bind(p) | weight("hand_l",at=(x,y,z),r=0.12,by=1,soft=0.3): that bone alone holds the skin round a point of the part at rest (by=0: lets go; mirror=true: also hand_r)
+ A jaw that opens: skeleton(...,add=[("jaw",(0,-0.03,1.56),(0,-0.2,1.47),"head")]), cut a mouth, then
+ | bind(p,"head") | weight("jaw",at=(0,-0.16,1.47),r=0.16,soft=0.6) | weight("jaw",at=(0,-0.19,1.64),r=0.13,by=0,soft=0.3)
 part | hold(pose,"r"|"l"): a weapon or tool in a fist, made with its grip at the origin, its long end up (+z) and its edge to -y; or the name of another bone. All parts of one thing each by themselves
 --out f.glb writes all bound parts with a skin and a clip of the frames, at rest facing +z; it loops if the pose repeats after frames/fps seconds
 Example (waves):
@@ -387,6 +453,7 @@ A creature of your own, modelled round the skeleton at rest (print(rig) lists it
  body = join(_leg | mirror(x), _arm | mirror(x), tube([(0,0,0.6),(0,0,0.95)],[0.17,0.13]), sphere(0.2,at=(0,0,1.16))) | remesh(0.02) | bind(p) | smooth(60) | mat("clay",color=(0.3,0.6,0.45))
  eyes = sphere(0.035,at=[(0.07,-0.18,1.2),(-0.07,-0.18,1.2)]) | bind(p,"head") | mat("plastic",color=(0.05,0.05,0.05))
 Stiff things go with one bone: bind(p,"hand_r") for a sword; bone(rig,"hand_r") is where it is.
+Skin that follows the wrong bone: | weight("hand_l",at=(x,y,z),r=0.12) after bind(p) gives a place to one bone (spec rig).
 A still (--frames 1) shows the first clip at its start. To look at another moment write cycle(rig,"walk",0.25) for cycle(rig,clip), and take that back.
 The .glb has all clips by name. For Roblox (roblox) it is one skinned character: 1.1 to 1.7 m high is 4 to 6 studs.
 More: people, rig (own poses, motion files, tails that swing), anim
@@ -441,6 +508,7 @@ text3d("TEXT",size=0.5,depth=0.1,lang=en): block letters A-Z 0-9 -._:&!?',/+() a
  wrap=r: upright round a cylinder of radius r about z, its middle at the front (-y), at z=0; move(0,0,z) lifts it. By hand: | deform(bend,x,-degrees(w/r)) | rot(90,0,0) | move(0,-r,z) for a text w wide (0.86*size a letter)
 load("file.stl|.obj|.glb|.gltf|.fbx|.3mf|.ply|.off",yup=,part="name"): a mesh (alias import; yup turns Y-up into Z-up, which GLB and FBX do themselves), all of the file or one part; as a statement, load(f,parts=true) adds every part by its name. GLB brings its PNG and JPEG pictures: with several materials by parts=true
 load("pack.fbx",parts=true): FBX 6.1 to 7.7 in metres, z up, with materials and PNG/JPEG pictures (inside it, beside it or in textures/)
+ load(), inspect and --out warn in one line of what a file loses: shape keys, empties, a second UV set; patterns in a plain .glb (--roblox bakes them)
 clean(part,weld=,holes=0.05): mends a loaded mesh in one step and says what it did. holes= the widest hole to close, as a share of the size, 1: all. Before split() and bind()
 split(part,by="loose"|"picture"|"sharp",angle=30,crumbs=0): a list of parts, largest first. crumbs=0.01 joins pieces under 1% of the surface to the nearest. Materials of a file: load(f,parts=true)
  body, hat = split(clean(load("x.glb")))
@@ -457,9 +525,11 @@ bisect(normal=(0,0,1),offset=0,clear_inner=false) keeps the side behind the norm
 remesh(voxel_size=0) a new quad surface (0: bbox diagonal / 28)
 smooth_add(b,r,voxel_size=0,at=) smooth_cut smooth_intersect (sadd scut sintersect): a round of about r where they meet, as one fine mesh; what is thinner than a voxel is lost; voxel_size here and in remesh is at least 1/128 of the longest side
 unwrap(angle=45,margin=0.01,few=false): UVs for texture=: cut where it turns more than angle, laid flat and packed into the unit square, margin apart; in the GLB. few=true: fewer, larger pieces, with a picture stretched up to twice. Last, after cuts and bevels. vcolor, tangents, decal_anchor: left out with a warning
+ unwrap(seams=edges(along=z,near=(0,0.3,0))): cuts there too, a cylinder gives one strip; also rim, vertical or a list; angle=180: only there
 decimate(ratio|faces=N): fewer triangles (without either up to half, as far as the shape stays), bind() weights stay
 detail(finer,size=1024,reach=0): a normal map, size pixels a side, by which a plain part looks like the finer one it was made from, in pictures, GLB and --roblox. After mat(), best last:
  _rock = ... | remesh(0.01) | deform(noise,...) then rock = _rock | decimate(faces=300) | smooth(180) | unwrap() | mat("stone") | detail(_rock)
+ detail(finer,look=true): also its colours, patterns, paint, gloss, metal and glow: rock = _rock | decimate(faces=300) | smooth(180) | unwrap() | detail(_rock,look=true)
  both in one place; reach= is how far apart they are at most (0: 1/25 of the size)
 join(part,[parts],...): one part of all as they are, no boolean: fast for many overlapping pieces (branches). Parts bound by one pose keep their bones
 tube(...,segs=12,cap=,scales=) arc_tube(...,segs=24): ring segments; sphere, torus: rings=

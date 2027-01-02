@@ -42,12 +42,137 @@ pub struct Loaded {
     pub own: Vec<bleedner.motion.Puppet>,
     /// Its letters, if it is a font.
     pub font: Option<bleedner.font.Font>,
+    pub gone: Gone,
+    pub recipe: Option<bleedner.picture.Picture>,
+}
+
+const NAMED: u64 = 3
+const LETTERS: u64 = 40
+
+pub struct Names {
+    first: Vec<str>,
+    n: u64,
+    seen: Set<str>,
+}
+
+fn Names.new() -> Names { Names { first: Vec.new(), n: 0, seen: Set.new() } }
+
+pub fn Names.add(mut v: Names, name: str) {
+    v.n += 1
+    if v.first.len() < NAMED && !name.is_empty() {
+        v.first.push(one_line(name))
+    }
+}
+
+fn one_line(name: str) -> str {
+    let end = std.num.min(name.len(), LETTERS)
+    while !name.is_char_boundary(end) {
+        end -= 1
+    }
+    let plain: Vec<u8> = Vec.with_capacity_u8(end)
+    for c in std.bytes.of_str(name[0..end].clone()) {
+        plain.push(if c < 32u8 || c == 127u8 { 32u8 } else { c })
+    }
+    bleedner.kernel.text(plain) ?? ""
+}
+
+fn Names.full(v: Names) -> bool { v.first.len() >= NAMED }
+
+pub fn Names.once(mut v: Names, name: str) {
+    if v.seen.insert(bleedner.text.st(name)) {
+        v.add(name)
+    }
+}
+
+fn Names.of(v: Names, part: str) -> Names {
+    if part.is_empty() {
+        return Names { first: v.first.clone(), n: v.n, seen: Set.new() }
+    }
+    let out = Names.new()
+    if v.seen.contains(part) {
+        out.add(part)
+    }
+    out
+}
+
+fn Names.list(v: Names) -> str {
+    if v.first.is_empty() { "" } else { " (${std.text.join(v.first, ", ")}${if v.n > v.first.len() { ", ..." } else { "" }})" }
+}
+
+pub struct Gone {
+    pub keys: Names,
+    pub sets: u64,
+    pub empties: Names,
+    pub under: Names,
+    pub own: Names,
+    pub looks: Vec<str>,
+    pub lines: u64,
+    pub lights: u64,
+    pub cameras: u64,
+    pub bare: Names,
+    pub shaded: Names,
+    pub mixed: Names,
+    pub copied: Names,
+}
+
+fn Gone.new() -> Gone {
+    Gone { keys: Names.new(), sets: 1, empties: Names.new(), under: Names.new(), own: Names.new(), looks: Vec.new(), lines: 0, lights: 0, cameras: 0, bare: Names.new(), shaded: Names.new(), mixed: Names.new(), copied: Names.new() }
+}
+
+fn Gone.look(mut a: Gone, what: str) {
+    if !a.looks.contains(what) {
+        a.looks.push(what.clone())
+    }
+}
+
+pub fn Gone.colours(mut a: Gone, name: str, split: bool, many: bool) {
+    if many {
+        a.mixed.once(name)
+    } else if split {
+        a.shaded.once(name)
+    }
+}
+
+fn counted(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+@inline(never)
+pub fn Loaded.told(l: Loaded, apart: bool, part: str, all: Vec<Loaded>) -> str {
+    let a: view Gone = l.gone
+    let (bare, shaded, mixed) = (a.bare.of(part), a.shaded.of(part), a.mixed.of(part))
+    let said = all.any({ f => f.how == 8 && f.path == l.path && f.own.any({ p => p.lost.contains("its shape keys") }) })
+    let out: Vec<str> = Vec.new()
+    if a.keys.n > 0 && !said { out.push("${counted(a.keys.n, "shape key")}${a.keys.list()}") }
+    if a.sets > 1 { out.push(if a.sets == 2 { "a second UV set" } else { "${a.sets - 1} more UV sets" }) }
+    if a.empties.n > 0 { out.push("${if a.empties.n == 1 { "1 empty" } else { "${a.empties.n} empties" }}${a.empties.list()}") }
+    if a.own.n > 0 { out.push("custom properties${a.own.list()}") }
+    if a.under.n > 0 { out.push("which part hangs on which${a.under.list()}") }
+    for x in a.looks {
+        out.push(x.clone())
+    }
+    if bare.n > 0 { out.push("vertex colours under pictures${bare.list()}") }
+    if a.lines > 0 { out.push(if a.lines == 1 { "a mesh of lines or points" } else { "${a.lines} meshes of lines or points" }) }
+    if a.lights > 0 { out.push(counted(a.lights, "light")) }
+    if a.cameras > 0 { out.push(counted(a.cameras, "camera")) }
+    let more: Vec<str> = Vec.new()
+    if !out.is_empty() { more.push("left out${if part.is_empty() || l.parts.len() < 2 { "" } else { " of the whole file" }}: ${std.text.join(out, ", ")}") }
+    if shaded.n > 0 { more.push("vertex colours${shaded.list()} ${if apart { "make a part of each colour, NAME_color1 and so on" } else { "become one mean colour: load(..., parts=true) makes a part of each" }}") }
+    if mixed.n > 0 { more.push("vertex colours${mixed.list()} are more than $COLOURS, so they become one mean colour") }
+    if a.copied.n > 0 && part.is_empty() { more.push("a mesh that several nodes share is copied for each${a.copied.list()}") }
+    if more.is_empty() { "" } else { "${bleedner.text.leaf(l.path)}: ${std.text.join(more, "; ")}" }
+}
+
+pub fn Loaded.mixed(l: Loaded) -> str {
+    if l.parts.len() < 2 {
+        return ""
+    }
+    let first = l.parts[0].1.mat.view()
+    if l.parts.any({ p => p.1.mat.view().ti != first.ti || p.1.mat.view().view_look() != first.view_look() }) { "${bleedner.text.leaf(l.path)}: several materials become one, that of ${one_line(l.parts[0].0)}; load(..., parts=true) keeps each" } else { "" }
 }
 
 /// A file with nothing in it.
 @inline(never)
 pub fn Loaded.new(path: str) -> Loaded {
-    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false, normals: false, cloud: .None, film: .None, own: Vec.new(), font: .None }
+    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false, normals: false, cloud: .None, film: .None, own: Vec.new(), font: .None, gone: Gone.new(), recipe: .None }
 }
 
 /// Nothing: an index that is missing.
@@ -431,9 +556,12 @@ fn Json.real(j: Json, o: u64, key: str, or: f64) -> f64 {
 
 /// The text under `key`, with what is written with a `\` in it read.
 @inline(never)
-fn Json.name(j: Json, o: u64, key: str) -> str {
+fn Json.name(j: Json, o: u64, key: str) -> str { j.said(j.get(o, key)) }
+
+@inline(never)
+fn Json.said(j: Json, v: u64) -> str {
     let out: str = ""
-    let s = j.text(j.get(o, key))
+    let s = j.text(v)
     let sb: [u8] = s
     let i = 0u64
     while (bleedner.text.find(s, "\\", i)) is .Some(k) {
@@ -1112,7 +1240,8 @@ fn Gltf.mesh(g: Gltf, k: u64, name: str, at: bleedner.math.Mat, origin: Option<b
                 let mb = m.mat.view_of_mut()
                 mb[0].color = bleedner.math.V3.splat(1.0)
             }
-            let mean = shading(colors, m, got.parts.len(), mut got.shades)
+            let (mean, many) = shading(colors, m, got.parts.len(), mut got.shades)
+            got.gone.colours(nm, got.shades.len() > from, many)
             let mb = m.mat.view_of_mut()
             mb[0].color = mb[0].color.hadamard(mean)
             let _ = got.go(colors.len() * (got.shades.len() - from))
@@ -1127,7 +1256,7 @@ fn Gltf.mesh(g: Gltf, k: u64, name: str, at: bleedner.math.Mat, origin: Option<b
 /// The mean over the area of `m` of the colours `c` of its vertices, each triangle in that of its
 /// corners. If the triangles have 2 to `COLOURS` colours, `out` gets a mesh of each in that, for part `at`.
 @inline(never)
-fn shading(c: Vec<bleedner.math.V3>, m: bleedner.mesh.Mesh, at: u64, mut out: Vec<(u64, bleedner.mesh.Mesh)>) -> bleedner.math.V3 {
+fn shading(c: Vec<bleedner.math.V3>, m: bleedner.mesh.Mesh, at: u64, mut out: Vec<(u64, bleedner.mesh.Mesh)>) -> (bleedner.math.V3, bool) {
     let one = bleedner.math.V3.splat(1.0)
     let from = out.len()
     let sum = bleedner.math.V3.zero()
@@ -1189,7 +1318,7 @@ fn shading(c: Vec<bleedner.math.V3>, m: bleedner.mesh.Mesh, at: u64, mut out: Ve
         mb[0].set(.None, uvs[g - from])
         g += 1
     }
-    sum.mul(one.x / area)
+    (sum.mul(one.x / area), many)
 }
 
 /// The parts of a glTF file, Z up: one for each mesh that a node of its scene shows, by the name of the
@@ -1234,6 +1363,152 @@ pub fn gltf(j: Json, files: Vec<(str, Vec<u8>)>, b: [u8], bin: [u8], mut got: Lo
         let origin: Option<bleedner.math.V3> = if pivots && (studs || p.len2() > 0.0) { .Some(p) } else { .None }
         g.mesh(g.item(3, j.int(o, "mesh")), j.name(o, "name"), at, origin, mut got)
         done += 1
+    }
+    if !got.bad {
+        g.survey(scene, mut got.gone)
+    }
+}
+
+fn Gltf.own(g: Gltf, o: u64, mut out: Names) {
+    let j = g.j
+    let v = j.get(o, "extras")
+    if !j.text(v).starts_with("{") {
+        return
+    }
+    let l = j.items(v, 256)
+    let i = 0u64
+    while i + 1 < l.len() {
+        let key = j.said(l[i])
+        if key != "targetNames" && !key.starts_with("bleedner_") {
+            out.once(key)
+        }
+        i += 2
+    }
+}
+
+@inline(never)
+fn Gltf.unread(g: Gltf, k: u64, mut out: Gone) {
+    let j = g.j
+    let e = j.get(k, "extensions")
+    if j.nums(j.get(e, "KHR_materials_sheen"), "sheenColorFactor", 0.0).0.max_comp() > 0.0 { out.look("sheen") }
+    if j.real(j.get(e, "KHR_materials_iridescence"), "iridescenceFactor", 0.0) > 0.0 { out.look("iridescence") }
+    if j.real(j.get(e, "KHR_materials_anisotropy"), "anisotropyStrength", 0.0) > 0.0 { out.look("anisotropy") }
+    if j.real(j.get(e, "KHR_materials_volume"), "thicknessFactor", 0.0) > 0.0 { out.look("the thickness of glass") }
+    if j.real(j.get(e, "KHR_materials_specular"), "specularFactor", 1.0) != 1.0 { out.look("specular strength") }
+    if j.get(e, "KHR_materials_pbrSpecularGlossiness") != NO { out.look("specular-glossiness colours") }
+    if j.get(j.get(e, "KHR_materials_transmission"), "transmissionTexture") != NO { out.look("a picture of what is clear") }
+    if j.get(j.get(e, "KHR_materials_clearcoat"), "clearcoatTexture") != NO { out.look("a clearcoat picture") }
+    if j.get(k, "occlusionTexture") != NO { out.look("an occlusion picture") }
+}
+
+@inline(never)
+fn Gltf.forms(g: Gltf, k: u64, mut used: Vec<bool>, mut out: Gone) {
+    let j = g.j
+    let names = j.list(j.get(k, "extras"), "targetNames")
+    let most = 0u64
+    let dots = false
+    for p in j.list(k, "primitives") {
+        most = std.num.max(most, j.list(p, "targets").len())
+        dots = dots || j.int(p, "mode") <= 3
+        let of = j.get(p, "attributes")
+        let sets = 0u64
+        for key in ["TEXCOORD_0", "TEXCOORD_1", "TEXCOORD_2", "TEXCOORD_3"] {
+            if j.get(of, key) != NO { sets += 1 }
+        }
+        out.sets = std.num.max(out.sets, sets)
+        let m = j.int(p, "material")
+        if m < used.len() { used[m] = true }
+    }
+    if dots { out.lines += 1 }
+    for i in 0..most {
+        let name: str = if i < names.len() { j.said(names[i]) } else { "" }
+        if name.is_empty() { out.keys.add("") } else { out.keys.once(name) }
+    }
+}
+
+@inline(never)
+fn Gltf.survey(g: Gltf, scene: u64, mut out: Gone) {
+    let j = g.j
+    let nodes: view Vec<u64> = g.lists[2]
+    let n = nodes.len()
+    let up: Vec<u64> = bleedner.math.filled(n, NO)
+    let over: Vec<u64> = bleedner.math.filled(n, NO)
+    let order: Vec<u64> = Vec.new()
+    for c in j.list(scene, "nodes") {
+        let c = j.num(c, -1.0).to_u64()
+        if c < n { order.push(c) }
+    }
+    let uses: Vec<u64> = bleedner.math.filled(g.lists[3].len(), 0u64)
+    let done = 0u64
+    while done < order.len() {
+        let i = order[done]
+        let mesh = j.int(nodes[i], "mesh")
+        let solid = mesh < uses.len()
+        if solid { uses[mesh] += 1 }
+        for c in j.list(nodes[i], "children") {
+            let c = j.num(c, -1.0).to_u64()
+            if c < n {
+                up[c] = i
+                over[c] = if solid { i } else { over[i] }
+                order.push(c)
+            }
+        }
+        done += 1
+    }
+    let holds: Vec<bool> = Vec.new()
+    let joint: Vec<bool> = Vec.new()
+    for i in 0..n {
+        holds.push(false)
+        joint.push(false)
+    }
+    for s in j.list(0, "skins") {
+        for x in j.list(s, "joints") {
+            let x = j.num(x, -1.0).to_u64()
+            if x < n { joint[x] = true }
+        }
+    }
+    for i in order {
+        let k = i
+        if joint[i] || j.int(nodes[i], "mesh") < uses.len() {
+            while k != NO && !holds[k] {
+                holds[k] = true
+                k = up[k]
+            }
+        }
+    }
+    for i in order {
+        let o = nodes[i]
+        let name = j.name(o, "name")
+        g.own(o, mut out.own)
+        if over[i] != NO && j.int(o, "mesh") < uses.len() {
+            out.under.add(if out.under.full() { "" } else { "$name on ${j.name(nodes[over[i]], "name")}" })
+        }
+        let tip = up[i] != NO && joint[up[i]] && name.ends_with("_end")
+        let camera = j.get(o, "camera") != NO
+        let light = j.get(j.get(o, "extensions"), "KHR_lights_punctual") != NO
+        if camera { out.cameras += 1 }
+        if light { out.lights += 1 }
+        if !holds[i] && !tip && !camera && !light { out.empties.add(name) }
+    }
+    g.own(scene, mut out.own)
+    let used: Vec<bool> = Vec.new()
+    for m in g.lists[4] {
+        used.push(false)
+    }
+    for k in 0..uses.len() {
+        if uses[k] == 0 { continue }
+        g.own(g.lists[3][k], mut out.own)
+        g.forms(g.lists[3][k], mut used, mut out)
+        if uses[k] > 1 {
+            let name = j.name(g.lists[3][k], "name")
+            out.copied.add(if name.is_empty() { "" } else { "$name x${uses[k]}" })
+        }
+    }
+    for k in 0..used.len() {
+        if used[k] {
+            g.own(g.lists[4][k], mut out.own)
+            g.unread(g.lists[4][k], mut out)
+        }
     }
 }
 

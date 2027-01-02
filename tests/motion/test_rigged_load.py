@@ -256,7 +256,7 @@ class Rigged(unittest.TestCase):
 
     def test_a_plain_load_stays_a_still(s):
         s.file(hero()); got = s.run_('a = load("hero.glb")\n')
-        s.assertNotIn('skins', got.j); s.assertNotIn('animations', got.j); s.assertEqual(s.warn, [])
+        s.assertNotIn('skins', got.j); s.assertNotIn('animations', got.j); s.assertEqual(len(s.warn), 1); s.assertIn('several materials become one, that of Body', s.warn[0])
         got = s.run_('load("hero.glb", parts=true)\n', 'out.glb', '--scene'); s.assertNotIn('skins', got.j); s.assertEqual([n['name'] for n in got.nodes if 'mesh' in n], ['Body', 'Coat'])
         got = s.run_('clips(run="hero.glb")\nrig = skeleton("biped", 1.7)\np = pose(rig, arm_l=90*t)\na = box(0.1) | bind(p, "hand_l")\n')
         s.assertEqual(got.clips, ['run']); s.assertAlmostEqual(got.last('run'), 1, 4)

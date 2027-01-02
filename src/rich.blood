@@ -892,6 +892,10 @@ fn rich_material(m: bleedner.mesh.Material, tex: (bleedner.math.V3, f64, bleedne
             let o: view bleedner.mesh.Over = more.over[oi]
             oi += 1
             if o.kind == bleedner.mesh.OVER_PAINT {
+                if o.marks[0].kind == SHADE {
+                    x.base = shaded(x.base, o, imgs, pw, n)
+                    continue
+                }
                 let (k, c) = (0.0f64, o.mat.color)
                 for s in o.marks {
                     let (much, color) = s.look(o.mat.color, o.mat.ti[0].to_u64(), imgs, pw, n, fp)

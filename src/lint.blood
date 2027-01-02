@@ -504,6 +504,7 @@ fn alike(a: bleedner.mesh.Material, b: bleedner.mesh.Material) -> bool {
         && a.emissive.mul(a.emission_strength).sub(b.emissive.mul(b.emission_strength)).len() < 0.05
 }
 
+@inline(always)
 @overflow(wrap)
 fn plane_key(n: bleedner.math.V3, cell: f64) -> u64 {
     bleedner.rig.mix(bleedner.rig.mix(7, bleedner.math.v3((n.x * 200.0).round() + 0.0, (n.y * 200.0).round() + 0.0, (n.z * 200.0).round() + 0.0)), bleedner.math.v3(cell + 0.0, 1.0, 2.0))
@@ -576,6 +577,156 @@ fn Shape.open(mut s: Shape, mut grid: bleedner.csg.Grid, p: bleedner.math.V3, n:
     false
 }
 
+@inline(always)
+fn Shape.level(s: Shape, i: u64, j: u64, n: bleedner.math.V3, tol: f64) -> bool {
+    let p = s.tris[i].0
+    s.tris[j].0.sub(p).dot(n).abs() <= tol && s.tris[j].1.sub(p).dot(n).abs() <= tol && s.tris[j].2.sub(p).dot(n).abs() <= tol
+}
+
+@inline(never)
+fn Shape.covered(mut s: Shape, mut grid: bleedner.csg.Grid, c: bleedner.math.V3, n: bleedner.math.V3, tol: f64) -> bool {
+    let near: Vec<u32> = Vec.new()
+    let covered = false
+    for p in [c.add(n.mul(tol * 3.0)), c.add(n.mul(s.size * 0.003))] {
+        s.steps += grid.work(p, p, 0.0) / 8
+        grid.query(p, p, 0.0, mut near)
+        for o in near {
+            s.steps += 1
+            covered = covered || !s.pieces[o.to_u64()].clear && s.holds(o.to_u64(), p)
+            if covered || s.steps > MOST_STEPS { break }
+        }
+    }
+    covered
+}
+
+fn same_side(a: (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3), b: (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3), tol: f64) -> bool {
+    let n = 0u64
+    for p in [a.0, a.1, a.2] {
+        if p.to(b.0) <= tol || p.to(b.1) <= tol || p.to(b.2) <= tol { n += 1 }
+    }
+    n > 1
+}
+
+fn take(mut found: Vec<Flicker>, x: Flicker, tol: f64) -> u64 {
+    let w = 0u64
+    while w < found.len() && (found[w].a != x.a || found[w].b != x.b || found[w].n.dot(x.n) < 0.999 || (found[w].level - x.level).abs() > tol * 4.0) { w += 1 }
+    if w == found.len() {
+        found.push(x.clone())
+        return w
+    }
+    found[w].area += x.area
+    if x.area > found[w].most {
+        found[w].most = x.area
+        found[w].at = x.at
+        found[w].n = x.n
+    }
+    w
+}
+
+@inline(never)
+fn Shape.meeting(mut s: Shape, told: Vec<bool>) -> Vec<(u64, bleedner.math.V3, bleedner.math.V3)> {
+    let out: Vec<(u64, bleedner.math.V3, bleedner.math.V3)> = Vec.new()
+    let from = 0u64
+    while from < s.pieces.len() {
+        let to = from + 1
+        while to < s.pieces.len() && s.pieces[to].part == s.pieces[from].part { to += 1 }
+        if to - from > 1 && !told[s.pieces[from].part] {
+            let (lows, highs) = (bleedner.math.filled(to - from, bleedner.math.V3.splat(1e300)), bleedner.math.filled(to - from, bleedner.math.V3.splat(-1e300)))
+            let keys: Vec<u64> = Vec.new()
+            for i in from..to { keys.push(bleedner.math.fkey(s.pieces[i].lo.x)) }
+            let order = bleedner.math.sort_order(keys)
+            for x in 0..order.len() {
+                let p = s.pieces[from + order[x]]
+                for y in x + 1..order.len() {
+                    let q = s.pieces[from + order[y]]
+                    s.steps += 1
+                    if q.lo.x > p.hi.x || s.steps > MOST_STEPS { break }
+                    if !bleedner.csg.boxes_overlap(p.lo, p.hi, q.lo, q.hi, 0.0) { continue }
+                    let (i, j) = (order[x], order[y])
+                    lows[i] = lows[i].min(q.lo)
+                    highs[i] = highs[i].max(q.hi)
+                    lows[j] = lows[j].min(p.lo)
+                    highs[j] = highs[j].max(p.hi)
+                }
+            }
+            for i in from..to {
+                if lows[i - from].x <= highs[i - from].x { out.push((i, lows[i - from], highs[i - from])) }
+            }
+        }
+        from = to
+    }
+    out
+}
+
+fn along(n: bleedner.math.V3) -> bleedner.math.V3 {
+    if n.x.abs() < 0.6 { bleedner.math.v3(1.0, 0.0, 0.0) } else if n.y.abs() < 0.6 { bleedner.math.v3(0.0, 1.0, 0.0) } else { bleedner.math.v3(0.0, 0.0, 1.0) }
+}
+
+@inline(never)
+fn Shape.doubled(mut s: Shape, tol: f64, told: Vec<bool>) -> Vec<Flicker> {
+    let found: Vec<Flicker> = Vec.new()
+    let meeting = s.meeting(told)
+    if meeting.is_empty() { return found }
+    let (tris, pieces, normals): (Vec<u64>, Vec<u64>, Vec<bleedner.math.V3>) = (Vec.new(), Vec.new(), Vec.new())
+    for (i, lo, hi) in meeting {
+        for k in s.pieces[i].from..s.pieces[i].to {
+            let (a, b) = box_of(s.tris[k])
+            if !bleedner.csg.boxes_overlap(a, b, lo, hi, tol) { continue }
+            let n = bleedner.math.tri_normal(s.tris[k].0, s.tris[k].1, s.tris[k].2).norm()
+            if n.z < -0.7 && a.z < s.lo.z + s.size * 0.05 { continue }
+            tris.push(k)
+            pieces.push(i)
+            normals.push(n)
+        }
+    }
+    let grid = s.grid()
+    let mid = s.lo.lerp(s.hi, 0.5)
+    for turn in 0..2u64 {
+        let keys: Vec<u64> = bleedner.math.room(tris.len())
+        for k in 0..tris.len() {
+            let c = s.tris[tris[k]].0.sub(mid).dot(normals[k]) / (tol * 4.0) + if turn == 0 { 0.0 } else { 0.5 }
+            keys.push(plane_key(normals[k], c.floor() + s.pieces[pieces[k]].part.to_f64() * 1e7))
+        }
+        let order = bleedner.math.sort_order(keys)
+        let at = 0u64
+        while at < order.len() {
+            let end = at + 1
+            let mixed = false
+            while end < order.len() && keys[order[end]] == keys[order[at]] {
+                mixed = mixed || pieces[order[end]] != pieces[order[at]]
+                end += 1
+            }
+            if mixed {
+                let way = along(normals[order[at]])
+                let lows: Vec<u64> = Vec.new()
+                for k in at..end { lows.push(bleedner.math.fkey(box_of(s.tris[tris[order[k]]]).0.dot(way))) }
+                let row = bleedner.math.sort_order(lows)
+                for x in 0..row.len() {
+                    let i = order[at + row[x]]
+                    let n = normals[i]
+                    let (ilo, ihi) = box_of(s.tris[tris[i]])
+                    for y in x + 1..row.len() {
+                        let j = order[at + row[y]]
+                        let (jlo, jhi) = box_of(s.tris[tris[j]])
+                        s.steps += 1
+                        if jlo.dot(way) > ihi.dot(way) || s.steps > MOST_STEPS { break }
+                        if pieces[i] == pieces[j] || !bleedner.csg.boxes_overlap(ilo, ihi, jlo, jhi, tol) || n.dot(normals[j]) < 0.9999 || !s.level(tris[i], tris[j], n, tol) || same_side(s.tris[tris[i]], s.tris[tris[j]], tol) { continue }
+                        if turn == 1 && (s.tris[tris[i]].0.sub(mid).dot(n) / (tol * 4.0)).floor() == (s.tris[tris[j]].0.sub(mid).dot(normals[j]) / (tol * 4.0)).floor() { continue }
+                        s.steps += 10
+                        let (area, c) = shared(s.tris[tris[i]], s.tris[tris[j]], n)
+                        if area <= 0.0 || s.covered(mut grid, c, n, tol) || s.steps > MOST_STEPS { continue }
+                        let part = s.pieces[pieces[i]].part
+                        s.steps += take(mut found, Flicker { a: part, b: part, area, at: c, most: area, n, level: c.dot(n), sides: 1 }, tol) / 8
+                    }
+                    if s.steps > MOST_STEPS { return found }
+                }
+            }
+            at = end
+        }
+    }
+    found
+}
+
 @inline(never)
 fn Shape.flickers(mut s: Shape, sc: bleedner.lang.Scene, tol: f64) -> Vec<Flicker> {
     let found: Vec<Flicker> = Vec.new()
@@ -622,35 +773,13 @@ fn Shape.flickers(mut s: Shape, sc: bleedner.lang.Scene, tol: f64) -> Vec<Flicke
                         if jlo.x > ihi.x + tol || s.steps > MOST_STEPS { break }
                         if part[i] == part[j] || turn == 1 && cells[i] == cells[j] || !bleedner.csg.boxes_overlap(ilo, ihi, jlo, jhi, tol) { continue }
                         let n = normals[i]
-                        if n.dot(normals[j]) < 0.9999 || s.tris[j].0.sub(s.tris[i].0).dot(n).abs() > tol || s.tris[j].1.sub(s.tris[i].0).dot(n).abs() > tol || s.tris[j].2.sub(s.tris[i].0).dot(n).abs() > tol { continue }
+                        if n.dot(normals[j]) < 0.9999 || !s.level(i, j, n, tol) { continue }
                         if n.z < -0.7 && ilo.z < s.lo.z + s.size * 0.05 { continue }
                         s.steps += 10
                         let (area, c) = shared(s.tris[i], s.tris[j], n)
                         if area <= 0.0 || alike(sc.parts[part[i]].1.mat.view(), sc.parts[part[j]].1.mat.view()) { continue }
-                        let near: Vec<u32> = Vec.new()
-                        let covered = false
-                        for p in [c.add(n.mul(tol * 3.0)), c.add(n.mul(s.size * 0.003))] {
-                            s.steps += grid.work(p, p, 0.0) / 8
-                            grid.query(p, p, 0.0, mut near)
-                            for o in near {
-                                s.steps += 1
-                                covered = covered || !s.pieces[o.to_u64()].clear && s.holds(o.to_u64(), p)
-                                if covered || s.steps > MOST_STEPS { break }
-                            }
-                        }
-                        if covered || s.steps > MOST_STEPS { continue }
-                        let (a, b) = (std.num.min(part[i], part[j]), std.num.max(part[i], part[j]))
-                        let level = c.dot(n)
-                        let w = 0u64
-                        while w < found.len() && (found[w].a != a || found[w].b != b || found[w].n.dot(n) < 0.999 || (found[w].level - level).abs() > tol * 4.0) { w += 1 }
-                        s.steps += w / 8
-                        if w == found.len() { found.push(Flicker { a, b, area: 0.0, at: c, most: 0.0, n, level, sides: 1 }) }
-                        found[w].area += area
-                        if area > found[w].most {
-                            found[w].most = area
-                            found[w].at = c
-                            found[w].n = n
-                        }
+                        if s.covered(mut grid, c, n, tol) || s.steps > MOST_STEPS { continue }
+                        s.steps += take(mut found, Flicker { a: std.num.min(part[i], part[j]), b: std.num.max(part[i], part[j]), area, at: c, most: area, n, level: c.dot(n), sides: 1 }, tol) / 8
                     }
                     if s.steps > MOST_STEPS { return found }
                 }
@@ -662,15 +791,14 @@ fn Shape.flickers(mut s: Shape, sc: bleedner.lang.Scene, tol: f64) -> Vec<Flicke
 }
 
 @inline(never)
-fn flickering(sc: bleedner.lang.Scene, mut s: Shape, mut out: Vec<str>) {
-    let stud = 280.0 / bleedner.export.unit_mm(sc.units)
-    let found = s.flickers(sc, bleedner.math.fmin(stud * 0.0005, s.size * 2e-5))
-    let grid = s.grid()
+fn Shape.worst(mut s: Shape, found: Vec<Flicker>, least: f64) -> Vec<Flicker> {
     let pairs: Vec<Flicker> = Vec.new()
+    if found.is_empty() { return pairs }
+    let grid = s.grid()
     s.steps = 0
     for f in found {
         if s.steps > MOST_STEPS { break }
-        if f.area < s.size * s.size * 1e-4 || !s.open(mut grid, f.at.add(f.n.mul(s.size * 1e-4)), f.n) { continue }
+        if f.area < s.size * s.size * least || !s.open(mut grid, f.at.add(f.n.mul(s.size * 1e-4)), f.n) { continue }
         let w = 0u64
         while w < pairs.len() && (pairs[w].a != f.a || pairs[w].b != f.b) { w += 1 }
         if w == pairs.len() {
@@ -685,13 +813,65 @@ fn flickering(sc: bleedner.lang.Scene, mut s: Shape, mut out: Vec<str>) {
             pairs[w].sides = sides
         }
     }
-    if pairs.is_empty() { return }
     let keys: Vec<u64> = Vec.new()
     for p in pairs { keys.push(bleedner.math.fkey(-p.area)) }
-    let order = bleedner.math.sort_order(keys)
+    let out: Vec<Flicker> = Vec.new()
+    for k in bleedner.math.sort_order(keys) { out.push(pairs[k].clone()) }
+    out
+}
+
+fn flush_by(sc: bleedner.lang.Scene) -> f64 { 280.0 / bleedner.export.unit_mm(sc.units) * 0.0005 }
+
+const TWICE: str = "faces of one part on top of each other, which flicker in a game and come black in Blender: "
+
+@inline(never)
+fn twice(sc: bleedner.lang.Scene, mut s: Shape, mut out: Vec<str>) {
+    let told: Vec<bool> = bleedner.math.filled(sc.parts.len(), false)
+    for w in out {
+        if !bleedner.text.has(w, "\" is partly doubled") { continue }
+        for i in 0..told.len() { told[i] = told[i] || bleedner.text.starts(w, bleedner.text.cat2("part ", called(sc, i))) }
+    }
+    let tol = bleedner.math.fmin(flush_by(sc), s.size * 2e-5)
+    let found = s.doubled(tol, told)
+    let all = s.worst(found, 2e-4)
+    if all.is_empty() { return }
+    let line = TWICE.clone()
+    for k in 0..std.num.min(all.len(), 4) {
+        bleedner.text.put7(mut line, if k > 0 { "; " } else { "" }, called(sc, all[k].a), " near ", spot(all[k].at, digits(s.size)), ", area ", plain(all[k].area), "")
+        if all[k].sides > 1 { bleedner.text.put3(mut line, " on ", all[k].sides, " sides") }
+    }
+    if all.len() > 4 { bleedner.text.put3(mut line, "; and ", all.len() - 4, " more parts") }
+    bleedner.text.put3(mut line, ". Make or move one piece ", short(bleedner.math.fmin(flush_by(sc) * 20.0, s.size * 0.002)), " further out, or write add() in place of join()")
+    out.push(line)
+}
+
+pub fn placed(mut out: Vec<str>, src: str) {
+    for w in mut out {
+        if !bleedner.text.starts(w, TWICE) { continue }
+        let parts = w[TWICE.len()..w.len()].clone().split("; ")
+        for p in mut parts {
+            let .Some(end) = bleedner.text.find(p, "\" near (", 1) else { continue }
+            let name = p[1..end].clone()
+            let (n, at) = (0u64, 0u64)
+            for l in src.lines() {
+                n += 1
+                if l.starts_with(name) && l[name.len()..l.len()].trim_start().starts_with("=") { at = n }
+            }
+            if at > 0 { p = bleedner.text.cat6(p[0..end + 1].clone(), " (line ", at, ")", p[end + 1..p.len()].clone(), "") }
+        }
+        w = bleedner.text.cat2(TWICE.clone(), std.text.join(parts, "; "))
+    }
+}
+
+@inline(never)
+fn flickering(sc: bleedner.lang.Scene, mut s: Shape, mut out: Vec<str>) {
+    let stud = 280.0 / bleedner.export.unit_mm(sc.units)
+    let found = s.flickers(sc, bleedner.math.fmin(stud * 0.0005, s.size * 2e-5))
+    let pairs = s.worst(found, 1e-4)
+    if pairs.is_empty() { return }
     let line = "these would flicker in a game, for they have faces in one plane: "
-    for k in 0..std.num.min(order.len(), 4) {
-        let p = pairs[order[k]]
+    for k in 0..std.num.min(pairs.len(), 4) {
+        let p = pairs[k]
         let (al, ah) = sc.parts[p.a].1.bbox()
         let (bl, bh) = sc.parts[p.b].1.bbox()
         let less = if ah.sub(al).len() < bh.sub(bl).len() { p.a } else { p.b }
@@ -705,7 +885,7 @@ fn flickering(sc: bleedner.lang.Scene, mut s: Shape, mut out: Vec<str>) {
             bleedner.text.put9(mut line, called(sc, less), " | move(", short(by.x), ",", short(by.y), ",", short(by.z), ")", "")
         }
     }
-    if order.len() > 4 { bleedner.text.put3(mut line, "; and ", order.len() - 4, " more pairs") }
+    if pairs.len() > 4 { bleedner.text.put3(mut line, "; and ", pairs.len() - 4, " more pairs") }
     out.push(line)
 }
 
@@ -851,12 +1031,44 @@ pub fn crosses(a: (Vec<bleedner.math.V3>, Vec<[u32; 3]>), b: (Vec<bleedner.math.
     false
 }
 
+const BARE: f64 = 0.35
+const BARE_PART: f64 = 0.03
+
+fn bare(m: bleedner.mesh.Material) -> bool {
+    m.sk == 0u8 && m.ti == [0u8; 6] && !m.has_over() && !m.has_paint() && m.fur().is_none() && m.metallic < 0.5 && m.emissive.max_comp() <= 0.0 && !see_through(m)
+}
+
+pub fn unpainted(sc: bleedner.lang.Scene, chosen: Vec<u64>) -> str {
+    let all = 0.0
+    let plain: Vec<(f64, u64)> = Vec.new()
+    for i in chosen {
+        let a = sc.parts[i].1.area()
+        all += a
+        if bare(sc.parts[i].1.mat.view()) { plain.push((a, i)) }
+    }
+    let share = 0.0
+    for p in plain { share += p.0 }
+    if !(share > all * BARE) { return "" }
+    plain.sort_by(|a, b| b.0.cmp(a.0))
+    let names = ""
+    let n = 0u64
+    while n < plain.len() && n < 6 && plain[n].0 > all * BARE_PART {
+        bleedner.text.put2(mut names, if n > 0 { ", " } else { "" }, sc.parts[plain[n].1].0.clone())
+        n += 1
+    }
+    if n == 0 { return "" }
+    if plain.len() > n { bleedner.text.put3(mut names, " and ", plain.len() - n, " more") }
+    bleedner.text.cat5("one flat colour: ", names, ", ", (share / all * 100.0).round(), "% of the surface. Gradients with paint(from=, to=), painted lines and marks, and over() for wear make it look finished (fine if meant)")
+}
+
 pub fn look(sc: bleedner.lang.Scene, mut out: Vec<str>) {
     let s = shape_of(sc)
     if s.pieces.is_empty() || s.pieces.len() > MOST_PIECES || !(s.size > 0.0 && s.size < 1e9) { return }
     floating(sc, mut s, mut out)
     s.steps = 0
     flickering(sc, mut s, mut out)
+    s.steps = 0
+    twice(sc, mut s, mut out)
     s.steps = 0
     buried(sc, mut s, mut out)
     tiny(sc, s, mut out)

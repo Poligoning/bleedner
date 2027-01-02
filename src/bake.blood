@@ -68,7 +68,7 @@ pub fn bake(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh, size: u64) -> Option
 
 /// Pixels a side by the size of `m` in studs.
 fn size_of(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh) -> u64 {
-    if m.mat.view().has_paint() {
+    if m.mat.view().has_paint() && !bleedner.render.only_shaded(m.mat.view()) {
         return WIDE
     }
     let (lo, hi) = m.bbox()
@@ -173,7 +173,7 @@ pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<Given>, exact: bool, kept: b
     let some: Vec<Need> = Vec.new()
     for i in firsts {
         let m: view bleedner.mesh.Mesh = parts[i].mesh(sc)
-        some.push(Need { mesh: m.to_owned(), size: if parts[i].size == 0 { size_of(sc, m) } else { parts[i].size }, anew: false })
+        some.push(Need { mesh: m.to_owned(), size: if parts[i].size == 0 || !exact && bleedner.render.only_shaded(m.mat.view()) { size_of(sc, m) } else { parts[i].size }, anew: false })
     }
     let done = bleedner.keep.pictures(sc, some, exact, kept)
     let (spots, plans) = lay(done)
@@ -626,7 +626,8 @@ fn Job.new(sc: bleedner.lang.Scene, move m: bleedner.mesh.Mesh, n: u64, own: boo
     let k = mt.sk
     let photo = mt.ti != [0u8; 6]
     let glows = mt.emissive.max_comp() * mt.emission_strength > 0.0 && (mt.lit > 0.0 || k == bleedner.mesh.SH_WINDOWS || k == bleedner.mesh.SH_CRACKS || k == bleedner.mesh.SH_PAPER || photo || mt.has_over())
-    let sharp = photo || mt.has_paint() || !(k == 0u8 || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_GRADIENT || k == bleedner.mesh.SH_WAVE || k == bleedner.mesh.SH_ALPINE || k == bleedner.mesh.SH_RIPPLE)
+    let drawn = mt.has_paint() && !bleedner.render.only_shaded(mt)
+    let sharp = photo || drawn || !(k == 0u8 || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_GRADIENT || k == bleedner.mesh.SH_WAVE || k == bleedner.mesh.SH_ALPINE || k == bleedner.mesh.SH_RIPPLE)
     let fl = flats(m, skin, n)
     let lists: Vec<Vec<u32>> = Vec.with_capacity(n)
     let i = 0u64
@@ -677,7 +678,10 @@ fn Job.fit(sc: bleedner.lang.Scene, d: Need, exact: bool, spare: std.sync.Mutex<
     let (k, still) = j.enough(sc.images, mut w)
     Who.give(move w, spare)
     j.still = still
-    while k < n && !d.mesh.mat.view().has_paint() {
+    if bleedner.render.shade_of(d.mesh.mat.view()).is_some() {
+        k = std.num.max(k, n / 2)
+    }
+    while k < n && (!d.mesh.mat.view().has_paint() || bleedner.render.only_shaded(d.mesh.mat.view())) {
         // Laid out anew, for the gaps between the pieces are in texels. They may not take the room of the part.
         let small = d.mesh.clone()
         if own || unfold(mut small, fl, k) > full * 0.6 {
@@ -1580,7 +1584,7 @@ fn painted(sc: bleedner.lang.Scene, move j: Job, spare: std.sync.Mutex<Vec<Who>>
 
 /// Whether it gets a sheet of its own.
 fn Baked.alone(b: Baked) -> bool {
-    !b.clear.is_empty() || b.own || b.size >= WIDE || b.size & (b.size - 1) != 0
+    !b.files.is_empty() || !b.clear.is_empty() || b.own || b.size >= WIDE || b.size & (b.size - 1) != 0
 }
 
 /// Makes files of its pictures, which it then no longer has.

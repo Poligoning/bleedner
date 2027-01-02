@@ -86,7 +86,7 @@ From the finished scene to its pixels a frame takes 14 to 17.5 ms in the first t
   tried on gfx1100, held to as many paths side by side as those cards have, not with their caches and memory. Whether it gains anything is
   not measured. It takes 20 to 30 MB more memory on a large card.
 - gfx9 (Vega and most Instinct cards) works with 64 lanes at once in place of 32, about which gfx1100 says least. It has no such limit.
-- Of NVIDIA's cards an RTX 4070 Ti has run it all as it was before 1.2.0, with `bleedner devices --check` and `tests/gpu/check.py`. Nobody has tried one without ray
+- Of NVIDIA's cards an RTX 4070 Ti has run it all as it was before 1.2.0, with `tests/gpu/check.py` too, and passes `bleedner devices --check` of 1.2.0, by CUDA and by OptiX. Nobody has tried one without ray
   hardware, or an older one.
 
 If you have one of these cards, please put what `bleedner devices --check` prints into an issue, **passed or not**.
@@ -110,7 +110,7 @@ If OptiX fails in the middle of a picture, for example because its trees do not 
 - **If no screen and no other program uses the card, every start takes about 1.5 s longer**, as the driver wakes the card each time. On such a machine let
   `nvidia-persistenced` run, or `sudo nvidia-smi -pm 1` until the next restart: a small picture then took 0.26 in place of 1.73 s.
 
-These times are from before 1.2.0, by a contributor; nobody has run 1.2.0 on an NVIDIA card yet. Measured on an RTX 4070 Ti at 1920x1080 and 256 samples, without the denoiser, against Blender 5.3.1 (Cycles with OptiX) on the same card. Blender got
+These times are from before 1.2.0, by a contributor; 1.2.0 works on the same card, but nobody has timed it there yet. Measured on an RTX 4070 Ti at 1920x1080 and 256 samples, without the denoiser, against Blender 5.3.1 (Cycles with OptiX) on the same card. Blender got
 the same triangles with the same camera, sun and number of bounces, but its own sky, and plain colours where Bleedner draws wood and brick. In
 seconds, from the finished scene to the picture, the middle of three runs; Blender's has the writing of the file in it, one run each:
 
@@ -268,7 +268,7 @@ another library in place of the driver, for the tests.
 | gfx1153 | not named in either list | testers | only compiled |
 | gfx1200 | Radeon RX 9060, RX 9060 XT, RX 9050 | no | only compiled |
 | gfx1201 | Radeon RX 9070, RX 9070 XT, RX 9070 GRE, AI PRO R9700 | no | only compiled |
-| NVIDIA | from Maxwell (2014) on; with ray hardware from RTX 20 on | yes, by OptiX | **run** before 1.2.0: RTX 4070 Ti, Linux, driver 580 |
+| NVIDIA | from Maxwell (2014) on; with ray hardware from RTX 20 on | yes, by OptiX | **run**: RTX 4070 Ti, Linux, driver 580 |
 | apple | M3 and later | yes | **run**: M4, macOS 26.2 |
 | apple | M1, M2 | no | not tried |
 

@@ -76,7 +76,8 @@ exports are about twice as fast.
 - `bleedner-gpu.kernels` changed, so update it together with the program.
 - Broken .obj files with faces that point at missing corners say so now, they used to load as nothing. Errors about `frames=`, `fps=` and `drop()` name their line.
 - Models and exports of old scripts are the same as in 1.1, except animations that use `cycle()`, which move better now.
-- The new graphics card code has run on a Radeon RX 7900 GRE and an Apple M4, not on an NVIDIA card yet. `bleedner devices --check` tests yours in a few seconds.
+- The new graphics card code has run on a Radeon RX 7900 GRE, an Apple M4 and Jack's RTX 4070 Ti. On that one `bleedner devices --check` passes, with its ray hardware too. It
+  tests your card in a few seconds.
 
 ## 1.1.0 (1 January 2027)
 

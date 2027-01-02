@@ -9,7 +9,10 @@ on:
   push:
     branches: ["**"]
     tags: ["v*"]
+    # Texts and pictures alone change no program. GitHub does not look at this for tags, so a release always runs.
+    paths-ignore: ["**.md", "docs/images/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/images/**"]
   # By hand: everything but the draft, with the kernels for graphics cards.
   workflow_dispatch:
 permissions:

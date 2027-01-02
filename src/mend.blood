@@ -6,7 +6,7 @@ namespace bleedner.mend
 /// more, and the faces that share an edge with it alone: twice their number, + 1 if they run along
 /// it the same way.
 @inline(never)
-fn beside(m: bleedner.mesh.Mesh, mut near: Vec<Vec<u32>>) -> Vec<u8> {
+pub fn beside(m: bleedner.mesh.Mesh, mut near: Vec<Vec<u32>>) -> Vec<u8> {
     let all = bleedner.ops.face_sides(m)
     let kind: Vec<u8> = bleedner.math.filled(m.faces.len(), 0u8)
     near = bleedner.math.lists(m.faces.len())
@@ -35,6 +35,45 @@ fn beside(m: bleedner.mesh.Mesh, mut near: Vec<Vec<u32>>) -> Vec<u8> {
         }
     }
     kind
+}
+
+@inline(never)
+pub fn agree(mut m: bleedner.mesh.Mesh, near: Vec<Vec<u32>>) {
+    // 1: as it is, 2: turned over. Of each piece, the way more of its faces are stays.
+    let way: Vec<u8> = bleedner.math.filled(near.len(), 0u8)
+    let f = 0u64
+    while f < way.len() {
+        let piece: Vec<u32> = Vec.new()
+        if way[f] == 0 {
+            way[f] = 1
+            piece.push(f.to_u32())
+        }
+        let i = 0u64
+        let over = 0u64
+        while i < piece.len() {
+            let a = piece[i].to_u64()
+            i += 1
+            if way[a] == 2 {
+                over += 1
+            }
+            for b in near[a] {
+                let turned = (b & 1 == 1) == (way[a] == 1)
+                let w = (b / 2).to_u64()
+                if way[w] == 0 {
+                    way[w] = if turned { 2u8 } else { 1u8 }
+                    piece.push(b / 2)
+                }
+            }
+        }
+        let turn = if over * 2 > piece.len() { 1u8 } else { 2u8 }
+        for b in piece {
+            let idx = b.to_u64()
+            if way[idx] == turn {
+                m.faces[idx].reverse()
+            }
+        }
+        f += 1
+    }
 }
 
 /// Joins points within `tol` (at least a billionth of the size), drops faces that are there twice or
@@ -84,40 +123,8 @@ pub fn repair(mut m: bleedner.mesh.Mesh, tol0: f64, fill: bool, wind: bool) {
             break
         }
     }
-    // 1: as it is, 2: turned over. Of each piece, the way more of its faces are stays.
-    let way: Vec<u8> = bleedner.math.filled(if wind { near.len() } else { 0 }, 0u8)
-    let f = 0u64
-    while f < way.len() {
-        let piece: Vec<u32> = Vec.new()
-        if way[f] == 0 {
-            way[f] = 1
-            piece.push(f.to_u32())
-        }
-        let i = 0u64
-        let over = 0u64
-        while i < piece.len() {
-            let a = piece[i].to_u64()
-            i += 1
-            if way[a] == 2 {
-                over += 1
-            }
-            for b in near[a] {
-                let turned = (b & 1 == 1) == (way[a] == 1)
-                let w = (b / 2).to_u64()
-                if way[w] == 0 {
-                    way[w] = if turned { 2u8 } else { 1u8 }
-                    piece.push(b / 2)
-                }
-            }
-        }
-        let turn = if over * 2 > piece.len() { 1u8 } else { 2u8 }
-        for b in piece {
-            let idx = b.to_u64()
-            if way[idx] == turn {
-                m.faces[idx].reverse()
-            }
-        }
-        f += 1
+    if wind {
+        agree(mut m, near)
     }
     if fill {
         let loops = match bleedner.csg.boundary_loops(m) {

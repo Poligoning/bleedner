@@ -15,6 +15,18 @@ const LOOK_WORDS: str = " color color2 emissive emission metallic roughness tran
 
 const PIVOTS: str = " center base origin "
 
+pub const MOVE: u64 = 0
+
+pub const TURN: u64 = 1
+
+pub const SCALE: u64 = 2
+
+const OPS: [str; 3] = ["move", "rot", "scale"]
+
+struct Op { kind: u64, at: Span, numbers: Vec<Number>, origin: bleedner.math.V3 }
+
+struct Spot { target: Option<u64>, inner: Option<u64>, frame: bleedner.math.Mat }
+
 fn statements(toks: Vec<bleedner.lang.Token>) -> Vec<Span> {
     let out: Vec<Span> = Vec.new()
     let from = 0u64
@@ -43,11 +55,34 @@ fn gives(toks: Vec<bleedner.lang.Token>, s: Span, name: str) -> bool {
     s.to > s.from + 2 && is_id(toks[s.from].t, name) && is_sym(toks[s.from + 1].t, 61u8)
 }
 
+fn gives_with_others(toks: Vec<bleedner.lang.Token>, s: Span, name: str) -> bool {
+    let i = s.from
+    let many = 0u64
+    let found = false
+    if is_sym(toks[i].t, 40u8) || is_sym(toks[i].t, 91u8) {
+        i += 1
+    }
+    while i < s.to && toks[i].t is .Id(w) {
+        found = found || bleedner.text.same(w, name)
+        many += 1
+        i += 1
+        if i < s.to && is_sym(toks[i].t, 44u8) {
+            i += 1
+        }
+    }
+    if i < s.to && closes(toks[i].t) {
+        i += 1
+    }
+    found && many > 1 && i < s.to && is_sym(toks[i].t, 61u8)
+}
+
 fn last_of(toks: Vec<bleedner.lang.Token>, name: str) -> Option<Span> {
     let out: Option<Span> = .None
     for s in statements(toks) {
         if gives(toks, s, name) {
             out = .Some(s)
+        } else if gives_with_others(toks, s, name) {
+            out = .None
         }
     }
     out
@@ -71,11 +106,15 @@ fn last_outside(toks: Vec<bleedner.lang.Token>, s: Span, what: bleedner.lang.Tok
 }
 
 fn from_loop(toks: Vec<bleedner.lang.Token>, s: Span) -> bool {
-    if !is_sym(toks[s.from + 2].t, 91u8) {
+    let start = s.from + 2
+    while start < s.to && is_sym(toks[start].t, 40u8) {
+        start += 1
+    }
+    if start >= s.to || !is_sym(toks[start].t, 91u8) {
         return false
     }
     let depth = 0i64
-    for i in s.from + 2..s.to {
+    for i in start..s.to {
         if opens(toks[i].t) {
             depth += 1
         } else if closes(toks[i].t) {
@@ -100,6 +139,15 @@ fn defined(toks: Vec<bleedner.lang.Token>, name: str) -> u64 {
 }
 
 fn no_line(toks: Vec<bleedner.lang.Token>, name: str) -> str {
+    let shared = 0u64
+    for s in statements(toks) {
+        if gives_with_others(toks, s, name) {
+            shared = toks[s.from].line
+        }
+    }
+    if shared > 0 {
+        return "$name is made together with others in line $shared: to change it here, give it a line of its own after that, $name = $name | move(0,0,0)"
+    }
     let from: Vec<str> = Vec.new()
     for i in 2..std.num.max(toks.len(), 2) {
         if toks[i].t is .Str(w) {
@@ -125,9 +173,10 @@ pub fn line_of(src: str, name: str) -> u64 {
 
 fn stuck_in(toks: Vec<bleedner.lang.Token>, name: str) -> str {
     let .Some(s) = last_of(toks, name) else { return no_line(toks, name) }
-    let line = toks[s.from].line
-    if from_loop(toks, s) {
-        return "$name is made by a loop in line $line: change the numbers there by hand"
+    for one in statements(toks) {
+        if one.from <= s.from && gives(toks, one, name) && from_loop(toks, one) {
+            return "$name is made by a loop in line ${toks[one.from].line}: change the numbers there by hand"
+        }
     }
     let other = defined(toks, "move")
     if other > 0 {
@@ -140,7 +189,7 @@ pub fn stuck(src: str, name: str) -> str {
     match bleedner.lang.lex(src) { .Ok(toks) => stuck_in(toks, name), .Err(e) => e.clone() }
 }
 
-fn digits_of(text: str) -> u64 {
+pub fn digits_of(text: str) -> u64 {
     let digits = 0i64
     let point = false
     for i in 0..text.len() {
@@ -157,6 +206,17 @@ fn digits_of(text: str) -> u64 {
         }
     }
     std.num.clamp(digits, 0, MOST_DIGITS.to_i64()).to_u64()
+}
+
+fn tidy(x: f64, off: f64) -> str {
+    let k: f64 = 1.0
+    for digits in 0..MOST_DIGITS {
+        if ((x * k).round() / k - x).abs() <= off {
+            return short(x, digits)
+        }
+        k *= 10.0
+    }
+    short(x, MOST_DIGITS)
 }
 
 pub fn short(x: f64, digits: u64) -> str {
@@ -219,32 +279,187 @@ fn last_move(src: str, toks: Vec<bleedner.lang.Token>, s: Span) -> Option<Vec<Nu
     }
 }
 
+fn plain_number(src: str, toks: Vec<bleedner.lang.Token>, mut i: u64) -> Option<Number> {
+    let start = toks[i].start
+    let minus = is_sym(toks[i].t, 45u8)
+    if minus || is_sym(toks[i].t, 43u8) {
+        i += 1
+        for k in toks[i - 1].end..toks[i].start {
+            if src.byte(k) != 32u8 && src.byte(k) != 9u8 {
+                return .None
+            }
+        }
+    }
+    let value = match toks[i].t { .Num(x) => x, _ => return .None }
+    i += 1
+    .Some(Number { start, end: toks[i - 1].end, value: if minus { -value } else { value }, digits: digits_of(src[toks[i - 1].start..toks[i - 1].end]) })
+}
+
+fn three_numbers(src: str, toks: Vec<bleedner.lang.Token>, mut i: u64) -> Option<Vec<Number>> {
+    let out: Vec<Number> = Vec.new()
+    for k in 0..3u64 {
+        let .Some(n) = plain_number(src, toks, mut i) else { return .None }
+        out.push(n)
+        if !is_sym(toks[i].t, if k < 2 { 44u8 } else { 41u8 }) {
+            return .None
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
 fn numbers_of(src: str, toks: Vec<bleedner.lang.Token>, op: Span) -> Option<Vec<Number>> {
     if op.from + 2 >= op.to || !is_sym(toks[op.from + 1].t, 40u8) {
         return .None
     }
-    let out: Vec<Number> = Vec.new()
     let i = op.from + 2
+    let out = three_numbers(src, toks, mut i)
+    if i == op.to { out } else { .None }
+}
+
+fn op_of(src: str, toks: Vec<bleedner.lang.Token>, at: Span) -> Option<Op> {
+    let kind = 3u64
     for k in 0..3u64 {
-        let start = toks[i].start
-        let minus = is_sym(toks[i].t, 45u8)
-        if minus || is_sym(toks[i].t, 43u8) {
-            i += 1
-            for k in toks[i - 1].end..toks[i].start {
-                if src.byte(k) != 32u8 && src.byte(k) != 9u8 {
-                    return .None
-                }
+        if is_id(toks[at.from].t, OPS[k]) {
+            kind = k
+        }
+    }
+    if kind == 3 || at.from + 2 >= at.to || !is_sym(toks[at.from + 1].t, 40u8) || defined(toks, OPS[kind]) > 0 {
+        return .None
+    }
+    let numbers: Vec<Number> = Vec.new()
+    let origin = bleedner.math.V3.zero()
+    let i = at.from + 2
+    loop {
+        if kind != MOVE && !numbers.is_empty() && is_id(toks[i].t, "origin") && is_sym(toks[i + 1].t, 61u8) && is_sym(toks[i + 2].t, 40u8) {
+            i += 3
+            let .Some(o) = three_numbers(src, toks, mut i) else { return .None }
+            origin = bleedner.math.v3(o[0].value, o[1].value, o[2].value)
+        } else {
+            if numbers.len() == 3 {
+                return .None
+            }
+            let .Some(n) = plain_number(src, toks, mut i) else { return .None }
+            numbers.push(n)
+            if is_sym(toks[i].t, 44u8) {
+                i += 1
+                continue
             }
         }
-        let value = match toks[i].t { .Num(x) => x, _ => return .None }
-        out.push(Number { start, end: toks[i].end, value: if minus { -value } else { value }, digits: digits_of(src[toks[i].start..toks[i].end]) })
-        if !is_sym(toks[i + 1].t, if k < 2 { 44u8 } else { 41u8 }) {
+        if !is_sym(toks[i].t, 41u8) || i + 1 != at.to || kind == MOVE && numbers.len() < 3 {
             return .None
         }
-        i += 2
+        return .Some(Op { kind, at, numbers, origin })
     }
-    if i == op.to { .Some(out) } else { .None }
 }
+
+fn Op.value(o: Op) -> bleedner.math.V3 {
+    let rest = if o.kind == SCALE { if o.numbers.len() == 1 { o.numbers[0].value } else { 1.0 } } else { 0.0 }
+    bleedner.math.v3(o.numbers[0].value, if o.numbers.len() > 1 { o.numbers[1].value } else { rest }, if o.numbers.len() > 2 { o.numbers[2].value } else { rest })
+}
+
+fn even(v: bleedner.math.V3) -> bool { v.x == v.y && v.y == v.z }
+
+pub fn form(kind: u64, by: bleedner.math.V3, about: bleedner.math.V3, frame: bleedner.math.Mat) -> bleedner.math.Mat {
+    if kind == MOVE {
+        return bleedner.math.Mat.translate(by)
+    }
+    let inside = if kind == TURN { bleedner.math.Mat.euler_deg(by) } else { frame.mul(bleedner.math.Mat.scale(by)).mul(inverse(frame)) }
+    bleedner.math.Mat.translate(about).mul(inside).mul(bleedner.math.Mat.translate(about.neg()))
+}
+
+fn Op.form(o: Op, value: bleedner.math.V3) -> bleedner.math.Mat { form(o.kind, value, o.origin, bleedner.math.Mat.ident()) }
+
+pub fn inverse(a: bleedner.math.Mat) -> bleedner.math.Mat {
+    let rows = [bleedner.math.v3(a.m[0], a.m[1], a.m[2]), bleedner.math.v3(a.m[4], a.m[5], a.m[6]), bleedner.math.v3(a.m[8], a.m[9], a.m[10])]
+    let k = 1.0 / a.det()
+    let p = rows[1].cross(rows[2]).mul(k)
+    let q = rows[2].cross(rows[0]).mul(k)
+    let r = rows[0].cross(rows[1]).mul(k)
+    let out = bleedner.math.Mat { m: [p.x, q.x, r.x, 0.0, p.y, q.y, r.y, 0.0, p.z, q.z, r.z, 0.0] }
+    let t = out.vector(bleedner.math.v3(a.m[3], a.m[7], a.m[11]))
+    out.m[3] = -t.x
+    out.m[7] = -t.y
+    out.m[11] = -t.z
+    out
+}
+
+fn has_choice(toks: Vec<bleedner.lang.Token>, s: Span) -> bool { last_outside(toks, s) { t => is_id(t, "if") }.is_some() }
+
+fn last_ops(src: str, toks: Vec<bleedner.lang.Token>, s: Span) -> (Vec<Op>, u64) {
+    let out: Vec<Op> = Vec.new()
+    let end = s.to
+    if has_choice(toks, s) {
+        return (out, end)
+    }
+    loop {
+        let .Some(pipe) = last_outside(toks, Span { from: s.from, to: end }) { t => is_sym(t, 124u8) } else { return (out, end) }
+        let at = Span { from: pipe + 1, to: end }
+        if op_of(src, toks, at) is .Some(o) {
+            out.push(o)
+        } else if !same_before_and_after(toks, at) {
+            return (out, end)
+        }
+        end = pipe
+    }
+}
+
+fn together(ops: Vec<Op>, many: u64) -> bleedner.math.Mat {
+    let out = bleedner.math.Mat.ident()
+    for i in 0..many {
+        out = out.mul(ops[i].form(ops[i].value()))
+    }
+    out
+}
+
+fn spot_of(ops: Vec<Op>, kind: u64, all_ways: bool) -> Spot {
+    let out = Spot { target: .None, inner: .None, frame: bleedner.math.Mat.ident() }
+    for i in 0..ops.len() {
+        let o: view Op = ops[i]
+        if o.kind == MOVE {
+            continue
+        }
+        if kind == TURN {
+            if o.kind == TURN {
+                out.target = .Some(i)
+                return out
+            }
+            if !even(o.value()) {
+                return out
+            }
+        } else if o.kind == SCALE {
+            if out.target.is_none() {
+                out.target = .Some(i)
+            }
+            if all_ways || !even(o.value()) {
+                return out
+            }
+        } else {
+            out.target = .None
+            out.inner = .Some(i)
+            out.frame = out.frame.mul(bleedner.math.Mat.euler_deg(o.value()))
+        }
+    }
+    out
+}
+
+fn ops_of(src: str, name: str) -> Vec<Op> {
+    if bleedner.lang.lex(src) is .Ok(toks) {
+        if last_of(toks, name) is .Some(s) {
+            let (ops, _) = last_ops(src, toks, s)
+            return ops
+        }
+    }
+    Vec.new()
+}
+
+pub fn placed_by(src: str, name: str) -> bleedner.math.Mat {
+    let ops = ops_of(src, name)
+    let out = together(ops, ops.len())
+    if out.det().abs() > 1e-12 { out } else { bleedner.math.Mat.ident() }
+}
+
+pub fn own_axes(src: str, name: str) -> bleedner.math.Mat { spot_of(ops_of(src, name), SCALE, false).frame }
 
 fn changed(src: str, changes: Vec<Change>) -> str {
     let out = ""
@@ -267,7 +482,7 @@ pub fn moved(src: str, name: str, by: [f64; 3], digits: u64) -> Result<str, str>
         return .Err(why)
     }
     let .Some(s) = last_of(toks, name) else { return .Err(no_line(toks, name)) }
-    let choice = last_outside(toks, s) { t => is_id(t, "if") }.is_some()
+    let choice = has_choice(toks, s)
     let changes: Vec<Change> = Vec.new()
     if !choice && last_move(src, toks, s) is .Some(numbers) {
         for k in 0..3u64 {
@@ -278,15 +493,263 @@ pub fn moved(src: str, name: str, by: [f64; 3], digits: u64) -> Result<str, str>
         }
         return .Ok(changed(src, changes))
     }
+    at_the_end(toks, s, choice, "move(${short(by[0], digits)},${short(by[1], digits)},${short(by[2], digits)})", mut changes)
+    .Ok(changed(src, changes))
+}
+
+fn at_the_end(toks: Vec<bleedner.lang.Token>, s: Span, choice: bool, op: str, mut changes: Vec<Change>) {
     let end = toks[s.to - 1].end
-    let tail = " | move(${short(by[0], digits)},${short(by[1], digits)},${short(by[2], digits)})"
     if choice {
         let start = toks[s.from + 2].start
         changes.push(Change { start, end: start, text: "(" })
-        tail = ")$tail"
     }
-    changes.push(Change { start: end, end, text: tail })
+    changes.push(Change { start: end, end, text: "${if choice { ")" } else { "" }} | $op" })
+}
+
+fn in_a_turn(x: f64) -> f64 { if x.abs() >= 360.0 { x - (x / 360.0).trunc() * 360.0 } else { x } }
+
+fn degrees(x: f64) -> f64 { x * 180.0 / std.f64.PI }
+
+fn turned_on(old: bleedner.math.V3, by: bleedner.math.V3) -> bleedner.math.V3 {
+    if by.x == 0.0 && by.y == 0.0 {
+        return bleedner.math.v3(old.x, old.y, in_a_turn(old.z + by.z))
+    }
+    if by.x == 0.0 && old.z == 0.0 {
+        return bleedner.math.v3(old.x, in_a_turn(old.y + by.y), 0.0)
+    }
+    if old.y == 0.0 && old.z == 0.0 {
+        return bleedner.math.v3(in_a_turn(old.x + by.x), 0.0, 0.0)
+    }
+    let m = bleedner.math.Mat.euler_deg(by).mul(bleedner.math.Mat.euler_deg(old)).m
+    let out = bleedner.math.v3(old.x, if m[8] < 0.0 { 90.0 } else { -90.0 }, 0.0)
+    if m[8].abs() > 1.0 - 1e-9 {
+        let side = degrees(bleedner.elementary.atan2(m[1], m[5]))
+        out.z = if m[8] < 0.0 { old.x - side } else { -side - old.x }
+    } else {
+        out = bleedner.math.v3(degrees(bleedner.elementary.atan2(m[9], m[10])), degrees(bleedner.elementary.asin(-m[8])), degrees(bleedner.elementary.atan2(m[4], m[0])))
+        let other = bleedner.math.v3(out.x - (if out.x > 0.0 { 180.0 } else { -180.0 }), 180.0 - out.y, out.z - (if out.z > 0.0 { 180.0 } else { -180.0 }))
+        if other.sub(old).len() < out.sub(old).len() {
+            out = other
+        }
+    }
+    let typed = (by.x + by.y + by.z) * 100.0
+    let k = if (typed - typed.round()).abs() < 1e-9 { 1e3 } else { 1e7 }
+    bleedner.math.v3((in_a_turn(out.x) * k).round() / k, (in_a_turn(out.y) * k).round() / k, (in_a_turn(out.z) * k).round() / k)
+}
+
+fn listed(v: bleedner.math.V3, off: f64) -> str { "${tidy(v.x, off)},${tidy(v.y, off)},${tidy(v.z, off)}" }
+
+fn exact(kind: u64, x: f64) -> str { tidy(x, if kind == SCALE { x.abs() * 1e-9 } else { 1e-11 }) }
+
+fn amount(kind: u64, v: bleedner.math.V3) -> str {
+    if kind == SCALE && even(v) { exact(kind, v.x) } else { "${exact(kind, v.x)},${exact(kind, v.y)},${exact(kind, v.z)}" }
+}
+
+fn shortened(x: f64) -> f64 { bleedner.num.parse_f64(tidy(x, x.abs() * 1e-6)) ?? x }
+
+fn times(old: f64, by: f64) -> f64 {
+    let coarse = (shortened(old) - old).abs() <= old.abs() * 1e-12 && (shortened(by) - by).abs() <= by.abs() * 1e-12
+    if coarse { shortened(old * by) } else { old * by }
+}
+
+fn renumbered(o: Op, v: bleedner.math.V3, mut changes: Vec<Change>) {
+    let n = o.numbers.len()
+    let old = o.value()
+    let one = n == 1 && o.kind == SCALE && even(v)
+    for k in 0..n {
+        let x = v.axis(k)
+        let text = if (x - old.axis(k)).abs() > (if o.kind == SCALE { x.abs() * 1e-12 } else { 1e-11 }) { exact(o.kind, x) } else { "" }
+        if k + 1 == n && n < 3 && !one {
+            if text.is_empty() {
+                text = exact(o.kind, x)
+            }
+            for more in n..3u64 {
+                text.push(",${exact(o.kind, v.axis(more))}")
+            }
+        }
+        if !text.is_empty() {
+            changes.push(Change { start: o.numbers[k].start, end: o.numbers[k].end, text })
+        }
+    }
+}
+
+fn too_small(v: bleedner.math.V3) -> bool { exact(SCALE, v.x) == "0" || exact(SCALE, v.y) == "0" || exact(SCALE, v.z) == "0" }
+
+pub fn reshaped(src: str, name: str, kind: u64, by: bleedner.math.V3, about: bleedner.math.V3, mid: bleedner.math.V3, fine: f64) -> Result<str, str> {
+    let toks = bleedner.lang.lex(src)?
+    let why = stuck_in(toks, name)
+    if !why.is_empty() {
+        return .Err(why)
+    }
+    let word = OPS[kind]
+    let other = defined(toks, word)
+    if other > 0 {
+        return .Err("the script has a $word() of its own in line $other: give that another name to change parts here")
+    }
+    let .Some(s) = last_of(toks, name) else { return .Err(no_line(toks, name)) }
+    let choice = has_choice(toks, s)
+    let (ops, _) = last_ops(src, toks, s)
+    let spot = spot_of(ops, kind, even(by))
+    let changes: Vec<Change> = Vec.new()
+    if spot.target is .Some(i) {
+        let o: view Op = ops[i]
+        let old = o.value()
+        let new = if kind == TURN { turned_on(old, by) } else { bleedner.math.v3(times(old.x, by.x), times(old.y, by.y), times(old.z, by.z)) }
+        if kind == SCALE && too_small(new) {
+            return .Err("$name would get too small for a number in the script")
+        }
+        renumbered(o, new, mut changes)
+        let outside = together(ops, i)
+        let before = inverse(outside.mul(o.form(old))).point(mid)
+        let off = form(kind, by, about, spot.frame).point(mid).sub(outside.mul(o.form(new)).point(before))
+        if bleedner.math.fmax(off.x.abs(), bleedner.math.fmax(off.y.abs(), off.z.abs())) > fine {
+            if i > 0 && ops[0].kind == MOVE {
+                renumbered(ops[0], rounded(ops[0].value().add(off), fine), mut changes)
+            } else {
+                at_the_end(toks, s, false, "move(${listed(off, fine)})", mut changes)
+            }
+        }
+        return .Ok(changed(src, changes))
+    }
+    if kind == SCALE && too_small(by) {
+        return .Err("$name would get too small for a number in the script")
+    }
+    let inside: Option<u64> = if spot.inner.is_some() { spot.inner } else if !ops.is_empty() && ops[0].kind == MOVE && ops[0].at.to == s.to { .Some(0) } else { .None }
+    let origin = about
+    if inside is .Some(i) {
+        origin = inverse(together(ops, i + 1)).point(about)
+    }
+    let needed = false
+    for k in 0..3u64 {
+        let turns = if kind == TURN { by.axis(k) == 0.0 } else { by.axis(k) != 1.0 }
+        needed = needed || turns && origin.axis(k).abs() > fine
+    }
+    let op = "$word(${amount(kind, by)}${if needed { ", origin=(${listed(origin, fine)})" } else { "" }})"
+    if inside is .Some(i) {
+        let at = toks[ops[i].at.from - 2].end
+        changes.push(Change { start: at, end: at, text: " | $op" })
+    } else {
+        at_the_end(toks, s, choice, op, mut changes)
+    }
     .Ok(changed(src, changes))
+}
+
+fn rounded(v: bleedner.math.V3, off: f64) -> bleedner.math.V3 {
+    let q = [v.x, v.y, v.z]
+    for x in mut q {
+        x = bleedner.num.parse_f64(tidy(x, off)) ?? x
+    }
+    bleedner.math.v3(q[0], q[1], q[2])
+}
+
+pub fn made_from(src: str, name: str, others: Vec<str>) -> str {
+    let toks = match bleedner.lang.lex(src) { .Ok(toks) => toks, .Err(_) => return "" }
+    let .Some(s) = last_of(toks, name) else { return "" }
+    if s.to > s.from + 3 && !is_sym(toks[s.from + 3].t, 124u8) {
+        return ""
+    }
+    for other in others {
+        if other != name && is_id(toks[s.from + 2].t, other) {
+            return other.clone()
+        }
+    }
+    ""
+}
+
+pub fn moves_along(src: str, name: str) -> bool {
+    let toks = match bleedner.lang.lex(src) { .Ok(toks) => toks, .Err(_) => return false }
+    let .Some(s) = last_of(toks, name) else { return false }
+    let (ops, from) = last_ops(src, toks, s)
+    for o in ops {
+        if o.kind != MOVE {
+            return false
+        }
+    }
+    from == s.from + 3
+}
+
+struct Color { start: u64, end: u64, hex: str, noted: bool }
+
+fn hex_of(part: [f64; 3]) -> str {
+    let out = "#"
+    for x in part {
+        let n = (bleedner.math.clamp(x, 0.0, 1.0) * 255.0).round().to_u64()
+        for digit in [n / 16, n % 16] {
+            out.push("0123456789abcdef"[digit..digit + 1])
+        }
+    }
+    out
+}
+
+fn color_in(src: str, toks: Vec<bleedner.lang.Token>, op: Span) -> Option<Color> {
+    let depth = 0i64
+    for i in op.from + 1..op.to {
+        if opens(toks[i].t) {
+            depth += 1
+        } else if closes(toks[i].t) {
+            depth -= 1
+        } else if depth == 1 && is_id(toks[i].t, "color") && is_sym(toks[i + 1].t, 61u8) {
+            let j = i + 2
+            let found = Color { start: toks[j].start, end: toks[j].end, hex: "", noted: false }
+            if toks[j].t is .Str(w) {
+                found.hex = bleedner.text.lower(w)
+                j += 1
+            } else if is_sym(toks[j].t, 40u8) {
+                let first = j
+                j += 1
+                if three_numbers(src, toks, mut j) is .Some(n) {
+                    for k in first + 1..j {
+                        found.noted = found.noted || src[toks[k - 1].end..toks[k].start].contains("#")
+                    }
+                    found.hex = hex_of([n[0].value, n[1].value, n[2].value])
+                    found.end = toks[j - 1].end
+                }
+            }
+            return if is_hex(found.hex) && (is_sym(toks[j].t, 44u8) || is_sym(toks[j].t, 41u8)) { .Some(found) } else { .None }
+        }
+    }
+    .None
+}
+
+pub fn is_hex(s: str) -> bool { bleedner.lang.hex(s).is_some() }
+
+fn color_of(src: str, name: str) -> Result<Color, str> {
+    let toks = bleedner.lang.lex(src)?
+    let .Some(s) = last_of(toks, name) else { return .Err(no_line(toks, name)) }
+    let line = toks[s.from].line
+    let why = "$name has no mat() with a plain color= in line $line: write it there first, as in mat(\"clay\", color=\"#c8443c\")"
+    if has_choice(toks, s) || defined(toks, "mat") > 0 {
+        return .Err(why)
+    }
+    let end = s.to
+    loop {
+        let .Some(pipe) = last_outside(toks, Span { from: s.from, to: end }) { t => is_sym(t, 124u8) } else { return .Err(why) }
+        let op = Span { from: pipe + 1, to: end }
+        let word = match toks[op.from].t { .Id(w) => w.clone(), _ => "" }
+        if bleedner.text.among(word, " mat material ") {
+            return match color_in(src, toks, op) {
+                .Some(c) => if c.noted { .Err("the color= of $name has a note (#) inside its ( ) in line ${toks[op.from].line}: move the note out first") } else { .Ok(c) },
+                .None => .Err(why),
+            }
+        }
+        if word == "color" {
+            return .Err("color() in line $line gives $name its colour: write mat(..., color=\"#c8443c\") in its place first")
+        }
+        if op.to == op.from + 1 && !bleedner.text.among(word, " flat smooth ") {
+            return .Err("$name gets its look from $word in line $line: change the colour there")
+        }
+        end = pipe
+    }
+}
+
+pub fn color_now(src: str, name: str) -> Result<str, str> {
+    match color_of(src, name) { .Ok(c) => .Ok(c.hex.clone()), .Err(e) => .Err(e.clone()) }
+}
+
+pub fn recolored(src: str, name: str, hex: str) -> Result<str, str> {
+    let c = color_of(src, name)?
+    let quote = if src.byte(c.start) == 39u8 { "'" } else { "\"" }
+    .Ok(changed(src, [Change { start: c.start, end: c.end, text: "$quote$hex$quote" }]))
 }
 
 fn names_a_look(toks: Vec<bleedner.lang.Token>, i: u64) -> bool {
@@ -320,6 +783,20 @@ fn uses(toks: Vec<bleedner.lang.Token>, s: Span, name: str) -> bool {
         }
     }
     false
+}
+
+fn goes_on(toks: Vec<bleedner.lang.Token>, s: Span, name: str) -> bool {
+    let counting = false
+    for i in s.from + 2..s.to {
+        if is_id(toks[i].t, "for") {
+            counting = true
+        } else if is_id(toks[i].t, "in") {
+            counting = false
+        } else if counting && is_id(toks[i].t, name) {
+            return false
+        }
+    }
+    uses(toks, s, name)
 }
 
 fn past_spaces(src: str, at: u64) -> u64 {
@@ -386,22 +863,40 @@ fn end_before(toks: Vec<bleedner.lang.Token>, s: Span) -> u64 {
     end
 }
 
-pub fn removed(src: str, name: str) -> Result<str, str> {
+pub fn removed(src: str, names: Vec<str>) -> Result<str, str> {
     let toks = bleedner.lang.lex(src)?
-    let changes: Vec<Change> = Vec.new()
-    for s in statements(toks) {
-        if gives(toks, s, name) {
-            let start = toks[s.from].start
-            let .Some(head) = head_of(src, end_before(toks, s), start) else {
-                return .Err("where line ${toks[s.from].line} begins is not clear: take $name out by hand")
-            }
-            changes.push(taken_out(src, head, start, toks[s.to - 1].end))
-        } else if uses(toks, s, name) {
-            return .Err("$name is used in line ${toks[s.from].line}: take it out there first")
+    for name in names {
+        if last_of(toks, name).is_none() {
+            return .Err(no_line(toks, name))
         }
     }
-    if changes.is_empty() {
-        return .Err(no_line(toks, name))
+    let changes: Vec<Change> = Vec.new()
+    let made: Vec<str> = Vec.new()
+    for s in statements(toks) {
+        let own = ""
+        let used = ""
+        for name in names {
+            if gives(toks, s, name) {
+                if made.contains(name) && !goes_on(toks, s, name) {
+                    return .Err("line ${toks[s.from].line} gives the name $name anew, so not all of its lines make this part: take it out by hand")
+                }
+                own = name.clone()
+                made.push(name.clone())
+            } else if gives_with_others(toks, s, name) {
+                return .Err("$name is made together with others in line ${toks[s.from].line}: take it out by hand")
+            } else if used.is_empty() && uses(toks, s, name) {
+                used = name.clone()
+            }
+        }
+        if !own.is_empty() {
+            let start = toks[s.from].start
+            let .Some(head) = head_of(src, end_before(toks, s), start) else {
+                return .Err("where line ${toks[s.from].line} begins is not clear: take $own out by hand")
+            }
+            changes.push(taken_out(src, head, start, toks[s.to - 1].end))
+        } else if !used.is_empty() {
+            return .Err("$used is used in line ${toks[s.from].line}: take it out there first")
+        }
     }
     .Ok(changed(src, changes))
 }
@@ -602,7 +1097,7 @@ fn shifted(src: str, x: f64, y: f64, z: f64, digits: u64) -> str {
 }
 
 fn without(src: str) -> str {
-    match removed(src, "a") { .Ok(s) => s, .Err(e) => "! $e" }
+    match removed(src, ["a"]) { .Ok(s) => s, .Err(e) => "! $e" }
 }
 
 fn twice(src: str) -> str {
@@ -691,6 +1186,182 @@ test "a part is written once more" {
     assert twice("a = box(1)") == "a = box(1)\na3 = box(1)"
     assert twice("a = box(1); b = 2") == "a = box(1); a3 = box(1); b = 2"
     assert twice("a = box(1)\na = a | flat()").contains("line 2")
+}
+
+fn reformed(src: str, kind: u64, by: [f64; 3], about: [f64; 3]) -> str {
+    let c = bleedner.math.v3(about[0], about[1], about[2])
+    match reshaped(src, "a", kind, bleedner.math.v3(by[0], by[1], by[2]), c, c, 5e-4) { .Ok(s) => s, .Err(e) => "! $e" }
+}
+
+test "a turn changes the rot() that is there or adds one" {
+    assert reformed("a = box(1) # it\n", TURN, [0.0, 0.0, 30.0], [0.0, 0.0, 0.5]) == "a = box(1) | rot(0,0,30) # it\n"
+    assert reformed("a = box(1, at=(1,0,0))", TURN, [0.0, 0.0, 30.0], [1.0, 0.0, 0.0]) == "a = box(1, at=(1,0,0)) | rot(0,0,30, origin=(1,0,0))"
+    assert reformed("a = box(1) | move(2,0,0)", TURN, [0.0, 0.0, 30.0], [2.0, 0.0, 0.0]) == "a = box(1) | rot(0,0,30) | move(2,0,0)"
+    assert reformed("a = box(1) | move(2,0,0) | mat(\"wood\")", TURN, [0.0, 0.0, 30.0], [2.0, 0.0, 0.0]) == "a = box(1) | move(2,0,0) | mat(\"wood\") | rot(0,0,30, origin=(2,0,0))"
+    assert reformed("a = box(1) | rot( 0, 0,30 ) | mat(\"x\") | move(2,0,0)", TURN, [0.0, 0.0, 15.0], [2.0, 0.0, 0.0]) == "a = box(1) | rot( 0, 0,45 ) | mat(\"x\") | move(2,0,0)"
+    assert reformed("a = box(1) | rot(90)", TURN, [0.0, 0.0, 15.0], [0.0, 0.0, 0.0]) == "a = box(1) | rot(90,0,15)"
+    assert reformed("a = box(1) | rot(0,0,350)", TURN, [0.0, 0.0, 20.0], [0.0, 0.0, 0.0]) == "a = box(1) | rot(0,0,10)"
+    assert reformed("a = box(1) | rot(0,0,90, origin=(1,0,0)) | scale(2)", TURN, [0.0, 0.0, 90.0], [2.0, 0.0, 0.0]) == "a = box(1) | rot(0,0,180, origin=(1,0,0)) | scale(2)"
+    assert reformed("a = box(1) | rot(0,0,k)", TURN, [30.0, 0.0, 0.0], [0.0, 0.0, 0.0]) == "a = box(1) | rot(0,0,k) | rot(30,0,0)"
+    assert reformed("a = b if 1 else c", TURN, [30.0, 0.0, 0.0], [0.0, 0.0, 0.0]) == "a = (b if 1 else c) | rot(30,0,0)"
+    assert reformed("def rot(p, x) = p\na = box(1)", TURN, [30.0, 0.0, 0.0], [0.0, 0.0, 0.0]).contains("rot() of its own in line 1")
+}
+
+test "a turn elsewhere than about the old origin moves too" {
+    assert reformed("a = box(1, at=(2,0,0)) | rot(0,0,90)", TURN, [0.0, 0.0, 90.0], [0.0, 2.0, 0.0]) == "a = box(1, at=(2,0,0)) | rot(0,0,180) | move(2,2,0)"
+    assert reformed("a = box(1, at=(2,0,0)) | rot(0,0,90) | move(1,1,1)", TURN, [0.0, 0.0, 90.0], [1.0, 3.0, 1.0]) == "a = box(1, at=(2,0,0)) | rot(0,0,180) | move(3,3,1)"
+}
+
+test "a scale goes along the axes of the part" {
+    assert reformed("a = box(1)", SCALE, [1.5, 1.5, 1.5], [0.0, 0.0, 0.0]) == "a = box(1) | scale(1.5)"
+    assert reformed("a = box(1)", SCALE, [1.5, 1.0, 1.0], [0.0, 0.0, 0.5]) == "a = box(1) | scale(1.5,1,1)"
+    assert reformed("a = box(1)", SCALE, [1.0, 1.0, 2.0], [0.0, 0.0, 0.5]) == "a = box(1) | scale(1,1,2, origin=(0,0,0.5))"
+    assert reformed("a = box(1) | scale(2)", SCALE, [1.5, 1.0, 1.0], [0.0, 0.0, 0.0]) == "a = box(1) | scale(3,2,2)"
+    assert reformed("a = box(1) | scale(1.3) | rot(0,0,30) | move(1,0,0)", SCALE, [1.1, 1.1, 1.1], [1.0, 0.0, 0.0]) == "a = box(1) | scale(1.43) | rot(0,0,30) | move(1,0,0)"
+    assert reformed("a = box(1) | rot(0,0,30) | move(1,0,0)", SCALE, [1.5, 1.0, 1.0], [1.0, 0.0, 0.0]) == "a = box(1) | scale(1.5,1,1) | rot(0,0,30) | move(1,0,0)"
+    assert reformed("a = box(1) | rot(0,0,30) | scale(2)", SCALE, [1.5, 1.0, 1.0], [0.0, 0.0, 0.0]) == "a = box(1) | scale(1.5,1,1) | rot(0,0,30) | scale(2)"
+}
+
+fn Dice.some_turn(mut d: Dice) -> f64 { d.below(25).to_f64() * 15.0 - 180.0 }
+
+fn apart(a: bleedner.math.Mat, b: bleedner.math.Mat) -> f64 {
+    let most = 0.0
+    for i in 0..12u64 {
+        most = bleedner.math.fmax(most, (a.m[i] - b.m[i]).abs())
+    }
+    most
+}
+
+test "random chains end where they should" {
+    let d = Dice { state: 11 }
+    for _ in 0..4000 {
+        let src = "a = box(1)"
+        for _ in 0..d.below(5) {
+            src.push(match d.below(5) {
+                0 => " | move(${d.below(9)},-${d.below(4)},0.5)",
+                1 => " | rot(${d.some_turn()},${d.some_turn()},${d.some_turn()})",
+                2 => " | rot(0,0,${d.some_turn()}, origin=(1,0.5,-2))",
+                3 => d.one([" | scale(2)", " | scale(1,2,0.5)", " | scale(0.5, origin=(1,1,1))"]),
+                _ => " | mat(\"wood\")",
+            })
+        }
+        let old = ops_of(src, "a")
+        let about = bleedner.math.v3(d.below(5).to_f64() - 2.0, 0.25, d.below(3).to_f64())
+        let mid = placed_by(src, "a").point(bleedner.math.V3.zero())
+        let k = d.below(3)
+        let kind = if d.below(2) == 0 { TURN } else { SCALE }
+        let by = if kind == TURN { bleedner.math.AXES[k].mul(d.some_turn()) } else if d.below(2) == 0 { bleedner.math.V3.splat(1.5) } else { bleedner.math.V3.splat(1.0).add(bleedner.math.AXES[k]) }
+        let want = form(kind, by, about, own_axes(src, "a")).mul(together(old, old.len()))
+        let new = match reshaped(src, "a", kind, by, about, mid, 1e-7) { .Ok(s) => s, .Err(e) => "! $e" }
+        assert apart(placed_by(new, "a"), want) < 2e-3
+        assert ops_of(new, "a").len() <= old.len() + 1
+    }
+}
+
+fn colored(src: str) -> str { match recolored(src, "a", "#102030") { .Ok(s) => s, .Err(e) => "! $e" } }
+
+test "a plain colour is changed where it stands" {
+    assert colored("a = box(1) | mat(\"clay\", color=(0.8, 0.2,0.1), roughness=1) | move(1,0,0) # it") == "a = box(1) | mat(\"clay\", color=\"#102030\", roughness=1) | move(1,0,0) # it"
+    assert colored("a = box(1) | mat('clay', color='#AABBCC')") == "a = box(1) | mat('clay', color='#102030')"
+    assert colored("a = box(1) | mat(color=\"#aabbcc\") | mat(color=\"#112233\")") == "a = box(1) | mat(color=\"#aabbcc\") | mat(color=\"#102030\")"
+    for src in ["a = box(1)", "a = box(1) | mat(\"clay\")", "a = box(1) | mat(\"clay\", color=c)", "a = box(1) | mat(\"clay\", color=(1,0,0,0.5))", "a = box(1) | mat(\"clay\", color=(0.1,0.2,0.3*k))", "a = box(1) | mat(\"clay\", color=(0.1,0.2,0.3) if k else d)", "a = b if k else c | mat(color=\"#112233\")"] {
+        assert colored(src).contains("no mat() with a plain color= in line 1")
+    }
+    assert colored("a = box(1) | mat(color=\"#112233\") | _skin").contains("its look from _skin")
+    assert colored("a = box(1) | mat(color=\"#112233\") | color(1,0,0)").contains("color() in line 1")
+    assert color_now("a = box(1) | mat(\"x\", color=(1,0.5,0))", "a") == .Ok("#ff8000")
+}
+
+test "a note inside the numbers stays" {
+    assert reformed("a = box(1) | rot(10, # pitch\n20)", TURN, [0.0, 0.0, 30.0], [0.0, 0.0, 0.0]) == "a = box(1) | rot(10, # pitch\n20,30)"
+    assert reformed("a = box(1) | scale(2 # big\n)", SCALE, [1.5, 1.0, 1.0], [0.0, 0.0, 0.0]) == "a = box(1) | scale(3,2,2 # big\n)"
+    assert reformed("a = box(1) | scale(2, # wide\r\n3)", SCALE, [1.0, 1.0, 2.0], [0.0, 0.0, 0.0]) == "a = box(1) | scale(2, # wide\r\n3,2)"
+    assert colored("a = box(1) | mat(color=(1, # red\n0,0))").contains("has a note (#) inside")
+    assert colored("a = box(1) | mat(color=( # red\n1,0,0))").contains("has a note (#) inside")
+    assert colored("a = box(1) | mat(\"x # y\", # look\n color=(1,0,0), # red\n roughness=1)") == "a = box(1) | mat(\"x # y\", # look\n color=\"#102030\", # red\n roughness=1)"
+}
+
+test "a scale is written as it was typed" {
+    assert reformed("a = box(1)", SCALE, [0.000001, 1.0, 1.0], [0.0, 0.0, 0.0]) == "a = box(1) | scale(0.000001,1,1)"
+    assert reformed("a = box(1)", SCALE, [1.000001, 1.000001, 1.000001], [0.0, 0.0, 0.0]) == "a = box(1) | scale(1.000001)"
+    assert reformed("a = box(1) | scale(2)", SCALE, [1.000001, 1.000001, 1.000001], [0.0, 0.0, 0.0]) == "a = box(1) | scale(2.000002)"
+    assert reformed("a = box(1) | scale(1.000001)", SCALE, [2.0, 2.0, 2.0], [0.0, 0.0, 0.0]) == "a = box(1) | scale(2.000002)"
+    assert reformed("a = box(1) | scale(1.1021)", SCALE, [1.11, 1.11, 1.11], [0.0, 0.0, 0.0]) == "a = box(1) | scale(1.22333)"
+    assert reformed("a = box(1) | scale(0.00001)", SCALE, [1e-9, 1e-9, 1e-9], [0.0, 0.0, 0.0]).contains("too small")
+    assert reformed("a = box(1)", TURN, [0.0, 0.0, 0.00000001], [0.0, 0.0, 0.0]) == "a = box(1) | rot(0,0,0.00000001)"
+}
+
+test "a name that stands for something else too is not taken out" {
+    for src in ["a = box(1)\na = 42", "a = 42\na = box(1)", "a = box(1); a = box(2)", "a = box(1)\na = join([box(1, at=(a,0,0)) for a in range(2)])"] {
+        assert without(src).contains("gives the name a anew")
+    }
+    assert without("a = 2\na = box(a)\nb = 1") == "b = 1"
+}
+
+test "a part made together with others is left alone" {
+    for left in ["a, b", "b, a", "(a, b)", "[b, a]"] {
+        let src = "$left = split(m)\nc = 1\n"
+        assert shifted(src, 1.0, 0.0, 0.0, 0).contains("made together with others in line 1")
+        assert without("a = box(1)\n$src").contains("made together with others in line 2")
+        assert twice("a = box(1)\n$src").contains("made together with others in line 2")
+        assert reformed("a = box(1)\n$src", TURN, [0.0, 0.0, 30.0], [0.0, 0.0, 0.0]).contains("made together with others in line 2")
+        assert shifted("${src}a = a | move(0,0,0)", 1.0, 0.0, 0.0, 0) == "${src}a = a | move(1,0,0)"
+        assert without("${src}a = a | move(0,0,0)").contains("made together with others in line 1")
+    }
+    assert twice("a = box(1)\na2, a3 = split(m)") == "a = box(1)\na4 = box(1)\na2, a3 = split(m)"
+}
+
+test "functions, strings and ; in brackets stay whole" {
+    let def = "def f(x) = { q = box(x); # one; two\r\n q | flat() }"
+    assert without("$def; a = f(1); b = 2") == "$def; b = 2"
+    assert without("$def\r\na = f(1)") == "$def\r\n"
+    assert twice("$def\r\na = text3d('# \"; ') # it") == "$def\r\na = text3d('# \"; ') # it\r\na3 = text3d('# \"; ')"
+    assert without("a = box(1)\ndef g(x) = { y = a; y }").contains("used in line 2")
+}
+
+fn Dice.noted(mut d: Dice) -> str {
+    let s = "box(1)"
+    for _ in 0..1 + d.below(3) {
+        let (p, q, r) = (d.inside(), d.inside(), d.inside())
+        s.push(match d.below(4) {
+            0 => " | rot($p${d.below(90)}$q,$r${d.below(90)}$q)",
+            1 => " | scale($p${1 + d.below(3)}$q)",
+            2 => " | mat(\"x # ;\"$p, color=($q 1,$r 0,0$p))",
+            _ => " | scale($p${1 + d.below(3)}$q, 2$r, 0.5, origin=(1,$p 0,0))",
+        })
+    }
+    s
+}
+
+test "random turns, scales and colours lose nothing" {
+    let d = Dice { state: 23 }
+    let (shaped, tinted) = (0u64, 0u64)
+    for _ in 0..2000 {
+        let src = "${d.script().replace("a", "z")}\na${d.gap()}= ${d.noted()}${d.comment()}\r\nb, c = split(a)${d.one(["", "\n", " # end"])}"
+        let zero = bleedner.math.V3.zero()
+        let kind = if d.below(2) == 0 { TURN } else { SCALE }
+        let by = if kind == TURN { bleedner.math.v3(0.0, 0.0, 30.0) } else { bleedner.math.v3(1.5, 1.0, 1.0) }
+        if reshaped(src, "a", kind, by, zero, zero, 1e-4) is .Ok(new) {
+            assert pieces(new, "a") == pieces(src, "a")
+            assert comments(new, 0, new.len()) == comments(src, 0, src.len())
+            shaped += 1
+        }
+        if recolored(src, "a", "#102030") is .Ok(new) {
+            assert pieces(new, "a") == pieces(src, "a")
+            assert comments(new, 0, new.len()) == comments(src, 0, src.len())
+            tinted += 1
+        }
+        assert removed(src, ["a"]).is_err()
+    }
+    assert shaped > 1000 && tinted > 50
+}
+
+test "several parts are taken out at once" {
+    let src = "a = box(1)\nb = a | move(1,0,0)\nc = box(2)\n"
+    assert removed(src, ["a", "b"]) == .Ok("c = box(2)\n")
+    assert told(removed(src, ["a", "c"])).contains("a is used in line 2")
+    assert made_from(src, "b", ["a", "b"]) == "a" && moves_along(src, "b") && made_from(src, "b", ["b", "c"]) == ""
+    assert !moves_along("a = box(1)\nb = a | rot(0,0,9)", "b")
 }
 
 fn told<T>(r: Result<T, str>) -> str { match r { .Ok(_) => "", .Err(e) => e.clone() } }
@@ -789,7 +1460,7 @@ fn Dice.script(mut d: Dice) -> str {
         }
         out.push(d.gap())
         let name = if i == at { "a" } else { "p$i" }
-        out.push(if i == at || d.below(2) == 0 { "$name${d.gap()}=${d.inside()}${d.part()}" } else { d.one(["light(\"sun\", dir=(0,0,-1))", "k = [1, # a\r\n 2]", "def f(x) = x + 1", "q = 'x # a; y'", "units(\"m\")"]) })
+        out.push(if i == at || d.below(2) == 0 { "$name${d.gap()}=${d.inside()}${d.part()}" } else { d.one(["light(\"sun\", dir=(0,0,-1))", "k = [1, # a\r\n 2]", "def f(x) = x + 1", "q = 'x # a; y'", "units(\"m\")", "u$i, v$i = split(box(1))", "def g$i(x) = { q = x; # in; side\r\n q }"]) })
         out.push(d.gap())
         if i + 1 < n {
             out.push(if d.below(3) == 0 { d.one([";", "; ", ";;", ";\n"]) } else { "${d.comment()}${d.break()}" })
@@ -857,7 +1528,7 @@ test "random scripts keep every other byte" {
         assert pieces(more, name) == pieces(src, name)
         assert comments(more, 0, more.len()).len() >= comments(src, 0, src.len()).len()
         assert name == "a2" && pieces(more, "").len() == pieces(src, "").len() + 1
-        match removed(src, "a") {
+        match removed(src, ["a"]) {
             .Ok(less) => {
                 assert pieces(less, "") == others
                 let (start, end) = place_of(src, "a")

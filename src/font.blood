@@ -1,4 +1,4 @@
-// Letters from a TrueType font file (.ttf, .ttc and the .otf files that have such outlines), as loops for text3d(). The
+// Letters from a TrueType or OpenType font file (.ttf, .otf, .ttc), as loops for text3d(); src/cff.blood reads PostScript outlines. The
 // file may be broken or made to do harm: what is past its end reads as 0, and how many points, parts and pairs are looked
 // at is limited.
 
@@ -13,6 +13,7 @@ pub struct Font {
     cmap: u64,
     kern: u64,
     gpos: u64,
+    cff: Option<bleedner.cff.Cff>,
     /// Whether `loca` has 4 bytes for each glyph, how many glyphs there are, and how many of them have a width.
     wide: bool,
     glyphs: u64,
@@ -54,16 +55,19 @@ fn table(b: [u8], at: u64, tag: u64) -> u64 {
     0
 }
 
-pub fn read(move data: Vec<u8>) -> Result<Font, str> {
+pub fn read(move data: Vec<u8>, number: u64 = 1) -> Result<Font, str> {
     let b: [u8] = data
-    // A collection has several fonts: the first.
-    let at = if bleedner.uv.be(b, 0) == 0x74746366 { bleedner.uv.be(b, 12) } else { 0 }
+    let many = if bleedner.uv.be(b, 0) == 0x74746366 { bleedner.uv.be(b, 8) } else { 1 }
+    if number == 0 || number > many {
+        return .Err(bleedner.text.cat3(": the file has ", many, if many == 1 { " font: leave out the #" } else { " fonts: #1 is the first" }))
+    }
+    let at = if bleedner.uv.be(b, 0) == 0x74746366 { bleedner.uv.be(b, 8 + number * 4) } else { 0 }
     let kind = bleedner.uv.be(b, at)
     if kind == 0x774f4632 || kind == 0x774f4646 {
-        return .Err(bleedner.text.st(": a web font (WOFF) is packed: text3d() needs the .ttf file"))
+        return .Err(bleedner.text.st(": a web font (WOFF) is packed: text3d() needs the .ttf or .otf file"))
     }
     if kind != 0x00010000 && kind != 0x74727565 && kind != 0x4f54544f {
-        return .Err(bleedner.text.st(": not a TrueType font"))
+        return .Err(bleedner.text.st(": not a TrueType or OpenType font"))
     }
     let head = table(b, at, 0x68656164)
     let hhea = table(b, at, 0x68686561)
@@ -75,14 +79,12 @@ pub fn read(move data: Vec<u8>) -> Result<Font, str> {
         cmap: 0,
         kern: table(b, at, 0x6b65726e),
         gpos: table(b, at, 0x47504f53),
+        cff: .None,
         wide: u16(b, head + 50) != 0,
         glyphs: u16(b, table(b, at, 0x6d617870) + 4),
         widths: u16(b, hhea + 34),
         cap: 0.0,
         line: i16(b, hhea + 4) - i16(b, hhea + 6) + i16(b, hhea + 8),
-    }
-    if f.glyf == 0 && table(b, at, 0x43464620) + table(b, at, 0x43464632) > 0 {
-        return .Err(bleedner.text.st(": its letters are PostScript outlines, which text3d() does not read: take the .ttf file of this font"))
     }
     // The best of its lists of characters: all of Unicode, or else the first 65536.
     let cmap = table(b, at, 0x636d6170)
@@ -92,7 +94,7 @@ pub fn read(move data: Vec<u8>) -> Result<Font, str> {
         let e = cmap + 4 + i * 8
         let sub = cmap + bleedner.uv.be(b, e + 4)
         let form = u16(b, sub)
-        let worth = if u16(b, e) == 1 { 0u64 } else if form == 12 { 2u64 } else if form == 4 { 1u64 } else { 0u64 }
+        let worth = if u16(b, e) == 1 { 0u64 } else if form == 12 { if u16(b, e + 2) >= 4 { 3u64 } else { 2u64 } } else if form == 4 { 1u64 } else { 0u64 }
         if worth > best {
             best = worth
             f.cmap = sub
@@ -100,13 +102,35 @@ pub fn read(move data: Vec<u8>) -> Result<Font, str> {
         i += 1
     }
     let units = u16(b, head + 18)
-    if head == 0 || hhea == 0 || f.glyf == 0 || f.loca == 0 || f.hmtx == 0 || f.cmap == 0 || f.widths == 0 || units == 0 {
+    let post = table(b, at, 0x43464620)
+    if f.glyf == 0 && post > 0 {
+        f.cff = bleedner.cff.read(b, post, units.to_f64())
+        if f.cff.is_none() {
+            return .Err(bleedner.text.st(": its PostScript outlines (CFF) are broken or cut short"))
+        }
+    } else if f.glyf == 0 && table(b, at, 0x43464632) > 0 {
+        return .Err(bleedner.text.st(": a variable font with PostScript outlines (CFF2), which text3d() does not read: take the file of one weight, such as its Regular.otf"))
+    }
+    if head == 0 || hhea == 0 || f.cff.is_none() && (f.glyf == 0 || f.loca == 0) || f.hmtx == 0 || f.cmap == 0 || f.widths == 0 || units == 0 {
         return .Err(bleedner.text.st(": the font is broken or cut short"))
     }
     f.data = data
     // By an H, which has no round top; fonts of signs have none.
-    let h = f.place(f.glyph(72u32)).0
-    f.cap = if h > 0 && f.glyph(72u32) > 0 { i16(f.data, h + 8) } else { 0.0 }
+    let g = f.glyph(72u32)
+    if f.cff.is_some() {
+        let h: Vec<Vec<(f64, f64)>> = Vec.new()
+        let left = MOST
+        if g > 0 && f.outline(g, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0, 1.0, mut left, mut h) {
+            for l in h {
+                for q in l {
+                    f.cap = bleedner.math.fmax(f.cap, q.1)
+                }
+            }
+        }
+    } else {
+        let h = f.place(g).0
+        f.cap = if h > 0 && g > 0 { i16(f.data, h + 8) } else { 0.0 }
+    }
     if f.cap <= 0.0 {
         f.cap = units.to_f64() * 0.7
     }
@@ -343,6 +367,15 @@ fn Font.loops(f: Font, g: u64, m: [f64; 6], segs: f64, deep: u64, mut left: u64,
     }
 }
 
+@inline(never)
+fn Font.outline(f: Font, g: u64, m: [f64; 6], segs: f64, near: f64, mut left: u64, mut out: Vec<Vec<(f64, f64)>>) -> bool {
+    if f.cff is .Some(c) {
+        return c.loops(f.data, g, m, segs, near, mut left, mut out)
+    }
+    f.loops(g, m, segs, 0, mut left, mut out)
+    true
+}
+
 /// Which place `g` has in the list of glyphs at `t`, or `NO`.
 const NO: u64 = std.u64.MAX
 @inline(never)
@@ -548,6 +581,12 @@ fn tangled(ls: [Vec<(f64, f64)>], most: u64, mut looks: u64) -> bool {
     false
 }
 
+fn letter(c: u32) -> str {
+    let s = ""
+    std.text.push_scalar(mut s, c)
+    s
+}
+
 /// The outlines of `text`, its capitals `size` tall, in the middle of each line and of all lines: loops with the inside on
 /// their left, of `segs` pieces for a quarter turn. `\n` begins a new line.
 @inline(never)
@@ -564,27 +603,28 @@ pub fn Font.write(f: Font, text: str, size: f64, segs: f64) -> Result<Vec<Vec<(f
     let row: f64 = 0.0
     for l in text.split("\\n") {
         // First how wide the line is.
-        let gs: Vec<(u64, f64)> = Vec.new()
-        let x = 0.0
+        let gs: Vec<(u64, f64, u32)> = Vec.new()
+        let x: f64 = 0.0
         let last = NO
-        for c in l.chars() {
+        for c: u32 in l.chars() {
             let g = f.glyph(c)
             if g == 0 {
-                let what = ""
-                std.text.push_scalar(mut what, c)
-                return .Err(bleedner.text.cat3("text3d: the font has no '", what, "'"))
+                let more = if c >= 0x2e80 && c < 0xfb00 || c >= 0x20000 && c < 0x40000 { ": take a font made for this language, such as NotoSansCJK-Regular.ttc for Japanese" } else { "" }
+                return .Err(bleedner.text.cat4("text3d: the font has no '", letter(c), "'", bleedner.text.st(more)))
             }
             if last != NO {
                 x += f.nearer(pairs, last, g)
             }
-            gs.push((g, x))
+            gs.push((g, x, c))
             x += f.width(g)
             last = g
         }
         let y = ((rows - 1.0) * 0.5 - row) * f.line - f.cap * 0.5
-        for (g, at) in gs {
+        for (g, at, c) in gs {
             let from = all.len()
-            f.loops(g, [k, 0.0, 0.0, k, (at - x * 0.5) * k, y * k], segs, 0, mut left, mut all)
+            if !f.outline(g, [k, 0.0, 0.0, k, (at - x * 0.5) * k, y * k], segs, size * 0.16 / (segs * segs), mut left, mut all) {
+                return .Err(bleedner.text.cat3("text3d: the outline of '", letter(c), "' in this font is broken or of an old kind that text3d() does not read: take another font"))
+            }
             if tangled(all[from..all.len()], 1000, mut looks) {
                 return .Err(bleedner.text.st("text3d: the lines of a letter in this font cross each other too often"))
             }
@@ -600,4 +640,178 @@ pub fn Font.write(f: Font, text: str, size: f64, segs: f64) -> Result<Vec<Vec<(f
     }
     // Strokes that overlap are one, and what goes round the other way is a hole.
     .Ok(bleedner.flat.r#region(all, Vec.new(), bleedner.flat.JOIN))
+}
+
+const FOLDERS_DEEP: u64 = 7
+const FOLDERS: u64 = 4000
+const FILES: u64 = 50000
+const ALIKE: f64 = 0.5
+
+pub fn numbered(path: str) -> (str, u64) {
+    let n = bleedner.text.after(path, 35u8)
+    if n.is_empty() || n.len() > 4 || n.len() + 1 >= path.len() {
+        return (path.clone(), 1)
+    }
+    let file = path[0..path.len() - n.len() - 1]
+    match bleedner.text.parse_usize(n) {
+        .Some(k) if bleedner.cli.kind(file, bleedner.cli.FONTS) < 99 => (file.clone(), k),
+        _ => (path.clone(), 1),
+    }
+}
+
+@inline(never)
+pub fn folders() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let out: Vec<str> = Vec.new()
+    if std.os.windows() {
+        let own = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        if !own.is_empty() {
+            out.push(std.path.join(own.replace("\\", "/"), "Microsoft/Windows/Fonts"))
+        }
+        out.push(std.path.join((std.sys.Env.var("WINDIR") ?? "C:/Windows").replace("\\", "/"), "Fonts"))
+        return out
+    }
+    if std.os.macos() {
+        if home.starts_with("/") {
+            out.push(std.path.join(home, "Library/Fonts"))
+        }
+        out.push("/Library/Fonts")
+        out.push("/System/Library/Fonts")
+        return out
+    }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if data.starts_with("/") {
+        out.push(std.path.join(data, "fonts"))
+    } else if home.starts_with("/") {
+        out.push(std.path.join(home, ".local/share/fonts"))
+    }
+    if home.starts_with("/") {
+        out.push(std.path.join(home, ".fonts"))
+    }
+    out.push("/usr/local/share/fonts")
+    out.push("/usr/share/fonts")
+    out
+}
+
+@inline(never)
+fn leaf(path: str) -> str {
+    let s = path.replace("\\", "/")
+    bleedner.text.lower(bleedner.text.leaf(s))
+}
+
+@inline(never)
+fn plain(name: str) -> Vec<u8> {
+    let end = if bleedner.cli.kind(name, bleedner.cli.FONTS) < 99 { name.len() - 4 } else { name.len() }
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < end && out.len() < 100 {
+        let c = name.byte(i)
+        if c >= 128u8 || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' {
+            out.push(c)
+        }
+        i += 1
+    }
+    out
+}
+
+@inline(never)
+fn alike(a: [u8], b: [u8]) -> f64 {
+    if a.len() < 3 || b.len() < 3 {
+        return 0.0
+    }
+    let same = 0u64
+    let i = 0u64
+    while i + 3 <= a.len() {
+        let j = 0u64
+        while j + 3 <= b.len() {
+            if a[i] == b[j] && a[i + 1] == b[j + 1] && a[i + 2] == b[j + 2] {
+                same += 1
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+    2.0 * same.to_f64() / (a.len() + b.len() - 4).to_f64()
+}
+
+@inline(never)
+fn near(path: str, folders: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let want = leaf(path)
+    let short = plain(want)
+    let best: Vec<(f64, str)> = Vec.new()
+    let (seen, files) = (0u64, 0u64)
+    for root in folders {
+        let open: Vec<(str, u64)> = Vec.new()
+        open.push((root.clone(), 0))
+        while seen < FOLDERS && files < FILES {
+            let .Some(at) = open.try_pop() else { break }
+            let (dir, deep) = at
+            seen += 1
+            let list: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+            let .Ok(all) = list else { continue }
+            let inner: Vec<(str, u64)> = Vec.new()
+            for e in all {
+                files += 1
+                if files > FILES {
+                    break
+                }
+                let font = bleedner.cli.kind(e.name, bleedner.cli.FONTS) < 99
+                if !font || e.kind == std.sys.FileKind.Dir {
+                    if deep < FOLDERS_DEEP && (e.kind == std.sys.FileKind.Dir || e.kind == std.sys.FileKind.Symlink) {
+                        inner.push((std.path.join(dir, e.name), deep + 1))
+                    }
+                    continue
+                }
+                let name = bleedner.text.lower(e.name)
+                let score = if name == want { 2.0 } else { alike(short, plain(name)) }
+                if score < ALIKE {
+                    continue
+                }
+                let k = 0u64
+                let known = false
+                for (s, p) in best {
+                    known = known || leaf(p) == name
+                    if s >= score {
+                        k += 1
+                    }
+                }
+                if !known && k < 3 {
+                    let _ = try best.insert(k, (score, std.path.join(dir, e.name)))
+                    best.truncate(3)
+                }
+            }
+            while inner.try_pop() is .Some(d) {
+                open.push(d)
+            }
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    for (_, p) in move best {
+        out.push(p)
+    }
+    out
+}
+
+@inline(never)
+pub fn found(name: str, folders: [str]) -> str needs { std.sys.Fs } {
+    let there = try { std.sys.Fs.exists(name)? } catch { std.sys.IoError { .. } => false }
+    if there || name.contains("/") || name.contains("\\") {
+        return name.clone()
+    }
+    for p in near(name, folders) {
+        if leaf(p) == leaf(name) {
+            return p.clone()
+        }
+    }
+    name.clone()
+}
+
+@inline(never)
+pub fn instead(name: str, folders: [str]) -> str needs { std.sys.Fs } {
+    let out = ""
+    for p in near(name, folders) {
+        bleedner.text.put4(mut out, bleedner.text.st(if out.is_empty() { ". Fonts like it here: font=\"" } else { ", \"" }), p.clone(), "\"", "")
+    }
+    out
 }

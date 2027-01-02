@@ -4566,6 +4566,21 @@ pub fn Grid.first(g: Grid, lo: bleedner.math.V3, hi: bleedner.math.V3, f: u64 ->
     std.u64.MAX
 }
 
+/// How many entries a query of lo..hi looks at: with boxes that lie over each other far more than it finds.
+@inline(never)
+pub fn Grid.work(g: Grid, lo: bleedner.math.V3, hi: bleedner.math.V3, pad: f64) -> u64 {
+    let (x0, y0, z0) = g.coord(lo.sub(bleedner.math.V3.splat(pad)))
+    let (x1, y1, z1) = g.coord(hi.add(bleedner.math.V3.splat(pad)))
+    let n = 0u64
+    for z in z0..z1 + 1 {
+        for y in y0..y1 + 1 {
+            let c = (z * g.n.1 + y) * g.n.0 + x0
+            n += g.start[c + (x1 - x0) + 1] - g.start[c] + 1
+        }
+    }
+    n
+}
+
 /// The same boxes once each, in cell order.
 @inline(never)
 pub fn Grid.candidates(mut g: Grid, lo: bleedner.math.V3, hi: bleedner.math.V3, pad: f64, mut out: Vec<u32>) {

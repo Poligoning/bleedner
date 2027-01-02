@@ -104,6 +104,9 @@ class Mcp(unittest.TestCase):
             bad, t, _ = v.call("check", **a); s.assertTrue(bad); s.assertIn(word, t)
         s.assertEqual(os.listdir(s.d), ["p.pipe"])
 
+    def test_agents_hear_what_looks_wrong(s):
+        v = s.server(); loose = "a = box(1,1,10,z0=0)\nb = box(0.5,0.5,0.5,at=(0.9,0,8))\n"; s.assertIn("floats", v.call("check", script=loose)[1]); s.assertIn("floats", v.call("export", script=loose, out="l.glb")[1]); s.assertIn("floats", v.call("edit", file="l.pipe", script=loose)[1])
+
     def test_speaks_of_its_tools(s):
         v = s.server(); by_hand = lambda *a: subprocess.run([BLEEDNER, "spec", *a], capture_output=True, text=True).stdout
         for topic in ("", "roblox", "text3d", "materials"):

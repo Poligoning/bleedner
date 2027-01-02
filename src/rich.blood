@@ -875,6 +875,23 @@ fn rich_material(m: bleedner.mesh.Material, tex: (bleedner.math.V3, f64, bleedne
         let zero = bleedner.math.V3.zero()
         let none: [bleedner.math.V3; 4] = [zero, zero, zero, zero]
         for o in more.over {
+            if o.kind == bleedner.mesh.OVER_PAINT {
+                let (k, c) = (0.0f64, o.mat.color)
+                for s in o.marks {
+                    let (much, color) = s.look(o.mat.color, o.mat.ti[0].to_u64(), imgs, pw, n, fp)
+                    if much > k {
+                        k = much
+                        c = color
+                    }
+                }
+                if k > 0.0 {
+                    x.base = x.base.lerp(c, k)
+                    x.emit = x.emit.mul(1.0 - k)
+                    x.metallic = x.metallic * (1.0 - k)
+                    x.transmission = x.transmission * (1.0 - k)
+                }
+                continue
+            }
             let k = covers(o, l, pw.sub(tex.0), nn.z, edge, r.2, fp)
             if k <= 0.0 {
                 continue

@@ -89,6 +89,9 @@ pub fn gpu_why(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>) -> Optio
         return .Some("weather is rendered on the CPU only on a Mac")
     }
     for m in parts {
+        if m.mat.view().has_paint() {
+            return .Some("paint() is drawn on the CPU only")
+        }
         let (lo, hi) = bleedner.mesh.extent(m.verts)
         if gpu_flat(lo, hi) {
             return .Some("a part is too small this far from the origin for the GPU")

@@ -14,13 +14,15 @@ crate = box(1, 1, 1) | bevel(all, 0.04, segs=3) | mat("wood")
 - **Real modeling:** cuts, bevels, shells, sketches, lofts, gears, threads, text, terrain, skeletons and falling bodies.
 - **Real rendering:** path traced on the processor or the graphics card, or drawn in a few hundredths of a second.
 - **Gaussian splats:** `splats("room.ply")` shows a place rebuilt from photographs, with your parts in it.
-- **Live preview:** a window that follows your script each time you save it. Click a part and drag it, and the script changes too.
+- **Live preview:** a window that follows your script each time you save it, where you can move, turn and scale parts, and the script changes too.
+- **Sculpting and paint:** pull and smooth a soft area of a part, and put colours or pictures on one place.
+- **Comparing with a picture:** your model next to concept art, with what does not match yet.
 - **Characters:** people, animals and anything with a skeleton, with ready motions or your own from BVH and GLB files.
 - **Materials:** bricks, rust, bark, marble, tiles, floorboards, brushed metal and more, which need no pictures, and one over another.
 - **Building pieces:** walls, floors, stairs, roofs, windows and fences that snap together.
 - **For AI agents:** a built-in [MCP server](docs/MCP.md), by which an agent reads the language, writes and mends its scripts, looks
   at pictures of them and exports files.
-- **Formats:** GLB, STL, OBJ, 3MF, STEP, USDZ, PLY, SVG and more, both ways for most of them.
+- **Formats:** GLB, STL, OBJ, 3MF, STEP, USDZ, PLY, SVG and more, both ways for most of them. FBX files can be loaded.
 - **Game engines:** GLB goes into most of them as it is. For Roblox there is a mode of its own, with textures, collision
   boxes and animated characters ([docs/ROBLOX.md](docs/ROBLOX.md)), and a plugin that shows the model in Studio after each
   save ([docs/SYNC.md](docs/SYNC.md)).

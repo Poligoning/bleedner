@@ -64,6 +64,8 @@ pub fn merge(parts: Vec<(str, bleedner.mesh.Mesh)>, takes: Vec<bleedner.export.T
             "see-through"
         } else if mt.sheen > 0.0 {
             "sheen"
+        } else if mt.has_paint() {
+            "painted"
         } else if mt.ti != plain {
             "textured"
         } else {

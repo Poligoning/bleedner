@@ -1,0 +1,2429 @@
+namespace bleedner.fbx
+
+const NO: u64 = std.u64.MAX
+const TICKS: f64 = 46186158000.0
+const LATER_TICKS: f64 = 141120000.0
+const YES_NO: u8 = 84
+const DEEP: u64 = 64
+const SETTINGS: u64 = 256
+const PICTURE: u64 = 0x1000_0000
+const CHILDREN: u64 = 1024
+const PROPS: u64 = 64
+const LETTERS: u64 = 1024
+const FRAME: f64 = 1.0 / 30.0
+
+@derive(Copy)
+struct Prop {
+    kind: u8,
+    at: u64,
+    n: u64,
+    packed: u64,
+}
+
+@derive(Copy)
+struct Node {
+    name: u64,
+    long: u64,
+    props: u64,
+    count: u64,
+    end: u64,
+}
+
+struct File {
+    b: [u8],
+    nodes: Vec<Node>,
+    props: Vec<Prop>,
+}
+
+fn kept(whole: [u8]) -> str {
+    let end = std.num.min(whole.len(), LETTERS)
+    while end < whole.len() && end > LETTERS - 4 && whole[end] & 0xc0u8 == 0x80u8 {
+        end -= 1
+    }
+    let s = whole[0..end]
+    if bleedner.kernel.text(s) is .Some(t) {
+        return t
+    }
+    let plain: Vec<u8> = Vec.with_capacity_u8(s.len())
+    for c in s {
+        plain.push(if c < 128u8 { c } else { 95u8 })
+    }
+    bleedner.kernel.text(plain) ?? ""
+}
+
+fn little(b: [u8], i: u64, n: u64) -> u64 {
+    let v = 0u64
+    for k in 0..n {
+        v |= bleedner.uv.byte(b, i + k) << (k * 8)
+    }
+    v
+}
+
+fn width(kind: u8) -> u64 {
+    match kind {
+        67u8 | 66u8 | 98u8 | 99u8 | 84u8 => 1,
+        89u8 => 2,
+        73u8 | 70u8 | 105u8 | 102u8 => 4,
+        68u8 | 76u8 | 100u8 | 108u8 => 8,
+        _ => 0,
+    }
+}
+
+fn is_list(kind: u8) -> bool {
+    kind == 102u8 || kind == 100u8 || kind == 108u8 || kind == 105u8 || kind == 98u8 || kind == 99u8
+}
+
+@inline(never)
+fn binary(b: [u8], mut out: File, mut got: bleedner.read.Loaded) {
+    let version = little(b, 23, 4)
+    if version < 6000 || version >= 8000 {
+        got.why = bleedner.text.cat3(": it is FBX ", version, ", and Bleedner reads 6100 to 7700: save it as FBX 7.4")
+        return
+    }
+    let word: u64 = if version >= 7500 { 8 } else { 4 }
+    let head = word * 3 + 1
+    let open: Vec<(u64, u64)> = Vec.new()
+    let i = 27u64
+    loop {
+        let limit = if open.is_empty() { b.len() } else { open[open.len() - 1].1 }
+        let end = if i + head <= limit { little(b, i, word) } else { 0 }
+        if end == 0 {
+            match open.try_pop() {
+                .Some(o) => {
+                    out.nodes[o.0].end = out.nodes.len()
+                    i = o.1
+                    continue
+                }
+                .None => break,
+            }
+        }
+        let count = little(b, i + word, word)
+        let long = bleedner.uv.byte(b, i + word * 3)
+        let p = i + head + long
+        if end > limit || p > end || count > end - p || !got.go(96 + count.saturating_mul(32)) {
+            got.bad = true
+            return
+        }
+        let node = Node { name: i + head, long, props: out.props.len(), count, end: 0 }
+        for _ in 0..count {
+            let kind = bleedner.uv.byte(b, p).to_u8()
+            p += 1
+            let q = Prop { kind, at: p, n: 1, packed: 0 }
+            let size = width(kind)
+            if kind == 83u8 || kind == 82u8 {
+                q.at = p + 4
+                q.n = little(b, p, 4)
+                size = q.n + 4
+            } else if is_list(kind) {
+                q.at = p + 12
+                q.n = little(b, p, 4)
+                let squeezed = little(b, p + 4, 4)
+                let bytes = little(b, p + 8, 4)
+                if squeezed > 1 || squeezed == 0 && bytes < q.n * size {
+                    got.bad = true
+                    return
+                }
+                q.packed = if squeezed == 1 { bytes } else { 0 }
+                size = bytes + 12
+            }
+            if size == 0 || size > end - std.num.min(p, end) {
+                got.bad = true
+                return
+            }
+            out.props.push(q)
+            p += size
+        }
+        out.nodes.push(node)
+        if end - p >= head {
+            if open.len() >= DEEP {
+                got.bad = true
+                return
+            }
+            open.push((out.nodes.len() - 1, end))
+            i = p
+        } else {
+            out.nodes[out.nodes.len() - 1].end = out.nodes.len()
+            i = end
+        }
+    }
+    got.bad = got.bad || out.nodes.is_empty()
+}
+
+fn blank(c: u8) -> bool {
+    c == 32u8 || c >= 9u8 && c <= 13u8
+}
+
+fn after_blanks(b: [u8], i0: u64) -> u64 {
+    let i = i0
+    while i < b.len() && blank(b[i]) {
+        i += 1
+    }
+    i
+}
+
+fn starts_number(b: [u8], i: u64) -> bool {
+    let c = bleedner.uv.byte(b, i)
+    c >= 48 && c <= 57 || c == 45 || c == 43 || c == 46
+}
+
+fn number_end(b: [u8], i0: u64) -> u64 {
+    let i = i0
+    while i < b.len() && !blank(b[i]) && b[i] != 44u8 && b[i] != 125u8 && b[i] != 123u8 && b[i] != 59u8 {
+        i += 1
+    }
+    i
+}
+
+@inline(never)
+fn written(b: [u8], mut out: File, mut got: bleedner.read.Loaded) {
+    let open: Vec<u64> = Vec.new()
+    let i = if b.starts_with(b"\xef\xbb\xbf") { 3u64 } else { 0u64 }
+    loop {
+        i = after_blanks(b, i)
+        if i >= b.len() {
+            break
+        }
+        if b[i] == 59u8 {
+            i = std.bytes.find_byte(b, i, b.len(), 10u8)
+            continue
+        }
+        if b[i] == 125u8 {
+            i += 1
+            match open.try_pop() {
+                .Some(o) => { out.nodes[o].end = out.nodes.len() }
+                .None => {
+                    got.bad = true
+                    return
+                }
+            }
+            continue
+        }
+        let from = i
+        while i < b.len() && b[i] != 58u8 && b[i] != 10u8 && b[i] != 123u8 && b[i] != 125u8 && b[i] != 34u8 {
+            i += 1
+        }
+        if i >= b.len() || b[i] != 58u8 || !got.go(96) {
+            got.bad = true
+            return
+        }
+        let node = Node { name: from, long: i - from, props: out.props.len(), count: 0, end: 0 }
+        i += 1
+        let more = false
+        let opens = false
+        loop {
+            let to = after_blanks(b, i)
+            if to >= b.len() {
+                i = to
+                break
+            }
+            let c = b[to]
+            let line = std.bytes.find_byte(b, i, to, 10u8) < to
+            if c == 44u8 {
+                more = true
+                i = to + 1
+                continue
+            }
+            if c == 123u8 {
+                opens = true
+                i = to + 1
+                break
+            }
+            if c == 125u8 || c == 59u8 || line && !(more && (c == 34u8 || starts_number(b, to))) {
+                i = to
+                break
+            }
+            more = false
+            if !got.go(32) {
+                return
+            }
+            if c == 34u8 {
+                let end = std.bytes.find_byte(b, to + 1, b.len(), 34u8)
+                if end >= b.len() {
+                    got.bad = true
+                    return
+                }
+                out.props.push(Prop { kind: 83u8, at: to + 1, n: end - to - 1, packed: 0 })
+                i = end + 1
+            } else if starts_number(b, to) {
+                let end = number_end(b, to)
+                loop {
+                    let k = after_blanks(b, end)
+                    if bleedner.uv.byte(b, k) != 44 {
+                        break
+                    }
+                    k = after_blanks(b, k + 1)
+                    if !starts_number(b, k) {
+                        break
+                    }
+                    end = number_end(b, k)
+                }
+                out.props.push(Prop { kind: 78u8, at: to, n: end - to, packed: 0 })
+                i = end
+            } else {
+                let end = std.num.max(number_end(b, to), to + 1)
+                if c != 42u8 {
+                    let flag = end == to + 1 && (c == 84u8 || c == 70u8 || c == 89u8 || c == 78u8)
+                    out.props.push(Prop { kind: if flag { YES_NO } else { 83u8 }, at: to, n: end - to, packed: 0 })
+                }
+                i = end
+            }
+        }
+        node.count = out.props.len() - node.props
+        out.nodes.push(node)
+        if opens {
+            if open.len() >= DEEP {
+                got.bad = true
+                return
+            }
+            open.push(out.nodes.len() - 1)
+        } else {
+            out.nodes[out.nodes.len() - 1].end = out.nodes.len()
+        }
+    }
+    got.bad = got.bad || !open.is_empty() || out.nodes.is_empty()
+}
+
+@inline(never)
+fn opened(data: [u8], mut out: File, mut got: bleedner.read.Loaded) {
+    if data.starts_with(b"Kaydara FBX Binary") {
+        binary(data, mut out, mut got)
+        return
+    }
+    let first = data[0..std.num.min(data.len(), 65536)]
+    if std.bytes.find(first, 0, first.len(), b"FBXHeaderExtension") < first.len() {
+        written(data, mut out, mut got)
+    } else {
+        got.why = if data.is_empty() { ": the file is empty, broken or cut short" } else { ": it is no FBX file" }
+    }
+}
+
+fn File.named(f: File, i: u64, name: str) -> bool {
+    i < f.nodes.len() && f.nodes[i].long == name.len() && bleedner.read.stands(f.b, f.nodes[i].name, name)
+}
+
+fn File.child(f: File, i: u64, name: str) -> u64 {
+    if i >= f.nodes.len() {
+        return NO
+    }
+    let (k, seen) = (i + 1, 0u64)
+    while k < f.nodes[i].end && seen < CHILDREN {
+        if f.named(k, name) {
+            return k
+        }
+        k = f.nodes[k].end
+        seen += 1
+    }
+    NO
+}
+
+fn File.first_props(f: File, i: u64) -> u64 { f.nodes[i].props + std.num.min(f.nodes[i].count, PROPS) }
+
+fn File.bytes_of(f: File, p: Prop) -> [u8] from { f } {
+    if p.at <= f.b.len() && p.n <= f.b.len() - p.at { f.b[p.at..p.at + p.n] } else { f.b[0..0] }
+}
+
+fn File.word(f: File, i: u64, k: u64) -> [u8] from { f } {
+    let left = k
+    if i < f.nodes.len() {
+        for q in f.nodes[i].props..f.first_props(i) {
+            if f.props[q].kind == 83u8 {
+                if left == 0 {
+                    return f.bytes_of(f.props[q])
+                }
+                left -= 1
+            }
+        }
+    }
+    f.b[0..0]
+}
+
+fn File.says(f: File, i: u64, k: u64, w: str) -> bool {
+    let s = f.word(i, k)
+    s.len() == w.len() && bleedner.read.stands(s, 0, w)
+}
+
+fn whole_at(b: [u8], i0: u64, end: u64) -> i64 {
+    let i = i0
+    let minus = i < end && b[i] == 45u8
+    if i < end && (b[i] == 45u8 || b[i] == 43u8) {
+        i += 1
+    }
+    let v = 0i64
+    while i < end && b[i] >= 48u8 && b[i] <= 57u8 {
+        if v > 922337203685477579i64 {
+            return 0
+        }
+        v = v * 10 + (b[i] - 48u8).to_i64()
+        i += 1
+    }
+    if minus { -v } else { v }
+}
+
+fn one(b: [u8], i: u64, kind: u8) -> f64 {
+    let v = little(b, i, width(kind))
+    match kind {
+        67u8 | 66u8 | 98u8 => (v & 1).to_f64(),
+        84u8 => if b[i] == 84u8 || b[i] == 89u8 { 1.0 } else { 0.0 },
+        89u8 => std.bytes.load_i16_le(b, i).to_f64(),
+        73u8 | 105u8 => std.bytes.load_i32_le(b, i).to_f64(),
+        70u8 | 102u8 => std.f32.from_bits(v.to_u32()).to_f64(),
+        68u8 | 100u8 => std.f64.from_bits(v),
+        _ => v.to_i64().to_f64(),
+    }
+}
+
+fn one_whole(b: [u8], i: u64, kind: u8) -> i64 {
+    match kind {
+        89u8 => std.bytes.load_i16_le(b, i).to_i64(),
+        73u8 | 105u8 => std.bytes.load_i32_le(b, i).to_i64(),
+        76u8 | 108u8 => little(b, i, 8).to_i64(),
+        _ => one(b, i, kind).to_i64(),
+    }
+}
+
+@inline(never)
+fn File.list(f: File, p: Prop, mut got: bleedner.read.Loaded) -> Vec<u8> {
+    let size = p.n * width(p.kind)
+    if p.packed == 0 {
+        if !got.go(size) || p.at > f.b.len() || size > f.b.len() - p.at {
+            got.bad = true
+            return Vec.new()
+        }
+        return f.b[p.at..p.at + size].to_vec()
+    }
+    if size / 1032 > p.packed || !got.go(size + p.packed + 512) {
+        got.bad = true
+        return Vec.new()
+    }
+    let d = bleedner.uv.inflate(f.b[p.at..p.at + p.packed], size)
+    if d.len() != size {
+        got.bad = true
+        d.clear()
+    }
+    d
+}
+
+fn File.values(f: File, i: u64) -> u64 {
+    let inside = f.child(i, "a")
+    if inside == NO { i } else { inside }
+}
+
+@inline(never)
+fn File.reals(f: File, i0: u64, mut got: bleedner.read.Loaded) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    if i0 >= f.nodes.len() {
+        return out
+    }
+    let i = f.values(i0)
+    for q in f.nodes[i].props..f.nodes[i].props + f.nodes[i].count {
+        let p = f.props[q]
+        if is_list(p.kind) {
+            let d = f.list(p, mut got)
+            let w = width(p.kind)
+            if !got.go(d.len() / w * 8) {
+                return out
+            }
+            out.reserve(d.len() / w)
+            for k in 0..d.len() / w {
+                out.push(one(d, k * w, p.kind))
+            }
+        } else if p.kind == 78u8 {
+            if !got.go(p.n * 4) {
+                return out
+            }
+            let (k, end) = (p.at, p.at + p.n)
+            while k < end {
+                let to = number_end(f.b, k)
+                let (x, past) = bleedner.read.quick(f.b, k)
+                out.push(if past == to { x } else { bleedner.cli.parse_f64_slow(f.b, k, to) ?? 0.0 })
+                k = after_blanks(f.b, to)
+                k = after_blanks(f.b, k + 1)
+            }
+        } else if width(p.kind) > 0 {
+            out.push(one(f.b, p.at, p.kind))
+        }
+    }
+    out
+}
+
+@inline(never)
+fn File.wholes(f: File, i0: u64, mut got: bleedner.read.Loaded) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    if i0 >= f.nodes.len() {
+        return out
+    }
+    let i = f.values(i0)
+    for q in f.nodes[i].props..f.nodes[i].props + f.nodes[i].count {
+        let p = f.props[q]
+        if is_list(p.kind) {
+            let d = f.list(p, mut got)
+            let w = width(p.kind)
+            if !got.go(d.len() / w * 8) {
+                return out
+            }
+            out.reserve(d.len() / w)
+            for k in 0..d.len() / w {
+                out.push(one_whole(d, k * w, p.kind))
+            }
+        } else if p.kind == 78u8 {
+            if !got.go(p.n * 4) {
+                return out
+            }
+            let (k, end) = (p.at, p.at + p.n)
+            while k < end {
+                let to = number_end(f.b, k)
+                out.push(whole_at(f.b, k, to))
+                k = after_blanks(f.b, to)
+                k = after_blanks(f.b, k + 1)
+            }
+        } else if width(p.kind) > 0 {
+            out.push(one_whole(f.b, p.at, p.kind))
+        }
+    }
+    out
+}
+
+@inline(never)
+fn File.slopes(f: File, i: u64, mut got: bleedner.read.Loaded) -> Vec<f64> {
+    let out = f.reals(i, mut got)
+    if i >= f.nodes.len() { return out }
+    let o = f.nodes[f.values(i)]
+    if o.count != 1 || f.props[o.props].kind != 78u8 { return out }
+    let s = f.bytes_of(f.props[o.props])
+    if std.bytes.find_byte(s, 0, s.len(), 46u8) < s.len() { return out }
+    for x in mut out {
+        x = std.f32.from_bits((x.to_i64() & 0xffff_ffff).to_u32()).to_f64()
+    }
+    out
+}
+
+fn File.few(f: File, i: u64) -> ([f64; 4], u64) {
+    let (out, n): ([f64; 4], u64) = ([0.0; 4], 0)
+    if i >= f.nodes.len() {
+        return (out, n)
+    }
+    for q in f.nodes[i].props..f.first_props(i) {
+        let p = f.props[q]
+        if p.kind == 78u8 {
+            let (k, end) = (p.at, p.at + p.n)
+            while k < end && n < 4 {
+                let to = number_end(f.b, k)
+                out[n] = bleedner.cli.parse_f64_slow(f.b, k, to) ?? 0.0
+                n += 1
+                k = after_blanks(f.b, to)
+                k = after_blanks(f.b, k + 1)
+            }
+        } else if width(p.kind) > 0 && !is_list(p.kind) && n < 4 {
+            out[n] = one(f.b, p.at, p.kind)
+            n += 1
+        }
+    }
+    for x in mut out {
+        if !(x.abs() < 1e30) { x = 0.0 }
+    }
+    (out, n)
+}
+
+fn File.whole(f: File, i: u64, k: u64) -> Option<i64> {
+    let left = k
+    if i >= f.nodes.len() {
+        return .None
+    }
+    for q in f.nodes[i].props..f.first_props(i) {
+        let p = f.props[q]
+        if p.kind == 78u8 {
+            let (at, end) = (p.at, p.at + p.n)
+            while at < end {
+                let to = number_end(f.b, at)
+                if left == 0 {
+                    return .Some(whole_at(f.b, at, to))
+                }
+                left -= 1
+                at = after_blanks(f.b, to)
+                at = after_blanks(f.b, at + 1)
+            }
+        } else if width(p.kind) > 0 && !is_list(p.kind) {
+            if left == 0 {
+                return .Some(one_whole(f.b, p.at, p.kind))
+            }
+            left -= 1
+        }
+    }
+    .None
+}
+
+fn setting(f: File, i: u64, name: str) -> u64 {
+    let all = f.child(i, "Properties70")
+    if all == NO { all = f.child(i, "Properties60") }
+    if all == NO {
+        return NO
+    }
+    let (k, seen) = (all + 1, 0u64)
+    while k < f.nodes[all].end && seen < SETTINGS {
+        if f.says(k, 0, name) {
+            return k
+        }
+        k = f.nodes[k].end
+        seen += 1
+    }
+    NO
+}
+
+struct Thing {
+    node: u64,
+    kids: Vec<(u64, u64)>,
+    ups: Vec<(u64, u64)>,
+}
+
+struct Scene {
+    f: view File,
+    old: bool,
+    things: Vec<Thing>,
+    usual: Vec<(u64, u64)>,
+    order: Vec<u64>,
+    up: Vec<u64>,
+    place: Vec<u64>,
+    settings: u64,
+    blender: bool,
+    ticks: f64,
+}
+
+fn Scene.new(f: File) -> Scene from { f } {
+    Scene { f: f, old: false, things: Vec.new(), usual: Vec.new(), order: Vec.new(), up: Vec.new(), place: Vec.new(), settings: NO, blender: false, ticks: TICKS }
+}
+
+@overflow(wrap)
+fn stamp(s: [u8]) -> i64 {
+    let h = 0xcbf29ce484222325u64
+    for c in s {
+        h = (h ^ c.to_u64()) * 0x100000001b3u64
+    }
+    h.to_i64()
+}
+
+fn found(ids: Vec<(i64, u64)>, id: i64) -> u64 {
+    let (lo, hi) = (0u64, ids.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ids[mid].0 < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < ids.len() && ids[lo].0 == id { ids[lo].1 } else { NO }
+}
+
+@inline(never)
+fn Scene.arrange(mut s: Scene, mut got: bleedner.read.Loaded) {
+    let f: view File = s.f
+    let things: Vec<Thing> = Vec.new()
+    let ids: Vec<(i64, u64)> = Vec.new()
+    let usual: Vec<(u64, u64)> = Vec.new()
+    let links: Vec<u64> = Vec.new()
+    let (old, blender, settings) = (false, false, NO)
+    let top = 0u64
+    while top < f.nodes.len() {
+        let kid = top + 1
+        if f.named(top, "Creator") {
+            let who = f.word(top, 0)
+            blender = std.bytes.find(who, 0, who.len(), b"Blender") < who.len()
+        } else if f.named(top, "FBXHeaderExtension") {
+            let base = f.whole(f.child(f.child(top, "OtherFlags"), "TCDefinition"), 0) ?? 127
+            if (f.whole(f.child(top, "FBXHeaderVersion"), 0) ?? 0) >= 1004 && base != 127 { s.ticks = LATER_TICKS }
+        } else if f.named(top, "GlobalSettings") {
+            settings = top
+        } else if f.named(top, "Objects") {
+            while kid < f.nodes[top].end {
+                if f.named(kid, "GlobalSettings") { settings = kid }
+                let id = f.whole(kid, 0)
+                old = old || id.is_none()
+                ids.push((id ?? stamp(f.word(kid, 0)), things.len()))
+                things.push(Thing { node: kid, kids: Vec.new(), ups: Vec.new() })
+                kid = f.nodes[kid].end
+            }
+        } else if f.named(top, "Connections") {
+            while kid < f.nodes[top].end {
+                links.push(kid)
+                kid = f.nodes[kid].end
+            }
+        } else if f.named(top, "Definitions") {
+            while kid < f.nodes[top].end && usual.len() < 64 {
+                let t = f.child(kid, "PropertyTemplate")
+                if t != NO { usual.push((kid, t)) }
+                kid = f.nodes[kid].end
+            }
+        }
+        top = f.nodes[top].end
+    }
+    ids.sort_by { (a: (i64, u64), b: (i64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    for l in links {
+        let (below, above) = match f.whole(l, 0) {
+            .Some(x) => (x, f.whole(l, 1) ?? 0),
+            .None => (stamp(f.word(l, 1)), stamp(f.word(l, 2))),
+        }
+        let (k, u) = (found(ids, below), found(ids, above))
+        if k != NO && u != NO && k != u {
+            things[u].kids.push((k, l))
+            things[k].ups.push((u, l))
+        }
+    }
+    let n = things.len()
+    s.old = old
+    s.blender = blender
+    s.settings = settings
+    s.things = things
+    s.usual = usual
+    s.up = bleedner.math.filled(n, NO)
+    s.place = bleedner.math.filled(n, NO)
+    for i in 0..n {
+        if !s.is(i, "Model") { continue }
+        for (u, _) in s.things[i].ups {
+            if s.up[i] == NO && s.is(u, "Model") { s.up[i] = u }
+        }
+        if s.up[i] == NO {
+            s.place[i] = s.order.len()
+            s.order.push(i)
+        }
+    }
+    let k = 0u64
+    while k < s.order.len() && got.go(64 + s.things[s.order[k]].kids.len()) {
+        let u = s.order[k]
+        for (c, _) in s.things[u].kids {
+            if s.up[c] == u && s.place[c] == NO {
+                s.place[c] = s.order.len()
+                s.order.push(c)
+            }
+        }
+        k += 1
+    }
+}
+
+fn Scene.is(s: Scene, i: u64, kind: str) -> bool {
+    i < s.things.len() && s.f.named(s.things[i].node, kind)
+}
+
+fn Scene.sort(s: Scene, i: u64, kind: str, more: str) -> bool {
+    s.is(i, kind) && s.f.says(s.things[i].node, 1, more)
+}
+
+fn Scene.named(s: Scene, i: u64) -> str {
+    let w = s.f.word(s.things[i].node, 0)
+    plain(w)
+}
+
+fn plain(w: [u8]) -> str {
+    let end = std.bytes.find(w, 0, w.len(), b"\x00\x01")
+    if end < w.len() {
+        return kept(w[0..end])
+    }
+    let from = std.bytes.find(w, 0, w.len(), b"::")
+    kept(if from < w.len() { w[from + 2..w.len()] } else { w }).replace("&quot;", "\"")
+}
+
+fn Scene.look(s: Scene, i: u64, name: str) -> u64 {
+    let o = s.things[i].node
+    let k = setting(s.f, o, name)
+    if k != NO {
+        return k
+    }
+    let own = s.f.nodes[o]
+    for (kind, t) in s.usual {
+        let w = s.f.word(kind, 0)
+        if w.len() == own.long && bleedner.read.stands(s.f.b, own.name, w) {
+            return setting(s.f, t, name)
+        }
+    }
+    NO
+}
+
+fn Scene.num(s: Scene, i: u64, name: str, or: f64) -> f64 {
+    let (x, n) = s.f.few(s.look(i, name))
+    if n > 0 { x[0] } else { or }
+}
+
+fn Scene.vec(s: Scene, i: u64, name: str, or: f64) -> bleedner.math.V3 {
+    let (x, n) = s.f.few(s.look(i, name))
+    if n > 2 { bleedner.math.v3(x[0], x[1], x[2]) } else { bleedner.math.V3.splat(or) }
+}
+
+fn Scene.kid(s: Scene, i: u64, kind: str, mut got: bleedner.read.Loaded) -> u64 {
+    if !got.go(s.things[i].kids.len() * 4) { return NO }
+    for (k, _) in s.things[i].kids {
+        if s.is(k, kind) {
+            return k
+        }
+    }
+    NO
+}
+
+fn Scene.link(s: Scene, l: u64) -> [u8] from { s } {
+    s.f.word(l, if s.f.whole(l, 0).is_none() { 3 } else { 1 })
+}
+
+fn Scene.set(s: Scene, name: str, or: f64) -> f64 {
+    let (x, n) = s.f.few(setting(s.f, s.settings, name))
+    if n > 0 { x[0] } else { or }
+}
+
+@inline(never)
+fn Scene.world(s: Scene) -> bleedner.math.Mat {
+    let axis = [s.set("CoordAxis", 0.0), s.set("FrontAxis", 2.0), s.set("UpAxis", 1.0)]
+    let sign = [s.set("CoordAxisSign", 1.0), -s.set("FrontAxisSign", 1.0), s.set("UpAxisSign", 1.0)]
+    if !(axis[0] != axis[1] && axis[1] != axis[2] && axis[0] != axis[2] && axis[0] + axis[1] + axis[2] == 3.0 && bleedner.math.fmax(bleedner.math.fmax(axis[0], axis[1]), axis[2]) == 2.0) {
+        axis = [0.0, 2.0, 1.0]
+        sign = [1.0, -1.0, 1.0]
+    }
+    let unit = s.set("UnitScaleFactor", 1.0)
+    let size = if unit > 0.0 { unit / 100.0 } else { 0.01 }
+    let out = bleedner.math.Mat.scale(bleedner.math.V3.zero())
+    for r in 0..3 {
+        out.m[r * 4 + axis[r].to_u64()] = if sign[r] < 0.0 { -size } else { size }
+    }
+    out
+}
+
+@derive(Copy)
+struct Joint {
+    t: bleedner.math.V3,
+    r: bleedner.math.V3,
+    s: bleedner.math.V3,
+    pre: bleedner.rig.Quat,
+    post: bleedner.rig.Quat,
+    order: u64,
+    shift: bleedner.math.V3,
+    about: bleedner.math.V3,
+    large: bleedner.math.V3,
+    mode: u64,
+}
+
+const TURNS: [[u8; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 2, 0], [1, 0, 2], [2, 0, 1], [2, 1, 0]]
+
+fn turned(r: bleedner.math.V3, order: u64) -> bleedner.rig.Quat {
+    let by = TURNS[if order < 6 { order } else { 0 }]
+    let q = bleedner.rig.Quat.one()
+    for k in by {
+        let a = k.to_u64()
+        q = bleedner.rig.Quat.about(bleedner.math.AXES[a], r.axis(a)).mul(q)
+    }
+    q
+}
+
+@inline(never)
+fn Scene.joint(s: Scene, i: u64) -> Joint {
+    let on = s.num(i, "RotationActive", 1.0) != 0.0
+    let about = s.vec(i, "RotationPivot", 0.0)
+    let large = s.vec(i, "ScalingPivot", 0.0)
+    let mode = s.num(i, "InheritType", 1.0)
+    Joint {
+        t: s.vec(i, "Lcl Translation", 0.0),
+        r: s.vec(i, "Lcl Rotation", 0.0),
+        s: s.vec(i, "Lcl Scaling", 1.0),
+        pre: if on { turned(s.vec(i, "PreRotation", 0.0), 0) } else { bleedner.rig.Quat.one() },
+        post: if on { turned(s.vec(i, "PostRotation", 0.0), 0).inv() } else { bleedner.rig.Quat.one() },
+        order: if on { s.num(i, "RotationOrder", 0.0).to_u64() } else { 0 },
+        shift: s.vec(i, "RotationOffset", 0.0).add(about),
+        about: s.vec(i, "ScalingOffset", 0.0).add(large).sub(about),
+        large,
+        mode: if s.up[i] != NO && mode == 0.0 { 0 } else if s.up[i] != NO && mode == 2.0 { 2 } else { 1 },
+    }
+}
+
+fn Joint.at(j: Joint, t: bleedner.math.V3, r: bleedner.math.V3, s: bleedner.math.V3) -> (bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3) {
+    let q = j.pre.mul(turned(r, j.order)).mul(j.post)
+    (t.add(j.shift).add(q.turn(j.about.sub(j.large.hadamard(s)))), q.unit(), s)
+}
+
+@derive(Copy)
+struct Frame {
+    at: bleedner.math.Mat,
+    turn: bleedner.rig.Quat,
+    size: bleedner.math.V3,
+}
+
+fn Frame.first() -> Frame {
+    Frame { at: bleedner.math.Mat.ident(), turn: bleedner.rig.Quat.one(), size: bleedner.math.V3.splat(1.0) }
+}
+
+fn Frame.sizes(p: Frame, mode: u64) -> bleedner.math.Mat {
+    let one = bleedner.math.V3.splat(1.0)
+    let a = bleedner.read.local(bleedner.math.V3.zero(), p.turn.inv(), one).mul(p.at)
+    a.m[3] = 0.0
+    a.m[7] = 0.0
+    a.m[11] = 0.0
+    if mode != 2 { return a }
+    let back = [p.size.x, p.size.y, p.size.z]
+    for x in mut back {
+        x = if x.abs() > 1e-9 { 1.0 / x } else { 1.0 }
+    }
+    a.mul(bleedner.math.Mat.scale(bleedner.math.v3(back[0], back[1], back[2])))
+}
+
+fn Frame.even(p: Frame) -> bool {
+    let a = p.sizes(1)
+    let most = a.m[0].abs() * 1e-6
+    for k in 0..12 {
+        let want = if k == 0 || k == 5 || k == 10 { a.m[0] } else { 0.0 }
+        if !((a.m[k] - want).abs() <= most) { return false }
+    }
+    (p.size.x - p.size.y).abs() <= p.size.x.abs() * 1e-6 && (p.size.x - p.size.z).abs() <= p.size.x.abs() * 1e-6 && p.size.x.abs() > 1e-9
+}
+
+fn Frame.under(p: Frame, mode: u64, w: (bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)) -> Frame {
+    let (t, q, s) = w
+    let turn = p.turn.mul(q).unit()
+    if mode == 1 {
+        return Frame { at: p.at.mul(bleedner.read.local(t, q, s)), turn, size: s }
+    }
+    let at = bleedner.read.local(bleedner.math.V3.zero(), turn, bleedner.math.V3.splat(1.0)).mul(p.sizes(mode)).mul(bleedner.math.Mat.scale(s))
+    let to = p.at.point(t)
+    at.m[3] = to.x
+    at.m[7] = to.y
+    at.m[11] = to.z
+    Frame { at, turn, size: s }
+}
+
+fn Frame.own(p: Frame, c: Frame, mode: u64, w: (bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)) -> bleedner.math.Mat {
+    if mode == 1 || !bleedner.read.sound(p.at) { bleedner.read.local(w.0, w.1, w.2) } else { bleedner.read.undone(p.at).mul(c.at) }
+}
+
+fn Scene.shape_at(s: Scene, i: u64) -> bleedner.math.Mat {
+    bleedner.read.local(s.vec(i, "GeometricTranslation", 0.0), turned(s.vec(i, "GeometricRotation", 0.0), 0), s.vec(i, "GeometricScaling", 1.0))
+}
+
+struct Shape {
+    p: Vec<bleedner.math.V3>,
+    at: Vec<u32>,
+    from: Vec<u32>,
+}
+
+fn Scene.shape_of(s: Scene, i: u64) -> u64 {
+    if s.f.child(s.things[i].node, "Vertices") != NO {
+        return i
+    }
+    for (k, _) in s.things[i].kids {
+        if s.is(k, "Geometry") && s.f.child(s.things[k].node, "PolygonVertexIndex") != NO {
+            return k
+        }
+    }
+    NO
+}
+
+@inline(never)
+fn Scene.shape(s: Scene, g: u64, at: bleedner.math.Mat, mut got: bleedner.read.Loaded) -> Shape {
+    let o = s.things[g].node
+    let out = Shape { p: Vec.new(), at: Vec.new(), from: [0u32].to_vec() }
+    let xs = s.f.reals(s.f.child(o, "Vertices"), mut got)
+    let ids = s.f.wholes(s.f.child(o, "PolygonVertexIndex"), mut got)
+    if !got.go(xs.len() * 8 + ids.len() * 16) || ids.len() >= 0xffff_ffff {
+        got.bad = true
+        return out
+    }
+    out.p.reserve(xs.len() / 3)
+    for k in 0..xs.len() / 3 {
+        out.p.push(at.point(bleedner.math.v3(xs[k * 3], xs[k * 3 + 1], xs[k * 3 + 2])))
+    }
+    out.at.reserve(ids.len())
+    for x in ids {
+        let last = x < 0
+        let v = if last { -(x + 1) } else { x }
+        if v.to_u64() >= out.p.len() {
+            got.why = ": a face refers to a missing vertex"
+            return out
+        }
+        out.at.push(v.to_u32())
+        if last { out.from.push(out.at.len().to_u32()) }
+    }
+    out
+}
+
+fn Shape.polygons(p: Shape) -> u64 {
+    p.from.len() - 1
+}
+
+@inline(never)
+fn Shape.cut(p: Shape, k: u64, mut got: bleedner.read.Loaded) -> Option<Vec<[u32; 3]>> {
+    let (from, to) = (p.from[k].to_u64(), p.from[k + 1].to_u64())
+    if to - from < 4 {
+        return .None
+    }
+    let m = bleedner.mesh.Mesh.new()
+    for c in from..to {
+        m.verts.push(p.p[p.at[c].to_u64()])
+    }
+    let ring = bleedner.math.iota32((to - from).to_u32())
+    if ring.len() == 4 && bleedner.mesh.quad_split(m, ring) > 0 {
+        return .None
+    }
+    if bleedner.mesh.convexity_in(m, ring, m.face_normal(ring)).0 {
+        return .None
+    }
+    let out: Vec<[u32; 3]> = Vec.new()
+    if got.go(ring.len() * ring.len()) {
+        bleedner.mesh.ear_clip(m, ring, mut out)
+    }
+    .Some(out)
+}
+
+struct Layer {
+    by: u64,
+    wide: u64,
+    v: Vec<f64>,
+    i: Vec<i64>,
+    listed: bool,
+}
+
+@inline(never)
+fn Scene.layer(s: Scene, o: u64, name: str, index: str, wide: u64, mut got: bleedner.read.Loaded) -> Layer {
+    let f: view File = s.f
+    let how = f.word(f.child(o, "MappingInformationType"), 0)
+    let by = bleedner.text.which(kept(how), "ByPolygonVertex ByVertice ByVertex ByPolygon AllSame ByEdge")
+    let ref_ = f.child(o, "ReferenceInformationType")
+    let at = f.child(o, index)
+    let listed = at != NO && (f.says(ref_, 0, "IndexToDirect") || f.says(ref_, 0, "Index"))
+    let v = f.reals(f.child(o, name), mut got)
+    for x in mut v {
+        if !(x.abs() < 1e30) { x = 0.0 }
+    }
+    Layer { by, wide, v: move v, i: if listed { f.wholes(at, mut got) } else { Vec.new() }, listed }
+}
+
+fn Layer.at(l: Layer, corner: u64, vertex: u64, polygon: u64) -> u64 {
+    let k = match l.by {
+        0 => corner,
+        1 | 2 => vertex,
+        3 => polygon,
+        4 => 0,
+        _ => NO,
+    }
+    if l.listed {
+        if k >= l.i.len() || l.i[k] < 0 {
+            return NO
+        }
+        k = l.i[k].to_u64()
+    }
+    if k < l.v.len() / l.wide { k * l.wide } else { NO }
+}
+
+fn Layer.three(l: Layer, k: u64) -> bleedner.math.V3 {
+    if k == NO { bleedner.math.V3.zero() } else { bleedner.math.v3(l.v[k], l.v[k + 1], if l.wide > 2 { l.v[k + 2] } else { 1.0 }) }
+}
+
+fn Layer.way(l: Layer, p: Shape, corner: u32, polygon: u32) -> bleedner.math.V3 {
+    l.three(l.at(corner.to_u64(), p.at[corner.to_u64()].to_u64(), polygon.to_u64())).norm()
+}
+
+struct Paint {
+    mat: bleedner.mesh.Material,
+    lay: Option<[f64; 5]>,
+    set: str,
+    made: bool,
+}
+
+fn beside(path: str, name: str) -> str {
+    let folder = path[0..path.len() - bleedner.text.leaf(path).len()].clone()
+    bleedner.text.cat2(folder, name.clone())
+}
+
+@inline(never)
+fn candidates(path: str, given: [u8], mut out: Vec<str>) {
+    let bits: Vec<str> = Vec.new()
+    for w in kept(given).replace("\\", "/").split("/") {
+        if !w.is_empty() && w != "." { bits.push(w.clone()) }
+    }
+    if bits.is_empty() {
+        return
+    }
+    let leaf = bits[bits.len() - 1].clone()
+    let tries: Vec<str> = Vec.new()
+    let name = ""
+    let from = bits.len()
+    while from > 0 && bits.len() - from < 8 {
+        from -= 1
+        if bits[from] == ".." || bleedner.text.has(bits[from], ":") || bleedner.text.has(bits[from], "\0") {
+            break
+        }
+        name = if name.is_empty() { bits[from].clone() } else { bleedner.text.cat3(bits[from].clone(), "/", name) }
+        tries.push(name.clone())
+    }
+    tries.reverse()
+    if tries.is_empty() {
+        return
+    }
+    let own = bleedner.text.leaf(path)
+    let stem = own[0..own.len() - bleedner.text.after(own, 46u8).len()].clone()
+    for folder in ["textures/", "Textures/", bleedner.text.cat2(stem, "fbm/")] {
+        tries.push(bleedner.text.cat2(folder.clone(), leaf.clone()))
+    }
+    for t in tries {
+        let p = beside(path, t)
+        if !out.contains(p) { out.push(p) }
+    }
+}
+
+@inline(never)
+fn Scene.picture(s: Scene, t: u64, how: u64, mut got: bleedner.read.Loaded) -> str needs { std.sys.Fs } {
+    let f: view File = s.f
+    let from: Vec<u64> = [t].to_vec()
+    if !got.go(s.things[t].kids.len() * 4) { return "" }
+    for (k, _) in s.things[t].kids {
+        if s.is(k, "Video") && from.len() < 4 { from.push(k) }
+    }
+    for v in from {
+        let c = f.child(s.things[v].node, "Content")
+        if c == NO { continue }
+        let (at, end, text) = (NO, 0u64, false)
+        for q in f.nodes[c].props..f.nodes[c].props + f.nodes[c].count {
+            let p = f.props[q]
+            if p.n == 0 || p.kind != 82u8 && p.kind != 83u8 { continue }
+            if at == NO {
+                at = p.at
+                text = p.kind == 83u8 && !f.b.starts_with(b"Kaydara")
+            }
+            end = p.at + p.n
+        }
+        if at == NO || !got.go((end - at) * 2) { continue }
+        if text {
+            let back = at - 1
+            while back > f.nodes[c].name + f.nodes[c].long && f.b[back] != 44u8 {
+                back -= 1
+            }
+            if f.b[back] == 44u8 { at = back }
+        }
+        let place = [at, end - at, if text { how | 64 } else { how }]
+        if bleedner.uv.is_png(bleedner.read.part(f.b, place)) {
+            return bleedner.text.cat7(got.path.clone(), "#", place[0], " ", place[1], " ", place[2])
+        }
+    }
+    let tries: Vec<str> = Vec.new()
+    for v in from {
+        for key in ["RelativeFilename", "FileName", "Filename"] {
+            candidates(got.path, f.word(f.child(s.things[v].node, key), 0), mut tries)
+        }
+    }
+    for p in tries {
+        if !got.go(1 << 12) {
+            return ""
+        }
+        let there: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded(p, PICTURE)
+        if there is .Ok(d) {
+            if got.go(d.len() / 8) && bleedner.uv.is_png(d) {
+                return bleedner.text.cat3(p.clone(), "#0 0 ", how)
+            }
+        }
+    }
+    got.key = 0
+    ""
+}
+
+@inline(never)
+fn Scene.texture(s: Scene, t0: u64, k: u64, how: u64, mut to: Paint, mut got: bleedner.read.Loaded) -> bool needs { std.sys.Fs } {
+    let t = t0
+    if s.is(t, "LayeredTexture") { t = s.kid(t, "Texture", mut got) }
+    if !s.is(t, "Texture") {
+        return false
+    }
+    let way = (if s.num(t, "WrapModeU", 0.0) == 1.0 { 1u64 } else { 0 }) | (if s.num(t, "WrapModeV", 0.0) == 1.0 { 4u64 } else { 0 })
+    let name = s.picture(t, how | way, mut got)
+    let (move_, turn, size) = (s.vec(t, "Translation", 0.0), s.vec(t, "Rotation", 0.0), s.vec(t, "Scaling", 1.0))
+    let mine = [move_.x, move_.y, turn.z, size.x, size.y]
+    let set = kept(s.f.word(s.look(t, "UVSet"), if s.old { 3 } else { 4 }))
+    if set == "default" { set = "" }
+    let i = 0u64
+    while i < got.pics.len() && got.pics[i] != name {
+        i += 1
+    }
+    let other = if to.lay is .Some(l) { l != mine || to.set != set } else { false }
+    if name.is_empty() || other || i > 253 {
+        got.lost = true
+        return false
+    }
+    to.lay = .Some(mine)
+    to.set = set
+    if i == got.pics.len() { got.pics.push(name) }
+    to.mat.ti[k] = (i + 1).to_u8()
+    true
+}
+
+fn Scene.first(s: Scene, i: u64, names: [str]) -> Option<[f64; 4]> {
+    for w in names {
+        let (x, n) = s.f.few(s.look(i, w))
+        if n > 0 {
+            return .Some(x)
+        }
+    }
+    .None
+}
+
+@inline(never)
+fn Scene.material(s: Scene, i: u64, mut got: bleedner.read.Loaded) -> Paint needs { std.sys.Fs } {
+    let out = Paint { mat: bleedner.mesh.Material.default_mat(), lay: .None, set: "", made: true }
+    if !got.go(1 << 13) { return out }
+    let zero = bleedner.math.V3.zero()
+    let one = bleedner.math.V3.splat(1.0)
+    out.mat.name = s.named(i)
+    let pbr = s.first(i, ["3dsMax|Parameters|base_color", "Maya|baseColor", "Maya|base_color"])
+    out.mat.color = match pbr {
+        .Some(x) => bleedner.math.v3(x[0], x[1], x[2]),
+        .None => s.vec(i, "DiffuseColor", 0.8).mul(s.num(i, "DiffuseFactor", 1.0)),
+    }.max(zero).min(one)
+    let shine = s.first(i, ["Shininess", "ShininessExponent"])
+    let rough = match s.first(i, ["3dsMax|Parameters|roughness", "Maya|specularRoughness", "Maya|roughness"]) {
+        .Some(x) => x[0],
+        .None => match shine {
+            .Some(x) if s.blender => 1.0 - bleedner.math.fmax(x[0], 0.0).sqrt() / 10.0,
+            .Some(x) if x[0] > 0.0 => (2.0 / (x[0] + 2.0)).sqrt(),
+            _ => out.mat.roughness,
+        },
+    }
+    out.mat.roughness = bleedner.math.clamp(rough, 0.0, 1.0)
+    let metal = match s.first(i, ["3dsMax|Parameters|metalness", "Maya|metalness", "Maya|metallic"]) {
+        .Some(x) => x[0],
+        .None => if s.blender { s.num(i, "ReflectionFactor", 0.0) } else { 0.0 },
+    }
+    out.mat.metallic = bleedner.math.clamp(metal, 0.0, 1.0)
+    let glow = s.num(i, "EmissiveFactor", 1.0)
+    out.mat.emissive = s.vec(i, "EmissiveColor", 0.0).max(zero).mul(if glow > 0.0 { bleedner.math.fmin(glow, 1.0) } else { 0.0 })
+    out.mat.emission_strength = bleedner.math.fmax(glow, 1.0)
+    let clear = s.vec(i, "TransparentColor", 1.0)
+    let veil = s.num(i, "TransparencyFactor", 0.0) * (if s.blender { 1.0 } else { (clear.x + clear.y + clear.z) / 3.0 })
+    out.mat.alpha = match s.first(i, ["Opacity"]) {
+        .Some(x) => bleedner.math.clamp(x[0], 0.0, 1.0),
+        .None => if veil < 1.0 { bleedner.math.fmin(1.0 - veil, 1.0) } else { 1.0 },
+    }
+    let (base, holes, bumps, glows, gloss, metals) = (NO, NO, NO, NO, NO, NO)
+    for (k, l) in s.things[i].kids {
+        if !s.is(k, "Texture") && !s.is(k, "LayeredTexture") { continue }
+        let way = kept(s.link(l))
+        let last = bleedner.text.leaf(way.replace("|", "/")).clone()
+        match bleedner.text.which(last, "DiffuseColor base_color_map baseColor TEX_color_map TransparentColor TransparencyFactor NormalMap Bump norm_map normalCamera TEX_normal_map EmissiveColor EmissiveFactor emit_color_map emissionColor TEX_emissive_map roughness_map specularRoughness TEX_roughness_map Shininess ShininessExponent ReflectionFactor metalness_map metalness TEX_metallic_map") {
+            0 | 1 | 2 | 3 => if base == NO { base = k },
+            4 | 5 => { holes = k }
+            6 | 8 | 9 | 10 => { bumps = k }
+            7 => if bumps == NO {
+                if is_normal(s, k) { bumps = k } else { got.lost = true }
+            },
+            11 | 12 | 13 | 14 | 15 => { glows = k }
+            16 | 17 | 18 => { gloss = k }
+            19 | 20 => if s.blender { gloss = k } else { got.lost = true },
+            21 | 22 | 23 | 24 => { metals = k }
+            x if x == NO => if !last.is_empty() && last != "AmbientColor" && last != "SpecularColor" && last != "SpecularFactor" { got.lost = true },
+            _ => {}
+        }
+    }
+    if s.old && base == NO {
+        for (u, _) in s.things[i].ups {
+            if base == NO && s.is(u, "Model") { base = s.kid(u, "Texture", mut got) }
+        }
+    }
+    let solid = holes == NO && out.mat.alpha >= 1.0
+    out.mat.cut = if out.mat.alpha < 1.0 { 2.0 } else { 0.0 }
+    let how = if solid { 16u64 } else { 0u64 }
+    if base != NO && s.texture(base, 0, how, mut out, mut got) {
+        out.mat.color = one
+    }
+    if holes != NO && holes != base { got.lost = true }
+    if gloss != NO && metals == NO && out.mat.metallic == 0.0 {
+        if s.texture(gloss, 1, 48, mut out, mut got) { out.mat.roughness = 1.0 }
+    } else if metals != NO && metals == gloss {
+        if s.texture(gloss, 1, 48, mut out, mut got) {
+            out.mat.roughness = 1.0
+            out.mat.metallic = 1.0
+        }
+    } else if gloss != NO || metals != NO {
+        got.lost = true
+    }
+    if bumps != NO {
+        out.mat.bump = s.num(i, "BumpFactor", 1.0)
+        if out.mat.bump > 0.0 { let _ = s.texture(bumps, 4, 48, mut out, mut got) }
+    }
+    if glows != NO && glow > 0.0 && s.texture(glows, 5, how, mut out, mut got) {
+        out.mat.emissive = one.mul(bleedner.math.fmin(glow, 1.0))
+    }
+    if out.lay.is_some() { out.mat.gl = (i + 1).to_u32() }
+    out
+}
+
+fn is_normal(s: Scene, t: u64) -> bool {
+    for key in ["RelativeFilename", "FileName"] {
+        let w = bleedner.text.lower(kept(s.f.word(s.f.child(s.things[t].node, key), 0)))
+        for part in ["normal", "_nrm", "_nor", "_n."] {
+            if bleedner.text.has(w, part) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn linear(x: f64) -> f64 {
+    let v = bleedner.math.clamp(x, 0.0, 1.0)
+    if v <= 0.04045 { v / 12.92 } else { bleedner.elementary.powf((v + 0.055) / 1.055, 2.4) }
+}
+
+struct Sides {
+    normals: Option<Layer>,
+    groups: Option<Layer>,
+    edges: Vec<u8>,
+}
+
+@inline(never)
+fn Scene.sides(s: Scene, o: u64, p: Shape, mut got: bleedner.read.Loaded) -> Sides {
+    let out = Sides { normals: .None, groups: .None, edges: Vec.new() }
+    let n = s.f.child(o, "LayerElementNormal")
+    if n != NO {
+        let l = s.layer(n, "Normals", "NormalsIndex", 3, mut got)
+        if l.by <= 4 && !l.v.is_empty() {
+            out.normals = .Some(move l)
+            return out
+        }
+    }
+    let k = s.f.child(o, "LayerElementSmoothing")
+    if k != NO {
+        let l = s.layer(k, "Smoothing", "SmoothingIndex", 1, mut got)
+        if l.by == 3 {
+            out.groups = .Some(move l)
+        } else if l.by == 5 {
+            let edges = s.f.wholes(s.f.child(o, "Edges"), mut got)
+            out.edges = bleedner.math.filled(p.at.len(), 0u8)
+            for e in 0..std.num.min(edges.len(), l.v.len()) {
+                if edges[e] >= 0 && edges[e].to_u64() < p.at.len() { out.edges[edges[e].to_u64()] = if l.v[e] != 0.0 { 1u8 } else { 2u8 } }
+            }
+        }
+    }
+    out
+}
+
+fn order(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+@inline(never)
+fn Shape.joined(p: Shape) -> Vec<u32> {
+    let all = bleedner.math.iota32(p.p.len().to_u32())
+    all.sort_by { (a: u32, b: u32) -> std.Ordering =>
+        let (v, w) = (p.p[a.to_u64()], p.p[b.to_u64()])
+        if v.x != w.x { order(v.x, w.x) } else if v.y != w.y { order(v.y, w.y) } else { order(v.z, w.z) }
+    }
+    let out = bleedner.math.filled32(all.len(), 0)
+    let first = 0u32
+    for k in 0..all.len() {
+        if k == 0 || p.p[all[k].to_u64()] != p.p[first.to_u64()] { first = all[k] }
+        out[all[k].to_u64()] = first
+    }
+    out
+}
+
+@derive(Copy)
+struct Side {
+    key: u64,
+    a: u32,
+    b: u32,
+    polygon: u32,
+}
+
+fn Sides.soft(d: Sides, p: Shape, x: Side, y: Side) -> Option<bool> {
+    if d.normals is .Some(l) {
+        return .Some(l.way(p, x.a, x.polygon).dot(l.way(p, y.b, y.polygon)) > 0.9998 && l.way(p, x.b, x.polygon).dot(l.way(p, y.a, y.polygon)) > 0.9998)
+    }
+    if d.groups is .Some(l) {
+        let (i, k) = (l.at(0, 0, x.polygon.to_u64()), l.at(0, 0, y.polygon.to_u64()))
+        return .Some(i != NO && k != NO && (l.v[i].to_i64() & l.v[k].to_i64()) != 0)
+    }
+    if d.edges.is_empty() {
+        return .None
+    }
+    let (i, k) = (d.edges[x.a.to_u64()], d.edges[y.a.to_u64()])
+    if i == 0u8 && k == 0u8 { .None } else { .Some(i == 1u8 || k == 1u8) }
+}
+
+const ASTRAY: f64 = 0.95
+
+@derive(Copy)
+struct Fold {
+    x: (u32, u32),
+    y: (u32, u32),
+    bend: f64,
+}
+
+@inline(never)
+fn astray(l: Layer, p: Shape, whole: bleedner.math.Mat, polygons: Vec<u32>, folds: Vec<Fold>, smooth: f64, mut got: bleedner.read.Loaded) -> bool {
+    if !got.go(p.at.len() * 16) { return false }
+    let fan = bleedner.math.iota32(p.at.len().to_u32())
+    let most = if smooth == 0.0 { 35.0 } else { bleedner.math.fmax(smooth, 0.01) }
+    for f in folds {
+        if f.bend <= most {
+            bleedner.mesh.unite(mut fan, f.x.0.to_u64(), f.y.1.to_u64())
+            bleedner.mesh.unite(mut fan, f.x.1.to_u64(), f.y.0.to_u64())
+        }
+    }
+    let sums: Vec<bleedner.math.V3> = bleedner.math.filled(p.at.len(), bleedner.math.V3.zero())
+    for k in polygons {
+        let (from, end) = (p.from[k.to_u64()].to_u64(), p.from[k.to_u64() + 1].to_u64())
+        let way = bleedner.math.V3.zero()
+        let o = p.p[p.at[from].to_u64()]
+        for c in from + 2..end {
+            way = way.add(p.p[p.at[c - 1].to_u64()].sub(o).cross(p.p[p.at[c].to_u64()].sub(o)))
+        }
+        for c in from..end {
+            let v = p.p[p.at[c].to_u64()]
+            let a = p.p[p.at[if c + 1 < end { c + 1 } else { from }].to_u64()].sub(v)
+            let b = p.p[p.at[if c > from { c - 1 } else { end - 1 }].to_u64()].sub(v)
+            let root = bleedner.mesh.find(mut fan, c)
+            sums[root] = sums[root].add(way.mul(bleedner.elementary.atan2(a.cross(b).len(), a.dot(b))))
+        }
+    }
+    let m = whole.m
+    let rows = [bleedner.math.v3(m[0], m[1], m[2]), bleedner.math.v3(m[4], m[5], m[6]), bleedner.math.v3(m[8], m[9], m[10])]
+    let to = [rows[1].cross(rows[2]), rows[2].cross(rows[0]), rows[0].cross(rows[1])]
+    let (far, all) = (0u64, 0u64)
+    for k in polygons {
+        for c in p.from[k.to_u64()]..p.from[k.to_u64() + 1] {
+            let n = l.way(p, c, k)
+            let n = bleedner.math.v3(to[0].dot(n), to[1].dot(n), to[2].dot(n))
+            let made = sums[bleedner.mesh.find(mut fan, c.to_u64())]
+            if !(n.len2() > 0.0) || !(made.len2() > 0.0) { continue }
+            all += 1
+            if n.norm().dot(made.norm()) < ASTRAY { far += 1 }
+        }
+    }
+    far * 20 > all
+}
+
+@inline(never)
+fn crease(d: Sides, p: Shape, same: Vec<u32>, polygons: Vec<u32>, mut folds: Vec<Fold>, mut got: bleedner.read.Loaded) -> f64 {
+    if same.is_empty() {
+        return 0.0
+    }
+    let sides: Vec<Side> = Vec.new()
+    let ways: Vec<bleedner.math.V3> = Vec.new()
+    for k in 0..polygons.len() {
+        let g = polygons[k].to_u64()
+        let (from, to) = (p.from[g].to_u64(), p.from[g + 1].to_u64())
+        let way = bleedner.math.V3.zero()
+        for c in from..to {
+            let e = if c + 1 < to { c + 1 } else { from }
+            let (v, w) = (same[p.at[c].to_u64()], same[p.at[e].to_u64()])
+            way = way.add(p.p[v.to_u64()].sub(p.p[p.at[from].to_u64()]).cross(p.p[w.to_u64()].sub(p.p[p.at[from].to_u64()])))
+            sides.push(Side { key: std.num.min(v, w).to_u64() << 32 | std.num.max(v, w).to_u64(), a: c.to_u32(), b: e.to_u32(), polygon: k.to_u32() })
+        }
+        ways.push(way)
+    }
+    if !got.go(sides.len() * 24) {
+        return 0.0
+    }
+    sides.sort_by { (a: Side, b: Side) -> std.Ordering => a.key.cmp(b.key) }
+    let bends: Vec<(f64, bool)> = Vec.new()
+    let i = 0u64
+    while i + 1 < sides.len() {
+        let end = i + 1
+        while end < sides.len() && sides[end].key == sides[i].key {
+            end += 1
+        }
+        if end == i + 2 {
+            let (x, y) = (sides[i], sides[i + 1])
+            let (u, v) = (ways[x.polygon.to_u64()], ways[y.polygon.to_u64()])
+            let real = [Side { polygon: polygons[x.polygon.to_u64()], ..x }, Side { polygon: polygons[y.polygon.to_u64()], ..y }]
+            if same[p.at[x.a.to_u64()].to_u64()] == same[p.at[y.b.to_u64()].to_u64()] && u.len2() > 0.0 && v.len2() > 0.0 {
+                let angle = bleedner.elementary.acos(bleedner.math.clamp(u.norm().dot(v.norm()), -1.0, 1.0)) * 180.0 / bleedner.math.PI
+                folds.push(Fold { x: (x.a, x.b), y: (y.a, y.b), bend: angle })
+                if d.soft(p, real[0], real[1]) is .Some(soft) && angle > 1.0 { bends.push((angle, soft)) }
+            }
+        }
+        i = end
+    }
+    let usual = 0u64
+    for (a, soft) in bends {
+        if soft != (a <= 35.0) { usual += 1 }
+    }
+    if usual * 50 <= bends.len() {
+        return 0.0
+    }
+    bends.sort_by { (a: (f64, bool), b: (f64, bool)) -> std.Ordering => a.0.cmp(b.0) }
+    let wrong = 0u64
+    for (_, soft) in bends {
+        if soft { wrong += 1 }
+    }
+    let (least, best): (u64, f64) = (wrong, -1.0)
+    for k in 0..bends.len() {
+        wrong = if bends[k].1 { wrong - 1 } else { wrong + 1 }
+        let here = bends[k].0
+        let next = if k + 1 < bends.len() { bends[k + 1].0 } else { 180.0 }
+        if wrong < least && next > here + 1e-6 {
+            least = wrong
+            best = if k + 1 < bends.len() { (here + next) * 0.5 } else { 180.0 }
+        }
+    }
+    best
+}
+
+fn Scene.looks(s: Scene, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for (k, _) in s.things[i].kids {
+        if s.is(k, "Material") { out.push(k) }
+    }
+    out
+}
+
+@inline(never)
+fn Scene.slots(s: Scene, o: u64, p: Shape, looks: u64, mut got: bleedner.read.Loaded) -> Vec<(u64, u32)> {
+    let sorted: Vec<(u64, u32)> = Vec.new()
+    let ml = s.f.child(o, "LayerElementMaterial")
+    let which = if ml == NO { Layer { by: 9, wide: 1, v: Vec.new(), i: Vec.new(), listed: false } } else { s.layer(ml, "Materials", "", 1, mut got) }
+    for k in 0..p.polygons() {
+        let c = which.at(NO, NO, k)
+        let slot = if c == NO { 0u64 } else { bleedner.math.fmax(which.v[c], 0.0).to_u64() }
+        sorted.push((if slot < looks { slot } else if looks == 1 { 0 } else { looks }, k.to_u32()))
+    }
+    sorted.sort_by { (a: (u64, u32), b: (u64, u32)) -> std.Ordering => a.0.cmp(b.0) }
+    sorted
+}
+
+@inline(never)
+fn Scene.parts(s: Scene, i: u64, at: bleedner.math.Mat, slots: Vec<u32>, mut paints: Vec<Paint>, mut got: bleedner.read.Loaded) needs { std.sys.Fs } {
+    let g = s.shape_of(i)
+    if g == NO {
+        return
+    }
+    let o = s.things[g].node
+    let whole = at.mul(s.shape_at(i))
+    let flip = whole.det() < 0.0
+    let p = s.shape(g, whole, mut got)
+    if got.bad || !got.why.is_empty() {
+        return
+    }
+    let mats = s.looks(i)
+    let sorted = s.slots(o, p, mats.len(), mut got)
+    let sets: Vec<(str, Layer)> = Vec.new()
+    let (k, seen) = (o + 1, 0u64)
+    while k < s.f.nodes[o].end && seen < CHILDREN {
+        seen += 1
+        if s.f.named(k, "LayerElementUV") && sets.len() < 16 {
+            sets.push((kept(s.f.word(s.f.child(k, "Name"), 0)), s.layer(k, "UV", "UVIndex", 2, mut got)))
+        }
+        k = s.f.nodes[k].end
+    }
+    let cl = s.f.child(o, "LayerElementColor")
+    let dyes: Option<Layer> = if cl == NO { .None } else { .Some(s.layer(cl, "Colors", "ColorIndex", 4, mut got)) }
+    let sides = s.sides(o, p, mut got)
+    let told = sides.normals.is_some() || sides.groups.is_some() || !sides.edges.is_empty()
+    let same: Vec<u32> = if told && got.go(p.p.len() * 24) { p.joined() } else { Vec.new() }
+    let name = s.named(i)
+    if name.is_empty() && g != i { name = s.named(g) }
+    let now: Vec<u32> = bleedner.math.filled32(p.p.len(), std.u32.MAX)
+    let from = 0u64
+    while from < sorted.len() && !got.bad {
+        let slot = sorted[from].0
+        let polygons: Vec<u32> = Vec.new()
+        let corners = 0u64
+        while from < sorted.len() && sorted[from].0 == slot {
+            let k = sorted[from].1.to_u64()
+            let n = p.from[k + 1] - p.from[k]
+            if n >= 3 {
+                polygons.push(k.to_u32())
+                corners += n.to_u64()
+            }
+            from += 1
+        }
+        if polygons.is_empty() || !got.go(corners * 32) { continue }
+        let m = bleedner.mesh.Mesh.new()
+        let thing: u64 = if slot < mats.len() { mats[slot] } else { NO }
+        let paint: u64 = if thing == NO { NO } else { slots[thing].to_u64() }
+        if paint != NO {
+            if !paints[paint].made { paints[paint] = s.material(thing, mut got) }
+            m.mat = Box.new(paints[paint].mat.clone())
+        }
+        let set = 0u64
+        if paint != NO {
+            for k in 0..sets.len() {
+                if !paints[paint].set.is_empty() && sets[k].0 == paints[paint].set { set = k }
+            }
+        }
+        let vt: Vec<bleedner.math.V3> = Vec.new()
+        let dye: Vec<bleedner.math.V3> = Vec.new()
+        let (light, dark) = (true, true)
+        let faces: Vec<Vec<u32>> = Vec.new()
+        for k in polygons {
+            let k = k.to_u64()
+            let (a, e) = (p.from[k].to_u64(), p.from[k + 1].to_u64())
+            let first = vt.len().to_u32()
+            for c in a..e {
+                let v = p.at[c].to_u64()
+                if now[v] == std.u32.MAX {
+                    now[v] = m.verts.len().to_u32()
+                    m.verts.push(p.p[v])
+                }
+                vt.push(if set < sets.len() { sets[set].1.three(sets[set].1.at(c, v, k)) } else { bleedner.math.V3.zero() })
+                if dyes is .Some(l) {
+                    let x = l.three(l.at(c, v, k))
+                    light = light && x.x >= 0.999 && x.y >= 0.999 && x.z >= 0.999
+                    dark = dark && x.max_comp() <= 0.001
+                    dye.push(bleedner.math.v3(linear(x.x), linear(x.y), linear(x.z)))
+                }
+            }
+            let n = (e - a).to_u32()
+            match p.cut(k, mut got) {
+                .Some(ts) => for t in ts {
+                    faces.push(if flip { [first + t[0], first + t[2], first + t[1]].to_vec() } else { [first + t[0], first + t[1], first + t[2]].to_vec() })
+                },
+                .None => {
+                    let ring: Vec<u32> = Vec.with_capacity(n.to_u64())
+                    for c in 0..n {
+                        ring.push(first + (if flip { (n - c) % n } else { c }))
+                    }
+                    faces.push(ring)
+                }
+            }
+        }
+        let corner: Vec<u32> = Vec.with_capacity(vt.len())
+        for k in polygons {
+            for c in p.from[k.to_u64()]..p.from[k.to_u64() + 1] {
+                corner.push(now[p.at[c.to_u64()].to_u64()])
+            }
+        }
+        if paint != NO && paints[paint].lay is .Some(l) {
+            if l[0] != 0.0 || l[1] != 0.0 || l[2] != 0.0 || l[3] != 1.0 || l[4] != 1.0 {
+                let (sn, cs) = bleedner.math.sin_cos(bleedner.math.deg(l[2]))
+                for t in mut vt {
+                    let (u, v) = (t.x * l[3], t.y * l[4])
+                    t = bleedner.math.v3(u * cs - v * sn + l[0], u * sn + v * cs + l[1], t.z)
+                }
+            }
+        }
+        let on: Vec<bleedner.math.V3> = Vec.new()
+        m.faces.reserve(faces.len())
+        for f in faces {
+            let ring: Vec<u32> = Vec.with_capacity(f.len())
+            for c in f {
+                ring.push(corner[c.to_u64()])
+            }
+            if !sets.is_empty() { bleedner.uv.face(m, ring, f, vt, mut on) }
+            m.faces.push(ring)
+        }
+        let folds: Vec<Fold> = Vec.new()
+        m.smooth = crease(sides, p, same, polygons, mut folds, mut got)
+        if sides.normals is .Some(l) && !got.normals { got.normals = astray(l, p, whole, polygons, folds, m.smooth, mut got) }
+        for v in p.at {
+            if polygons.len() < p.polygons() { now[v.to_u64()] = std.u32.MAX }
+        }
+        if polygons.len() < p.polygons() && !got.go(p.at.len()) { return }
+        if !on.is_empty() {
+            let mb = m.mat.view_of_mut()
+            mb[0].take_uv(.None, move on)
+        } else if m.mat.view().gl > 0 {
+            let mb = m.mat.view_of_mut()
+            mb[0].bare()
+            got.lost = true
+        }
+        if !dye.is_empty() && !light && !dark && m.mat.view().gl == 0 {
+            let t = bleedner.mesh.Mesh.new()
+            for c in corner {
+                t.verts.push(m.verts[c.to_u64()])
+            }
+            for f in faces {
+                for c in 2..f.len() {
+                    t.faces.push([f[0], f[c - 1], f[c]].to_vec())
+                }
+            }
+            let mb = m.mat.view_of_mut()
+            mb[0].color = bleedner.math.V3.splat(1.0)
+            t.mat = m.mat.clone()
+            let before = got.shades.len()
+            let mean = bleedner.read.shading(dye, t, got.parts.len(), mut got.shades)
+            let mb = m.mat.view_of_mut()
+            mb[0].color = mean
+            let _ = got.go(dye.len() * (got.shades.len() - before))
+        }
+        got.add(name, move m)
+    }
+}
+
+@inline(never)
+pub fn read(data: [u8], mut all: bleedner.read.Loaded) needs { std.sys.Fs } {
+    let f = File { b: data, nodes: Vec.new(), props: Vec.new() }
+    opened(data, mut f, mut all)
+    if all.bad || !all.why.is_empty() {
+        return
+    }
+    let s = Scene.new(f)
+    s.arrange(mut all)
+    all.unit = "m"
+    let paints: Vec<Paint> = Vec.new()
+    let slots: Vec<u32> = bleedner.math.filled32(s.things.len(), std.u32.MAX)
+    for i in 0..s.things.len() {
+        if !s.is(i, "Material") { continue }
+        slots[i] = paints.len().to_u32()
+        paints.push(Paint { mat: bleedner.mesh.Material.default_mat(), lay: .None, set: "", made: false })
+    }
+    let top = s.world()
+    let frames: Vec<Frame> = Vec.new()
+    for i in s.order {
+        if !all.go(1 << 12) || !all.why.is_empty() {
+            return
+        }
+        let j = s.joint(i)
+        let p = if s.up[i] == NO { Frame.first() } else { frames[s.place[s.up[i]]] }
+        let now = p.under(j.mode, j.at(j.t, j.r, j.s))
+        frames.push(now)
+        s.parts(i, top.mul(now.at), slots, mut paints, mut all)
+    }
+    if all.parts.is_empty() && !all.bad && all.why.is_empty() {
+        all.why = ": it has no mesh in it: motion() takes the movement of a file without one"
+    }
+}
+
+struct Track {
+    t: Vec<f64>,
+    v: Vec<f64>,
+    how: Vec<u8>,
+    out: Vec<f64>,
+    into: Vec<f64>,
+}
+
+const HELD: u8 = 0
+const STRAIGHT: u8 = 1
+const CURVED: u8 = 2
+const NEXT: u8 = 3
+
+@inline(never)
+fn Scene.track(s: Scene, i: u64, mut odd: bool, mut got: bleedner.read.Loaded) -> Track {
+    let (f, o): (view File, u64) = (s.f, s.things[i].node)
+    let out = Track { t: Vec.new(), v: f.reals(f.child(o, "KeyValueFloat"), mut got), how: Vec.new(), out: Vec.new(), into: Vec.new() }
+    for x in f.wholes(f.child(o, "KeyTime"), mut got) {
+        let now = x.to_f64() / s.ticks
+        odd = odd || !(now.abs() < 1e7) || !out.t.is_empty() && now < out.t[out.t.len() - 1]
+        out.t.push(now)
+    }
+    for x in out.v {
+        odd = odd || !(x.abs() < 1e12)
+    }
+    let n = out.t.len()
+    if n != out.v.len() || n == 0 {
+        odd = odd || n != out.v.len()
+        out.t.clear()
+        return out
+    }
+    let flags = f.wholes(f.child(o, "KeyAttrFlags"), mut got)
+    let data = f.slopes(f.child(o, "KeyAttrDataFloat"), mut got)
+    let counts = f.wholes(f.child(o, "KeyAttrRefCount"), mut got)
+    let ways: Vec<i64> = Vec.new()
+    for k in 0..counts.len() {
+        if k >= flags.len() { break }
+        let (a, b): (f64, f64) = if k * 4 + 1 < data.len() { (data[k * 4], data[k * 4 + 1]) } else { (0.0, 0.0) }
+        let left = counts[k]
+        while left > 0 && ways.len() < n {
+            ways.push(flags[k])
+            out.out.push(if a.abs() < 1e12 { a } else { 0.0 })
+            out.into.push(if b.abs() < 1e12 { b } else { 0.0 })
+            left -= 1
+        }
+    }
+    while ways.len() < n {
+        ways.push(4)
+        out.out.push(0.0)
+        out.into.push(0.0)
+    }
+    for k in 0..n {
+        let way = ways[k]
+        out.how.push(if way & 2 != 0 { if way & 0x100 != 0 { NEXT } else { HELD } } else if way & 8 != 0 { CURVED } else { STRAIGHT })
+        if way & 8 == 0 || way & 0x400 != 0 { continue }
+        out.out[k] = out.through(k, way, out.out[k])
+        if k > 0 { out.into[k - 1] = out.through(k, way, -out.into[k - 1]) }
+    }
+    out
+}
+
+fn Track.rise(k: Track, i: u64) -> f64 {
+    let h = k.t[i + 1] - k.t[i]
+    if h > 1e-9 { (k.v[i + 1] - k.v[i]) / h } else { 0.0 }
+}
+
+fn Track.through(k: Track, i: u64, way: i64, lean: f64) -> f64 {
+    let n = k.t.len()
+    let close = way & 0x4000 != 0
+    if i == 0 || i + 1 == n {
+        return if close || n < 2 { 0.0 } else { k.rise(if i == 0 { 0 } else { i - 1 }) }
+    }
+    let (a, b) = (k.rise(i - 1), k.rise(i))
+    let level = way & 0x1000 != 0 && ((k.v[i] - k.v[i - 1]).abs() < 1e-9 || (k.v[i + 1] - k.v[i]).abs() < 1e-9)
+    if level || close && a * b <= 0.0 {
+        return 0.0
+    }
+    let whole = k.t[i + 1] - k.t[i - 1]
+    let mean = if way & 0x2000 == 0 { (a + b) * 0.5 } else if whole > 1e-9 { (k.v[i + 1] - k.v[i - 1]) / whole } else { 0.0 }
+    let part = if way & 0x200 != 0 { 0.0 } else { bleedner.math.clamp(lean / 100.0, -1.0, 1.0) }
+    let out = mean + ((if part < 0.0 { a } else { b }) - mean) * part.abs()
+    let most = bleedner.math.fmin(a.abs(), b.abs()) * 3.0
+    if close { bleedner.math.clamp(out, -most, most) } else { out }
+}
+
+fn Track.at(k: Track, now: f64) -> f64 {
+    let (lo, hi) = (0u64, k.t.len() - 1)
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if k.t[mid] <= now + 1e-7 { lo = mid } else { hi = mid - 1 }
+    }
+    if lo + 1 >= k.t.len() || now <= k.t[lo] {
+        return k.v[lo]
+    }
+    let (a, b, h) = (k.v[lo], k.v[lo + 1], k.t[lo + 1] - k.t[lo])
+    let x = bleedner.math.clamp((now - k.t[lo]) / h, 0.0, 1.0)
+    let y = 1.0 - x
+    match k.how[lo] {
+        0u8 => a,
+        3u8 => b,
+        2u8 => a + x * x * (3.0 - x * 2.0) * (b - a) + x * y * h * (y * k.out[lo] - x * k.into[lo]),
+        _ => a * y + b * x,
+    }
+}
+
+struct Moves {
+    model: u64,
+    tracks: Vec<(u64, Track)>,
+    usual: [Option<bleedner.math.V3>; 3],
+}
+
+fn Moves.now(m: Moves, j: Joint, now: f64) -> (bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3) {
+    let x = [j.t, j.r, j.s]
+    for k in 0..3 {
+        if m.usual[k] is .Some(u) { x[k] = u }
+    }
+    for (k, t) in m.tracks {
+        let v = t.at(now)
+        let w = x[k / 3]
+        x[k / 3] = match k % 3 {
+            0 => bleedner.math.v3(v, w.y, w.z),
+            1 => bleedner.math.v3(w.x, v, w.z),
+            _ => bleedner.math.v3(w.x, w.y, v),
+        }
+    }
+    j.at(x[0], x[1], x[2])
+}
+
+@inline(never)
+fn Scene.moves(s: Scene, stack: u64, mut more: bool, mut odd: bool, mut got: bleedner.read.Loaded) -> Vec<Moves> {
+    let out: Vec<Moves> = Vec.new()
+    let slot: Vec<u64> = bleedner.math.filled(s.things.len(), NO)
+    let layers = 0u64
+    for (l, _) in s.things[stack].kids {
+        if !s.is(l, "AnimationLayer") || s.num(l, "Mute", 0.0) != 0.0 || s.num(l, "Weight", 100.0) == 0.0 { continue }
+        layers += 1
+        if !got.go(s.things[l].kids.len() * 16) { return out }
+        for (c, _) in s.things[l].kids {
+            if !s.is(c, "AnimationCurveNode") || !got.go(256) { continue }
+            for (m, link) in s.things[c].ups {
+                if !got.go(1 << 11) { return out }
+                if s.place[m] == NO { continue }
+                let what = bleedner.text.which(kept(s.link(link)).replace(" ", ""), "LclTranslation LclRotation LclScaling")
+                if what > 2 { continue }
+                if slot[m] == NO {
+                    slot[m] = out.len()
+                    out.push(Moves { model: m, tracks: Vec.new(), usual: [Option<bleedner.math.V3>.None; 3] })
+                }
+                let at = slot[m]
+                if out[at].usual[what].is_some() {
+                    more = true
+                    continue
+                }
+                let (x, a) = s.f.few(s.look(c, "d|X"))
+                let (y, b) = s.f.few(s.look(c, "d|Y"))
+                let (z, d) = s.f.few(s.look(c, "d|Z"))
+                let j = [s.vec(m, "Lcl Translation", 0.0), s.vec(m, "Lcl Rotation", 0.0), s.vec(m, "Lcl Scaling", 1.0)][what]
+                out[at].usual[what] = .Some(bleedner.math.v3(if a > 0 { x[0] } else { j.x }, if b > 0 { y[0] } else { j.y }, if d > 0 { z[0] } else { j.z }))
+                for (k, way) in s.things[c].kids {
+                    if !got.go(1 << 10) { return out }
+                    let axis = bleedner.text.which(kept(s.link(way)), "d|X d|Y d|Z")
+                    if !s.is(k, "AnimationCurve") || axis > 2 { continue }
+                    let t = s.track(k, mut odd, mut got)
+                    if !t.t.is_empty() { out[at].tracks.push((what * 3 + axis, move t)) }
+                }
+            }
+        }
+    }
+    more = more || layers > 1 && out.is_empty()
+    out
+}
+
+fn Scene.ticks(s: Scene, i: u64, name: str) -> Option<f64> {
+    if s.f.whole(s.look(i, name), 0) is .Some(x) { .Some(x.to_f64() / s.ticks) } else { .None }
+}
+
+const JUMP: f64 = 1e-4
+
+@inline(never)
+fn steps(moves: Vec<Moves>, of: Vec<u64>, from: f64, secs: f64, mut got: bleedner.read.Loaded) -> Vec<f64> {
+    let all: Vec<f64> = Vec.new()
+    let n = (secs / FRAME).floor().to_u64() + 1
+    for o in of {
+        for (_, k) in moves[o].tracks {
+            if !got.go(k.t.len() * 32) { return all }
+            for i in 0..k.t.len() {
+                let now = k.t[i] - from
+                if now < 0.0 || now > secs { continue }
+                if i > 0 && k.how[i - 1] == HELD { all.push(bleedner.math.fmax(now - JUMP, 0.0)) }
+                all.push(now)
+                if i + 1 < k.t.len() && k.how[i] == NEXT { all.push(bleedner.math.fmin(now + JUMP, secs)) }
+            }
+        }
+    }
+    if !got.go(n * 16) { return all }
+    for i in 0..n {
+        all.push(i.to_f64() * FRAME)
+    }
+    all.push(secs)
+    all.sort_by { (a: f64, b: f64) -> std.Ordering => order(a, b) }
+    let out: Vec<f64> = Vec.with_capacity(all.len())
+    for x in all {
+        if out.is_empty() || x - out[out.len() - 1] > 2e-5 { out.push(x) }
+    }
+    out
+}
+
+struct Bound {
+    skin: bleedner.read.Skin,
+    of: Vec<(u32, u32, f64)>,
+}
+
+fn sixteen(x: Vec<f64>) -> Option<bleedner.math.Mat> {
+    if x.len() != 16 {
+        return .None
+    }
+    let a = bleedner.math.Mat.ident()
+    for i in 0..12 {
+        a.m[i] = x[(i & 3) * 4 + i / 4]
+    }
+    if bleedner.read.sound(a) { .Some(a) } else { .None }
+}
+
+@inline(never)
+fn Scene.skin(s: Scene, g: u64, home: bleedner.math.Mat, mut lost: Vec<str>, mut bad: str, mut got: bleedner.read.Loaded) -> Option<Bound> {
+    let f: view File = s.f
+    let out = Bound { skin: bleedner.read.Skin { joints: Vec.new(), binds: Vec.new(), mesh: true }, of: Vec.new() }
+    for (d, _) in s.things[g].kids {
+        if !got.go(64 + s.things[d].kids.len() * 16) { return .None }
+        if s.sort(d, "Deformer", "BlendShape") { lost.push("its shape keys") }
+        if !s.sort(d, "Deformer", "Skin") { continue }
+        for (c, _) in s.things[d].kids {
+            if !s.sort(c, "SubDeformer", "Cluster") && !s.sort(c, "Deformer", "Cluster") { continue }
+            let bone = s.kid(c, "Model", mut got)
+            let o = s.things[c].node
+            let ids = f.wholes(f.child(o, "Indexes"), mut got)
+            let ws = f.reals(f.child(o, "Weights"), mut got)
+            if bone == NO || s.place[bone] == NO {
+                if !ids.is_empty() {
+                    bad = ": a joint of its skin is missing"
+                    return .None
+                }
+                continue
+            }
+            let link = sixteen(f.reals(f.child(o, "TransformLink"), mut got))
+            let way = sixteen(f.reals(f.child(o, "Transform"), mut got))
+            let bind = match (way, link) {
+                (.Some(a), _) => a,
+                (.None, .Some(b)) => bleedner.read.undone(b).mul(home),
+                _ => {
+                    bad = ": a bind matrix of its skin is broken"
+                    return .None
+                }
+            }
+            if ids.len() != ws.len() || !got.go(ids.len() * 32 + 256 + out.skin.joints.len()) {
+                bad = ": its weights do not fit its points"
+                return .None
+            }
+            let joint = s.place[bone] + 1
+            let k = 0u64
+            while k < out.skin.joints.len() && out.skin.joints[k] != joint {
+                k += 1
+            }
+            if k == out.skin.joints.len() {
+                out.skin.joints.push(joint)
+                out.skin.binds.push(bind)
+            }
+            for i in 0..ids.len() {
+                if !(ws[i] >= 0.0 && ws[i] < 1e12) || ids[i] < 0 || ids[i] >= 0xffff_ffff {
+                    bad = ": its weights are no numbers from 0 to 1, or are of no point"
+                    return .None
+                }
+                if ws[i] > 0.0 { out.of.push((ids[i].to_u32(), joint.to_u32(), ws[i])) }
+            }
+        }
+    }
+    if out.skin.joints.is_empty() {
+        return .None
+    }
+    out.of.sort_by { (a: (u32, u32, f64), b: (u32, u32, f64)) -> std.Ordering => a.0.cmp(b.0) }
+    .Some(out)
+}
+
+@inline(never)
+fn Scene.held(s: Scene, mut got: bleedner.read.Loaded) -> Vec<Option<bleedner.math.Mat>> {
+    let out: Vec<Option<bleedner.math.Mat>> = bleedner.math.filled(s.order.len() + 1, Option<bleedner.math.Mat>.None)
+    let ids: Vec<(i64, u64)> = Vec.new()
+    for i in s.order {
+        ids.push((s.f.whole(s.things[i].node, 0) ?? stamp(s.f.word(s.things[i].node, 0)), i))
+    }
+    ids.sort_by { (a: (i64, u64), b: (i64, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    for i in 0..s.things.len() {
+        let o = s.things[i].node
+        if s.is(i, "Pose") {
+            let k = o + 1
+            while k < s.f.nodes[o].end && got.go(256) {
+                if s.f.named(k, "PoseNode") {
+                    let who = s.f.child(k, "Node")
+                    let m = found(ids, s.f.whole(who, 0) ?? stamp(s.f.word(who, 0)))
+                    if m != NO && out[s.place[m] + 1].is_none() { out[s.place[m] + 1] = sixteen(s.f.reals(s.f.child(k, "Matrix"), mut got)) }
+                }
+                k = s.f.nodes[k].end
+            }
+        }
+    }
+    for i in 0..s.things.len() {
+        if s.sort(i, "SubDeformer", "Cluster") || s.sort(i, "Deformer", "Cluster") {
+            let bone = s.kid(i, "Model", mut got)
+            if bone != NO && s.place[bone] != NO {
+                let a = sixteen(s.f.reals(s.f.child(s.things[i].node, "TransformLink"), mut got))
+                if a.is_some() { out[s.place[bone] + 1] = a }
+            }
+        }
+    }
+    out
+}
+
+fn hidden() -> bleedner.motion.Hide {
+    bleedner.motion.Hide { p: Vec.new(), off: Vec.new(), s: Vec.new(), t: Vec.new(), loose: 0, grid: Vec.new(), parts: Vec.new() }
+}
+
+fn Scene.limb(s: Scene, i: u64) -> bool {
+    s.sort(i, "Model", "LimbNode") || s.sort(i, "Model", "Limb")
+}
+
+@inline(never)
+fn Scene.spread(s: Scene, world: Vec<bleedner.math.Mat>, held: Vec<Option<bleedner.math.Mat>>, mut set: Vec<Option<bleedner.math.Mat>>) {
+    let n = world.len()
+    let k = n
+    while k > 1 {
+        k -= 1
+        let u = if s.up[s.order[k - 1]] == NO { 0 } else { s.place[s.up[s.order[k - 1]]] + 1 }
+        if u > 0 && set[u].is_none() && s.limb(s.order[u - 1]) && set[k] is .Some(r) {
+            set[u] = .Some(r.mul(if held[k] is .Some(a) && held[u] is .Some(b) { bleedner.read.undone(a).mul(b) } else { bleedner.read.undone(world[k]).mul(world[u]) }))
+        }
+    }
+    for k in 1..n {
+        let u = if s.up[s.order[k - 1]] == NO { 0 } else { s.place[s.up[s.order[k - 1]]] + 1 }
+        if set[k].is_none() && s.limb(s.order[k - 1]) && set[u] is .Some(r) {
+            set[k] = .Some(r.mul(if held[k] is .Some(a) && held[u] is .Some(b) { bleedner.read.undone(b).mul(a) } else { bleedner.read.undone(world[u]).mul(world[k]) }))
+        }
+    }
+}
+
+@inline(never)
+fn Scene.puppet(s: Scene, move nodes: Vec<bleedner.motion.Node>, world: Vec<bleedner.math.Mat>, held: Vec<Option<bleedner.math.Mat>>, film: bleedner.motion.Film, mut got: bleedner.read.Loaded) -> Option<bleedner.motion.Puppet> {
+    let n = world.len()
+    let out = bleedner.motion.Puppet { rig: bleedner.rig.Rig.bare(), nodes: move nodes, of: Vec.new(), undo: Vec.new(), reels: Vec.new(), hide: hidden(), bad: "", lost: Vec.new() }
+    let skins: Vec<Option<Bound>> = Vec.new()
+    let some = false
+    let set: Vec<Option<bleedner.math.Mat>> = bleedner.math.filled(n, Option<bleedner.math.Mat>.None)
+    for k in 1..n {
+        let i = s.order[k - 1]
+        let g = s.shape_of(i)
+        let skin = if g == NO || !out.bad.is_empty() { Option<Bound>.None } else { s.skin(g, bleedner.read.undone(world[0]).mul(world[k]), mut out.lost, mut out.bad, mut got) }
+        if skin is .Some(b) {
+            some = true
+            bleedner.read.seat(b.skin, world, world[k], mut set)
+        }
+        skins.push(move skin)
+    }
+    if !out.bad.is_empty() {
+        return .Some(out)
+    }
+    if !some {
+        return .None
+    }
+    s.spread(world, held, mut set)
+    let all = bleedner.read.Skins { of: Vec.new(), from: [0u32].to_vec(), off: Vec.new(), hide: hidden() }
+    let first = 0u64
+    while first + 1 < n && set[first].is_none() {
+        first += 1
+    }
+    let (many, none) = (false, false)
+    for turn in 0..2 {
+        if turn == 1 { all.hide.loose = all.hide.t.len() }
+        for k in 1..n {
+            let i = s.order[k - 1]
+            let g = s.shape_of(i)
+            if g == NO { continue }
+            let skinned = skins[k - 1].is_some()
+            let on = k
+            while !skinned && on < n && set[on].is_none() {
+                out.nodes[on].stray = on > 0
+                on = out.nodes[on].up
+            }
+            if (on >= n) != (turn == 1) { continue }
+            if on >= n { out.lost.push(bleedner.text.cat3("'", out.nodes[k].name.clone(), "' hangs on no bone and stays where it is")) }
+            let whole = world[k].mul(s.shape_at(i))
+            let p = s.shape(g, whole, mut got)
+            if got.bad || !got.why.is_empty() || !got.go(p.p.len() * 64 + p.at.len() * 32) {
+                out.bad = if got.why.is_empty() { ": a mesh of it is broken or cut short" } else { got.why.clone() }
+                return .Some(out)
+            }
+            let from = all.hide.p.len().to_u32()
+            let flip = whole.det() < 0.0
+            let flat = bleedner.mesh.Mesh.new()
+            for q in p.p {
+                if !(q.len2() < 1e24) {
+                    out.bad = ": vertex coordinates must be finite numbers"
+                    return .Some(out)
+                }
+                flat.verts.push(bleedner.motion.zup(q))
+            }
+            let called = s.named(i)
+            if called.is_empty() && g != i { called = s.named(g) }
+            let last = NO
+            for (slot, c) in s.slots(s.things[g].node, p, s.looks(i).len(), mut got) {
+                let c = c.to_u64()
+                let (a, e) = (p.from[c].to_u64(), p.from[c + 1].to_u64())
+                if e - a < 3 { continue }
+                if slot != last {
+                    last = slot
+                    all.hide.parts.push((called.clone(), all.hide.t.len(), 0))
+                }
+                let ring = p.at.view_of()[a..e].to_vec()
+                let ts: Vec<[u32; 3]> = match p.cut(c, mut got) {
+                    .Some(ts) => ts,
+                    .None => {
+                        let fan: Vec<[u32; 3]> = Vec.new()
+                        let skip: u32 = if ring.len() == 4 && bleedner.mesh.quad_split(flat, ring) == 2 { 1 } else { 0 }
+                        let sides = ring.len().to_u32()
+                        for x in 2..sides {
+                            fan.push([skip, (x - 1 + skip) % sides, (x + skip) % sides])
+                        }
+                        fan
+                    }
+                }
+                for t in ts {
+                    let (x, y, z) = (ring[t[0].to_u64()] + from, ring[t[1].to_u64()] + from, ring[t[2].to_u64()] + from)
+                    all.hide.t.push(if flip { [x, z, y] } else { [x, y, z] })
+                }
+            }
+            if skins[k - 1] is .Some(b) {
+                let to: Vec<bleedner.math.Mat> = Vec.new()
+                let slot: Vec<u64> = bleedner.math.filled(n, NO)
+                let back = bleedner.read.undone(world[k])
+                for j in 0..b.skin.joints.len() {
+                    slot[b.skin.joints[j]] = j
+                    to.push(if set[b.skin.joints[j]] is .Some(r) { r.mul(b.skin.binds[j]).mul(back) } else { bleedner.math.Mat.ident() })
+                }
+                let w = 0u64
+                for v in 0..p.p.len() {
+                    let (start, sum): (u64, f64) = (all.of.len(), 0.0)
+                    while w < b.of.len() && b.of[w].0.to_u64() == v {
+                        all.of.push((b.of[w].1, b.of[w].2))
+                        sum += b.of[w].2
+                        w += 1
+                    }
+                    if all.of.len() == start {
+                        none = true
+                        all.of.push((b.skin.joints[0].to_u32(), 1.0))
+                        sum = 1.0
+                    }
+                    many = many || all.of.len() - start > 4
+                    let d = bleedner.math.V3.zero()
+                    for x in start..all.of.len() {
+                        all.of[x].1 = all.of[x].1 / sum
+                        d = d.add(to[slot[all.of[x].0.to_u64()]].point(p.p[v]).sub(p.p[v]).mul(all.of[x].1))
+                    }
+                    all.off.push(bleedner.motion.zup(d))
+                    all.from.push(all.of.len().to_u32())
+                }
+                if w < b.of.len() {
+                    out.bad = ": its weights do not fit its points"
+                    return .Some(out)
+                }
+            } else {
+                let to = if on < n && set[on] is .Some(r) { r.mul(bleedner.read.undone(world[on])) } else { bleedner.math.Mat.ident() }
+                for q in p.p {
+                    all.off.push(bleedner.motion.zup(to.point(q).sub(q)))
+                    all.of.push(((if on < n { on } else { first }).to_u32(), 1.0))
+                    all.from.push(all.of.len().to_u32())
+                }
+            }
+            all.hide.p.append_move(std.mem.take(mut flat.verts))
+        }
+    }
+    if many { out.lost.push("points keep the 4 bones that move them most") }
+    if none { out.lost.push("points without weights go with the first bone") }
+    let (lo, hi) = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
+    for p in all.hide.p {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let size = if all.hide.p.is_empty() { 1.0 } else { hi.sub(lo).len() }
+    let moved = false
+    for d in all.off {
+        moved = moved || d.len() > size * 1e-5
+    }
+    if moved { std.mem.swap(mut all.hide.off, mut all.off) }
+    out.boned(film, set, mut all, got.path, size)
+    std.mem.swap(mut out.hide, mut all.hide)
+    for b in 0..out.of.len() {
+        if bleedner.read.stretched(world[out.of[b]].mul(out.undo[b])) {
+            out.lost.push(bleedner.text.cat3("the size of bone '", out.rig.own[b].clone(), "' at rest"))
+            break
+        }
+    }
+    .Some(out)
+}
+
+fn shrunk(p: Frame, j: Joint, s: bleedner.math.V3) -> bleedner.math.V3 {
+    if j.mode == 2 && p.size.x.abs() > 1e-9 { s.mul(1.0 / p.size.x) } else { s }
+}
+
+fn Moves.swells(m: Moves, s: bleedner.math.V3) -> bool {
+    let most = s.len() * 1e-6
+    if m.usual[2] is .Some(u) && u.sub(s).len() > most { return true }
+    for (k, t) in m.tracks {
+        if k / 3 == 2 {
+            for x in t.v {
+                if (x - s.axis(k % 3)).abs() > most { return true }
+            }
+        }
+    }
+    false
+}
+
+struct Cast {
+    moves: Vec<Moves>,
+    slot: Vec<u64>,
+    joints: Vec<Joint>,
+    raw: Vec<(bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)>,
+}
+
+fn Cast.now(c: Cast, k: u64, t: f64) -> (bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3) {
+    if c.slot[k] == NO { c.raw[k - 1] } else { c.moves[c.slot[k]].now(c.joints[k - 1], t) }
+}
+
+@inline(never)
+pub fn film(data: [u8], mut got: bleedner.read.Loaded) {
+    let f = File { b: data, nodes: Vec.new(), props: Vec.new() }
+    opened(data, mut f, mut got)
+    if got.bad || !got.why.is_empty() {
+        return
+    }
+    let s = Scene.new(f)
+    s.arrange(mut got)
+    if s.order.len() >= bleedner.motion.JOINTS * 4 {
+        got.why = ": too many joints"
+        return
+    }
+    let top = bleedner.math.Mat.ident()
+    let z = s.world()
+    for c in 0..4 {
+        top.m[c] = z.m[c]
+        top.m[4 + c] = z.m[8 + c]
+        top.m[8 + c] = -z.m[4 + c]
+    }
+    let held = s.held(mut got)
+    let out = bleedner.motion.Film { joints: Vec.new(), clips: Vec.new() }
+    let (one, still) = (bleedner.math.V3.splat(1.0), bleedner.rig.Quat.one())
+    let world: Vec<bleedner.math.Mat> = [top].to_vec()
+    let rest: Vec<bleedner.math.Mat> = [top].to_vec()
+    let nodes: Vec<bleedner.motion.Node> = Vec.new()
+    let joints: Vec<Joint> = Vec.new()
+    let frames: Vec<Frame> = [Frame.first()].to_vec()
+    let raw: Vec<(bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)> = Vec.new()
+    let home: Vec<(bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)> = Vec.new()
+    nodes.push(bleedner.motion.Node { name: "", up: bleedner.rig.ROOT, stray: false, rest: bleedner.motion.Stance { own: top, moved: false, t: bleedner.math.V3.zero(), q: still, s: one } })
+    let (q, p) = bleedner.read.turn_of(top)
+    let base = (bleedner.math.V3.zero(), q, bleedner.math.V3.splat(bleedner.math.v3(top.m[0], top.m[4], top.m[8]).len()))
+    out.joints.push(bleedner.motion.Joint { name: "", up: bleedner.rig.ROOT, q, p })
+    for i in s.order {
+        if !got.go(1 << 12) { return }
+        let j = s.joint(i)
+        let (u, k) = (if s.up[i] == NO { 0 } else { s.place[s.up[i]] + 1 }, world.len())
+        let now = j.at(j.t, j.r, j.s)
+        frames.push(frames[u].under(j.mode, now))
+        raw.push(now)
+        let own = frames[u].own(frames[k], j.mode, now)
+        let (t, q, size) = (now.0, now.1, shrunk(frames[u], j, now.2))
+        let name = s.named(i)
+        world.push(world[u].mul(own))
+        nodes.push(bleedner.motion.Node { name: name.clone(), up: u, stray: false, rest: bleedner.motion.Stance { own, moved: false, t, q, s: size } })
+        home.push((t, q, size))
+        joints.push(j)
+        let at = if held[k] is .Some(a) && held[u] is .Some(b) { bleedner.read.undone(b).mul(a) } else { own }
+        rest.push(rest[u].mul(at))
+        let (q, p) = bleedner.read.turn_of(rest[k])
+        out.joints.push(bleedner.motion.Joint { name, up: u, q, p })
+    }
+    if !out.sane() {
+        got.why = ": it has numbers far too large"
+        return
+    }
+    if s.puppet(move nodes, world, held, out, mut got) is .Some(p) { got.own.push(p) }
+    if got.bad { return }
+    let n = world.len()
+    let room = bleedner.motion.MOST
+    let count = 0u64
+    for a in 0..s.things.len() {
+        if !s.is(a, "AnimationStack") || count >= 512 { continue }
+        count += 1
+        let (more, odd) = (false, false)
+        let moves = s.moves(a, mut more, mut odd, mut got)
+        let full = s.named(a)
+        let name: str = if bleedner.text.find(full, "|", 0) is .Some(k) { full[k + 1..full.len()].clone() } else { full.clone() }
+        let (lo, hi): (f64, f64) = (1e300, -1e300)
+        for m in moves {
+            for (_, k) in m.tracks {
+                lo = bleedner.math.fmin(lo, k.t[0])
+                hi = bleedner.math.fmax(hi, k.t[k.t.len() - 1])
+            }
+        }
+        if got.bad || !(hi >= lo) { continue }
+        if s.ticks(a, "LocalStop") is .Some(y) {
+            let x = s.ticks(a, "LocalStart") ?? 0.0
+            if y > x && y - x <= 3600.0 {
+                lo = x
+                hi = y
+            }
+        }
+        let secs = bleedner.math.fmax(hi - lo, 1e-3)
+        let stills = if secs <= 3600.0 { std.num.max((secs / FRAME).round().to_u64(), 1) + 1 } else { NO >> 32 }
+        if stills * n > room || !got.go(stills * n * 4) {
+            got.why = ": its clips have too many frames"
+            return
+        }
+        room -= stills * n
+        let step = secs / (stills - 1).to_f64()
+        let all: Vec<(bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)> = bleedner.math.room(stills * n)
+        for _ in 0..stills {
+            all.push(base)
+            for h in home {
+                all.push(h)
+            }
+        }
+        let reel = bleedner.motion.Reel { secs, curves: Vec.new() }
+        let cast = Cast { moves, slot: bleedner.math.filled(n, NO), joints: joints.clone(), raw: raw.clone() }
+        for o in 0..cast.moves.len() {
+            cast.slot[s.place[cast.moves[o].model] + 1] = o
+        }
+        let (swells, wild): (Vec<bool>, Vec<bool>) = (bleedner.math.filled(n, false), bleedner.math.filled(n, false))
+        let any = false
+        let exact: Vec<bleedner.math.Mat> = Vec.new()
+        for k in 1..n {
+            let (u, o) = (out.joints[k].up, cast.slot[k])
+            swells[k] = swells[u] || o != NO && cast.moves[o].swells(raw[k - 1].2)
+            wild[k] = joints[k - 1].mode != 1 && (swells[u] || !frames[u].even())
+            any = any || wild[k]
+        }
+        for k in 1..n {
+            let chain: Vec<u64> = Vec.new()
+            let u = k
+            if wild[k] && !got.go(n) { return }
+            while u > 0 && (u == k || wild[k]) {
+                if cast.slot[u] != NO { chain.push(cast.slot[u]) }
+                u = out.joints[u].up
+            }
+            if chain.is_empty() { continue }
+            let (up, j) = (out.joints[k].up, joints[k - 1])
+            let many = 8u64
+            for o in chain {
+                many += 8 + cast.moves[o].tracks.len() * 8
+            }
+            if !wild[k] {
+                if !got.go(stills * many) { return }
+                for f in 0..stills {
+                    let (p, q, z) = cast.now(k, lo + f.to_f64() * step)
+                    all[f * n + k] = (p, q, shrunk(frames[up], j, z))
+                }
+            }
+            if got.own.is_empty() { continue }
+            let t = steps(cast.moves, chain, lo, secs, mut got)
+            if !got.go(t.len() * (many + 24)) { return }
+            if wild[k] {
+                let path: Vec<u64> = Vec.new()
+                u = k
+                while u > 0 {
+                    path.push(u)
+                    u = out.joints[u].up
+                }
+                path.reverse()
+                if !got.go(t.len() * path.len() * 64) { return }
+                let v: Vec<f64> = bleedner.math.room(t.len() * 12)
+                for x in t {
+                    let (over, here) = (Frame.first(), Frame.first())
+                    let now = raw[k - 1]
+                    for w in path {
+                        over = here
+                        now = cast.now(w, lo + x)
+                        here = over.under(joints[w - 1].mode, now)
+                    }
+                    for y in over.own(here, j.mode, now).m {
+                        v.push(y)
+                    }
+                }
+                reel.curves.push(bleedner.motion.Curve { node: k, what: 3, how: NO, t: move t, v: move v })
+                continue
+            }
+            let (place, turn, size): (Vec<f64>, Vec<f64>, Vec<f64>) = (Vec.new(), Vec.new(), Vec.new())
+            for x in t {
+                let (p, q, z) = cast.now(k, lo + x)
+                let z = shrunk(frames[up], j, z)
+                for c in 0..3 {
+                    place.push(p.axis(c))
+                    size.push(z.axis(c))
+                }
+                for c in [q.v.x, q.v.y, q.v.z, q.w] {
+                    turn.push(c)
+                }
+            }
+            reel.curves.push(bleedner.motion.Curve { node: k, what: 0, how: NO, t: t.clone(), v: move place })
+            reel.curves.push(bleedner.motion.Curve { node: k, what: 1, how: NO, t: t.clone(), v: move turn })
+            if cast.moves[cast.slot[k]].usual[2].is_some() { reel.curves.push(bleedner.motion.Curve { node: k, what: 2, how: NO, t: move t, v: move size }) }
+        }
+        if any {
+            if !got.go(stills * n * 64) { return }
+            for f in 0..stills {
+                let now: Vec<Frame> = [Frame.first()].to_vec()
+                for k in 1..n {
+                    let (u, w) = (out.joints[k].up, cast.now(k, lo + f.to_f64() * step))
+                    now.push(now[u].under(joints[k - 1].mode, w))
+                    if wild[k] {
+                        let own = now[u].own(now[k], joints[k - 1].mode, w)
+                        let (q, p) = bleedner.read.turn_of(own)
+                        all[f * n + k] = (p, q, bleedner.math.v3(own.vector(bleedner.math.AXES[0]).len(), own.vector(bleedner.math.AXES[1]).len(), own.vector(bleedner.math.AXES[2]).len()))
+                    }
+                }
+                for k in 0..n {
+                    exact.push(top.mul(now[k].at))
+                }
+            }
+        }
+        let called = out.unused(name)
+        if !got.own.is_empty() {
+            if odd && got.own[0].bad.is_empty() {
+                got.own[0].bad = bleedner.text.cat3(": clip '", called.clone(), "' is broken: numbers of it are missing, out of order or point nowhere")
+            }
+            if more { got.own[0].lost.push(bleedner.text.cat2("all but the first layer of clip ", called.clone())) }
+            if got.own[0].bad.is_empty() { got.own[0].stretches(reel, all, n, called) }
+            got.own[0].reels.push(reel)
+        }
+        let at: Vec<(bleedner.rig.Quat, bleedner.math.V3)> = bleedner.math.room(stills * n)
+        for f in 0..stills {
+            let now: Vec<bleedner.math.Mat> = bleedner.math.room(n)
+            now.push(top)
+            at.push(bleedner.read.turn_of(top))
+            for i in 1..n {
+                let (t, q, z) = all[f * n + i]
+                let m = if any { exact[f * n + i] } else { now[out.joints[i].up].mul(bleedner.read.local(t, q, z)) }
+                now.push(m)
+                at.push(bleedner.read.turn_of(m))
+            }
+        }
+        out.clips.push(bleedner.motion.Clip { name: called, step, frames: stills, at })
+        if !out.sane() {
+            got.why = ": it has numbers far too large"
+            return
+        }
+    }
+    if s.old && out.clips.is_empty() && !got.own.is_empty() { got.own[0].lost.push("its movement, as it is FBX 6: save it as FBX 7.4") }
+    if out.clips.is_empty() && got.own.is_empty() && got.why.is_empty() {
+        got.why = ": the file has no clips and no skeleton"
+    }
+    got.film = .Some(out)
+}

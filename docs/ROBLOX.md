@@ -34,6 +34,7 @@ After a change to the script, do steps 3 to 5 again. To look at changes in Studi
 | `--r15` | writes only a `.luau`, with clips for the characters of players; see [Animations for players](#animations-for-players) |
 | `--budget N` | the whole file gets at most about N triangles; see [Fewer triangles](#fewer-triangles) |
 | `--no-cache` | makes every picture anew; see [Exporting again](#exporting-again). This one does not turn `--roblox` on |
+| `--check` | also says which parts float, flicker, are hidden or too thin to see, and where skin tears or parts come off in a clip, with what to write. Takes up to as long as the export. Nor does this one turn it on |
 | `--roblox-decimate` | simplifies parts over 20,000 triangles, in place of splitting them |
 
 Each of the others turns `--roblox` on.

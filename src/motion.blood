@@ -249,6 +249,7 @@ pub struct Hide {
     pub t: Vec<[u32; 3]>,
     pub loose: u64,
     pub grid: Vec<bleedner.csg.Grid>,
+    pub parts: Vec<(str, u64, u64)>,
 }
 
 pub struct Puppet {
@@ -303,6 +304,13 @@ fn Curve.put(c: Curve, now: f64, mut n: Stance) {
     let e = std.num.min(lo + 1, c.t.len() - 1)
     let h = c.t[e] - c.t[lo]
     let x = if h > 0.0 { bleedner.math.clamp((now - c.t[lo]) / h, 0.0, 1.0) } else { 0.0 }
+    if c.what == 3 {
+        n.moved = false
+        for k in 0..12 {
+            n.own.m[k] = c.v[lo * 12 + k] * (1.0 - x) + c.v[e * 12 + k] * x
+        }
+        return
+    }
     if c.what == 1 {
         n.q = if c.how > 1 {
             let (a, b) = (keyed(c.v, lo, lo, 0.0, 0.0, 4, 0), keyed(c.v, e, e, 0.0, 0.0, 4, 0))
@@ -433,7 +441,7 @@ fn Hide.gap(h: Hide, i: u64, p: bleedner.math.V3) -> f64 {
     p.sub(a.mul(w.x).add(b.mul(w.y)).add(c.mul(w.z))).len()
 }
 
-fn Hide.near(mut h: Hide, q: bleedner.math.V3, n: bleedner.math.V3, far: f64, mut some: Vec<u32>) -> (u64, f64) {
+fn Hide.near(mut h: Hide, q: bleedner.math.V3, n: bleedner.math.V3, far: f64, of: (u64, u64), mut some: Vec<u32>) -> (u64, f64) {
     let size = h.grid[0].size.len()
     let eps = bleedner.math.fmax(size * 2e-6, 1e-300)
     let pad = eps
@@ -441,6 +449,7 @@ fn Hide.near(mut h: Hide, q: bleedner.math.V3, n: bleedner.math.V3, far: f64, mu
         let best = (bleedner.rig.ROOT, std.f64.INFINITY)
         h.grid[0].candidates(q, q, pad, mut some)
         for i in some {
+            if i.to_u64() < of.0 || i.to_u64() >= of.1 { continue }
             let t = h.t[i.to_u64()]
             let (a, b, c) = (h.p[t[0].to_u64()], h.p[t[1].to_u64()], h.p[t[2].to_u64()])
             let d = h.gap(i.to_u64(), q)
@@ -482,8 +491,71 @@ fn Hide.at(h: Hide, i: u64, p: bleedner.math.V3) -> bleedner.rig.Rest {
 const CLOSE: f64 = 0.02
 const SAME: f64 = 0.001
 
+fn Hide.end(h: Hide, k: u64) -> u64 {
+    if k + 1 < h.parts.len() { h.parts[k + 1].1 } else { h.t.len() }
+}
+
+fn Hide.spots(h: Hide, from: u64, to: u64) -> u64 {
+    let all: Vec<u32> = Vec.new()
+    for i in from..to {
+        for v in h.t[i] {
+            all.push(v)
+        }
+    }
+    let way = bleedner.math.v3(0.5377, 0.7213, 0.4363)
+    all.sort_by { (a: u32, b: u32) -> std.Ordering =>
+        let (x, y) = (h.p[a.to_u64()].dot(way), h.p[b.to_u64()].dot(way))
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let n = 0u64
+    for k in 0..all.len() {
+        if k == 0 || h.p[all[k].to_u64()] != h.p[all[k - 1].to_u64()] { n += 1 }
+    }
+    n
+}
+
 @inline(never)
-pub fn Hide.wear(mut h: Hide, mut m: bleedner.mesh.Mesh) -> (Vec<bleedner.rig.Rest>, u64) {
+fn Hide.source(mut h: Hide, m: bleedner.mesh.Mesh, name: str) -> (u64, u64) {
+    let whole = (0u64, h.t.len())
+    let n = h.parts.len()
+    if n < 2 { return whole }
+    let of: Vec<u32> = bleedner.math.filled32(h.t.len(), 0)
+    for k in 0..n {
+        for i in h.parts[k].1..h.end(k) {
+            of[i] = k.to_u32()
+        }
+    }
+    let close = bleedner.math.fmax(h.grid[0].size.len() * 2e-6, 1e-300)
+    let (hits, last): (Vec<u64>, Vec<u64>) = (bleedner.math.filled(n, 0u64), bleedner.math.filled(n, bleedner.rig.ROOT))
+    let some: Vec<u32> = Vec.new()
+    for v in 0..m.verts.len() {
+        h.grid[0].candidates(m.verts[v], m.verts[v], close, mut some)
+        for i in some {
+            let k = of[i.to_u64()].to_u64()
+            if last[k] == v { continue }
+            for c in h.t[i.to_u64()] {
+                if last[k] != v && h.p[c.to_u64()].sub(m.verts[v]).len() <= close {
+                    last[k] = v
+                    hits[k] += 1
+                }
+            }
+        }
+    }
+    let (best, score, same): (u64, f64, bool) = (n, 0.0, false)
+    for k in 0..n {
+        let x = hits[k].to_f64() / std.num.max(std.num.max(m.verts.len(), h.parts[k].2), 1).to_f64()
+        let mine = !name.is_empty() && (h.parts[k].0 == name || bleedner.text.starts(name, bleedner.text.cat2(h.parts[k].0.clone(), "_")))
+        if hits[k] * 2 >= m.verts.len() && (x > score || x == score && mine && !same) {
+            best = k
+            score = x
+            same = mine
+        }
+    }
+    if best < n { (h.parts[best].1, h.end(best)) } else { whole }
+}
+
+@inline(never)
+pub fn Hide.wear(mut h: Hide, mut m: bleedner.mesh.Mesh, name: str) -> (Vec<bleedner.rig.Rest>, u64) {
     let none = bleedner.rig.ROOT.to_u32()
     let out: Vec<bleedner.rig.Rest> = Vec.new()
     if h.t.is_empty() || m.faces.is_empty() {
@@ -495,7 +567,11 @@ pub fn Hide.wear(mut h: Hide, mut m: bleedner.mesh.Mesh) -> (Vec<bleedner.rig.Re
             boxes.push(bleedner.csg.tri_box(h.p[t[0].to_u64()], h.p[t[1].to_u64()], h.p[t[2].to_u64()]))
         }
         h.grid.push(bleedner.csg.Grid.new(boxes))
+        for k in 0..h.parts.len() {
+            h.parts[k].2 = h.spots(h.parts[k].1, h.end(k))
+        }
     }
+    let of = h.source(m, name)
     let size = h.grid[0].size.len()
     let some: Vec<u32> = Vec.new()
     let zero = bleedner.math.V3.zero()
@@ -508,13 +584,22 @@ pub fn Hide.wear(mut h: Hide, mut m: bleedner.mesh.Mesh) -> (Vec<bleedner.rig.Re
             mid = mid.add(m.verts[i.to_u64()])
         }
         looked += 1
-        if h.near(mid.mul(1.0 / m.faces[f].len().to_f64()), zero, size * CLOSE, mut some).0 < h.t.len() {
+        if h.near(mid.mul(1.0 / m.faces[f].len().to_f64()), zero, size * CLOSE, of, mut some).0 < h.t.len() {
             hit += 1
         }
         f += step
     }
     if hit * 2 < looked {
         return (out, 0)
+    }
+    if !h.off.is_empty() {
+        let (vs, ts) = m.tri_mesh()
+        if vs.len() == m.verts.len() {
+            m.faces.clear()
+            for t in ts {
+                m.tri(t[0], t[1], t[2])
+            }
+        }
     }
     let count = m.verts.len()
     let set: Vec<bool> = bleedner.math.filled(count, false)
@@ -537,10 +622,10 @@ pub fn Hide.wear(mut h: Hide, mut m: bleedner.mesh.Mesh) -> (Vec<bleedner.rig.Re
         for k in 0..n {
             let v = m.faces[f][k].to_u64()
             let p = m.verts[v]
-            let found = h.near(p.lerp(mid, 0.05), way, size * 1e-6, mut some)
+            let found = h.near(p.lerp(mid, 0.05), way, size * 1e-6, of, mut some)
             let on = found.0 < h.t.len() && h.gap(found.0, p) <= size * 1e-6
             if !on {
-                found = h.near(p, way, size * 2.0, mut some)
+                found = h.near(p, way, size * 2.0, of, mut some)
             }
             if k == 0 && found.0 >= h.loose { loose += 1 }
             if set[v] && !on { continue }
@@ -566,7 +651,7 @@ pub fn Hide.wear(mut h: Hide, mut m: bleedner.mesh.Mesh) -> (Vec<bleedner.rig.Re
     }
     for v in 0..count {
         if !set[v] {
-            let found = h.near(m.verts[v], zero, size * 2.0, mut some)
+            let found = h.near(m.verts[v], zero, size * 2.0, of, mut some)
             if found.0 < h.t.len() { out[v] = h.at(found.0, m.verts[v]) }
         }
     }

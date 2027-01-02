@@ -44,7 +44,7 @@ or a traced picture may take that long.
 | `guide` | the language, and its topics. `topic` takes several at once: `language, roblox, materials` |
 | `edit` | writes a script and checks it in one call. `script` is the whole text of a new file, `edits` are changes to one that is there. With `views` or `focus` the answer has a picture too |
 | `check` | runs a script: all errors at once, or each part with triangles, whether it is closed, volume and box. Writes nothing. `budget` tells how far over or under it is |
-| `render` | a picture: from one or more sides (`views`), close to some parts (`focus`), of some parts alone (`only`), without some (`hide`), from a point of your choice such as inside a room (`camera`), of a clip at several times (`clip`, `times`), with the collision boxes of a Roblox export (`collision`). `good` traces light |
+| `render` | a picture: from one or more sides (`views`), close to some parts (`focus`), of some parts alone (`only`), without some (`hide`), from a point of your choice such as inside a room (`camera`), of a clip at several times (`clip`, `times`), with the collision boxes of a Roblox export (`collision`), beside a drawing to match (`reference`). `good` traces light |
 | `export` | writes a model (GLB, OBJ, STL, 3MF, STEP and more); with `roblox` one for Studio, with its script beside it. `views` adds a picture of the written file |
 | `inspect` | measures a model file, or gives the text of a `.pipe` script |
 
@@ -65,6 +65,16 @@ or a traced picture may take that long.
 
 Each `old` has to be in the file exactly once. If one does not fit, none of the edits is made, and the answer shows the lines that come close. A script with errors is saved all the same, so that the next edit can mend it.
 
+To match concept art, put the picture in the folder and give it to `render` with the side it is drawn from:
+
+```json
+{ "file": "axe.pipe", "views": ["front"], "reference": "axe.png", "crop": [0, 0, 0.5, 1] }
+```
+
+The answer has the drawing, the model and both laid over each other: red is where the model sticks out, blue is what it lacks. In words it says how much the outlines overlap, at which height the model is too wide or
+narrow and by how much, and the main colours of the drawing. `crop` takes one figure of a sheet, here the left half. Numbers need a plain or clear background; with another one you get the pictures side by side. The outline
+says nothing of depth, so look from the other sides too.
+
 Answers are short. After the first time, `edit` and `render` tell only of parts that changed; `check` always tells of all. Warnings that may be meant, such as a part in separate pieces, are
 one line for all parts. A budget that was given once for a script is measured against from then on, but parts are only simplified if `export` itself gets a `budget`.
 
@@ -81,4 +91,5 @@ Then ask for what you want: "make a wooden market stall for Roblox, 12 studs wid
 - Each call is a run of its own with a limit: 60 seconds for a check, an edit or a drawn picture, 300 for a traced picture or an export. The answer then says what to make simpler. There is no
   sign of progress before that.
 - An export is written whole or not at all. If it fails, the files of an older one stay as they were.
-- It does not put anything into Roblox Studio: you import the file, and run the `.luau` in the command bar ([ROBLOX.md](ROBLOX.md)).
+- It does not put anything into Roblox Studio. You import the file and run the `.luau` in the command bar ([ROBLOX.md](ROBLOX.md)), or watch the script
+  there with [`bleedner sync`](SYNC.md).

@@ -34,6 +34,7 @@ pub struct Loaded {
     pub pics: Vec<str>,
     /// Whether some of its pictures are left out.
     pub lost: bool,
+    pub normals: bool,
     /// Its splats, in place of parts, if that is what it has.
     pub cloud: Option<bleedner.splat.Cloud>,
     /// How its joints move, if it was asked for that.
@@ -46,7 +47,7 @@ pub struct Loaded {
 /// A file with nothing in it.
 @inline(never)
 pub fn Loaded.new(path: str) -> Loaded {
-    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false, cloud: .None, film: .None, own: Vec.new(), font: .None }
+    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false, normals: false, cloud: .None, film: .None, own: Vec.new(), font: .None }
 }
 
 /// Nothing: an index that is missing.
@@ -1433,7 +1434,7 @@ fn Gltf.shares(g: Gltf, p: u64, count: u64, skin: Skin, mut out: Skins, mut lost
 fn Gltf.puppet(g: Gltf, place: Vec<u64>, order: Vec<u64>, home: Vec<(bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)>, film: bleedner.motion.Film, left: u64, path: str) -> bleedner.motion.Puppet {
     let j = g.j
     let n = order.len()
-    let hide = bleedner.motion.Hide { p: Vec.new(), off: Vec.new(), s: Vec.new(), t: Vec.new(), loose: 0, grid: Vec.new() }
+    let hide = bleedner.motion.Hide { p: Vec.new(), off: Vec.new(), s: Vec.new(), t: Vec.new(), loose: 0, grid: Vec.new(), parts: Vec.new() }
     let out = bleedner.motion.Puppet { rig: bleedner.rig.Rig.bare(), nodes: Vec.new(), of: Vec.new(), undo: Vec.new(), reels: Vec.new(), hide, bad: "", lost: Vec.new() }
     let world: Vec<bleedner.math.Mat> = Vec.new()
     for i in 0..n {
@@ -1484,7 +1485,7 @@ fn Gltf.puppet(g: Gltf, place: Vec<u64>, order: Vec<u64>, home: Vec<(bleedner.ma
     }
     let got = Loaded.new("")
     got.left = left
-    let all = Skins { of: Vec.new(), from: [0u32], off: Vec.new(), hide: bleedner.motion.Hide { p: Vec.new(), off: Vec.new(), s: Vec.new(), t: Vec.new(), loose: 0, grid: Vec.new() } }
+    let all = Skins { of: Vec.new(), from: [0u32], off: Vec.new(), hide: bleedner.motion.Hide { p: Vec.new(), off: Vec.new(), s: Vec.new(), t: Vec.new(), loose: 0, grid: Vec.new(), parts: Vec.new() } }
     let moved = false
     let first = NO
     for i in 0..n {
@@ -1508,6 +1509,8 @@ fn Gltf.puppet(g: Gltf, place: Vec<u64>, order: Vec<u64>, home: Vec<(bleedner.ma
             for p in parts {
                 let from = all.hide.p.len()
                 let mesh = bleedner.mesh.Mesh.new()
+                let called: str = if out.nodes[i].name.is_empty() { j.name(m, "name") } else { out.nodes[i].name.clone() }
+                all.hide.parts.push((called, all.hide.t.len(), 0))
                 if !got.go(1 << 10) || !g.primitive(p, world[i], PLAIN, mut mesh) || !got.go((mesh.verts.len() + mesh.faces.len()) * 64) {
                     out.bad = if got.bad { ": it asks for far more than is in it" } else { ": a mesh of it is broken or cut short" }
                     return out

@@ -26,11 +26,12 @@ const ABOUT: str = r#"Bleedner makes 3D models from short scripts: props, buildi
 1. guide, once, with all topics of the job: "language, roblox, materials" for a prop, and kit for buildings, characters and rig for what walks, people for humans.
 2. edit with script: writes NAME.pipe and checks it. Give views ["front","right","back","iso"] to see it in the same answer.
 3. Mend with edit and edits, never by sending the whole script again. focus shows small parts close up.
-4. Before the end look from several sides and up close, at clips with render and clip, and with collision at what players walk on or through; hide takes a roof off.
-5. export the file, with roblox, budget and views.
+4. If there is a picture to match, render with reference after each change of shape.
+5. Before the end look from several sides and up close, at clips with render and clip, and with collision at what players walk on or through; hide takes a roof off.
+6. export the file, with roblox, budget and views.
 For Roblox begin the script with units("stud"); otherwise numbers are metres. A warning is to be mended unless it says fine if meant."#
 
-const TOOLS: str = r#"[{"name":"guide","description":"How to write scripts. Read it before the first one, with all topics that the job needs in one call.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","description":"One or more, as in \"language, roblox, materials\". language (shapes, operations, looks; also without a topic), roblox, materials, kit (walls, roofs, stairs), characters (skeleton and clips), people, rig, anim, scene (lights, camera), files (use), or an operation such as bevel"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"edit","description":"Writes a script into the folder and checks it, in one call; with views or focus the answer also has a picture. Give script for a new file, and edits for every change after that. All edits are made or none. A script with errors is saved too, to be mended by the next edit.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The script, such as crate.pipe"},"edits":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false},"description":"One after the other. old has to be in the file exactly once"},"script":{"type":"string","description":"The whole text, for a new file"},"views":{"type":"array","items":{"type":"string"},"description":"A picture from these sides: iso, front, back, left, right, top"},"focus":{"type":"array","items":{"type":"string"},"description":"Names of parts to show close up"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"The most triangles you want: tells how far over or under"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"check","description":"Runs a script: all errors at once, or each part with triangles, whether it is closed (WT=ok), volume and box. Writes nothing.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"script":{"type":"string","description":"In place of file: a text to try, which is not kept"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"As in edit"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"render","description":"A picture of a script's model.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"script":{"type":"string","description":"In place of file: a text to try"},"views":{"type":"array","items":{"type":"string"},"description":"From these sides, side by side: iso, front, back, left, right, top. Without it the script's own camera, or iso"},"camera":{"type":"array","items":{"type":"number"},"description":"To look from a point at a point, such as inside a room: [x,y,z, x,y,z]"},"focus":{"type":"array","items":{"type":"string"},"description":"Names of parts to show close up, with the rest round them"},"only":{"type":"array","items":{"type":"string"},"description":"Names of parts to show alone"},"hide":{"type":"array","items":{"type":"string"},"description":"Names of parts to leave out, such as a roof, to see inside"},"clip":{"type":"string","description":"A clip of a character, at several times side by side"},"times":{"type":"array","items":{"type":"number"},"description":"With clip: the seconds to show. 6 even steps if not given"},"collision":{"type":"boolean","description":"Draw the collision boxes of a Roblox export over it"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With collision: as in export"},"width":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels. Of each view if there are several, which are made smaller if over 800"},"height":{"type":"integer","minimum":64,"maximum":1600,"description":"As width"},"good":{"type":"boolean","description":"Trace light and shadows, which takes seconds"},"gpu":{"type":"boolean","description":"Use the graphics card"},"save":{"type":"string","description":"Keep the picture as this PNG in the folder"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"export","description":"Writes the model of a script to a file, in place of an older one, all of it or nothing.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"out":{"type":"string","description":"Such as crate.glb: glb, obj, stl, 3mf, step, usdz, ply and others, by the ending"},"roblox":{"type":"boolean","description":"For Roblox Studio: glb or obj in studs, patterns as pictures, and a .luau beside it for colours, anchors and collision boxes"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"With roblox: the most triangles of the whole file. Parts are simplified where it shows least"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With roblox: the most collision boxes of a part, 16 if not given, 0 for none"},"texture":{"type":"integer","minimum":16,"maximum":4096,"description":"With roblox: pixels a side of each picture. 256 is quick to try; leave it out at the end"},"views":{"type":"array","items":{"type":"string"},"description":"A picture of the written file from these sides"}},"required":["file","out"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"inspect","description":"Measures a model file in the folder, or gives the text of a .pipe script.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The file"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
+const TOOLS: str = r#"[{"name":"guide","description":"How to write scripts. Read it before the first one, with all topics that the job needs in one call.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","description":"One or more, as in \"language, roblox, materials\". language (shapes, operations, looks; also without a topic), roblox, materials, kit (walls, roofs, stairs), characters (skeleton and clips), people, rig, anim, scene (lights, camera), files (use), or an operation such as bevel"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"edit","description":"Writes a script into the folder and checks it, in one call; with views or focus the answer also has a picture. Give script for a new file, and edits for every change after that. All edits are made or none. A script with errors is saved too, to be mended by the next edit.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The script, such as crate.pipe"},"edits":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false},"description":"One after the other. old has to be in the file exactly once"},"script":{"type":"string","description":"The whole text, for a new file"},"views":{"type":"array","items":{"type":"string"},"description":"A picture from these sides: iso, front, back, left, right, top"},"focus":{"type":"array","items":{"type":"string"},"description":"Names of parts to show close up"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"The most triangles you want"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"check","description":"Runs a script: all errors at once, or each part with triangles, whether it is closed (WT=ok), volume and box. Writes nothing.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"script":{"type":"string","description":"In place of file: a text to try, which is not kept"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"As in edit"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"render","description":"A picture of a script's model.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"script":{"type":"string","description":"In place of file: a text to try"},"views":{"type":"array","items":{"type":"string"},"description":"From these sides, side by side: iso, front, back, left, right, top. Without it the script's own camera, or iso"},"camera":{"type":"array","items":{"type":"number"},"description":"From a point at a point, as inside a room: [x,y,z, x,y,z]"},"reference":{"type":"string","description":"A PNG or JPEG in the folder to match, seen from the one side in views: shows both laid over each other, and tells where the outline is off and the colours"},"crop":{"type":"array","items":{"type":"number"},"description":"Part of the reference: [left,top,right,bottom], 0 to 1"},"focus":{"type":"array","items":{"type":"string"},"description":"Names of parts to show close up"},"only":{"type":"array","items":{"type":"string"},"description":"Names of parts to show alone"},"hide":{"type":"array","items":{"type":"string"},"description":"Names of parts to leave out, such as a roof"},"clip":{"type":"string","description":"A clip, at several times side by side"},"times":{"type":"array","items":{"type":"number"},"description":"With clip: the seconds to show, else 6 even steps"},"collision":{"type":"boolean","description":"Draw the Roblox collision boxes over it"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With collision: as in export"},"width":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, of each view if several"},"height":{"type":"integer","minimum":64,"maximum":1600,"description":"As width"},"good":{"type":"boolean","description":"Trace light and shadows: slower"},"gpu":{"type":"boolean","description":"Use the graphics card"},"save":{"type":"string","description":"Keep it as this PNG"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"export","description":"Writes the model of a script to a file, in place of an older one, all of it or nothing.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"out":{"type":"string","description":"Such as crate.glb: glb, obj, stl, 3mf, step, usdz, ply and others, by the ending"},"roblox":{"type":"boolean","description":"For Roblox Studio: glb or obj in studs, patterns as pictures, and a .luau beside it for colours, anchors and collision boxes"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"With roblox: the most triangles of the whole file. Parts are simplified where it shows least"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With roblox: the most collision boxes of a part, 16 if not given, 0 for none"},"texture":{"type":"integer","minimum":16,"maximum":4096,"description":"With roblox: pixels a side of each picture. 256 is quick to try"},"views":{"type":"array","items":{"type":"string"},"description":"A picture of the written file from these sides"}},"required":["file","out"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"inspect","description":"Measures a model file in the folder, or gives the text of a .pipe script.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The file"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
 
 struct Server {
     /// The folder, without links in its path, and this program.
@@ -186,7 +187,7 @@ fn Server.answer(mut s: Server, line: str) -> Option<str> needs { std.sys.Env, s
         "guide" => ["topic"],
         "edit" => ["file", "edits", "script", "views", "focus", "budget"],
         "check" => ["file", "script", "budget"],
-        "render" => ["file", "script", "view", "views", "camera", "focus", "only", "hide", "clip", "times", "collision", "collide", "width", "height", "good", "gpu", "save"],
+        "render" => ["file", "script", "view", "views", "camera", "reference", "crop", "focus", "only", "hide", "clip", "times", "collision", "collide", "width", "height", "good", "gpu", "save"],
         "export" => ["file", "script", "out", "roblox", "budget", "collide", "texture", "views", "save_script"],
         "inspect" => ["file"],
         _ => return .Some(failure(id, -32602, bleedner.text.cat2("Unknown tool: ", name), "")),
@@ -286,6 +287,33 @@ fn Given.names(g: Given, key: str) -> Result<Vec<str>, str> {
         }
     }
     if out.is_empty() { .Err(bad) } else { .Ok(out) }
+}
+
+fn Given.reference(g: Given, s: Server, mut args: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let crop = field(g.s, "crop") ?? "null"
+    let .Some(r) = g.text("reference")? else {
+        return if crop == "null" { .Ok(()) } else { .Err("crop goes with reference, a picture to match") }
+    }
+    if !ends(r, [".png", ".jpg", ".jpeg"]) {
+        return .Err("reference has to be a .png or .jpg in the folder")
+    }
+    args.push("--reference")
+    args.push(s.place(r)?)
+    if crop != "null" {
+        let n: Vec<str> = Vec.new()
+        let given = items_of(crop) ?? Vec.new()
+        for x in given {
+            if bleedner.num.parse_f64(x) is .Some(f) && f >= 0.0 && f <= 1.0 {
+                n.push("$f")
+            }
+        }
+        if given.len() != 4 || n.len() != 4 {
+            return .Err("crop must be [left, top, right, bottom] from 0 to 1, as in [0, 0, 0.5, 1] for the left half")
+        }
+        args.push("--crop")
+        args.push(std.text.join(n, ","))
+    }
+    .Ok(())
 }
 
 fn Given.camera(g: Given) -> Result<Option<str>, str> {
@@ -1234,9 +1262,13 @@ fn Given.picture(g: Given, mut args: Vec<str>) -> Result<bool, str> {
         args.push("--frames")
         args.push("1")
     }
-    let many = views.len() > 1 || clip.is_some()
-    let w = g.whole("width", 64, WIDEST)? ?? (if many { 512 } else { 768 })
-    let h = g.whole("height", 64, WIDEST)? ?? (if many { 384 } else { 576 })
+    let beside = field(g.s, "reference") is .Some(r) && r != "null"
+    if beside && (views.len() > 1 || clip.is_some() && field(g.s, "times").is_none()) {
+        return .Err("reference compares one picture: give one side in views, and with clip one of times")
+    }
+    let many = views.len() > 1 || clip.is_some() || beside
+    let w = g.whole("width", 64, WIDEST)? ?? (if beside { 480 } else if many { 512 } else { 768 })
+    let h = g.whole("height", 64, WIDEST)? ?? (if beside { 560 } else if many { 384 } else { 576 })
     let longest = if w > h { w } else { h }
     if many && longest > EACH {
         w = if w * EACH / longest > 64 { w * EACH / longest } else { 64 }
@@ -1297,6 +1329,9 @@ fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note:
     let from = std.path.join(room, "script.pipe")
     let picture = std.path.join(room, "picture.png")
     let args: Vec<str> = ["eval", "--tally"]
+    if name != "render" {
+        args.push("--check")
+    }
     let good = name == "render" && g.flag("good")?
     let gpu = name == "render" && g.flag("gpu")?
     let drawn = false
@@ -1389,6 +1424,9 @@ fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note:
     }
     if name == "render" && g.camera()? is .Some(c) {
         text.push("\n$c")
+    }
+    if name == "render" {
+        g.reference(s, mut args)?
     }
     put(from, text)?
     for a in ["--place", home, "--within", s.dir.clone(), from.clone()] {

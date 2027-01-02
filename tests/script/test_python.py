@@ -144,6 +144,27 @@ class Python(unittest.TestCase):
                 s.assertIn("join or add parts at rest, then bind()", skins("clips(wave=2)\n" + rig + parts + f"a = {t}\n")[2], t)
         s.assertNotIn("bones", " ".join(warnings(rig + parts + "a = _a + _b\n")))
 
+    def test_several_names_at_once(s):
+        got = good("""
+a, b = 1, 2
+a, b = b, a
+(c, d) = (3, 4)
+[e, f] = [5, "six"]
+def ends(l) = (l[0], l[-1])
+g, h = ends([7, 8, 9])
+big, small = split(join(box(1,1,1), box(0.2,0.2,0.2,at=(3,0,0))))
+print([a, b, c, d, e, f, g, h])
+def swap(p) = { x, y = p; [y, x] }
+print(swap([1, 2]))
+def less(p) = {
+ x, y = p
+ -x
+}
+print(less([1, 2]))
+""")
+        s.assertEqual(got["log"], ['[2, 1, 3, 4, 5, six, 7, 9] ', "[2, 1] ", "-1 "]); s.assertEqual(sorted(got["parts"]), ["big", "small"])
+        for text, want in (("a, b = [1, 2, 3]", "line 1"), ("a, b = 1", "line 1"), ("a, b = b, a", "unknown name 'b'")): s.assertIn(want, error(text), text)
+
     def test_lines_that_models_wrote(s):
         got = good("""
 low = 1

@@ -1,0 +1,523 @@
+namespace bleedner.cff
+
+pub struct Cff {
+    chars: Index,
+    global: Index,
+    select: u64,
+    faces: Vec<Face>,
+}
+
+struct Face {
+    scale: [f64; 6],
+    own: Index,
+}
+
+@derive(Copy)
+struct Index {
+    count: u64,
+    wide: u64,
+    offsets: u64,
+    base: u64,
+    end: u64,
+}
+
+const DICT_BYTES: u64 = 4096
+const DICT_NUMBERS: u64 = 48
+const FACES: u64 = 256
+const CALLS: u64 = 10
+const STACK: u64 = 513
+const STEPS: u64 = 200000
+
+fn Index.none() -> Index { Index { count: 0, wide: 0, offsets: 0, base: 0, end: 0 } }
+
+@inline(never)
+fn Index.offset(x: Index, b: [u8], i: u64) -> u64 {
+    let v = 0u64
+    let k = 0u64
+    while k < x.wide {
+        v = v << 8 | bleedner.uv.byte(b, x.offsets + i * x.wide + k)
+        k += 1
+    }
+    v
+}
+
+@inline(never)
+fn index(b: [u8], at: u64) -> Option<Index> {
+    if at + 2 > b.len() {
+        return .None
+    }
+    let count = bleedner.font.u16(b, at)
+    if count == 0 {
+        return .Some(Index { end: at + 2, ..Index.none() })
+    }
+    let wide = bleedner.uv.byte(b, at + 2)
+    if wide == 0 || wide > 4 {
+        return .None
+    }
+    let x = Index { count, wide, offsets: at + 3, base: at + 2 + (count + 1) * wide, end: 0 }
+    x.end = x.base + x.offset(b, count)
+    if x.end > b.len() { .None } else { .Some(x) }
+}
+
+@inline(never)
+fn Index.item(x: Index, b: [u8], i: u64) -> Option<(u64, u64)> {
+    if i >= x.count {
+        return .None
+    }
+    let (from, to) = (x.base + x.offset(b, i), x.base + x.offset(b, i + 1))
+    if from > to || to > x.end { .None } else { .Some((from, to)) }
+}
+
+@inline(never)
+fn short(b: [u8], v: u64, i: u64) -> (f64, u64) {
+    if v < 247 {
+        (v.to_f64() - 139.0, 0)
+    } else if v < 251 {
+        (((v - 247) * 256 + bleedner.uv.byte(b, i) + 108).to_f64(), 1)
+    } else {
+        (-((v - 251) * 256 + bleedner.uv.byte(b, i) + 108).to_f64(), 1)
+    }
+}
+
+fn signed(v: u64) -> f64 {
+    if v < 0x80000000 { v.to_f64() } else { v.to_f64() - 4294967296.0 }
+}
+
+@inline(never)
+fn decimal(b: [u8], mut i: u64, end: u64) -> f64 {
+    let t = ""
+    while i < end && t.len() < 64 {
+        let v = bleedner.uv.byte(b, i)
+        i += 1
+        for n in [v >> 4, v & 15] {
+            if n == 15 {
+                return std.num.parse_f64(t) catch { _ => 0.0 }
+            }
+            if n < 10 {
+                std.text.push_u64(mut t, n)
+            } else {
+                t.push(if n == 10 { "." } else if n == 11 { "E" } else if n == 12 { "E-" } else if n == 14 { "-" } else { "?" })
+            }
+        }
+    }
+    0.0
+}
+
+@inline(never)
+fn entry(b: [u8], place: (u64, u64), want: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let i = place.0
+    let end = std.num.min(place.1, place.0 + DICT_BYTES)
+    while i < end {
+        let v = bleedner.uv.byte(b, i)
+        i += 1
+        if v < 22 {
+            if v == 12 {
+                v = 0x0c00 | bleedner.uv.byte(b, i)
+                i += 1
+            }
+            if v == want {
+                return out
+            }
+            out.clear()
+            continue
+        }
+        let x = 0.0
+        if v == 28 {
+            x = bleedner.font.i16(b, i)
+            i += 2
+        } else if v == 29 {
+            x = signed(bleedner.uv.be(b, i))
+            i += 4
+        } else if v == 30 {
+            x = decimal(b, mut i, end)
+        } else if v >= 32 && v < 255 {
+            let (n, more) = short(b, v, i)
+            x = n
+            i += more
+        }
+        if out.len() < DICT_NUMBERS {
+            out.push(x)
+        }
+    }
+    Vec.new()
+}
+
+fn spot(b: [u8], at: u64, x: f64) -> u64 {
+    at + bleedner.math.clamp(x, 0.0, b.len().to_f64()).to_u64()
+}
+
+@inline(never)
+fn combined(m: [f64; 6], s: [f64; 6]) -> [f64; 6] {
+    let o = bleedner.font.put(m, s[4], s[5])
+    [m[0] * s[0] + m[2] * s[1], m[1] * s[0] + m[3] * s[1], m[0] * s[2] + m[2] * s[3], m[1] * s[2] + m[3] * s[3], o.0, o.1]
+}
+
+@inline(never)
+fn matrix(b: [u8], place: (u64, u64)) -> Option<[f64; 6]> {
+    let v = entry(b, place, 0x0c07)
+    if v.len() == 6 { .Some([v[0], v[1], v[2], v[3], v[4], v[5]]) } else { .None }
+}
+
+@inline(never)
+fn face(b: [u8], at: u64, place: (u64, u64), scale: [f64; 6], units: f64) -> Option<Face> {
+    let s = combined([units, 0.0, 0.0, units, 0.0, 0.0], scale)
+    let area = (s[0] * s[3] - s[1] * s[2]).abs()
+    if !(area > 1e-4 && area < 1e4 && s[0].abs() + s[1].abs() + s[2].abs() + s[3].abs() < 1e4 && s[4].abs() + s[5].abs() < 1e6) {
+        return .None
+    }
+    let own = Index.none()
+    let private = entry(b, place, 18)
+    if private.len() == 2 {
+        let from = spot(b, at, private[1])
+        let subrs = entry(b, (from, spot(b, from, private[0])), 19)
+        if subrs.len() == 1 {
+            own = index(b, spot(b, from, subrs[0])) ?? return .None
+        }
+    }
+    .Some(Face { scale: s, own })
+}
+
+@inline(never)
+pub fn read(b: [u8], at: u64, units: f64) -> Option<Cff> {
+    if bleedner.uv.byte(b, at) != 1 {
+        return .None
+    }
+    let .Some(names) = index(b, at + bleedner.uv.byte(b, at + 2)) else { return .None }
+    let .Some(tops) = index(b, names.end) else { return .None }
+    let .Some(words) = index(b, tops.end) else { return .None }
+    let .Some(global) = index(b, words.end) else { return .None }
+    let .Some(top) = tops.item(b, 0) else { return .None }
+    let place = entry(b, top, 17)
+    let kind = entry(b, top, 0x0c06)
+    if place.len() != 1 || kind.len() == 1 && kind[0] != 2.0 {
+        return .None
+    }
+    let .Some(chars) = index(b, spot(b, at, place[0])) else { return .None }
+    let plain: [f64; 6] = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]
+    let outer = matrix(b, top)
+    let c = Cff { chars, global, select: 0, faces: Vec.new() }
+    if entry(b, top, 0x0c1e).len() != 3 {
+        let .Some(f) = face(b, at, top, outer ?? plain, units) else { return .None }
+        c.faces.push(f)
+        return .Some(c)
+    }
+    let (array, select) = (entry(b, top, 0x0c24), entry(b, top, 0x0c25))
+    if array.len() != 1 || select.len() != 1 {
+        return .None
+    }
+    c.select = spot(b, at, select[0])
+    let .Some(dicts) = index(b, spot(b, at, array[0])) else { return .None }
+    let i = 0u64
+    while i < std.num.min(dicts.count, FACES) {
+        let .Some(d) = dicts.item(b, i) else { return .None }
+        let scale = match matrix(b, d) {
+            .Some(s) => match outer {
+                .Some(o) => combined(o, s),
+                .None => s,
+            },
+            .None => outer ?? plain,
+        }
+        let .Some(f) = face(b, at, d, scale, units) else { return .None }
+        c.faces.push(f)
+        i += 1
+    }
+    .Some(c)
+}
+
+@inline(never)
+fn Cff.face_of(c: Cff, b: [u8], g: u64) -> u64 {
+    let t = c.select
+    if t == 0 {
+        return 0
+    }
+    let form = bleedner.uv.byte(b, t)
+    if form == 0 {
+        return bleedner.uv.byte(b, t + 1 + g)
+    }
+    let lo = 0u64
+    let hi = if form == 3 { bleedner.font.u16(b, t + 1) } else { 0 }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = t + 3 + mid * 3
+        if g < bleedner.font.u16(b, e) {
+            hi = mid
+        } else if g >= bleedner.font.u16(b, e + 3) {
+            lo = mid + 1
+        } else {
+            return bleedner.uv.byte(b, e + 2)
+        }
+    }
+    FACES
+}
+
+struct Pen {
+    m: [f64; 6],
+    segs: f64,
+    near: f64,
+    x: f64,
+    y: f64,
+    left: u64,
+    line: Vec<(f64, f64)>,
+    done: Vec<Vec<(f64, f64)>>,
+}
+
+@inline(never)
+fn Pen.point(mut p: Pen, q: (f64, f64)) {
+    if p.left > 0 && (p.line.is_empty() || p.line[p.line.len() - 1] != q) {
+        p.left -= 1
+        p.line.push(q)
+    }
+}
+
+fn Pen.here(p: Pen) -> (f64, f64) { bleedner.font.put(p.m, p.x, p.y) }
+
+@inline(never)
+fn Pen.shut(mut p: Pen) {
+    let l = std.mem.take(mut p.line)
+    if l.len() > 1 && l[l.len() - 1] == l[0] {
+        let _ = l.try_pop()
+    }
+    if l.len() > 2 {
+        p.done.push(l)
+    }
+}
+
+@inline(never)
+fn Pen.jump(mut p: Pen, dx: f64, dy: f64) {
+    p.shut()
+    p.x += dx
+    p.y += dy
+}
+
+@inline(never)
+fn Pen.draw(mut p: Pen, dx: f64, dy: f64) {
+    p.point(p.here())
+    p.x += dx
+    p.y += dy
+    p.point(p.here())
+}
+
+@inline(never)
+fn turn(a: (f64, f64), b: (f64, f64)) -> f64 {
+    bleedner.elementary.atan2(a.0 * b.1 - a.1 * b.0, a.0 * b.0 + a.1 * b.1).abs()
+}
+
+@inline(never)
+fn Pen.bend(mut p: Pen, d: [f64; 6]) {
+    let a = p.here()
+    p.point(a)
+    p.x += d[0]
+    p.y += d[1]
+    let b = p.here()
+    p.x += d[2]
+    p.y += d[3]
+    let c = p.here()
+    p.x += d[4]
+    p.y += d[5]
+    let e = p.here()
+    let round = 0.0
+    let last: (f64, f64) = (0.0, 0.0)
+    for v in [(b.0 - a.0, b.1 - a.1), (c.0 - b.0, c.1 - b.1), (e.0 - c.0, e.1 - c.1)] {
+        if v.0 != 0.0 || v.1 != 0.0 {
+            round += turn(last, v)
+            last = v
+        }
+    }
+    let (ux, uy) = (a.0 - 2.0 * b.0 + c.0, a.1 - 2.0 * b.1 + c.1)
+    let (vx, vy) = (b.0 - 2.0 * c.0 + e.0, b.1 - 2.0 * c.1 + e.1)
+    let bulge = bleedner.math.fmax(ux * ux + uy * uy, vx * vx + vy * vy).sqrt()
+    let by_turn = (round * p.segs * 4.0 / bleedner.font.TAU - 1e-6).ceil()
+    let by_bulge = (0.75 * bulge / p.near).sqrt().ceil()
+    let n = bleedner.math.clamp(bleedner.math.fmin(by_turn, by_bulge), 1.0, 64.0)
+    let i = 1.0
+    while i < n {
+        let t = i / n
+        let s = 1.0 - t
+        let (wa, wb, wc, we) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t)
+        p.point((wa * a.0 + wb * b.0 + wc * c.0 + we * e.0, wa * a.1 + wb * b.1 + wc * c.1 + we * e.1))
+        i += 1.0
+    }
+    p.point(e)
+}
+
+@inline(never)
+fn called(x: Index, b: [u8], n: f64) -> Option<(u64, u64)> {
+    let i = n + (if x.count < 1240 { 107.0 } else if x.count < 33900 { 1131.0 } else { 32768.0 })
+    if i >= 0.0 && i < x.count.to_f64() { x.item(b, i.to_u64()) } else { .None }
+}
+
+@inline(never)
+fn Pen.path(mut p: Pen, op: u64, s: [f64]) {
+    let n = s.len()
+    let i = 0u64
+    if op == 5 || op == 25 {
+        let keep = if op == 25 { 6u64 } else { 0u64 }
+        while i + 2 + keep <= n {
+            p.draw(s[i], s[i + 1])
+            i += 2
+        }
+    }
+    if op == 6 || op == 7 {
+        while i < n {
+            if (op == 6) == (i & 1 == 0) { p.draw(s[i], 0.0) } else { p.draw(0.0, s[i]) }
+            i += 1
+        }
+    }
+    if op == 8 || op == 24 || op == 25 {
+        while i + 6 <= n {
+            p.bend([s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]])
+            i += 6
+        }
+        if op == 24 && i + 2 <= n {
+            p.draw(s[i], s[i + 1])
+        }
+    }
+    if op == 26 || op == 27 {
+        let side = 0.0
+        if n & 1 != 0 {
+            side = s[0]
+            i = 1
+        }
+        while i + 4 <= n {
+            p.bend(if op == 26 { [side, s[i], s[i + 1], s[i + 2], 0.0, s[i + 3]] } else { [s[i], side, s[i + 1], s[i + 2], s[i + 3], 0.0] })
+            side = 0.0
+            i += 4
+        }
+    }
+    if op == 30 || op == 31 {
+        let level = op == 31
+        while i + 4 <= n {
+            let last = if n - i == 5 { s[i + 4] } else { 0.0 }
+            p.bend(if level { [s[i], 0.0, s[i + 1], s[i + 2], last, s[i + 3]] } else { [0.0, s[i], s[i + 1], s[i + 2], s[i + 3], last] })
+            level = !level
+            i += 4
+        }
+    }
+}
+
+@inline(never)
+fn Pen.flex(mut p: Pen, op: u64, s: [f64]) -> bool {
+    let n = s.len()
+    if op == 34 && n >= 7 {
+        p.bend([s[0], 0.0, s[1], s[2], s[3], 0.0])
+        p.bend([s[4], 0.0, s[5], -s[2], s[6], 0.0])
+    } else if op == 35 && n >= 12 {
+        p.path(8, s[0..12])
+    } else if op == 36 && n >= 9 {
+        p.bend([s[0], s[1], s[2], s[3], s[4], 0.0])
+        p.bend([s[5], 0.0, s[6], s[7], s[8], -(s[1] + s[3] + s[7])])
+    } else if op == 37 && n >= 11 {
+        let (dx, dy) = (s[0] + s[2] + s[4] + s[6] + s[8], s[1] + s[3] + s[5] + s[7] + s[9])
+        let level = dx.abs() > dy.abs()
+        p.path(8, s[0..6])
+        p.bend([s[6], s[7], s[8], s[9], if level { s[10] } else { -dx }, if level { -dy } else { s[10] }])
+    } else {
+        return op == 0
+    }
+    true
+}
+
+@inline(never)
+pub fn Cff.loops(c: Cff, b: [u8], g: u64, m: [f64; 6], segs: f64, near: f64, mut left: u64, mut out: Vec<Vec<(f64, f64)>>) -> bool {
+    let .Some(start) = c.chars.item(b, g) else { return false }
+    let which = c.face_of(b, g)
+    if which >= c.faces.len() {
+        return false
+    }
+    let own = c.faces[which].own
+    let p = Pen { m: combined(m, c.faces[which].scale), segs, near, x: 0.0, y: 0.0, left, line: Vec.new(), done: Vec.new() }
+    let stack: Vec<f64> = Vec.new()
+    let calls: Vec<(u64, u64)> = Vec.new()
+    let (i, end) = start
+    let hints = 0u64
+    let first = true
+    let steps = 0u64
+    while p.left > 0 {
+        steps += 1
+        if steps > STEPS {
+            return false
+        }
+        if i >= end {
+            let .Some(back) = calls.try_pop() else { break }
+            i = back.0
+            end = back.1
+            continue
+        }
+        let v = bleedner.uv.byte(b, i)
+        i += 1
+        if v >= 32 || v == 28 {
+            if stack.len() >= STACK {
+                return false
+            }
+            if v == 28 {
+                stack.push(bleedner.font.i16(b, i))
+                i += 2
+            } else if v == 255 {
+                stack.push(signed(bleedner.uv.be(b, i)) / 65536.0)
+                i += 4
+            } else {
+                let (x, more) = short(b, v, i)
+                stack.push(x)
+                i += more
+            }
+            continue
+        }
+        if v == 10 || v == 29 {
+            let .Some(n) = stack.try_pop() else { return false }
+            let .Some(to) = called(if v == 10 { own } else { c.global }, b, n) else { return false }
+            if calls.len() >= CALLS {
+                return false
+            }
+            calls.push((i, end))
+            i = to.0
+            end = to.1
+            continue
+        }
+        if v == 11 {
+            i = end
+            continue
+        }
+        let n = stack.len()
+        match v {
+            1 | 3 | 18 | 19 | 20 | 23 => {
+                hints += n / 2
+                first = false
+                if v == 19 || v == 20 {
+                    i += (hints + 7) / 8
+                }
+            }
+            4 | 21 | 22 => {
+                let need = if v == 21 { 2u64 } else { 1u64 }
+                if n < need || n > need && !first {
+                    return false
+                }
+                first = false
+                let x = stack[n - need]
+                if v == 21 { p.jump(x, stack[n - 1]) } else if v == 22 { p.jump(x, 0.0) } else { p.jump(0.0, x) }
+            }
+            5 | 6 | 7 | 8 | 24 | 25 | 26 | 27 | 30 | 31 => p.path(v, stack[0..n]),
+            12 => {
+                let op = bleedner.uv.byte(b, i)
+                i += 1
+                if !p.flex(op, stack[0..n]) {
+                    return false
+                }
+            }
+            14 => {
+                if n >= 4 {
+                    return false
+                }
+                break
+            }
+            _ => return false,
+        }
+        stack.clear()
+    }
+    p.shut()
+    left = p.left
+    for l in move p.done {
+        out.push(l)
+    }
+    true
+}

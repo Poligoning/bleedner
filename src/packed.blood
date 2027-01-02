@@ -159,7 +159,7 @@ gear(teeth,module=1,h=1,pressure_angle=20,bore=0): involute spur gear, centred o
  bore gives a 32-sided hole, clear of the tooth-root outline
 thread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28): screw thread from z=0 to pitch*turns; on a bolt: align_z0(z) it a little into the head, then add(); a nut or lid that fits: cut(rod_and_thread | offset(0.3)), in mm
 text3d("TEXT",size=0.5,depth=0.1,lang=en): block letters A-Z 0-9 -._:&!?',/+() and Turkish ones, centred in x and y, on z=0; lang=tr draws i with its dot
-load("file.stl|.obj|.glb|.gltf|.3mf|.ply|.off",yup=,part="name"): a mesh (alias import; yup turns Y-up into Z-up, which GLB does itself), all of the file or one part; as a statement, load(f,parts=true) adds every part by its name. GLB brings its PNG and JPEG pictures: with several materials by parts=true
+load("file.stl|.obj|.glb|.gltf|.fbx|.3mf|.ply|.off",yup=,part="name"): a mesh (alias import; yup turns Y-up into Z-up, which GLB and FBX do themselves), all of the file or one part; as a statement, load(f,parts=true) adds every part by its name. GLB brings its PNG and JPEG pictures: with several materials by parts=true
 resample(pts,segs=24,cubic=true,smooth=0): an open path as segs+1 points, even by point index; smooth (0 to 1) relaxes corners first
 bezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles
 nurbs(pts,degree=3,segs=32,weights=[...]) (alias bspline; degree 1 to 5): from the first point to the last, pulled toward the others, harder by a larger weight
@@ -205,6 +205,7 @@ bleedner eval [options] [--out-dir DIR] [--ext TYPE|png]... [--variant "a=1;b=2"
  --only NAME[,NAME]: a picture of these parts alone
  --clip NAME [--times 0,0.3,0.6]: the clip at these seconds side by side, else 6 even steps; --times alone for render(frames=)
  --collision: the boxes that --roblox would write, over the model; takes --collide N, --collide-ramps
+ --reference art.png [--crop L,T,R,B]: the drawing, the model and both laid over each other, and in words where the outline is too wide or narrow, and the colours. With --view, of one still picture
  --tally: a line tris: TOTAL (name N, ...), largest first, as --roblox counts them; with --budget N after simplifying, which takes as long as the export
  Batch: several scripts, --out-dir, --ext or --variant run each script (and each variant, its sets on top of --set) in one process,
   writing DIR/<stem>.<ext> (DIR/<stem>_<k>.<ext> for variant k; DIR must exist; --ext defaults to glb) and a --json line each with
@@ -218,7 +219,7 @@ pub const MESSAGES: str = r####"smooth: needs two parts, a radius above 0 and a 
 pub const SPEC_TEXT: str = r####"Bleedner-Pipe (Sculta-Pipe compatible): Z up, metres, degrees, # comments. More: bleedner spec characters|people|rig|anim|scene|materials|kit|roblox|files|sculta|cli|all
 name = shape(...) | op(...) | ...  (a line starting with | + * / or & goes on; _name: not exported)
  use("props.pipe") on a line of its own: the functions, variables and parts of another script, by name: a = crate | move(2,0,0). See spec files
- x = 0.5; def f(a, b=a*2) = expr; def leg(h) = { w = h/8; box(w,w,h) }: names of its own, one a line or with ; between, then the value; [e for i in range(n) if c]; a if c else b (b | op is b's alone); L[-1] L[::-1]; points (x,y,z). Otherwise as in Python (x in (1,2), f(*xs)), without blocks, methods, lambda, f"" and +=
+ x = 0.5; def f(a, b=a*2) = expr; def leg(h) = { w = h/8; box(w,w,h) }: names of its own, one a line or with ; between, then the value; [e for i in range(n) if c]; a if c else b (b | op is b's alone); L[-1] L[::-1]; points (x,y,z). Otherwise as in Python (x in (1,2), f(*xs), a, b = b, a), without blocks, methods, lambda, f"" and +=
  + - * / // % ** sqrt sin cos tan (of radians: sin(radians(90)) is 1) asin acos atan atan2 exp log pow int float abs floor ceil round min max len sum range linspace zip str pi radians degrees
  rand(i,seed=0) clamp(x,lo,hi) spline(pts,n=8)
 Args by position or name. Shapes are centred on the origin and take at=(x,y,z)|[points] (a copy at each), z0= (its bottom; at= adds), rot=(rx,ry,rz)
@@ -231,16 +232,20 @@ Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a&b) mirror(x|y|z) (keeps th
  bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
  extrude(top|bottom|sides|left|right|front|back|all,depth,scale=1) pulls each such flat face out, below 0 pushes it in (right through: a hole); scale tapers
  One face or edge in their place: extrude(faces(near=(0,-1,2)),0.1), also in inset; bevel(edges(near=(0,-1,2)),0.1), also in fillet: the closest one (count=1; near=[points]: for each), without near= all that fit: faces(facing=up|down|left|right|front|back|(dx,dy,dz),angle=30) edges(along=x|y|z|(dx,dy,dz),angle=10). Coplanar pieces are one face (for a panel inset with a depth, then extrude); an edge goes on round a curve
+ Sculpt, in a soft area round a point: part | pull(at=(x,y,z),r=,by=(dx,dy,dz), or a number: that far outwards) inflate(at=,r=,by=) pinch(at=,r=,by=0.5) flatten(at=,r=,by=1) relax(at=,r=,by=0.5) (smooths) stretch(at=,r=,by=(sx,sy,sz))
+  at= goes to the nearest surface (stretch: also inside); mirror=true does the other side of x=0 too (or y, z); soft=0.1..1: 0.1 is strong up to the rim; by=-0.03 dents
+  Coarse faces are split there first, so a box will do; split=false keeps the topology. Then smooth(80). Before morph(), paint() and a posed bind()
+  head = icosphere(0.5,4) | stretch(at=(0,0,-0.4),r=0.6,by=(0.8,0.9,1)) | pull(at=(0.2,-0.4,0),r=0.17,by=(0,0.06,0),mirror=true) | pull(at=(0,-0.45,-0.18),r=0.06,by=(0,-0.03,0)) | smooth(80)
  shell(t,open_top=true) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
  2D: extrude2d(rect2d(60,40) | fillet2d(6) | cut2d(circle2d(5)), 0,5)
  More, each explained by bleedner spec NAME: slot2d regpoly2d offset2d union2d chamfer2d solidify gear thread loft sheet drape mesh bezier nurbs deform inst group pivot join inset bisect remesh decimate detail unwrap smooth_add smooth_cut terrain volume bbox section clearance print assert drop
 Ready-made, each in its topic: characters with a skeleton, clips and a walk (characters); people with faces, hair and clothes (people); other motions, motion files (rig); things that move or fall (anim); walls, roofs, stairs (kit)
- letters round a cup text3d(wrap=r) or in your own font (font=); cloth over a part (drape); soft light render(soft=0.5)
+ letters round a cup text3d(wrap=r) or in your own font (font=), Japanese too; marks at a place, decals, blush, gradients paint() (materials); a loaded model taken apart and mended clean() split() take() (files); cloth over a part (drape); soft light render(soft=0.5)
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=) (for many parts: _skin = mat(...); part | _skin), presets:
  steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon leather skin brick clay leaf; colours in names count, but not on metals: red_plastic (red orange yellow green blue purple pink white black gray brown beige navy teal, dark or light)
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32)
  Defaults: studio lights, a camera framing the parts, ground under the lowest of them. photo() makes a photograph. Where faces share a plane the later part shows, and any part over the ground.
-Check: bleedner eval f.pipe: warnings; per part F faces, WT watertight, pieces if not 1, g genus if not 0, vol, bbox. bleedner view f.pipe: live view
+Check: bleedner eval --check f.pipe: warnings, also of parts that float, flicker (faces in one plane), are hidden or too thin, and with --out f.glb of skin that tears or parts that come off in a clip, with what to write: mend them unless meant so; per part F faces, WT watertight, pieces if not 1, g genus if not 0, vol, bbox. bleedner view f.pipe: live view
  Look: -q (no report) --preview --views front,right,back,iso (in one picture) --render f.png. Final: -q --render f.png --out f.glb|.stl|.obj|.3mf (only the last part; --scene: all)
  User wants it fast or quick, or a draft of a video: add --fast (drawn, no ray tracing), and tell them so. Final or photoreal: leave it out
 Pitfalls: cyl(1,2) spans z -1..1. A cutter must pass right through or it leaves a skin.
@@ -261,6 +266,11 @@ mat(name, color=(r,g,b[,a]), metallic=, roughness=, transmission=, ior=, depth=,
   bricks, tiles, shingles lie in rows that go round round parts and meet at the corners of a box. cracks glow with emission=8. rust: grime=0..1 how much of it. bark: along the trunk, rings on its cut ends. timber: plank=m
  shader=floortiles|walltiles|concrete|panels|paper|floorboards|plaster|wornpaint|awning: the same for built places, in real sizes: mat("floor", shader="floortiles"). color2= joints, bars, second stripe
   floortiles square, walltiles oblong, staggered. paper: lit from within (emission=1.5, 0: not), grid=0.25 wooden bars that far apart. concrete, panels: grime=0..1 streaks, scratches. floorboards: plank=m. wornpaint: on=metal|wood|concrete, grime=0..1 how worn, color2= what is under it. Plain woven cloth is mat("fabric")
+part | paint(...): a mark at one place of a part, no UVs needed; several in order, the last on top; in renders, GLB and Roblox exports. After shape changes, mirror() and array(), before bind()
+ spot: paint(color="#ff6f7a", at=(x,y,z)|[places], size=m, soft=0..1, alpha=0..1); line on the surface: line=[(x,y,z),...] in place of at=
+ gradient: paint(color="#ff66b8", from=1.2, to=0.8): none at from=, all from to= on; heights or points
+ picture: paint("eye.png", at=(0.17,0,1), size=0.2, side=front, mirror=x), clear parts stay clear; flat shape: shape=[(x,y),...] with color=, at=
+ side=front|back|left|right|top|bottom|(x,y,z): put on as seen from there, so the depth in at= does not matter; mirror=x: also on the other side of x=0
 part | over(name, where="patches", much=0.5, size=m, color=, shader=, ...): a second material, as in mat() but without pictures, over that of the part, up to three. where: patches, edges (worn), gaps (between stones), up (what faces up), top, bottom
  door | mat("green_paint") | over("rust", shader="rust", where="edges") | over("moss", color="#5a5c33", where="bottom", much=0.2)
  mat("water"): ior 1.33, color= is what 1 m of it lets through (depth=m); add shader="ripple", scale=3, bump=8 for waves; sink it into its basin so no faces coincide
@@ -334,7 +344,7 @@ layer(pose,other,["arm_r"],by=1): those bones and all after them as in the other
 look(pose,(x,y,z),most=70,by=1): neck and head turn to the point, and bones eye_l eye_r if you add them
 motion(rig,"f.bvh"|"f.glb",t,clip=name|number,loop=false,travel=false,map=[("arm_l","its name in the file"),...]): the movement in a file, put on your skeleton; joints are known by their usual names (Mixamo, Unreal, Unity, VRM, CMU)
  clips(run="run.bvh") makes a clip as long as the file; loop=true closes it
-a rigged .glb/.gltf as it is: clips("x.glb"); rig = skeleton("x.glb"); p = motion(rig,"x.glb",clip=clip); load("x.glb",parts=true) | bind(p)
+a rigged .glb/.gltf/.fbx as it is: clips("x.glb"); rig = skeleton("x.glb"); p = motion(rig,"x.glb",clip=clip); load("x.glb",parts=true) | bind(p)
  its own bones, weights and clips. clips("x.glb",nod=1) adds or replaces one; Body = load("x.glb",part="Body") | mat("steel") | bind(p) changes a part
 part | morph("smile",[((x,y,z),(dx,dy,dz),radius),...],by=0..1): a named shape: points near each place are pulled that way. Or to= the same part with its points moved. Several add up; before bind(). In the .glb they are morph targets (blink happy aa ih ou ee oh are known to VRM)
 clips("idle","walk","jump",spin=1.5), first in the script, for games: --out f.glb has these clips by name, each from t=0 with its name in `clip`; own ones need their seconds
@@ -424,8 +434,16 @@ gear(teeth,module=1,h=1,pressure_angle=20,bore=0): involute spur gear, centred o
 thread(r_minor,r_major=1.15*r_minor,pitch=0.3*r_minor,turns=4,segs=28): screw thread from z=0 to pitch*turns; on a bolt: align_z0(z) it a little into the head, then add(); a nut or lid that fits: cut(rod_and_thread | offset(0.3)), in mm
 text3d("TEXT",size=0.5,depth=0.1,lang=en): block letters A-Z 0-9 -._:&!?',/+() and Turkish ones, centred in x and y, on z=0; lang=tr draws i with its dot
  font="file.ttf": smooth letters of a font of yours, any characters it has, size= how tall capitals are, \n begins a new line, segs=4 sides for a quarter turn, bevel=w slants their upper edge
+ font="NotoSansCJK-Regular.ttc": a .ttf .otf or .ttc by path, or by file name alone from the system's font folders; x.ttc#2 is its second font
+ Japanese sign: text3d("桜町駅",size=0.34,depth=0.03,font="NotoSansCJK-Regular.ttc") | rot(90,0,0) (a kanji is about 1.25 size tall)
  wrap=r: upright round a cylinder of radius r about z, its middle at the front (-y), at z=0; move(0,0,z) lifts it. By hand: | deform(bend,x,-degrees(w/r)) | rot(90,0,0) | move(0,-r,z) for a text w wide (0.86*size a letter)
-load("file.stl|.obj|.glb|.gltf|.3mf|.ply|.off",yup=,part="name"): a mesh (alias import; yup turns Y-up into Z-up, which GLB does itself), all of the file or one part; as a statement, load(f,parts=true) adds every part by its name. GLB brings its PNG and JPEG pictures: with several materials by parts=true
+load("file.stl|.obj|.glb|.gltf|.fbx|.3mf|.ply|.off",yup=,part="name"): a mesh (alias import; yup turns Y-up into Z-up, which GLB and FBX do themselves), all of the file or one part; as a statement, load(f,parts=true) adds every part by its name. GLB brings its PNG and JPEG pictures: with several materials by parts=true
+load("pack.fbx",parts=true): FBX 6.1 to 7.7 in metres, z up, with materials and PNG/JPEG pictures (inside it, beside it or in textures/)
+clean(part,weld=,holes=0.05): mends a loaded mesh in one step and says what it did. holes= the widest hole to close, as a share of the size, 1: all. Before split() and bind()
+split(part,by="loose"|"picture"|"sharp",angle=30,crumbs=0): a list of parts, largest first. crumbs=0.01 joins pieces under 1% of the surface to the nearest. Materials of a file: load(f,parts=true)
+ body, hat = split(clean(load("x.glb")))
+take(part,box=((x,y,z),(x,y,z))|ball=((x,y,z),r)|near=(x,y,z)|facing=up,angle=30,invert=false,close=false): only those faces; near= the loose piece closest. invert=true: all others; close=true closes the hole left
+ no base plate: load("x.glb") | take(near=(1,1,0), invert=true)
 resample(pts,segs=24,cubic=true,smooth=0): an open path as segs+1 points, even by point index; smooth (0 to 1) relaxes corners first
 bezier(pts,segs=24) spline(pts,n=8,closed=false): smooth 2D/3D curves for paths and profiles
 nurbs(pts,degree=3,segs=32,weights=[...]) (alias bspline; degree 1 to 5): from the first point to the last, pulled toward the others, harder by a larger weight
@@ -475,6 +493,8 @@ bleedner eval [options] [--out-dir DIR] [--ext TYPE|png]... [--variant "a=1;b=2"
  --only NAME[,NAME]: a picture of these parts alone
  --clip NAME [--times 0,0.3,0.6]: the clip at these seconds side by side, else 6 even steps; --times alone for render(frames=)
  --collision: the boxes that --roblox would write, over the model; takes --collide N, --collide-ramps
+ --reference art.png [--crop L,T,R,B]: the drawing, the model and both laid over each other, and in words where the outline is too wide or narrow, and the colours. With --view, of one still picture
+ --check: also looks for parts that float, flicker, are hidden or too thin, and with --out f.glb for skin that tears or parts that come off in a clip. Takes up to as long as the export
  --tally: a line tris: TOTAL (name N, ...), largest first, as --roblox counts them; with --budget N after simplifying, which takes as long as the export
  Batch: several scripts, --out-dir, --ext or --variant run each script (and each variant, its sets on top of --set) in one process,
   writing DIR/<stem>.<ext> (DIR/<stem>_<k>.<ext> for variant k; DIR must exist; --ext defaults to glb) and a --json line each with

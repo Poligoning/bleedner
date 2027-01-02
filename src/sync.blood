@@ -1059,6 +1059,7 @@ fn serve(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu
         i += 1
     }
     let o = bleedner.cli.parse_opts(some, 2)?
+    o.fonts = bleedner.font.folders()
     if o.scripts.len() != 1 || o.script == "-" {
         return .Err(USE)
     }

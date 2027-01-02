@@ -439,16 +439,19 @@ pub fn Take.of(src: str, a: Ask) -> Result<Take, str> needs { std.tasks.Tasks, s
             if !(r.posed(i, 1.0).len2() < 1e18) { return .Err("a bone goes to no real place: a number in the script is not finite") }
         }
     }
+    let shape_prog = if plan.shape.is_empty() { plan.moves.clone() } else { plan.shape.clone() }
+    let shape_of = if plan.shape.is_empty() { plan.moves_of.clone() } else { plan.shape_of.clone() }
     it.felt.calls.clear()
-    if !plan.shape.is_empty() {
-        it.feeling = 1
-        // Without it there is only less to say.
-        if run_once(mut it, plan.shape, a, [0.0, frames, fps], pick) is .Err(e) {
-            it.felt.calls.clear()
-            t.note = "the parts were not looked at ($e)"
+    if !shape_prog.is_empty() {
+        it.feeling = if plan.whole { 2 } else { 1 }
+        it.every = true
+        if run_once(mut it, shape_prog, a, [0.0, frames, fps], pick) is .Err(e) {
+            let msg = if it.felt.calls.is_empty() { "the parts were not looked at ($e)" } else { "some parts were left out ($e)" }
+            t.note = if t.note.is_empty() { msg } else { "${t.note}; $msg" }
         }
+        it.every = false
     }
-    t.find(it, plan.shape_of)
+    t.find(it, shape_of)
     .Ok(t)
 }
 
@@ -1807,7 +1810,10 @@ fn together(what: Vec<str>) -> str {
 
 /// Which way a little more turn of each joint moves the point `w`: what to change to get it elsewhere.
 fn Take.how(t: Take, w: str, times: Vec<f64>) -> Result<str, str> {
-    let .Some((bone, p)) = t.named(w) else { return .Err("--how: takes a bone, or tip for that of what a hand holds, not '$w'") }
+    let .Some((bone, p)) = t.named(w) else {
+        let why = if !t.note.is_empty() && w == "tip" { " (${t.note})" } else { "" }
+        return .Err("--how: takes a bone, or tip for that of what a hand holds, not '$w'$why")
+    }
     let at = if times.is_empty() {
         let way: Vec<bleedner.math.V3> = Vec.new()
         for r in t.rigs { way.push(r.bones[bone].motion.moved(p)) }

@@ -2283,7 +2283,7 @@ fn known_unit(u: str) -> Result<str, str> {
 const UNITS: str = " m meter meters metre metres mm millimeter millimeters millimetre millimetres cm centimeter centimeters centimetre centimetres um micron microns micrometer micrometers micrometre micrometres in inch inches ft foot feet stud studs ";
 
 /// Sculta's other names for keywords, as ";alias name name;" entries.
-const ALIASES: str = ";thickness thick t;width thick w sx;radius r w;segments segs;sides segs n;rotate rot;center at;at center origin;height h sz;len h length;length h;r w roughness r_minor r0 ro;x sx;w sx width;y sy;d sy;depth sy;z sz teeth;h sz;wall t;count n;major R;minor r;points pts path profile rows;pts path profile rows points;r_out ro r_major;outer ro;r_in ri r_minor;inner ri;r_bot r0;r_bottom r0;r_top r1;subdivisions subdiv;level subdiv levels;levels subdiv;n levels teeth turns;m metallic module;emissive_strength emission_strength;opacity alpha;a alpha;grid rows;closed wrap_u;pa pressure_angle;bore_r bore;r_min r_minor;r0 r_minor;r_maj r_major;r1 r_major;p pitch part;tag name;amount amt;rough roughness;target look;position at;pos at;energy power;intensity power;deg degree;l length;profile points;delta d;dist d;distance d dist;other b tool;b tool;k r;size voxel_size;tol weld_tol;amp amount;moving a;part a;obstacle b;pivot origin;angle deg;max_deg deg;";
+const ALIASES: str = ";thickness thick t;width thick w sx;radius r w;segments segs;sides segs n;rotate rot;center at;at center origin;height h sz;len h length;length h;r w roughness r_minor r0 ro;x sx;w sx width;y sy;d sy;depth sy;z sz teeth;h sz;wall t;count n;major R;minor r;points pts path profile rows;pts path profile rows points;r_out ro r_major;outer ro;r_in ri r_minor;inner ri;r_bot r0;r_bottom r0;r_top r1;subdivisions subdiv;level subdiv levels;levels subdiv;n levels teeth turns;m metallic module;emissive_strength emission_strength;metalness metallic;degrees angle;opacity alpha;a alpha;grid rows;closed wrap_u;pa pressure_angle;bore_r bore;r_min r_minor;r0 r_minor;r_maj r_major;r1 r_major;p pitch part;tag name;amount amt;rough roughness;target look;position at;pos at;energy power;intensity power;deg degree;l length;profile points;delta d;dist d;distance d dist;other b tool;b tool;k r;size voxel_size;tol weld_tol;amp amount;moving a;part a;obstacle b;pivot origin;angle deg;max_deg deg;";
 
 /// The round shapes, which take a diameter, d= or diameter=, in place of r= (or r0=, ro=).
 const ROUND: str = " cyl cylinder cone sphere uvsphere icosphere pipe tube_cyl polygon ngon tube arc_tube circle2d regpoly2d ";
@@ -4519,7 +4519,7 @@ fn Interp.go_on(mut interp: Interp, prog: Vec<Stmt>, from: u64, mut s: Slips) ne
                     s.add(m);
                     interp.calm();
                     // A name that means nothing is no value for those after it.
-                    if !(e is Expr.Name(_)) { v = interp.judge(prog, e, line, mut s, 0); }
+                    if !(e is Expr.Name(_)) && interp.feeling == 0 { v = interp.judge(prog, e, line, mut s, 0); }
                 }
             }
         } else {
@@ -8717,7 +8717,7 @@ fn Interp.op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Res
                 _ => { r.wind = a.vec3(at, wname, r.wind); }
             }
             if k < 36 {
-                let much = a.num(0, "amount", if k == 35 { 0.02 } else { 1.0 });
+                let much = if k == 35 { if a.has("amount") { a.num(0, "amount", 0.02) } else { a.num(0, "density", 0.02) } } else { a.num(0, "amount", 1.0) };
                 r.lit = true;
                 if k == 35 {
                     w.fog = much * unit;
@@ -8750,7 +8750,9 @@ fn Interp.op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Res
                 a.fname = w.clone();
                 return interp.call(prog, a.fname.clone(), mut a);
             }
+            let extra_hint = bleedner.stumble.unknown_fn_hint(name);
             .Err(bleedner.text.cat4("unknown function '", (name).clone(), "'", match closest(name, spec_names(), "; did you mean '", "'?") {
+                _ if !extra_hint.is_empty() => extra_hint,
                 _ if i != std.u64.MAX => bleedner.text.st("; it is a variable: a + b and a | add(b) join parts, and a | name(...) is for operations"),
                 _ if bleedner.text.is("hole", name) => bleedner.text.st("; use cut(cyl(r, h))"), _ if bleedner.text.is("rounded_box", name) => bleedner.text.st("; use box(...) | fillet(all, r)"),
                 _ if bleedner.text.is("hexagon", name) => bleedner.text.st("; use polygon(6, r, h)"), _ if bleedner.text.is("wedge", name) => bleedner.text.st("; use extrude2d([(0,0),(a,0),(0,b)], h)"),
@@ -8787,7 +8789,7 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
         2 | 3 => {
             let r = a.xyz(if a.has("x") || a.has("y") || a.has("z") { ["x", "y", "z"] } else { ["rx", "ry", "rz"] }, (0.0));
             if (a.kw("origin")) is .Some(c) {
-                let o = to_v3(c).unwrap_or(bleedner.math.V3.zero());
+                let o = bleedner.stumble.resolve_origin(c, m, a.fname)?;
                 let t = bleedner.math.Mat.translate(o).mul(bleedner.math.Mat.euler_deg(r)).mul(bleedner.math.Mat.translate(o.neg()));
                 m.turn(t);
             } else {
@@ -8802,7 +8804,7 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
                 return .Err(bleedner.text.st("scale: factors must be finite and non-zero"));
             }
             if (a.kw("origin")) is .Some(c) {
-                let .Some(o) = to_v3(c) else { return .Err(bad_arg(a.fname, "origin", "(x, y, z), the point that stays where it is", "")) };
+                let o = bleedner.stumble.resolve_origin(c, m, a.fname)?;
                 m.transform(bleedner.math.Mat.translate(o).mul(bleedner.math.Mat.scale(s)).mul(bleedner.math.Mat.translate(o.neg())));
             } else {
                 m.transform(bleedner.math.Mat.scale(s));
@@ -8811,9 +8813,10 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
         }
         5 => {
             let ax = a.axis(1, 0);
+            let keep = a.boolean(2, "keep", true);
             let s = bleedner.math.V3.splat(1.0).sub(bleedner.math.AXES[ax % 3].mul(2.0));
             let mm = m.transformed(bleedner.math.Mat.scale(s));
-            bleedner.csg.union_all([m, mm].to_vec())
+            if keep { bleedner.csg.union_all([m, mm].to_vec()) } else { mm }
         }
         7 => {
             let n = copies_of(mut a, 2.0)?;
@@ -8836,7 +8839,10 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
         9 | 10 | 11 => {
             let f = if k == 11 { "fillet" } else { "bevel" };
             let picked: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)> = Vec.new();
-            let sel = match a.get(1, "edges") {
+            let one_w = a.pos.len() == 2 && !a.has("edges") && !a.has("w") && a.pos[1] is Value.Num(_);
+            let sel = if one_w {
+                "all"
+            } else { match a.get(1, "edges") {
                 .None => "all",
                 .Some(Value.Rule(r)) if r.view().edges => {
                     if m.faces.is_empty() && !interp.missing_assets.is_empty() {
@@ -8851,12 +8857,12 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
                 }
                 .Some(Value.Str(s)) | .Some(Value.Sym(s)) => bleedner.text.st(s),
                 .Some(_) => return .Err(bleedner.text.cat6((f).clone(), ": the edges come first, then the width: ", (f).clone(), "(all, 0.1) or ", (f).clone(), "(edges(near=(0, 0, 1)), 0.1)")),
-            };
+            } };
             if picked.is_empty() && !bleedner.text.among(sel, bleedner.ops.EDGES) {
                 return .Err(bleedner.text.cat4((f).clone(), ": unknown edge selector '", (sel).clone(), "' (vertical horizontal top_rim bottom_rim outer_rim rim sharp convex concave all, or edges(near=, along=))"));
             }
-            let w = a.num(2, "w", (0.1));
-            let segs = count_of(mut a, 3, "segs", if k == 11 { (4.0) } else { (1.0) }, 1.0, 64.0)?;
+            let w = a.num(if one_w { 1 } else { 2 }, "w", (0.1));
+            let segs = count_of(mut a, if one_w { 2 } else { 3 }, "segs", if k == 11 { (4.0) } else { (1.0) }, 1.0, 64.0)?;
             if !(w >= (0.0)) || !w.is_finite() {
                 return .Err(bad_arg(f, "w", "0 or more", ""));
             }
@@ -8882,13 +8888,19 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
             if k != 12 && a.num(2, "offset", (-1.0)) != (-1.0) {
                 return .Err(bleedner.text.st("solidify: only offset=-1 (walls inside the surface) is supported"));
             }
-            let open = a.boolean(if k != 12 { 3 } else { 2 }, "open_top", k == 12);
+            let open_bot = a.boolean(99, "open_bottom", false);
+            let open = a.boolean(if k != 12 { 3 } else { 2 }, "open_top", k == 12 && !open_bot);
+            if open && open_bot {
+                return .Err(bleedner.text.st("shell: open_top and open_bottom cannot both be true; use pipe() or cut() both ends"));
+            }
+            let flip = bleedner.math.Mat.euler_deg(bleedner.math.v3(180.0, 0.0, 0.0));
+            let src_m = if open_bot { m.transformed(flip) } else { m.clone() };
             // A wall thicker than the solid has room for folds the inner
             // surface through itself, which opens the result or leaves
             // folds in it. Like a bevel cut that would open a closed
             // solid, it is left out.
-            match bleedner.ops.shell(m, t, open) {
-                .Some(r) if !bleedner.mesh.is_watertight(m) || bleedner.mesh.is_watertight(r) => r,
+            match bleedner.ops.shell(src_m, t, open || open_bot) {
+                .Some(r) if !bleedner.mesh.is_watertight(m) || bleedner.mesh.is_watertight(r) => if open_bot { r.transformed(flip) } else { r },
                 _ => {
                     interp.note(bleedner.text.cat4((name).clone(), ": thickness ", fmt_num(t), " is more than the walls have room for (the inner surface folds through itself); part left solid"));
                     return .Ok(.Some(m));
@@ -8963,11 +8975,15 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
                 }
             }
             let mat = m.mat.view_of_mut();
+            let has_sh = a.has("shader");
             if !okm {
-                interp.note(bleedner.text.cat3("mat(\"", nm, "\") is no preset, so it looks plain; give color= etc. (see `bleedner spec materials`)"));
+                let shw = bleedner.stumble.shader_name_warn(mat[0], nm.clone(), has_sh);
+                interp.note(if shw.is_empty() { bleedner.text.cat3("mat(\"", nm, "\") is no preset, so it looks plain; give color= etc. (see `bleedner spec materials`)") } else { shw });
             }
             if okm {
                 let lost = unheard(mat[0], mat[0].name.clone(), a.has("color"), a.has("metallic"));
+                let sh_kw = a.has("grime") || a.has("plank") || a.has("grid") || a.has("on");
+                let lost = if lost.is_empty() && sh_kw { bleedner.stumble.shader_name_warn(mat[0], mat[0].name.clone(), has_sh) } else { lost };
                 if !lost.is_empty() { interp.note(lost); }
             }
             interp.timed = interp.timed || m.mat.view().ti != [0u8; 6];
@@ -8979,10 +8995,20 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
         24 => {
             let mat = m.mat.view_of_mut();
             if a.get(1, "r") is .Some(Value.Str(w)) {
-                return .Err(bleedner.text.cat3("color: takes r, g, b from 0 to 1; a word goes into the name of mat(), as in mat(\"", w, "_plastic\")"));
+                if w.starts_with("#") {
+                    if colour(Value.Str(w.clone())) is .Some(c3) {
+                        mat[0].bare();
+                        mat[0].color = c3;
+                        mat[0].alpha = a.num(2, "alpha", mat[0].alpha);
+                        return .Ok(.Some(m));
+                    }
+                }
+                return .Err(bleedner.text.cat3("color: takes r, g, b from 0 to 1 or \"#rrggbb\"; a word goes into the name of mat(), as in mat(\"", w, "_plastic\")"));
             }
+            let raw_c = a.xyz(["r", "g", "b"], 0.8);
+            bleedner.stumble.check_surface_color(Value.V3(raw_c.x, raw_c.y, raw_c.z), a.fname.clone())?;
             mat[0].bare();
-            mat[0].color = lin(a.xyz(["r", "g", "b"], 0.8));
+            mat[0].color = lin(raw_c);
             mat[0].alpha = a.num(4, "alpha", mat[0].alpha);
             m
         }
@@ -9531,6 +9557,7 @@ fn apply_material(mut m: bleedner.mesh.Material, mut a: Args, first: u64, mut te
     }
     let cj = a.kw_at("color");
     if cj < a.kw.len() {
+        bleedner.stumble.check_surface_color(a.kw[cj].2.clone(), a.fname.clone())?;
         let c3 = match colour(a.kw[cj].2) { .Some(x) => x, .None => return .Err(bleedner.text.st("mat: color must be (r,g,b) or \"#rrggbb\"; a word goes in the name, as in mat(\"red_paint\")")) };
         // A patterned preset recoloured keeps its contrast: the second colour follows the first
         // (dark walnut grain stays darker than the wood, not the preset's light brown).
@@ -9689,7 +9716,7 @@ fn dress(mut m: bleedner.mesh.Mesh, f: bleedner.read.Loaded, mut tex: Vec<str>, 
 
 /// The presets of mat(), one a line: the words that name it, then what it sets, each by its letter in `preset`.
 /// A line with + adds to the one above it if its words are there too. ^ is where a word of the name starts, so a cloak is not of oak.
-const PRESETS: str = "steel chrome aluminum aluminium metal : m1 r.2 c.75 .76 .78 e.577 .54 .579\n+chrome : r.05 e.571 .556 .688\n+aluminum aluminium : c.91 .92 .92 e.97 .979 .988\n+brushed : r.35 a.8\ngold brass : m1 r.2 c1 .73 .33 e.998 .981 .751\n+brass : c.89 .72 .42 e.988 .976 .843\ncopper : m1 r.25 c.95 .64 .54 e.996 .957 .823\nglass : t1 r0 i1.5 c.98 .99 1\nwater : t1 r0 i1.33 c.45 .8 .85 l1\nplastic : r.35 v.3\nrubber : r.9 c.05 .05 .05\nceramic porcelain : r.15 v.8 c.92 .91 .88 s1 q.002 .0013 .0009\nwood ^oak walnut ^pine : kwood r.55 c.5 .31 .16 z-6\n+^pine : c.62 .43 .25\n+walnut : c.15 .075 .038\n+^ : f.5\nmarble : kmarble r.12 v.6 c.93 .92 .9 d.35 .36 .4 s.6 q.0013 .0013 .0013\nconcrete stone : knoise r.85 c.46 .45 .43 d.27 .265 .255 b.3\nfabric velvet cloth : r.95 h1\nalpine : kalpine r.9 c.14 .19 .07 d.34 .31 .28 z-.5 b.4\nwindows : kwindows r.8 c.42 .41 .4 d.1 .13 .17 g1 .85 .62 p2.5 z-.3 n.3\nemit neon lamp : o1 p5";
+const PRESETS: str = "steel chrome aluminum aluminium metal : m1 r.2 c.75 .76 .78 e.577 .54 .579\n+chrome : r.05 e.571 .556 .688\n+aluminum aluminium : c.91 .92 .92 e.97 .979 .988\n+brushed : r.35 a.8\ngold brass : m1 r.2 c1 .73 .33 e.998 .981 .751\n+brass : c.89 .72 .42 e.988 .976 .843\ncopper : m1 r.25 c.95 .64 .54 e.996 .957 .823\niron : m1 r.45 c.28 .29 .31 e.45 .45 .46\nsilver : m1 r.08 c.97 .96 .91 e.99 .98 .94\nbronze : m1 r.28 c.65 .45 .26 e.85 .68 .48\ntitanium : m1 r.25 c.62 .60 .58 e.74 .72 .70\nglass : t1 r0 i1.5 c.98 .99 1\nwater : t1 r0 i1.33 c.45 .8 .85 l1\nplastic : r.35 v.3\nrubber : r.9 c.05 .05 .05\nceramic porcelain : r.15 v.8 c.92 .91 .88 s1 q.002 .0013 .0009\nwood ^oak walnut ^pine : kwood r.55 c.5 .31 .16 z-6\n+^pine : c.62 .43 .25\n+walnut : c.15 .075 .038\n+^ : f.5\nmarble : kmarble r.12 v.6 c.93 .92 .9 d.35 .36 .4 s.6 q.0013 .0013 .0013\nconcrete stone : knoise r.85 c.46 .45 .43 d.27 .265 .255 b.3\nfabric velvet cloth : r.95 h1\nalpine : kalpine r.9 c.14 .19 .07 d.34 .31 .28 z-.5 b.4\nwindows : kwindows r.8 c.42 .41 .4 d.1 .13 .17 g1 .85 .62 p2.5 z-.3 n.3\nemit neon lamp : o1 p5";
 
 /// Names that used to say nothing, for a mat() that gives no colour.
 const LOOKS: str = "skin : r.45 c.66 .37 .25 s1 q.0025 .0017 .0014\nleaf leaves : knoise r.5 c.1 .2 .03 d.05 .12 .02\nleather : knoise r.45 c.17 .075 .035 f.6 z-60 b.5\nbrick : kbrick r.85 c.36 .11 .065 d.42 .39 .35 z-9 b.3 n.5\nclay : r.85 c.5 .2 .11";
@@ -11662,31 +11689,42 @@ fn extruded(mut a: Args, z0: f64, z1: f64, strict: bool, mut warn: Vec<str>, lin
 
 fn primitive(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut missing: Vec<(str, u64)>, line: u64, strict: bool, mut warn: Vec<str>, mut tex: Vec<str>) -> Result<Option<bleedner.mesh.Mesh>, str> needs { std.tasks.Tasks } {
     let k = pick(name, "box cube cyl cylinder cone sphere uvsphere icosphere torus pipe tube_cyl revolve lathe extrude2d prism polygon ngon tube sweep loft sheet arc_tube terrain text3d text plane gear thread helix load import mesh");
+    if k == 14 && bleedner.stumble.prism_is_polygon(name, a) { k = 15; }
     let m = match k {
          0 | 1 => {
-            let sx = a.num(0, "sx", (1.0));
-            let sy = a.num(1, "sy", sx);
-            let sz = a.num(2, "sz", sy);
-            if sx <= (0.0) || sy <= (0.0) || sz <= (0.0) {
-                return .Err(bleedner.text.st("box: sizes must be positive"));
-            }
+            let (sx, sy, sz) = bleedner.stumble.box_dims(mut a)?;
             bleedner.mesh.make_box(sx, sy, sz)
         }
          2 | 3 => {
-            let r = a.num(0, "r", (0.5));
-            let h = a.num(1, "h", (1.0));
-            let segs = count_of(mut a, 2, "segs", 32.0, 3.0, 4096.0)?;
-            if r <= (0.0) || h <= (0.0) {
-                return .Err(bleedner.text.st("cyl: r and h must be positive"));
+            if bleedner.stumble.cone_r1_r2(mut a)? is .Some((r0, r1)) {
+                let h = a.num(1, "h", (1.0));
+                let segs = count_of(mut a, 2, "segs", 32.0, 3.0, 4096.0)?;
+                if h <= (0.0) || !h.is_finite() {
+                    return .Err(bleedner.text.st("cyl: r and h must be positive"));
+                }
+                bleedner.mesh.make_cone(r0, r1, h, segs)
+            } else {
+                let r = a.num(0, "r", (0.5));
+                let h = a.num(1, "h", (1.0));
+                let segs = count_of(mut a, 2, "segs", 32.0, 3.0, 4096.0)?;
+                if r <= (0.0) || h <= (0.0) {
+                    return .Err(bleedner.text.st("cyl: r and h must be positive"));
+                }
+                bleedner.mesh.make_cyl(r, h, segs)
             }
-            bleedner.mesh.make_cyl(r, h, segs)
         }
          4 => {
-            let r0 = a.num(0, "r0", (0.5));
-            let r1 = a.num(1, "r1", (0.0));
-            let h = a.num(2, "h", (1.0));
-            let segs = segs_of(mut a, 3, (32.0))?;
-            bleedner.mesh.make_cone(r0, r1, h, segs)
+            if bleedner.stumble.cone_r1_r2(mut a)? is .Some((r0, r1)) {
+                let h = a.num(2, "h", (1.0));
+                let segs = segs_of(mut a, 3, (32.0))?;
+                bleedner.mesh.make_cone(r0, r1, h, segs)
+            } else {
+                let r0 = a.num(0, "r0", (0.5));
+                let r1 = a.num(1, "r1", (0.0));
+                let h = a.num(2, "h", (1.0));
+                let segs = segs_of(mut a, 3, (32.0))?;
+                bleedner.mesh.make_cone(r0, r1, h, segs)
+            }
         }
          5 | 6 => {
             let r = a.num(0, "r", (0.5));
@@ -11748,6 +11786,9 @@ fn primitive(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut miss
             let n = count_of(mut a, 0, "n", (6.0), 3.0, 4096.0)?;
             let r = a.num(1, "r", (0.5));
             let h = a.num(2, "h", (1.0));
+            if !(r.is_finite() && h.is_finite()) || r <= (0.0) || h <= (0.0) {
+                return .Err(bleedner.text.st("polygon: r and h must be finite and positive"));
+            }
             let pts: Vec<(f64, f64)> = Vec.new();
             let i = 0u64;
             while i < n {
@@ -12272,6 +12313,7 @@ fn place(move m: bleedner.mesh.Mesh, mut a: Args) -> Result<bleedner.mesh.Mesh, 
             }
         }
     }
+    bleedner.stumble.check_center_bool(mut a)?;
     // An arc_tube's at= is its center.
     let atarg: Option<Value> = if a.kw.is_empty() || bleedner.text.is("arc_tube", a.fname) { .None } else { a.give(std.u64.MAX, "at") };
     if atarg is .Some(at) {

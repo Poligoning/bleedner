@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.4.1 (2 January 2027)
+
+A small one: scripts work more often on the first try, for AI agents and for you.
+
+### New
+
+- **Words that AI agents try first now work:** `cube([2,1,0.5], center=true)`, `cylinder(r1=, r2=, h=)`, `bevel(0.05)`, `mirror(x, keep=false)`, `shell(0.1, open_bottom=true)`, `color("#ff3344")`, `prism(6, r, h)`,
+  `rot(..., origin="center")`, `fog(density=)`, `metalness=`, and the metals iron, silver, bronze and titanium. Where a word is missing, like `capsule`, the error says what to write.
+
+### Mended
+
+- Colours like `(220,40,40)` gave a white picture. Now the error tells you the right numbers.
+- `bleedner motion` still finds the weapon when another part of the script has an error.
+
+### Good to know
+
+- Old scripts give the same files as in 1.4.0, unless they said `mat("iron")`, silver, bronze or titanium: those were plain and are real metals now.
+- `bleedner-gpu.kernels` is the same as in 1.4.0, so you can keep the one you have.
+
 ## 1.4.0 (2 January 2027)
 
 This one is about animations. AI agents can now tell what their motion really does, instead of guessing from a few pictures. And nearly everything around characters, painting and big models got faster.

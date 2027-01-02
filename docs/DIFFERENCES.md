@@ -245,3 +245,11 @@ does nothing. `tests/script/test_silent.py` tests it.
 ## Names that are taken too
 
 `rot(z=45)` is `rot(rz=45)`, and `array(3, x=2)` is `array(3, (2, 0, 0))`. Both were errors. `tests/script/test_names.py` tests it.
+
+## Fewer first-try stumbles and `bleedner motion` weapon tracking
+
+In `src/stumble.blood`, `src/lang.blood`, `src/feel.blood` and `src/packed.blood`.
+
+- **`bleedner motion`** no longer drops held weapons when a script falls back to full evaluation (`plan.whole`), nor wipes valid parts when an unrelated part errors; `--how tip` reports the part error if no weapon was found.
+- **No silent wrong meanings:** `rot(..., origin="center"|"base"|"origin")` works and rejects unknown strings (previously treated as `(0,0,0)`); `center=true` is accepted and `center=false` explains `z0=0`/`at=`; `prism(n, r, h)` makes an n-sided prism while `prism(pts, h)` stays `extrude2d`; `mat(color=(220,40,40))` and `color(220,40,40)` fail with the 0..1 values instead of blowing out the picture; `mat("panels", ...)` warns to add `shader="panels"`.
+- **Common options that simply work:** `fog(density=)`, `box([sx,sy,sz])` / `box(size=)`, `bevel(w)` / `fillet(w)`, `mirror(x, keep=false)`, `shell(t, open_bottom=true)`, `color("#rrggbb")`, `cylinder(r1=, r2=, h=)`, `cone(r1=, r2=, h=)`, `metalness=`, `degrees=`, presets `iron`, `silver`, `bronze`, `titanium`.

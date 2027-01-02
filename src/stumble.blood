@@ -1,0 +1,275 @@
+// Helpers that prevent the most frequent first-try stumbles of AI agents:
+// common names/options from Blender, OpenSCAD, CadQuery, three.js and Python,
+// clear errors where a name would otherwise silently mean something else,
+// and sensible defaults.
+
+namespace bleedner.stumble
+
+/// Extracts a 3D vector strictly from a 3-tuple or 3-element list of numbers (not a scalar or 4-list).
+@inline(never)
+fn exact_v3(v: bleedner.lang.Value) -> Option<bleedner.math.V3> {
+    match v {
+        bleedner.lang.Value.V3(x, y, z) => .Some(bleedner.math.v3(x, y, z)),
+        bleedner.lang.Value.List(xs) if xs.len() == 3 => {
+            if xs[0] is bleedner.lang.Value.Num(x) && xs[1] is bleedner.lang.Value.Num(y) && xs[2] is bleedner.lang.Value.Num(z) {
+                .Some(bleedner.math.v3(x, y, z))
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// Resolves `origin=` for `rot()` and `scale()`: `(x, y, z)`, `"center"`, `"base"` or `"origin"`.
+/// Never silently turns an unknown string into `(0, 0, 0)`.
+@inline(never)
+pub fn resolve_origin(c: bleedner.lang.Value, m: bleedner.mesh.Mesh, fname: str) -> Result<bleedner.math.V3, str> {
+    match c {
+        bleedner.lang.Value.Str(s) | bleedner.lang.Value.Sym(s) => {
+            if bleedner.text.is("origin", s) {
+                return .Ok(bleedner.math.V3.zero());
+            }
+            if bleedner.text.is("center", s) {
+                let (lo, hi) = m.bbox();
+                return .Ok(lo.lerp(hi, 0.5));
+            }
+            if bleedner.text.is("base", s) {
+                let (lo, hi) = m.bbox();
+                return .Ok(bleedner.math.v3((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z));
+            }
+            return .Err(bleedner.lang.bad_arg(fname, "origin", "(x, y, z) or \"center\", \"base\", \"origin\"", ""));
+        }
+        _ => {}
+    }
+    match exact_v3(c) {
+        .Some(o) if o.x.is_finite() && o.y.is_finite() && o.z.is_finite() => .Ok(o),
+        _ => .Err(bleedner.lang.bad_arg(fname, "origin", "(x, y, z) or \"center\", \"base\", \"origin\"", "")),
+    }
+}
+
+/// Dimensions `(sx, sy, sz)` for `box()` / `cube()`.
+/// Accepts `box(sx, sy, sz)`, `cube([sx, sy, sz])`, `box(size=(sx, sy, sz))`, `box(size=s)`,
+/// and rejects ambiguous `length=` with a clear hint.
+@inline(never)
+pub fn box_dims(mut a: bleedner.lang.Args) -> Result<(f64, f64, f64), str> {
+    let j: u64 = 0;
+    let size_idx = std.u64.MAX;
+    while j < a.kw.len() {
+        let k = a.kw[j].0;
+        if bleedner.text.is("length", k) || bleedner.text.is("len", k) {
+            return .Err(bleedner.text.cat2(a.fname.clone(), ": use sx, sy, sz (or width, depth, height, or size=(x, y, z)) instead of length="));
+        }
+        if bleedner.text.is("size", k) {
+            size_idx = j;
+        }
+        j += 1;
+    }
+    let sx = 1.0;
+    let sy = 1.0;
+    let sz = 1.0;
+    if size_idx < a.kw.len() {
+        if a.pos.len() > 0 {
+            return .Err(bleedner.text.cat2(a.fname.clone(), ": give size= or positional sizes, not both"));
+        }
+        a.used = a.used | (1u64 << (size_idx & 63).to_u32());
+        a.kw[size_idx].1 = "";
+        let sv = a.kw[size_idx].2.clone();
+        match sv {
+            bleedner.lang.Value.Num(s) => { sx = s; sy = s; sz = s; }
+            other => match exact_v3(other) {
+                .Some(v) => { sx = v.x; sy = v.y; sz = v.z; }
+                .None => return .Err(bleedner.lang.bad_arg(a.fname, "size", "a number or (sx, sy, sz)", "")),
+            }
+        }
+    } else if a.pos.len() == 1 && (a.pos[0] is bleedner.lang.Value.V3(_, _, _) || a.pos[0] is bleedner.lang.Value.List(_)) {
+        match exact_v3(a.pos[0].clone()) {
+            .Some(v) => {
+                a.npos = 1;
+                sx = v.x;
+                sy = v.y;
+                sz = v.z;
+            }
+            .None => return .Err(bleedner.lang.bad_arg(a.fname, "sx", "a number or (sx, sy, sz)", "")),
+        }
+    } else {
+        sx = a.num(0, "sx", 1.0);
+        sy = a.num(1, "sy", sx);
+        sz = a.num(2, "sz", sy);
+    }
+    if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) || sx <= 0.0 || sy <= 0.0 || sz <= 0.0 {
+        return .Err(bleedner.text.st("box: sizes must be positive"));
+    }
+    .Ok((sx, sy, sz))
+}
+
+/// Handles OpenSCAD `center=true` / `center=false` on primitives without letting `;center at;`
+/// misread a boolean as a 3D point. Leaves `center=(x, y, z)` untouched for Sculta compatibility.
+@inline(never)
+pub fn check_center_bool(mut a: bleedner.lang.Args) -> Result<(), str> {
+    if a.kw.is_empty() || bleedner.text.is("arc_tube", a.fname) {
+        return .Ok(());
+    }
+    let j: u64 = 0;
+    while j < a.kw.len() {
+        if bleedner.text.is("center", a.kw[j].0) {
+            let b: Option<bool> = match a.kw[j].2 {
+                bleedner.lang.Value.Sym(s) => {
+                    if bleedner.text.is(s, "true") || bleedner.text.is(s, "True") { .Some(true) }
+                    else if bleedner.text.is(s, "false") || bleedner.text.is(s, "False") { .Some(false) }
+                    else { .None }
+                }
+                bleedner.lang.Value.Num(x) => {
+                    if x == 1.0 { .Some(true) } else if x == 0.0 { .Some(false) } else { .None }
+                }
+                _ => .None,
+            };
+            if b is .Some(v) {
+                if !v {
+                    return .Err(bleedner.text.cat2(a.fname.clone(), ": center=false is not used here: shapes are centred on the origin; use z0=0 (bottom at 0) or at=(x,y,z)"));
+                }
+                a.used = a.used | (1u64 << (j & 63).to_u32());
+                a.kw[j].0 = "";
+                a.kw[j].1 = "";
+            }
+        }
+        j += 1;
+    }
+    .Ok(())
+}
+
+/// OpenSCAD `cylinder(r1=, r2=, h=)` and `cone(r1=, r2=, h=)` when `r2=` is given without `r0=`.
+/// Never changes the meaning of `cone(r0=, r1=)` or `cone(r1=)` alone.
+@inline(never)
+pub fn cone_r1_r2(mut a: bleedner.lang.Args) -> Result<Option<(f64, f64)>, str> {
+    let i_r0 = std.u64.MAX;
+    let i_r1 = std.u64.MAX;
+    let i_r2 = std.u64.MAX;
+    let j: u64 = 0;
+    while j < a.kw.len() {
+        let k = a.kw[j].0;
+        if bleedner.text.is("r0", k) || bleedner.text.is("r_bot", k) || bleedner.text.is("r_bottom", k) { i_r0 = j; }
+        if bleedner.text.is("r1", k) { i_r1 = j; }
+        if bleedner.text.is("r2", k) { i_r2 = j; }
+        j += 1;
+    }
+    if i_r2 == std.u64.MAX || i_r0 != std.u64.MAX {
+        return .Ok(.None);
+    }
+    let r1 = if i_r1 < a.kw.len() {
+        a.used = a.used | (1u64 << (i_r1 & 63).to_u32());
+        a.kw[i_r1].1 = "";
+        match a.kw[i_r1].2 {
+            bleedner.lang.Value.Num(x) => x,
+            _ => return .Err(bleedner.lang.bad_arg(a.fname, "r1", "a number", "")),
+        }
+    } else {
+        0.5
+    };
+    a.used = a.used | (1u64 << (i_r2 & 63).to_u32());
+    a.kw[i_r2].1 = "";
+    let r2 = match a.kw[i_r2].2 {
+        bleedner.lang.Value.Num(x) => x,
+        _ => return .Err(bleedner.lang.bad_arg(a.fname, "r2", "a number", "")),
+    };
+    if !(r1.is_finite() && r2.is_finite()) || r1 < 0.0 || r2 < 0.0 || (r1 == 0.0 && r2 == 0.0) {
+        return .Err(bleedner.text.cat2(a.fname.clone(), ": r1 and r2 must be finite and non-negative, with at least one above 0"));
+    }
+    .Ok(.Some((r1, r2)))
+}
+
+/// True when `prism(...)` is called with a side count (`prism(3, r, h)`) rather than a 2D point list.
+@inline(never)
+pub fn prism_is_polygon(name: str, a: bleedner.lang.Args) -> bool {
+    if !bleedner.text.is("prism", name) {
+        return false;
+    }
+    if a.pos.len() > 0 {
+        return a.pos[0] is bleedner.lang.Value.Num(_);
+    }
+    let j: u64 = 0;
+    while j < a.kw.len() {
+        let k = a.kw[j].0;
+        if bleedner.text.is("n", k) || bleedner.text.is("sides", k) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Extra actionable hints for unknown function names common in Blender, OpenSCAD, CadQuery, three.js.
+@inline(never)
+pub fn unknown_fn_hint(name: str) -> str {
+    if bleedner.text.is("at", name) {
+        return "; at= is an argument of shapes (box(1, at=(x,y,z))), or use move(x,y,z) / inst(part, at=[...])";
+    }
+    if bleedner.text.among(name, "vec3 vector point pos position") {
+        return "; points are tuples: (x, y, z)";
+    }
+    if bleedner.text.is("ring", name) {
+        return "; use pipe(ro, ri, h) or torus(R, r)";
+    }
+    if bleedner.text.among(name, "disk disc") {
+        return "; use cyl(r, h)";
+    }
+    if bleedner.text.is("capsule", name) {
+        return "; use tube([(0,0,0),(0,0,h)], r)";
+    }
+    if bleedner.text.among(name, "dome hemisphere") {
+        return "; use sphere(r) | bisect(normal=(0,0,-1))";
+    }
+    if bleedner.text.is("pyramid", name) {
+        return "; use cone(r, 0, h, segs=4)";
+    }
+    if bleedner.text.among(name, "duplicate copy clone") {
+        return "; assign a new name (b = a | move(...)) or use inst(a, at=[...])";
+    }
+    if bleedner.text.among(name, "flip_x flip_y flip_z") {
+        return "; use mirror(x|y|z, keep=false)";
+    }
+    if bleedner.text.among(name, "set_color tint") {
+        return "; use color(r, g, b) or mat(\"...\", color=...)";
+    }
+    if bleedner.text.among(name, "extrude_2d linear_extrude") {
+        return "; use extrude2d([(x,y),...], h)";
+    }
+    if bleedner.text.is("rotate_extrude", name) {
+        return "; use revolve([(r,z),...])";
+    }
+    ""
+}
+
+/// Rich and built-in shader names that do nothing as a plain material name unless `shader=` is given.
+const SHADER_NAMES: str = "cracks rust timber veins bricks cobbles tiles shingles bark floortiles walltiles panels paper floorboards plaster wornpaint awning";
+
+/// Warns when `mat("panels", ...)` names a shader without passing `shader="panels"`.
+@inline(never)
+pub fn shader_name_warn(m: bleedner.mesh.Material, name: str, has_shader: bool) -> str {
+    if has_shader || m.sk != 0 {
+        return "";
+    }
+    let low = bleedner.text.lower(name);
+    if bleedner.text.among(low, SHADER_NAMES) {
+        return bleedner.text.cat5("mat(\"", name.clone(), "\") has no pattern: add shader=\"", low, "\" (see `bleedner spec materials`)");
+    }
+    ""
+}
+
+
+/// Rejects 0..255 or out-of-range surface colours on `mat(color=)` / `color()`,
+/// which would otherwise blow up to huge linear albedo in rendering.
+@inline(never)
+pub fn check_surface_color(v: bleedner.lang.Value, fname: str) -> Result<(), str> {
+    if v is bleedner.lang.Value.Str(_) {
+        return .Ok(());
+    }
+    if bleedner.lang.to_v3(v) is .Some(p) {
+        // A tint that goes a little past 1 is fine, as ever. From 2 on it was meant as 0 to 255.
+        let most = p.max_comp()
+        if most > 2.0 && most <= 255.0 {
+            return .Err(bleedner.text.cat9(fname.clone(), ": color=(r,g,b) goes from 0 to 1, not to 255: write color=(", bleedner.text.fixed(p.x / 255.0, 2), ", ", bleedner.text.fixed(p.y / 255.0, 2), ", ", bleedner.text.fixed(p.z / 255.0, 2), ") or \"#rrggbb\"", ""));
+        }
+    }
+    .Ok(())
+}

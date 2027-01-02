@@ -228,22 +228,22 @@ Args by position or name. Shapes are centred on the origin and take at=(x,y,z)|[
  polygon(n,r,h) plane(sx,sy) extrude2d([(x,y),...],h|z0,z1,holes=) (z 0..h) revolve([(r,z),...],segs=32,angle=360) (about z; last=first: a ring)
  tube([(x,y,z),...],r=0.08|[r,...]) arc_tube(center,rx,rz=rx,start=-90,end=90,r=0.08) sweep(profile2d,path3d)
  text3d("TEXT",size=0.5,depth=0.1,font="f.ttf") (without font= block letters) lies flat: | rot(90,0,0) stands it up, to read from the front (-y)
-Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a&b) mirror(x|y|z) (keeps the original too) array(n,(dx,dy,dz)) radial(n,r=,axis=)
- move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz,origin=) align(x|y|z,min|center|max,val) on(base) align_z0(z)
- bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
+Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a&b) mirror(x|y|z,keep=true) array(n,(dx,dy,dz)) radial(n,r=,axis=)
+ move(x,y,z) rot(rx,ry,rz,origin="center"|(x,y,z)) scale(s|sx,sy,sz,origin=) align(x|y|z,min|center|max,val) on(base) align_z0(z)
+ bevel([vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,]w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
  extrude(top|bottom|sides|left|right|front|back|all,depth,scale=1) pulls each such flat face out, below 0 pushes it in (right through: a hole); scale tapers
  One face or edge in their place: extrude(faces(near=(0,-1,2)),0.1), also in inset; bevel(edges(near=(0,-1,2)),0.1), also in fillet: the closest one (count=1; near=[points]: for each), without near= all that fit: faces(facing=up|down|left|right|front|back|(dx,dy,dz),angle=30) edges(along=x|y|z|(dx,dy,dz),angle=10). Coplanar pieces are one face (for a panel inset with a depth, then extrude); an edge goes on round a curve
  Sculpt, in a soft area round a point: part | pull(at=(x,y,z),r=,by=(dx,dy,dz), or a number: that far outwards) inflate(at=,r=,by=) pinch(at=,r=,by=0.5) flatten(at=,r=,by=1) relax(at=,r=,by=0.5) (smooths) stretch(at=,r=,by=(sx,sy,sz))
   at= goes to the nearest surface (stretch: also inside); mirror=true does the other side of x=0 too (or y, z); soft=0.1..1: 0.1 is strong up to the rim; by=-0.03 dents
   Coarse faces are split there first, so a box will do; split=false keeps the topology. Then smooth(80). Before morph(), paint() and a posed bind()
   head = icosphere(0.5,4) | stretch(at=(0,0,-0.4),r=0.6,by=(0.8,0.9,1)) | pull(at=(0.2,-0.4,0),r=0.17,by=(0,0.06,0),mirror=true) | pull(at=(0,-0.45,-0.18),r=0.06,by=(0,-0.03,0)) | smooth(80)
- shell(t,open_top=true) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
+ shell(t,open_top=true,open_bottom=false) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
  2D: extrude2d(rect2d(60,40) | fillet2d(6) | cut2d(circle2d(5)), 0,5)
  More, each explained by bleedner spec NAME: slot2d regpoly2d offset2d union2d chamfer2d solidify gear thread loft sheet drape mesh bezier nurbs deform inst group pivot join inset bisect remesh decimate detail unwrap smooth_add smooth_cut terrain volume bbox section clearance print assert drop
 Ready-made, each in its topic: characters with a skeleton, clips and a walk (characters); people with faces, hair and clothes (people); other motions, motion files (rig); things that move or fall (anim); walls, roofs, stairs (kit)
  letters round a cup text3d(wrap=r) or in your own font (font=), Japanese too; marks at a place, decals, blush, gradients paint() (materials); a loaded model taken apart and mended clean() split() take() (files); cloth over a part (drape); soft light render(soft=0.5)
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=) (for many parts: _skin = mat(...); part | _skin), presets:
- steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon leather skin brick clay leaf; colours in names count, but not on metals: red_plastic (red orange yellow green blue purple pink white black gray brown beige navy teal, dark or light)
+ steel brushed_steel chrome aluminum iron silver bronze titanium gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon leather skin brick clay leaf; colours in names count, but not on metals: red_plastic (red orange yellow green blue purple pink white black gray brown beige navy teal, dark or light)
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32)
  Defaults: studio lights, a camera framing the parts, ground under the lowest of them. photo() makes a photograph. Where faces share a plane the later part shows, and any part over the ground.
 Check: bleedner eval --check f.pipe: warnings, also of parts that float, flicker (faces in one plane), are hidden or too thin, and with --out f.glb of skin that tears or parts that come off in a clip, with what to write: mend them unless meant so; per part F faces, WT watertight, pieces if not 1, g genus if not 0, vol, bbox. bleedner view f.pipe: live view
@@ -387,7 +387,7 @@ A creature of your own, modelled round the skeleton at rest (print(rig) lists it
  body = join(_leg | mirror(x), _arm | mirror(x), tube([(0,0,0.6),(0,0,0.95)],[0.17,0.13]), sphere(0.2,at=(0,0,1.16))) | remesh(0.02) | bind(p) | smooth(60) | mat("clay",color=(0.3,0.6,0.45))
  eyes = sphere(0.035,at=[(0.07,-0.18,1.2),(-0.07,-0.18,1.2)]) | bind(p,"head") | mat("plastic",color=(0.05,0.05,0.05))
 Stiff things go with one bone: bind(p,"hand_r") for a sword; bone(rig,"hand_r") is where it is.
-A still shows the first clip at its start. To look at another moment write cycle(rig,"walk",0.25) for cycle(rig,clip), and take that back.
+A still (--frames 1) shows the first clip at its start. To look at another moment write cycle(rig,"walk",0.25) for cycle(rig,clip), and take that back.
 The .glb has all clips by name. For Roblox (roblox) it is one skinned character: 1.1 to 1.7 m high is 4 to 6 studs.
 More: people, rig (own poses, motion files, tails that swing), anim
 
@@ -463,7 +463,7 @@ detail(finer,size=1024,reach=0): a normal map, size pixels a side, by which a pl
  both in one place; reach= is how far apart they are at most (0: 1/25 of the size)
 join(part,[parts],...): one part of all as they are, no boolean: fast for many overlapping pieces (branches). Parts bound by one pose keep their bones
 tube(...,segs=12,cap=,scales=) arc_tube(...,segs=24): ring segments; sphere, torus: rings=
-deform(bend|twist|taper,axis=z,angle=45) (taper: factor=0.5) deform(curve,path=[(x,y,z),...],axis=z) (the part, stretched to the path) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)
+deform(bend|twist|taper,axis=z,angle=45) (taper: factor=-0.5 narrows, + widens) deform(curve,path=[(x,y,z),...],axis=z) (the part, stretched to the path) deform(lattice,corners=[8 absolute pts in (x,y,z) bit order]); subdivs= refines (not lattice)
  bend: axis= is the long way; its ends go up (+z), for axis=z to +x, and the other way if angle= is below 0
 deform(shear,axis=z,dir=x|-x|...,angle=|factor=0.5) deform(noise,amount=0.2,scale=1,seed=0,octaves=4,subdivs=0); noise(x,y,z,seed=0) is a number from 0 to 1
 scatter(part,count,seed=0,faces=all|top|...): places on its surface, for at=; repair(weld_tol=0,fill_holes=true,fix_winding=true) mends a loaded mesh

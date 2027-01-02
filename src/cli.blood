@@ -2,7 +2,7 @@
 
 namespace bleedner.cli
 
-pub const VERSION: str = "1.4.0"
+pub const VERSION: str = "1.4.1"
 /// TODO: the address of the repository, once there is one. `version` prints it if it is not empty.
 const PROJECT_URL: str = ""
 

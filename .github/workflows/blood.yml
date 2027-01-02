@@ -59,7 +59,7 @@ jobs:
       - name: Test
         run: |
           export BLEEDNER="$RUNNER_TEMP/made/bleedner"
-          for t in mcp/test_mcp model/test_bevel model/test_load render/test_edges roblox/test_cache roblox/test_core roblox/test_kit; do
+          for t in mcp/test_mcp model/test_bevel model/test_faces model/test_load motion/test_motion people/test_people render/test_edges roblox/test_bake roblox/test_budget roblox/test_cache roblox/test_core roblox/test_kit roblox/test_rig script/test_all_errors script/test_errors script/test_names script/test_new_words script/test_python script/test_use motion/test_rigged_load render/test_focus sync/test_sync; do
             echo "::group::$t"
             python3 "tests/$t.py"
             echo "::endgroup::"

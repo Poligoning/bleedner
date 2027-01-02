@@ -429,6 +429,18 @@ local f = assert(loadfile(arg[1])); setfenv(f, env)(); print(ran)''' % has
                 far = lambda w: max(max(abs(m[k] - r[k] - w[0][k]), abs(m[k] + r[k] - w[1][k])) for k in range(3))
                 w = min(want, key=far); s.assertLess(far(w), 0.0101, name); want.remove(w)
 
+    def test_thin_panes_far_apart(s):
+        pane = 'box(0.08,3,3,at=[(x,0,5) for x in %s])'
+        cases = {
+            'two': (pane % '(-17,17)', 2), 'three': (pane % '(-17,0,17)', 3), 'thick': ('box(2,3,3,at=[(-17,0,5),(17,0,5)])', 2),
+            'hall': ('box(0.3,20,10,at=[(x,0,5) for x in (-60,60)]) | add(box(0.5,0.5,1,at=[(-58+2*i,0,0.5) for i in range(59)]))', 2),
+        }
+        for name, (part, n) in cases.items():
+            c = s.run_bleedner('units("stud")\n_p = ' + part + '\nc = collision(_p,64)\n')['c']
+            s.assertEqual(len(c['idx']) // 36, n, name)
+            for i in range(0, len(c['idx']), 36):
+                lo, hi = box([c['pos'][k] for k in c['idx'][i:i + 36]]); s.assertLess(min(h - l for l, h in zip(lo, hi)), 2.01, name)
+
     @unittest.skipUnless(LUA, 'needs luajit or lua')
     def test_short_script(s):
         # Copies cost a place each, not their boxes again. Names, places and pivots of a run are those of its parts.

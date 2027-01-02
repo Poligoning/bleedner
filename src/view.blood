@@ -157,6 +157,15 @@ const FIRST: f64 = 4.0
 const ALL: f64 = 64.0
 /// How fast the camera glides to where the wheel or a key sends it: what is left after so many ms is a third.
 const GLIDE: f64 = 55.0
+const CLICK: f64 = 4.0
+const GRAB: f64 = 8.0
+const ARROW: f64 = 0.2
+const LEFT: u64 = 1
+const ESCAPE: u32 = 0x1b
+const REMOVE: u32 = 0x7f
+const CONTROL: u16 = 0xc0
+const OUTLINE: [f64; 3] = [255.0, 176.0, 64.0]
+const ARROWS: [[f64; 3]; 3] = [[226.0, 72.0, 62.0], [92.0, 186.0, 70.0], [72.0, 132.0, 240.0]]
 
 fn ms() -> f64 { std.perf.now_ns().to_f64() / 1e6 }
 
@@ -475,6 +484,9 @@ struct Model {
     /// The order that it came from.
     id: u64,
     it: bleedner.lang.Interp,
+    src: str,
+    names: Vec<str>,
+    from: Vec<u64>,
     /// The parts that a render shows.
     parts: Vec<bleedner.mesh.Mesh>,
     /// How many of these there are without the boxes and the figure.
@@ -500,6 +512,7 @@ struct Model {
 
 /// What the loader is to do, and what it has done.
 struct Order {
+    text: Option<str>,
     /// Which it is. The script, or else the collision boxes of these parts.
     id: u64,
     load: bool,
@@ -511,15 +524,28 @@ struct Order {
 }
 struct Done {
     id: u64,
+    proposed: bool,
     model: Option<Model>,
     wrong: str,
+    src: str,
     /// Given back if the script failed.
     files: Vec<bleedner.read.Loaded>,
+    read: Vec<str>,
     boxes: Option<Vec<bleedner.mesh.Mesh>>,
     /// What comes after the model of this order.
     late: Option<Late>,
     took: f64,
 }
+
+@derive(Copy)
+struct Press { x: f64, y: f64, far: bool }
+
+@derive(Copy)
+struct Drag { axis: u64, base: bleedner.math.V3, grip: f64, pixel: f64, by: f64, digits: u64, far: bool }
+
+struct Step { before: str, after: str }
+
+struct Sent { before: str, after: str, pick: str, place: Option<(bleedner.math.V3, bleedner.math.V3, f64)> }
 
 struct View {
     path: str,
@@ -569,6 +595,15 @@ struct View {
     mouse: (f64, f64),
     buttons: u64,
     shift: bool,
+    ctrl: bool,
+    picked: str,
+    line: u64,
+    stuck: str,
+    press: Option<Press>,
+    drag: Option<Drag>,
+    sent: Option<Sent>,
+    past: Vec<Step>,
+    ahead: Vec<Step>,
     done: bool,
     /// Whether the window has what it should, and whether the last drawing came from a card.
     shown: bool,
@@ -581,6 +616,8 @@ struct View {
     each: u64,
     /// The last drawing at full size, which the traced picture comes out of.
     drawn: Vec<u8>,
+    plain: Vec<u8>,
+    repaint: bool,
     trace: bool,
     /// Whether tests drive it.
     play: bool,
@@ -629,7 +666,10 @@ fn Model.dress(mut m: Model, o: bleedner.cli.Opts, cover: Vec<bleedner.mesh.Mesh
     let parts: Vec<bleedner.mesh.Mesh> = Vec.new()
     let lo = bleedner.math.V3.splat(1e300)
     let hi = bleedner.math.V3.splat(-1e300)
-    for i in bleedner.roblox.shown(m.it.scene, o.scene) {
+    m.names.clear()
+    m.from = bleedner.roblox.shown(m.it.scene, o.scene)
+    for i in m.from {
+        m.names.push(m.it.scene.parts[i].0.clone())
         let p = m.it.scene.parts[i].1
         if !p.verts.is_empty() {
             let (a, b) = p.bbox()
@@ -655,7 +695,7 @@ fn Model.dress(mut m: Model, o: bleedner.cli.Opts, cover: Vec<bleedner.mesh.Mesh
 }
 
 /// The colours of the collision boxes, one after the other, so that each is told from the next.
-priv const PAINTS: [[f64; 3]; 6] = [[1.0, 0.22, 0.0], [0.0, 0.45, 1.0], [0.1, 0.75, 0.05], [0.9, 0.0, 0.55], [1.0, 0.7, 0.0], [0.0, 0.7, 0.65]]
+const PAINTS: [[f64; 3]; 6] = [[1.0, 0.22, 0.0], [0.0, 0.45, 1.0], [0.1, 0.75, 0.05], [0.9, 0.0, 0.55], [1.0, 0.7, 0.0], [0.0, 0.7, 0.65]]
 
 /// The collision boxes of all parts, to be seen through: a mesh for each colour.
 fn cover_of(parts: Vec<bleedner.mesh.Mesh>, o: bleedner.cli.Opts, k: f64) -> Vec<bleedner.mesh.Mesh> needs { std.tasks.Tasks } {
@@ -714,14 +754,20 @@ fn cover_of(parts: Vec<bleedner.mesh.Mesh>, o: bleedner.cli.Opts, k: f64) -> Vec
 }
 
 /// Runs the script and gets its model ready. `files` are those that the last run has read; they are given back if this fails.
-fn load(path: str, o: bleedner.cli.Opts, mut files: Vec<bleedner.read.Loaded>) -> Result<Model, str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
-    let src = bleedner.cli.read_script(path, ["", ""])?
+fn load(path: str, o: bleedner.cli.Opts, mut files: Vec<bleedner.read.Loaded>, mut read: Vec<str>, mut src: str) -> Result<Model, str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let text = bleedner.cli.read_script(path, ["", ""])?
+    run_text(path, text, o, mut files, mut read, mut src)
+}
+
+fn run_text(path: str, text: str, o: bleedner.cli.Opts, mut files: Vec<bleedner.read.Loaded>, mut read: Vec<str>, mut src: str) -> Result<Model, str> needs { std.tasks.Tasks, std.sys.Fs } {
+    src = text.clone()
     let it = bleedner.lang.Interp.new()
     std.mem.swap(mut it.assets, mut files)
     let r = bleedner.cli.eval_loaded(mut it, src, o, 0.0, 1, 30)
     if r.is_ok() {
         r = bleedner.cli.prepare_frame(mut it, src, o, 0.0, 1, 30, false)
     }
+    read = files_read(path, it)
     if r is .Err(e) {
         std.mem.swap(mut it.assets, mut files)
         return .Err(e.clone())
@@ -729,19 +775,27 @@ fn load(path: str, o: bleedner.cli.Opts, mut files: Vec<bleedner.read.Loaded>) -
     let c = it.scene.camera
     let script = Orbit.from(c.pos, c.target, c.fov, c.ortho)
     let ground = it.scene.render.ground
-    .Ok(Model { id: 0, it: move it, parts: Vec.new(), own: 0, boxes: 0, script, framed: script, ground, sum: bleedner.render.Past.new(), traced: bleedner.render.Past.new(), lit: bleedner.lang.Held.new(), ready: false, files: Vec.new(), when: Vec.new() })
+    .Ok(Model { id: 0, it: move it, src: src.clone(), names: Vec.new(), from: Vec.new(), parts: Vec.new(), own: 0, boxes: 0, script, framed: script, ground, sum: bleedner.render.Past.new(), traced: bleedner.render.Past.new(), lit: bleedner.lang.Held.new(), ready: false, files: Vec.new(), when: Vec.new() })
 }
 
 /// The files that a model is made of.
-fn files_of(path: str, m: Model) -> Vec<str> {
+fn files_of(path: str, m: Model) -> Vec<str> { files_read(path, m.it) }
+
+fn files_read(path: str, it: bleedner.lang.Interp) -> Vec<str> {
     let out: Vec<str> = [path.clone()]
-    for a in m.it.assets {
+    for a in it.assets {
         out.push(a.path.clone())
     }
-    for t in m.it.scene.tex {
+    for k in it.kits {
+        out.push(k.path.clone())
+    }
+    for w in it.missing_assets {
+        out.push(w.0.clone())
+    }
+    for t in it.scene.tex {
         out.push(t.clone())
     }
-    out.push(m.it.scene.world.hdri.clone())
+    out.push(it.scene.world.hdri.clone())
     let some: Vec<str> = Vec.new()
     for f in out {
         if !f.is_empty() && !some.contains(f) {
@@ -755,9 +809,29 @@ fn files_of(path: str, m: Model) -> Vec<str> {
 fn stamps(files: Vec<str>) -> Vec<i64> needs { std.sys.Fs } {
     let out: Vec<i64> = Vec.new()
     for f in files {
-        out.push(try { stamp(std.sys.Fs.stat(f)?) } catch { std.sys.IoError { .. } => 0i64 })
+        out.push(try { stamp(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(f))?) } catch { std.sys.IoError { .. } => 0i64 })
     }
     out
+}
+
+fn with_kits(files: Vec<str>, when: Vec<i64>, kits: Vec<str>) -> (Vec<str>, Vec<i64>) needs { std.sys.Fs } {
+    let all = files.clone()
+    for k in kits {
+        if !all.contains(k) {
+            all.push(k.clone())
+        }
+    }
+    let times = when.clone()
+    times.append_move(stamps(all[files.len()..all.len()].to_vec()))
+    (all, times)
+}
+
+fn in_between(now: Vec<i64>, when: Vec<i64>) -> bool {
+    let gone = false
+    for i in 0..now.len() {
+        gone = gone || now[i] == 0 && when[i] != 0
+    }
+    now[0] == 0 || gone && now[0] == when[0]
 }
 
 @overflow(wrap)
@@ -770,15 +844,20 @@ fn work(path: str, o: bleedner.cli.Opts, orders: std.sync.Channel<Order>, done: 
         let .Some(q) = move got else { return }
         let q = move q
         let t = ms()
-        let d = Done { id: q.id, model: .None, wrong: "", files: Vec.new(), boxes: .None, late: .None, took: 0.0 }
+        let d = Done { id: q.id, proposed: q.text.is_some(), model: .None, wrong: "", src: "", files: Vec.new(), read: Vec.new(), boxes: .None, late: .None, took: 0.0 }
         let copy: Option<Copy> = .None
         if q.load {
             let files = std.mem.take(mut q.files)
-            match load(path, o, mut files) {
+            let text: Result<str, str> = match q.text { .Some(t) => .Ok(t.clone()), .None => bleedner.cli.read_script(path, ["", ""]) }
+            let made: Result<Model, str> = match text {
+                .Ok(t) => run_text(path, t, o, mut files, mut d.read, mut d.src),
+                .Err(e) => .Err(e.clone()),
+            }
+            match move made {
                 .Ok(m) => {
                     let m = move m
                     m.id = q.id
-                    m.files = files_of(path, m)
+                    m.files = d.read.clone()
                     m.when = stamps(m.files)
                     m.dress(o, Vec.new(), false)
                     busy.store(1, .Release)
@@ -800,7 +879,7 @@ fn work(path: str, o: bleedner.cli.Opts, orders: std.sync.Channel<Order>, done: 
             return
         }
         if copy is .Some(c) {
-            let l = Done { id: q.id, model: .None, wrong: "", files: Vec.new(), boxes: .None, late: .Some(c.late()), took: 0.0 }
+            let l = Done { id: q.id, proposed: false, model: .None, wrong: "", src: "", files: Vec.new(), read: Vec.new(), boxes: .None, late: .Some(c.late()), took: 0.0 }
             if done.send(move l).is_err() {
                 return
             }
@@ -813,13 +892,26 @@ fn View.order(mut v: View, orders: std.sync.Channel<Order>) needs { std.sys.Fs }
     if v.since != 0.0 || v.want == 0 {
         return
     }
-    let q = Order { id: v.id + 1, load: v.want & 1 != 0, files: Vec.new(), w: v.w, h: v.h, parts: Vec.new(), stud: 1.0 }
+    let proposed: Option<str> = .None
+    if v.want & 5 == 4 {
+        if v.sent is .Some(s) {
+            proposed = .Some(s.after.clone())
+        } else {
+            v.want = v.want & 3
+            return
+        }
+    }
+    let q = Order { id: v.id + 1, text: proposed, load: v.want & 5 != 0, files: Vec.new(), w: v.w, h: v.h, parts: Vec.new(), stud: 1.0 }
     if q.load {
         // What of its files has changed has to be read again.
         let now = stamps(v.files)
         let same = v.files.len() > 1 && now.len() == v.when.len() && now[1..now.len()].to_vec() == v.when[1..v.when.len()].to_vec()
-        v.when = now
-        v.want = v.want & 2
+        if q.text.is_some() {
+            v.want = v.want & 3
+        } else {
+            v.when = now
+            v.want = v.want & 6
+        }
         if same {
             if std.mem.replace(mut v.model, .None) is .Some(m) {
                 let m = move m
@@ -843,8 +935,16 @@ fn View.order(mut v: View, orders: std.sync.Channel<Order>) needs { std.sys.Fs }
     let _ = orders.send(move q)
 }
 
+fn View.give_back(mut v: View, mut files: Vec<bleedner.read.Loaded>) {
+    if std.mem.replace(mut v.model, .None) is .Some(m) {
+        let m = move m
+        std.mem.swap(mut files, mut m.it.assets)
+        v.model = .Some(move m)
+    }
+}
+
 /// Takes what the loader has done.
-fn View.loaded(mut v: View, move d: Done) needs { std.sys.Stdio } {
+fn View.loaded(mut v: View, move d: Done) needs { std.sys.Fs, std.sys.Stdio } {
     let d = move d
     if std.mem.replace(mut d.late, .None) is .Some(l) {
         // A model that came since has its own to wait for.
@@ -874,6 +974,19 @@ fn View.loaded(mut v: View, move d: Done) needs { std.sys.Stdio } {
     if std.mem.replace(mut d.model, .None) is .Some(m) {
         let m = move m
         let first = v.model.is_none()
+        let own: Option<i64> = .None
+        if d.proposed {
+            match v.accept(m) {
+                .Ok(stamp) => { own = .Some(stamp) },
+                .Err(why) => {
+                    v.give_back(mut m.it.assets)
+                    v.refuse(d.src, why)
+                    return
+                },
+            }
+        } else {
+            v.arrived(m.src)
+        }
         // Its files may have changed again while it was loaded.
         if v.files.is_empty() || m.files.len() != v.files.len() || m.files[0] != v.files[0] {
             v.when = m.when.clone()
@@ -884,6 +997,9 @@ fn View.loaded(mut v: View, move d: Done) needs { std.sys.Stdio } {
             }
         }
         v.files = m.files.clone()
+        if own is .Some(stamp) {
+            v.when[0] = stamp
+        }
         if first {
             v.cam = m.script
             v.goal = m.script
@@ -910,18 +1026,23 @@ fn View.loaded(mut v: View, move d: Done) needs { std.sys.Stdio } {
         if v.boxes {
             v.want = v.want | 2
         }
+        let name = v.picked.clone()
+        v.look_at(name)
         v.dressed()
         v.tempo = Pace.new(v.tempo.feigned)
         v.scale = 0
     } else {
         // The last good one stays.
-        if std.mem.replace(mut v.model, .None) is .Some(m) {
-            let m = move m
-            if !d.files.is_empty() {
-                std.mem.swap(mut d.files, mut m.it.assets)
-            }
-            v.model = .Some(move m)
+        if !d.files.is_empty() {
+            v.give_back(mut d.files)
         }
+        if d.proposed {
+            v.refuse(d.src, "the script does not run with that: ${d.wrong}")
+            return
+        }
+        let (files, when) = with_kits(v.files, v.when, d.read)
+        v.files = files
+        v.when = when
         v.wrong = d.wrong.clone()
         std.sys.Stdio.eprintln("error: ${v.path}: ${v.wrong}")
         v.dirty = true
@@ -1055,7 +1176,7 @@ fn View.changed(mut v: View) {
 fn float_at(e: [u8], at: u64) -> f64 { std.f32.from_bits(std.bytes.load_u32_le(e, at)).to_f64() }
 
 /// What an event of SDL does.
-fn View.take(mut v: View, e: [u8]) needs { std.sys.Stdio } {
+fn View.take(mut v: View, e: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
     let kind = std.bytes.load_u32_le(e, 0)
     let high = bleedner.math.fmax(v.h.to_f64() / v.dense, 1.0)
     if kind == QUIT || kind == CLOSE {
@@ -1066,6 +1187,14 @@ fn View.take(mut v: View, e: [u8]) needs { std.sys.Stdio } {
         let bit = match e[24] { 1u8 => 1u64, 2u8 => 2, 3u8 => 4, _ => 0 }
         v.buttons = if kind == DOWN { v.buttons | bit } else { v.buttons & (7 ^ bit) }
         v.mouse = (float_at(e, 28), float_at(e, 32))
+        if bit == LEFT && kind == DOWN {
+            v.press = if v.shift { .None } else { .Some(Press { x: v.mouse.0, y: v.mouse.1, far: false }) }
+            if v.press.is_some() {
+                v.grab()
+            }
+        } else if bit == LEFT {
+            v.let_go()
+        }
     } else if kind == MOTION {
         let to = (float_at(e, 28), float_at(e, 32))
         let dx = (to.0 - v.mouse.0) / high
@@ -1073,6 +1202,14 @@ fn View.take(mut v: View, e: [u8]) needs { std.sys.Stdio } {
         v.mouse = to
         // SDL says which are down as well: a button may have been let go outside of the window.
         v.buttons = v.buttons & (std.bytes.load_u32_le(e, 24) & 7).to_u64()
+        if v.drag.is_some() {
+            if v.buttons & LEFT != 0 {
+                v.drag_on()
+            } else {
+                v.let_go()
+            }
+            return
+        }
         if v.buttons == 0 || !(dx.abs() + dy.abs() < 100.0) || (dx == 0.0 && dy == 0.0) {
             return
         }
@@ -1084,10 +1221,13 @@ fn View.take(mut v: View, e: [u8]) needs { std.sys.Stdio } {
             v.cam.turn(dx, dy)
             v.goal.turn(dx, dy)
         }
+        if v.press is .Some(p) {
+            v.press = .Some(Press { x: p.x, y: p.y, far: p.far || away(p.x, p.y, to.0, to.1) >= CLICK })
+        }
         v.changed()
     } else if kind == WHEEL {
         let much = float_at(e, 28)
-        if !(much.abs() < 100.0) || much == 0.0 {
+        if !(much.abs() < 100.0) || much == 0.0 || v.drag.is_some() {
             return
         }
         v.mouse = (float_at(e, 36), float_at(e, 40))
@@ -1098,20 +1238,51 @@ fn View.take(mut v: View, e: [u8]) needs { std.sys.Stdio } {
         let y = (high - v.mouse.1 * 2.0) / high
         v.goal.zoom(bleedner.elementary.exp(much * -0.12), x, y)
         v.changed()
-    } else if kind == KEY {
-        v.press(std.bytes.load_u32_le(e, 28))
     }
     if kind == KEY || kind == KEY + 1 {
-        v.shift = std.bytes.load_u16_le(e, 32) & 3u16 != 0u16
+        let held = std.bytes.load_u16_le(e, 32)
+        v.ctrl = held & CONTROL != 0u16
+        if kind == KEY {
+            v.press(std.bytes.load_u32_le(e, 28), held & 3u16 != 0u16)
+        }
+        v.shift = held & 3u16 != 0u16
+        if v.drag.is_some() {
+            v.drag_on()
+        }
     }
 }
 
-const HELP: str = "left button       turn\nmiddle, Shift     move\nwheel             nearer, farther\nC  script camera  F  all in view\nB  collision      G  figure, 5 studs\nP  path tracing   R  load again\nH  these lines    Q  end"
+const HELP: str = "left button       turn\nmiddle, Shift     move\nwheel             nearer, farther\nC  script camera  F  all in view\nB  collision      G  figure, 5 studs\nP  path tracing   R  load again\nH  these lines    Q  end\nclick             pick a part\narrow, Ctrl       move it, in steps\nCtrl Z, Ctrl Y    undo, redo\nCtrl D, Delete    copy, remove it"
 
 /// SDL has letters by their ASCII number.
-fn View.press(mut v: View, key: u32) needs { std.sys.Stdio } {
+fn View.press(mut v: View, key: u32, shift: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if v.drag.is_some() {
+        if key == ESCAPE {
+            v.drop_drag()
+        }
+        return
+    }
+    if v.ctrl {
+        match key {
+            0x7au32 | 0x5au32 => {
+                v.go_back(shift)
+                return
+            },
+            0x79u32 => {
+                v.go_back(true)
+                return
+            },
+            0x64u32 => {
+                v.double()
+                return
+            },
+            _ => (),
+        }
+    }
     match key {
-        0x71u32 | 0x1bu32 => { v.done = true },
+        ESCAPE if !v.picked.is_empty() => v.look_at(""),
+        REMOVE => v.remove(),
+        0x71u32 | ESCAPE => { v.done = true },
         0x68u32 => {
             if v.note == HELP && ms() < v.until {
                 v.until = 0.0
@@ -1224,12 +1395,14 @@ fn View.notes(v: View, mut win: Window) -> bool {
     let bad = !v.wrong.is_empty()
     let s = if bad {
         if v.model.is_some() { "${v.wrong}\nThis is the last version that worked." } else { v.wrong.clone() }
+    } else if v.drag is .Some(d) {
+        "${v.picked}: ${["x", "y", "z"][d.axis]} ${if d.by > 0.0 { "+" } else { "" }}${bleedner.edit.short(d.by, d.digits)} ${v.units()}"
     } else if v.since != 0.0 && now - v.since > 400.0 {
         "loading ..."
     } else if now < v.until {
         v.note.clone()
     } else {
-        ""
+        v.about()
     }
     if s == win.note && bad == win.bad {
         return false
@@ -1281,25 +1454,31 @@ fn View.step(mut v: View, mut win: Window) -> Result<bool, str> needs { bleedner
         v.frames += 1
         // Some scenes the CPU draws all the same.
         v.drawer = bleedner.text.has(img.stats, "backend=gpu")
-        win.put(img.rgb, img.w, img.h)?
+        if whole {
+            v.drawn = img.rgb.clone()
+        }
+        v.put(mut win, img.rgb, img.w, img.h)?
         if v.dirty {
             v.pace()
         }
         v.dirty = false
         v.full = whole
         v.shown = true
-        v.keep(img.rgb, img.w, img.h)
-        if whole {
-            v.drawn = img.rgb.clone()
-        }
         return .Ok(true)
+    }
+    if v.repaint {
+        let rgb = std.mem.take(mut v.plain)
+        let (pw, ph) = (v.lw, v.lh)
+        v.put(mut win, move rgb, pw, ph)?
+        v.shown = true
+        fresh = false
     }
     if fresh || !v.shown {
         win.again()
         v.shown = true
     }
     let ready = if v.model is .Some(m) { m.ready } else { false }
-    if !v.trace || v.hush || !ready || ms() - v.moved < REST {
+    if !v.trace || v.hush || !ready || v.drag.is_some() || v.sent.is_some() || ms() - v.moved < REST {
         return .Ok(moving)
     }
     v.piece(mut win)
@@ -1411,17 +1590,592 @@ fn View.piece(mut v: View, mut win: Window) -> Result<bool, str> needs { bleedne
         }
         v.sums = move sums
         v.drawn = move old
-        win.put(rgb, v.w, v.h)?
-        v.keep(rgb, v.w, v.h)
+        v.put(mut win, move rgb, v.w, v.h)?
     }
     .Ok(true)
 }
 
-fn View.keep(mut v: View, rgb: Vec<u8>, w: u64, h: u64) {
+fn View.put(mut v: View, mut win: Window, move rgb: Vec<u8>, w: u64, h: u64) -> Result<(), str> needs { bleedner.gpu.C, Sdl } {
+    v.repaint = false
     v.lw = w
     v.lh = h
+    v.plain = move rgb
+    let painted: Vec<u8> = Vec.new()
+    if v.marks() is .Some(marks) {
+        painted = v.plain.clone()
+        marks.paint(mut painted, w, h, w.to_f64() * v.dense / v.w.to_f64(), v.drag)
+    }
+    if painted.is_empty() {
+        win.put(v.plain, w, h)?
+    } else {
+        win.put(painted, w, h)?
+    }
     if v.play {
-        v.last = rgb.clone()
+        v.last = if painted.is_empty() { v.plain.clone() } else { painted }
+    }
+    .Ok(())
+}
+
+fn away(x0: f64, y0: f64, x1: f64, y1: f64) -> f64 { ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt() }
+
+struct Eye { cam: bleedner.render.Cam, aspect: f64, near: f64 }
+
+fn View.eye(v: View, m: Model) -> Eye {
+    let sc = bleedner.lang.Scene.new()
+    sc.camera = bleedner.lang.Camera { pos: v.cam.pos(), target: v.cam.target, up: sc.camera.up, fov: v.cam.fov, aperture: 0.0, focus: 0.0, set: true, ortho: v.cam.ortho }
+    let aspect = v.w.to_f64() / v.h.to_f64()
+    Eye { cam: bleedner.render.frame_camera(sc, Vec.new(), m.it.held.lo, m.it.held.hi, aspect), aspect, near: v.cam.dist * 1e-3 }
+}
+
+fn Eye.deep(e: Eye, p: bleedner.math.V3) -> f64 { p.sub(e.cam.pos).dot(e.cam.fwd) }
+
+fn Eye.half(e: Eye, p: bleedner.math.V3) -> f64 {
+    if e.cam.ortho { e.cam.ortho_h } else { bleedner.math.fmax(e.deep(p), e.near) * e.cam.tan_half }
+}
+
+fn Eye.see(e: Eye, p: bleedner.math.V3) -> (f64, f64) {
+    let rel = p.sub(e.cam.pos)
+    let half = e.half(p)
+    ((rel.dot(e.cam.right) / (half * e.aspect) + 1.0) * 0.5, (1.0 - rel.dot(e.cam.up) / half) * 0.5)
+}
+
+fn Eye.line(e: Eye, a: bleedner.math.V3, b: bleedner.math.V3) -> Option<[f64; 4]> {
+    let p = a
+    let q = b
+    if !e.cam.ortho {
+        let da = e.deep(a)
+        let db = e.deep(b)
+        if da < e.near && db < e.near {
+            return .None
+        }
+        if da < e.near {
+            p = a.lerp(b, (e.near - da) / (db - da))
+        } else if db < e.near {
+            q = b.lerp(a, (e.near - db) / (da - db))
+        }
+    }
+    let s = e.see(p)
+    let t = e.see(q)
+    .Some([s.0, s.1, t.0, t.1])
+}
+
+fn Eye.ray(e: Eye, x: f64, y: f64) -> (bleedner.math.V3, bleedner.math.V3) { e.cam.ray(x * 2.0 - 1.0, 1.0 - y * 2.0, e.aspect) }
+
+fn Eye.along(e: Eye, base: bleedner.math.V3, axis: bleedner.math.V3, x: f64, y: f64) -> Option<f64> {
+    let (from, way) = e.ray(x, y)
+    let rel = base.sub(from)
+    let slant = axis.dot(way)
+    let rest = 1.0 - slant * slant
+    if rest < 1e-4 {
+        return .None
+    }
+    let at = (slant * way.dot(rel) - axis.dot(rel)) / rest
+    if e.cam.ortho || way.dot(rel) + at * slant > 0.0 { .Some(at) } else { .None }
+}
+
+struct Marks { edges: Vec<([f64; 4], bool)>, arrows: Vec<Option<[f64; 4]>> }
+
+fn Model.find(m: Model, name: str) -> Option<u64> {
+    for i in 0..m.names.len() {
+        if m.names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn corner(lo: bleedner.math.V3, hi: bleedner.math.V3, k: u64) -> bleedner.math.V3 {
+    bleedner.math.v3(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z })
+}
+
+fn View.marks(v: View) -> Option<Marks> {
+    if v.picked.is_empty() {
+        return .None
+    }
+    let .Some(m) = v.model else { return .None }
+    let .Some(i) = m.find(v.picked) else { return .None }
+    let e = v.eye(m)
+    let (lo, hi) = m.parts[i].bbox()
+    let behind = 0u64
+    for k in 1..8u64 {
+        if e.deep(corner(lo, hi, k)) > e.deep(corner(lo, hi, behind)) {
+            behind = k
+        }
+    }
+    let edges: Vec<([f64; 4], bool)> = Vec.new()
+    for k in 0..8u64 {
+        for bit in [1u64, 2, 4] {
+            if k & bit == 0 && e.line(corner(lo, hi, k), corner(lo, hi, k | bit)) is .Some(l) {
+                edges.push((l, k == behind || k | bit == behind))
+            }
+        }
+    }
+    let arrows: Vec<Option<[f64; 4]>> = Vec.new()
+    if v.stuck.is_empty() {
+        let mid = lo.add(hi).mul(0.5)
+        let long = e.half(mid) * 2.0 * ARROW
+        for axis in bleedner.math.AXES {
+            arrows.push(if e.cam.ortho || e.deep(mid) > e.near { e.line(mid, mid.add(axis.mul(long))) } else { .None })
+        }
+    }
+    .Some(Marks { edges, arrows })
+}
+
+fn Marks.paint(m: Marks, mut rgb: Vec<u8>, w: u64, h: u64, k: f64, drag: Option<Drag>) {
+    let size = (w.to_f64(), h.to_f64())
+    for (l, behind) in m.edges {
+        stroke(mut rgb, w, h, in_pixels(l, size), 1.5 * k, OUTLINE, if behind { 0.35 } else { 0.95 })
+    }
+    for i in 0..m.arrows.len() {
+        if m.arrows[i] is .Some(part) {
+            let l = in_pixels(part, size)
+            let long = away(l[0], l[1], l[2], l[3])
+            if long < GRAB * 1.5 * k {
+                continue
+            }
+            let strong = if drag is .Some(d) { if d.axis == i { 1.0 } else { 0.3 } } else { 1.0 }
+            let neck = 1.0 - 11.0 * k / long
+            let shaft = [l[0], l[1], l[0] + (l[2] - l[0]) * neck, l[1] + (l[3] - l[1]) * neck]
+            stroke(mut rgb, w, h, shaft, 5.0 * k, [20.0, 20.0, 24.0], strong * 0.5)
+            stroke(mut rgb, w, h, shaft, 3.0 * k, ARROWS[i], strong)
+            head(mut rgb, w, h, [shaft[2], shaft[3], l[2], l[3]], 5.5 * k, ARROWS[i], strong)
+        }
+    }
+}
+
+fn in_pixels(l: [f64; 4], size: (f64, f64)) -> [f64; 4] { [l[0] * size.0, l[1] * size.1, l[2] * size.0, l[3] * size.1] }
+
+fn blend(mut rgb: Vec<u8>, at: u64, color: [f64; 3], much: f64) {
+    for c in 0..3u64 {
+        let old = rgb[at + c].to_f64()
+        rgb[at + c] = (old + (color[c] - old) * much + 0.5).to_u8()
+    }
+}
+
+fn stroke(mut rgb: Vec<u8>, w: u64, h: u64, l: [f64; 4], thick: f64, color: [f64; 3], much: f64) {
+    let half = bleedner.math.fmax(thick, 1.0) * 0.5
+    widening(mut rgb, w, h, l, half, half, color, much)
+}
+
+fn head(mut rgb: Vec<u8>, w: u64, h: u64, l: [f64; 4], half: f64, color: [f64; 3], much: f64) {
+    widening(mut rgb, w, h, l, half, 0.0, color, much)
+}
+
+fn widening(mut rgb: Vec<u8>, w: u64, h: u64, l: [f64; 4], first: f64, last: f64, color: [f64; 3], much: f64) {
+    let long = away(l[0], l[1], l[2], l[3])
+    if !(long > 1e-6 && long < 1e7) {
+        return
+    }
+    let (ux, uy) = ((l[2] - l[0]) / long, (l[3] - l[1]) / long)
+    let level = ux.abs() >= uy.abs()
+    let (count, across) = if level { (w, h) } else { (h, w) }
+    let (a0, b0, a1, ua, ub) = if level { (l[0], l[1], l[2], ux, uy) } else { (l[1], l[0], l[3], uy, ux) }
+    let wide = bleedner.math.fmax(first, last) + 1.0
+    let from = bleedner.math.clamp(bleedner.math.fmin(a0, a1) - wide, 0.0, count.to_f64()).to_u64()
+    let to = bleedner.math.clamp(bleedner.math.fmax(a0, a1) + wide + 1.0, 0.0, count.to_f64()).to_u64()
+    for i in from..to {
+        let a = i.to_f64() + 0.5 - a0
+        let middle = b0 + a * ub / ua
+        let reach = wide / ua.abs()
+        let low = bleedner.math.clamp(middle - reach, 0.0, across.to_f64()).to_u64()
+        let high = bleedner.math.clamp(middle + reach + 1.0, 0.0, across.to_f64()).to_u64()
+        for j in low..high {
+            let b = j.to_f64() + 0.5 - b0
+            let along = a * ua + b * ub
+            let off = (a * ub - b * ua).abs()
+            let half = first + (last - first) * bleedner.math.clamp(along / long, 0.0, 1.0)
+            let inside = bleedner.math.clamp(half + 0.5 - off, 0.0, 1.0) * bleedner.math.clamp(along + 0.5, 0.0, 1.0) * bleedner.math.clamp(long + 0.5 - along, 0.0, 1.0)
+            if inside > 0.0 {
+                blend(mut rgb, if level { (j * w + i) * 3 } else { (i * w + j) * 3 }, color, inside * much)
+            }
+        }
+    }
+}
+
+fn View.pointer(v: View) -> (f64, f64) { (v.mouse.0 * v.dense / v.w.to_f64(), v.mouse.1 * v.dense / v.h.to_f64()) }
+
+fn View.units(v: View) -> str {
+    if v.model is .Some(m) { m.it.scene.units.clone() } else { "" }
+}
+
+fn View.about(v: View) -> str {
+    if v.picked.is_empty() {
+        ""
+    } else if v.line == 0 {
+        v.stuck.clone()
+    } else if v.stuck.is_empty() {
+        "${v.picked}, line ${v.line}"
+    } else {
+        "${v.picked}, line ${v.line}: ${v.stuck}"
+    }
+}
+
+fn View.look_at(mut v: View, name: str) {
+    let line = 0u64
+    let stuck = ""
+    let there = false
+    if !name.is_empty() && v.model is .Some(m) && m.find(name) is .Some(i) {
+        there = true
+        stuck = bleedner.edit.stuck(m.src, name)
+        line = bleedner.edit.line_of(m.src, name)
+        if (m.it.marks.lookup_str(name) ?? 0) == 0 {
+            line = 0
+            stuck = bleedner.edit.why_no_line(m.src, name)
+        } else if stuck.is_empty() && m.parts[i].mat.view().bound() {
+            stuck = "bind() ties it to a skeleton: move that, or the pose"
+        }
+    }
+    v.picked = if there { name.clone() } else { "" }
+    v.line = line
+    v.stuck = stuck
+    v.repaint = true
+}
+
+fn hit(p: bleedner.mesh.Mesh, from: bleedner.math.V3, way: bleedner.math.V3, most: f64) -> Option<f64> {
+    if p.verts.is_empty() {
+        return .None
+    }
+    let (lo, hi) = p.bbox()
+    let first = 0.0
+    let last = most
+    for (o, d, l, h) in [(from.x, way.x, lo.x, hi.x), (from.y, way.y, lo.y, hi.y), (from.z, way.z, lo.z, hi.z)] {
+        if d.abs() < 1e-12 {
+            if o < l || o > h {
+                return .None
+            }
+            continue
+        }
+        let s = (l - o) / d
+        let t = (h - o) / d
+        first = bleedner.math.fmax(first, bleedner.math.fmin(s, t) * (1.0 - 1e-9))
+        last = bleedner.math.fmin(last, bleedner.math.fmax(s, t) * (1.0 + 1e-9))
+    }
+    if first > last {
+        return .None
+    }
+    let (verts, tris) = p.tri_mesh()
+    let best: Option<f64> = .None
+    for t in tris {
+        let a = verts[t[0].to_u64()]
+        let e1 = verts[t[1].to_u64()].sub(a)
+        let e2 = verts[t[2].to_u64()].sub(a)
+        let n = way.cross(e2)
+        let det = e1.dot(n)
+        if det == 0.0 {
+            continue
+        }
+        let s = from.sub(a)
+        let u = s.dot(n) / det
+        let q = s.cross(e1)
+        let w = way.dot(q) / det
+        let at = e2.dot(q) / det
+        if u >= -1e-9 && w >= -1e-9 && u + w <= 1.0 + 1e-9 && at > 0.0 && at <= (best ?? most) {
+            best = .Some(at)
+        }
+    }
+    best
+}
+
+fn View.pick(mut v: View) needs { std.sys.Stdio } {
+    let name = ""
+    if v.model is .Some(m) {
+        let (x, y) = v.pointer()
+        let (from, way) = v.eye(m).ray(x, y)
+        let near = 1e300
+        for i in 0..m.own {
+            if hit(m.parts[i], from, way, near * (1.0 + 1e-9)) is .Some(at) {
+                near = at
+                name = m.names[i].clone()
+            }
+        }
+    }
+    let was = v.picked.clone()
+    v.look_at(name)
+    if !name.is_empty() {
+        v.tell(v.about())
+    } else if !was.is_empty() {
+        v.until = 0.0
+    }
+}
+
+fn View.grab(mut v: View) needs { std.sys.Stdio } {
+    let .Some(marks) = v.marks() else { return }
+    let (x, y) = v.mouse
+    let size = (v.w.to_f64() / v.dense, v.h.to_f64() / v.dense)
+    let best = GRAB
+    let axis = 3u64
+    for i in 0..marks.arrows.len() {
+        if marks.arrows[i] is .Some(part) {
+            let l = in_pixels(part, size)
+            let long = away(l[0], l[1], l[2], l[3])
+            if long < GRAB * 1.5 {
+                continue
+            }
+            let along = bleedner.math.clamp(((x - l[0]) * (l[2] - l[0]) + (y - l[1]) * (l[3] - l[1])) / (long * long), 0.15, 1.0)
+            let off = away(x, y, l[0] + (l[2] - l[0]) * along, l[1] + (l[3] - l[1]) * along)
+            if off < best {
+                best = off
+                axis = i
+            }
+        }
+    }
+    if axis > 2 {
+        return
+    }
+    if v.sent.is_some() {
+        v.press = .None
+        v.buttons = v.buttons & (7 ^ LEFT)
+        v.tell("the last change is still loading")
+        return
+    }
+    if v.model is .Some(m) && m.find(v.picked) is .Some(i) {
+        let e = v.eye(m)
+        let (lo, hi) = m.parts[i].bbox()
+        let base = lo.add(hi).mul(0.5)
+        let (px, py) = v.pointer()
+        if e.along(base, bleedner.math.AXES[axis], px, py) is .Some(grip) {
+            v.drag = .Some(Drag { axis, base, grip, pixel: e.half(base) * 2.0 / size.1, by: 0.0, digits: 0, far: false })
+        }
+    }
+    v.goal = v.cam
+    v.repaint = true
+}
+
+fn View.drag_on(mut v: View) {
+    let .Some(d) = v.drag else { return }
+    let d = d
+    let .Some(m) = v.model else { return }
+    if !d.far {
+        if v.press is .Some(p) && away(p.x, p.y, v.mouse.0, v.mouse.1) < CLICK {
+            return
+        }
+        d.far = true
+    }
+    let (x, y) = v.pointer()
+    if v.eye(m).along(d.base, bleedner.math.AXES[d.axis], x, y) is .Some(at) {
+        let by = bleedner.math.clamp(at - d.grip, -1e9, 1e9)
+        let k: f64 = 1.0
+        d.digits = 0
+        if v.ctrl {
+            if !bleedner.text.among(bleedner.text.lower(m.it.scene.units), " stud studs ") {
+                k = 10.0
+                d.digits = 1
+            }
+        } else {
+            while d.digits < 9 && k * d.pixel < 1.0 {
+                k *= 10.0
+                d.digits += 1
+            }
+        }
+        by = (by * k).round() / k
+        let old = d.by
+        d.by = by
+        v.drag = .Some(d)
+        if by != old {
+            v.place(bleedner.math.AXES[d.axis].mul(by))
+        }
+    }
+}
+
+fn View.place(mut v: View, by: bleedner.math.V3) {
+    if std.mem.replace(mut v.model, .None) is .Some(m) {
+        let m = move m
+        if m.find(v.picked) is .Some(i) {
+            let k = m.from[i]
+            let part = m.it.scene.parts[k].1.clone()
+            if by != bleedner.math.V3.zero() {
+                part.transform(bleedner.math.Mat.translate(by))
+            }
+            m.parts[i] = move part
+        }
+        v.model = .Some(move m)
+    }
+    v.changed()
+}
+
+fn View.drop_drag(mut v: View) needs { std.sys.Stdio } {
+    v.drag = .None
+    v.press = .None
+    v.buttons = v.buttons & (7 ^ LEFT)
+    v.place(bleedner.math.V3.zero())
+    v.tell("${v.picked} stays where it was")
+}
+
+fn View.let_go(mut v: View) needs { std.sys.Fs, std.sys.Stdio } {
+    let press = v.press
+    v.press = .None
+    if v.drag is .Some(d) {
+        v.drag = .None
+        v.repaint = true
+        if d.by != 0.0 {
+            v.move_part(d)
+        }
+    } else if press is .Some(p) {
+        if p.far {
+            return
+        }
+        let high = bleedner.math.fmax(v.h.to_f64() / v.dense, 1.0)
+        let dx = (p.x - v.mouse.0) / high
+        let dy = (p.y - v.mouse.1) / high
+        if dx != 0.0 || dy != 0.0 {
+            v.cam.turn(dx, dy)
+            v.goal.turn(dx, dy)
+            v.changed()
+        }
+        v.mouse = (p.x, p.y)
+        v.pick()
+    }
+}
+
+fn View.move_part(mut v: View, d: Drag) needs { std.sys.Fs, std.sys.Stdio } {
+    let by = bleedner.math.AXES[d.axis].mul(d.by)
+    let .Some(m) = v.model else { return }
+    let .Some(i) = m.find(v.picked) else { return }
+    let (lo, hi) = m.it.scene.parts[m.from[i]].1.bbox()
+    let before = m.src.clone()
+    let place: Option<(bleedner.math.V3, bleedner.math.V3, f64)> = .Some((lo.add(by), hi.add(by), d.by.abs() * 0.02 + hi.sub(lo).len() * 1e-6))
+    let name = v.picked.clone()
+    match bleedner.edit.moved(before, name, [by.x, by.y, by.z], d.digits) {
+        .Ok(after) => v.send(Sent { before, after, pick: name, place }),
+        .Err(e) => {
+            v.tell(e)
+            v.place(bleedner.math.V3.zero())
+        },
+    }
+}
+
+fn View.double(mut v: View) needs { std.sys.Fs, std.sys.Stdio } {
+    if !v.can_edit() {
+        return
+    }
+    let .Some(m) = v.model else { return }
+    let taken: Vec<str> = Vec.new()
+    for p in m.it.scene.parts {
+        taken.push(p.0.clone())
+    }
+    let before = m.src.clone()
+    match bleedner.edit.doubled(before, v.picked, taken) {
+        .Ok(r) => {
+            v.send(Sent { before, after: r.0.clone(), pick: r.1.clone(), place: .None })
+        },
+        .Err(e) => v.tell(e),
+    }
+}
+
+fn View.remove(mut v: View) needs { std.sys.Fs, std.sys.Stdio } {
+    if !v.can_edit() {
+        return
+    }
+    let .Some(m) = v.model else { return }
+    let before = m.src.clone()
+    match bleedner.edit.removed(before, v.picked) {
+        .Ok(after) => {
+            v.send(Sent { before, after, pick: "", place: .None })
+        },
+        .Err(e) => v.tell(e),
+    }
+}
+
+fn View.can_edit(mut v: View) -> bool needs { std.sys.Stdio } {
+    if v.picked.is_empty() {
+        v.tell("click a part first")
+    } else if v.line == 0 {
+        v.tell(v.stuck)
+    } else if v.sent.is_some() {
+        v.tell("the last change is still loading")
+    } else {
+        return true
+    }
+    false
+}
+
+fn View.write(mut v: View, before: str, after: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    v.want = v.want | 1
+    match bleedner.edit.replace(v.path, before, after) {
+        .Ok(_) => true,
+        .Err(e) => {
+            v.tell(e)
+            false
+        },
+    }
+}
+
+fn View.send(mut v: View, move s: Sent) {
+    v.sent = .Some(move s)
+    v.want = v.want | 4
+}
+
+fn View.go_back(mut v: View, ahead: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if v.sent is .Some(s) {
+        let src = s.after.clone()
+        v.refuse(src, "the change was dropped")
+        return
+    }
+    let last = if ahead { v.ahead.try_pop() } else { v.past.try_pop() }
+    let .Some(s) = move last else {
+        v.tell(if ahead { "nothing to do again" } else { "nothing to undo" })
+        return
+    }
+    let done = if ahead { v.write(s.before, s.after) } else { v.write(s.after, s.before) }
+    if done {
+        v.tell(if ahead { "done again" } else { "undone" })
+    }
+    if done == ahead {
+        v.past.push(move s)
+    } else {
+        v.ahead.push(move s)
+    }
+}
+
+fn View.arrived(mut v: View, src: str) needs { std.sys.Stdio } {
+    if v.drag.is_some() {
+        v.drag = .None
+        v.press = .None
+        v.buttons = v.buttons & (7 ^ LEFT)
+        v.tell("${v.path} was changed by something else, so ${v.picked} was not moved")
+    }
+    if v.sent is .Some(s) && s.before != src {
+        v.sent = .None
+        v.tell("${v.path} was changed by something else, so nothing was written")
+    }
+}
+
+fn View.accept(mut v: View, m: Model) -> Result<i64, str> needs { std.sys.Fs } {
+    let .Some(s) = v.sent else { return .Err("") }
+    if s.after != m.src {
+        return .Err("")
+    }
+    let found = m.find(s.pick)
+    if !s.pick.is_empty() && found.is_none() {
+        return .Err("${s.pick} is not there any more with that")
+    }
+    if s.place is .Some((lo, hi, by)) && found is .Some(i) {
+        let (a, b) = m.parts[i].bbox()
+        if a.sub(lo).len() > by || b.sub(hi).len() > by {
+            return .Err("${s.pick} does not go where it was dragged to, because something else in the script places it")
+        }
+    }
+    let new = match bleedner.edit.replace(v.path, s.before, s.after) {
+        .Ok(stat) => stamp(stat),
+        .Err(e) => {
+            v.want = v.want | 1
+            return .Err(e.clone())
+        },
+    }
+    v.picked = s.pick.clone()
+    v.past.push(Step { before: s.before.clone(), after: s.after.clone() })
+    v.ahead.clear()
+    v.sent = .None
+    .Ok(new)
+}
+
+fn View.refuse(mut v: View, src: str, why: str) needs { std.sys.Stdio } {
+    let ours = if v.sent is .Some(s) { s.after == src } else { false }
+    if ours {
+        v.sent = .None
+        v.want = v.want & 3
+        v.place(bleedner.math.V3.zero())
+        v.tell("$why. The script is as it was.")
     }
 }
 
@@ -1429,7 +2183,8 @@ fn View.title(v: View) -> str {
     if !v.wrong.is_empty() {
         return "ERROR ${v.wrong} - ${v.path}"
     }
-    "${v.path} - bleedner view (${if v.drawer { "card" } else { "CPU" }})"
+    let about = v.about()
+    "${v.path} - ${if about.is_empty() { "" } else { "$about - " }}bleedner view (${if v.drawer { "card" } else { "CPU" }})"
 }
 
 // ---- The loop.
@@ -1508,7 +2263,7 @@ fn View.play_line(mut v: View, win: Window, line: str) -> Until needs { bleedner
             let p = v.cam.pos()
             let t = v.cam.target
             let (parts, boxes) = if v.model is .Some(m) { (m.parts.len(), m.boxes) } else { (0u64, 0u64) }
-            say("{\"pos\":[${p.x},${p.y},${p.z}],\"target\":[${t.x},${t.y},${t.z}],\"dist\":${v.cam.dist},\"w\":${v.lw},\"h\":${v.lh},\"window\":[${v.w},${v.h}],\"spp\":${v.spp},\"frames\":${v.frames},\"ms\":${v.took},\"scale\":${v.scale},\"card\":${v.card},\"parts\":$parts,\"boxes\":$boxes,\"shown\":${bleedner.text.cat2(bleedner.text.quoted(win.note, true), "")},\"wrong\":${bleedner.text.cat2(bleedner.text.quoted(v.wrong, true), "")},\"title\":${bleedner.text.cat2(bleedner.text.quoted(v.title(), true), "")}}")
+            say("{\"pos\":[${p.x},${p.y},${p.z}],\"target\":[${t.x},${t.y},${t.z}],\"dist\":${v.cam.dist},\"w\":${v.lw},\"h\":${v.lh},\"window\":[${v.w},${v.h}],\"spp\":${v.spp},\"frames\":${v.frames},\"ms\":${v.took},\"scale\":${v.scale},\"card\":${v.card},\"parts\":$parts,\"boxes\":$boxes,\"picked\":${bleedner.text.cat2(bleedner.text.quoted(v.picked, true), "")},\"arrows\":${v.arrows_told()},\"shown\":${bleedner.text.cat2(bleedner.text.quoted(win.note, true), "")},\"wrong\":${bleedner.text.cat2(bleedner.text.quoted(v.wrong, true), "")},\"title\":${bleedner.text.cat2(bleedner.text.quoted(v.title(), true), "")}}")
         },
         _ => std.sys.Stdio.eprintln("view: no such line: $line"),
     }
@@ -1517,6 +2272,21 @@ fn View.play_line(mut v: View, win: Window, line: str) -> Until needs { bleedner
         let _ = Sdl.push(far_name(win.lib, "SDL_PushEvent"), mut b)
     }
     .Nothing
+}
+
+fn View.arrows_told(v: View) -> str {
+    let out: Vec<str> = Vec.new()
+    if v.marks() is .Some(marks) {
+        for a in marks.arrows {
+            if a is .Some(part) {
+                let l = in_pixels(part, (v.w.to_f64() / v.dense, v.h.to_f64() / v.dense))
+                out.push("[${l[0]},${l[1]},${l[2]},${l[3]}]")
+            } else {
+                out.push("null")
+            }
+        }
+    }
+    "[${std.text.join(out, ",")}]"
 }
 
 fn say(s: str) needs { std.sys.Stdio } {
@@ -1594,7 +2364,7 @@ fn watch_on(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.
         }
     }
     let zero = Orbit.from(bleedner.math.v3(3.0, -4.0, 3.0), bleedner.math.V3.zero(), 40.0, false)
-    let v = View { path: o.script.clone(), o, model: .None, wrong: "", cam: zero, goal: zero, glided: 0.0, files: Vec.new(), when: Vec.new(), next: 0.0, fresh: Vec.new(), hush: false, id: 0, since: 0.0, want: 1, cover: .None, note: "", until: 0.0, named: "", boxes: false, figure: false, card: !cpu, w: 0, h: 0, dense: 1.0, scale: 0, tempo: Pace.new((0.0, 0.0)), began: 0.0, dirty: true, moved: 0.0, full: false, mouse: (0.0, 0.0), buttons: 0, shift: false, done: false, shown: false, drawer: !cpu, sums: Vec.new(), spp: 0, pieces: 0, each: 1, drawn: Vec.new(), trace: true, play, last: Vec.new(), lw: 0, lh: 0, took: 0.0, frames: 0 }
+    let v = View { path: o.script.clone(), o, model: .None, wrong: "", cam: zero, goal: zero, glided: 0.0, files: Vec.new(), when: Vec.new(), next: 0.0, fresh: Vec.new(), hush: false, id: 0, since: 0.0, want: 1, cover: .None, note: "", until: 0.0, named: "", boxes: false, figure: false, card: !cpu, w: 0, h: 0, dense: 1.0, scale: 0, tempo: Pace.new((0.0, 0.0)), began: 0.0, dirty: true, moved: 0.0, full: false, mouse: (0.0, 0.0), buttons: 0, shift: false, ctrl: false, picked: "", line: 0, stuck: "", press: .None, drag: .None, sent: .None, past: Vec.new(), ahead: Vec.new(), done: false, shown: false, drawer: !cpu, sums: Vec.new(), spp: 0, pieces: 0, each: 1, drawn: Vec.new(), plain: Vec.new(), repaint: false, trace: true, play, last: Vec.new(), lw: 0, lh: 0, took: 0.0, frames: 0 }
     // The size of a picture is the window's.
     v.o.size = (0u64, 0u64)
     let (pw, ph, dense) = win.pixels()
@@ -1611,6 +2381,9 @@ fn watch_on(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.
     let r = scope {
         let loader = fork { work(path, opts, orders, done, busy) }
         let r = v.turns(mut win, orders, done, busy)
+        if v.sent.is_some() {
+            std.sys.Stdio.eprintln("view: the last change was not tried out yet, so it was not written")
+        }
         orders.close()
         win.close()
         if v.since != 0.0 {
@@ -1637,7 +2410,7 @@ fn View.turns(mut v: View, mut win: Window, orders: std.sync.Channel<Order>, don
             let ready = match until {
                 .Nothing => true,
                 .Time(t) => ms() >= t,
-                .Drawn => v.since == 0.0 && v.want == 0 && (v.model.is_none() || !v.dirty && v.full && v.resting()),
+                .Drawn => v.since == 0.0 && v.want == 0 && (v.model.is_none() || !v.dirty && !v.repaint && v.full && v.resting()),
                 .Samples(n) => v.spp >= n,
             }
             if ready {
@@ -1659,7 +2432,7 @@ fn View.turns(mut v: View, mut win: Window, orders: std.sync.Channel<Order>, don
             // On a slow disk not so often.
             v.next = ms() + bleedner.math.fmax(LOOK, (ms() - t) * 20.0)
             // An editor may take a file away for a moment before it puts the new one there.
-            if now == v.when || now.contains(0i64) {
+            if now == v.when || in_between(now, v.when) {
                 v.fresh.clear()
             } else if now == v.fresh {
                 v.fresh.clear()

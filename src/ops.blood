@@ -144,6 +144,97 @@ fn edge_convex(e: EdgeInfo, pa: bleedner.math.V3, pb: bleedner.math.V3) -> bool 
     c.len() > (1e-6) && c.dot(d) > (0.0)
 }
 
+fn outer_then_inner(m: bleedner.mesh.Mesh, turns: Vec<EdgeInfo>, tol: f64) -> Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)> {
+    let all = chain(select_edges(m, turns, "convex"), tol);
+    for e in chain(select_edges(m, turns, "concave"), tol) {
+        all.push(e);
+    }
+    all
+}
+
+@inline(never)
+pub fn pick_edges(m: bleedner.mesh.Mesh, r: bleedner.inset.Rule, mut notes: Vec<str>) -> Result<Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, str> {
+    let (lo, hi) = m.bbox();
+    let size = hi.to(lo);
+    let all = outer_then_inner(m, sharp_edges(m), 1e-5 * size);
+    if all.is_empty() {
+        return .Err(bleedner.text.st("edges: the part has no edge where its surface turns by 30 degrees or more"));
+    }
+    let ways: Vec<bleedner.math.V3> = bleedner.math.room(all.len());
+    let mids: Vec<bleedner.math.V3> = bleedner.math.room(all.len());
+    for (pa, pb, _, _) in all {
+        ways.push(pb.sub(pa).norm());
+        mids.push(pa.add(pb).mul(0.5));
+    }
+    let fit = r.fitting(ways, mids)?;
+    let of = curves(all, fit, 1e-5 * size);
+    let lines: Vec<Vec<u64>> = Vec.new();
+    let line_mids: Vec<bleedner.math.V3> = Vec.new();
+    for root in fit {
+        if of[root].to_u64() != root { continue; }
+        let line: Vec<u64> = Vec.new();
+        let (mid, long) = (bleedner.math.V3.zero(), 0.0f64);
+        for i in fit {
+            if of[i].to_u64() == root {
+                let l = all[i].0.to(all[i].1);
+                line.push(i);
+                mid = mid.add(mids[i].mul(l));
+                long += l;
+            }
+        }
+        lines.push(line);
+        line_mids.push(mid.mul(1.0 / long));
+    }
+    let hit = r.nearest(line_mids, size, mut notes, |k, p| {
+        let best = std.f64.INFINITY;
+        for i in lines[k] {
+            best = bleedner.math.fmin(best, bleedner.inset.line_off(p, all[i].0, all[i].1));
+        }
+        best
+    });
+    let out: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)> = Vec.new();
+    for k in 0..lines.len() {
+        if hit[k] {
+            for i in lines[k] {
+                out.push(all[i]);
+            }
+        }
+    }
+    .Ok(out)
+}
+
+const BEND: f64 = 0.86603;
+
+@inline(never)
+fn curves(all: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, fit: Vec<u64>, tol: f64) -> Vec<u32> {
+    let of = bleedner.math.iota32(all.len().to_u32());
+    let on = bleedner.math.filled(all.len(), false);
+    for i in fit {
+        on[i] = true;
+    }
+    let at = ends(all);
+    let by: Vec<u32> = Vec.new();
+    for i in fit {
+        for c in i * 2..i * 2 + 2 {
+            let p = end_of(all, c);
+            meeting(at, p, p, tol, mut by);
+            bleedner.math.sort_dedup_u32(mut by);
+            by.retain(|b| near(end_of(all, b.to_u64()), p, tol));
+            if by.len() != 2 { continue; }
+            let d = (if by[0].to_u64() == c { by[1] } else { by[0] }).to_u64();
+            let u = end_of(all, c ^ 1).sub(p).norm();
+            let v = end_of(all, d ^ 1).sub(p).norm();
+            if on[d / 2] && -u.dot(v) > BEND {
+                let _ = bleedner.mesh.fuse(mut of, i, d / 2);
+            }
+        }
+    }
+    for i in 0..of.len() {
+        of[i] = bleedner.mesh.find(mut of, i).to_u32();
+    }
+    of
+}
+
 /// Where p is along a slanted line, on which few different corners of a part fall together.
 @inline(never)
 fn slant(p: bleedner.math.V3) -> f64 {
@@ -319,7 +410,7 @@ fn near_checked(mut m: bleedner.mesh.Mesh, c: bleedner.mesh.Mesh, tools: [bleedn
 /// Rounds (segs > 1) or chamfers (segs == 1) the selected convex edges by
 /// subtracting a profile prism along each edge. `left` gets the middles of the edges that stay as they
 /// are, because the part would not hold with them cut.
-pub fn bevel(m: bleedner.mesh.Mesh, sel: str, w: f64, segs: u64, mut left: Vec<bleedner.math.V3>) -> bleedner.mesh.Mesh {
+pub fn bevel(m: bleedner.mesh.Mesh, sel: str, picked: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>, w: f64, segs: u64, mut left: Vec<bleedner.math.V3>) -> bleedner.mesh.Mesh {
     if w == 0.0 {
         return m.dup();
     }
@@ -328,7 +419,7 @@ pub fn bevel(m: bleedner.mesh.Mesh, sel: str, w: f64, segs: u64, mut left: Vec<b
     let tol = 1e-5 * hi.to(lo);
     let segs = if segs < 1 { 1 } else { segs };
     let turns = sharp_edges(m);
-    let es = select_edges(m, turns, sel);
+    let es = if sel.is_empty() { picked.clone() } else { select_edges(m, turns, sel) };
     let foot: Option<(Vec<(f64, f64)>, bleedner.mesh.Mesh, f64, f64)> = if es.is_empty() { .None } else { z_foot(m) };
     if sel == "sharp" && !es.is_empty() {
         let r: Option<bleedner.mesh.Mesh> = .None;
@@ -357,7 +448,9 @@ pub fn bevel(m: bleedner.mesh.Mesh, sel: str, w: f64, segs: u64, mut left: Vec<b
             return o;
         }
     }
-    let es = chain(es, tol);
+    if !sel.is_empty() {
+        es = chain(es, tol);
+    }
     // Like Sculta, no edge is cut wider than half of any other sharp edge leaving its
     // ends; a wider chamfer would run past the neighbouring edge and eat the part.
     // Sculta keeps that rule for the vertical edges and rims of a z prism (every sharp
@@ -365,7 +458,7 @@ pub fn bevel(m: bleedner.mesh.Mesh, sel: str, w: f64, segs: u64, mut left: Vec<b
     // neighbour lying in one of the edge's two faces narrows the cut on that face only,
     // to half of how far the neighbour reaches from the edge, so one short edge (say a
     // small chamfer) does not narrow the whole bevel.
-    let sharp = chain(select_edges(m, turns, "sharp"), tol);
+    let sharp = if sel.is_empty() { outer_then_inner(m, turns, tol) } else { chain(select_edges(m, turns, "sharp"), tol) };
     let convex = !es.is_empty() && is_convex_solid(m);
     // On a smooth convex prism (a cylinder), whichever way it lies, all sharp edges are on its
     // rims, and take the rule for rims. One of the faces at the first edge is a cap.
@@ -438,12 +531,12 @@ pub fn bevel(m: bleedner.mesh.Mesh, sel: str, w: f64, segs: u64, mut left: Vec<b
                 i = i + 1;
             }
             let q = qb.sub(qa);
-            if shared == 1 && rim {
-                if q.dot(ax).abs() <= tol {
-                    let (s, f) = if qa.to(pa) <= tol || qb.to(pa) <= tol { (pa, pb) } else { (pb, pa) };
-                    let c = bleedner.math.clamp(f.sub(s).norm().dot((if qa.to(s) <= tol { qb } else { qa }).sub(s).norm()), -1.0, 0.999999);
-                    shrink = shrink + ((1.0 + c) / (1.0 - c)).sqrt();
-                }
+            let (s, f) = if qa.to(pa) <= tol || qb.to(pa) <= tol { (pa, pb) } else { (pb, pa) };
+            let c = bleedner.math.clamp(f.sub(s).norm().dot((if qa.to(s) <= tol { qb } else { qa }).sub(s).norm()), -1.0, 0.999999);
+            if shared == 1 && (rim && q.dot(ax).abs() <= tol || sel.is_empty() && -c > BEND) {
+                shrink = shrink + ((1.0 + c) / (1.0 - c)).sqrt();
+            } else if shared == 1 && rim {
+                continue;
             } else if shared == 1 {
                 let f1 = !prism && q.dot(n1).abs() <= plane_tol;
                 let f2 = !prism && q.dot(n2).abs() <= plane_tol;
@@ -457,8 +550,9 @@ pub fn bevel(m: bleedner.mesh.Mesh, sel: str, w: f64, segs: u64, mut left: Vec<b
             }
         }
         if shrink > 0.0 {
-            w1 = bleedner.math.fmin(w1, pb.to(pa) * 0.9 / shrink);
-            w2 = w1;
+            let most = pb.to(pa) * 0.9 / shrink;
+            w1 = bleedner.math.fmin(w1, most);
+            w2 = if rim { w1 } else { bleedner.math.fmin(w2, most) };
         }
         ws.push((w1, w2));
     }

@@ -16,7 +16,7 @@ For an AI agent that writes the scripts, and for the person who has Studio open.
 4. **Import** (person, in Studio): File > Import, choose `prop.glb`. Leave Scale Unit at Studs and Merge Meshes off. Click Import.
 5. **Fix up** (person): with the import in the place, paste all of `prop.luau` into the command bar and press Enter. It sets colours, materials, size and pivots, anchors the parts, puts lights in what glows, and adds the collision boxes in a folder `BleednerCollision`. It is one undo step, and running it twice does no harm. If the place holds two copies, select the right model first. If the command bar does not take all of it, see [Long scripts](#long-scripts).
 
-After a change to the script, do steps 3 to 5 again.
+After a change to the script, do steps 3 to 5 again. To look at changes in Studio while you work, without an import, use [`bleedner sync`](SYNC.md).
 
 ## Options
 
@@ -31,10 +31,27 @@ After a change to the script, do steps 3 to 5 again.
 | `--share-meshes` | `prop.luau` gives copies the mesh of the first of them; see [Sharing meshes](#sharing-meshes) |
 | `--no-rig` | a script with clips gives still parts, as they are at the start; see [Characters](#characters) |
 | `--r15` | writes only a `.luau`, with clips for the characters of players; see [Animations for players](#animations-for-players) |
+| `--budget N` | the whole file gets at most about N triangles; see [Fewer triangles](#fewer-triangles) |
 | `--no-cache` | makes every picture anew; see [Exporting again](#exporting-again). This one does not turn `--roblox` on |
 | `--roblox-decimate` | simplifies parts over 20,000 triangles, in place of splitting them |
 
 Each of the others turns `--roblox` on.
+
+### Fewer triangles
+
+Small round things can have more triangles than all the rest: the nine thin rings round the grip of a sword came to 9,216, its blade to 206. Bleedner names such a part in a line that starts with `roblox:`. With `--budget N` it simplifies the parts until the whole file has at most N triangles:
+
+```
+bleedner eval --roblox --budget 2000 --out katana.glb katana.pipe
+```
+
+- **Where it takes them:** where the surface moves least, measured the same for all parts. So small curved parts give first and large ones later.
+- **What stays:** anything with no more triangles than a box, every separate piece of a part, closed shapes, sharp edges, UVs, and the weights of a character. Pictures are baked on the simpler shape. Collision boxes come from the shape before. Copies stay copies.
+- **If N is too low:** it stops before shapes are lost, and says how many triangles are left and which part has the most.
+- **Parts with photos on their own UVs** give less, because the edges of their UV pieces stay as they are.
+- A part over 20,000 triangles after this is still split, and the cuts add some triangles.
+
+If the file has at most N triangles already, nothing changes.
 
 ### Exporting again
 
@@ -250,13 +267,14 @@ Copies cost some 15 characters each in `prop.luau`: a shape with its collision b
 |---|---|
 | has no thickness | `\| solidify(0.1)`, or build it as a box |
 | is not closed | `\| repair()`; if that fails, overlap the solids that only touch, and let cutters pass right through |
-| N boxes leave P% of it without collision | raise `--collide`, or split it into parts |
+| N boxes leave P% of it without collision | nothing if it ends in `No gap in it lets a player through`; else raise `--collide`, or split it into parts. It says where the gap is |
 | is only T studs thick | make it 0.05 or more, or `add` it to a larger part |
 | is N studs long, over Roblox's 2048 | check `units()` and `--studs` first; else make several parts |
 | has more than one material | make a part for each material |
 | has UVs outside 0 to 1 | `\| unwrap()` after the cuts and bevels, or put the repeats in the picture |
 | has a photo without UVs | `\| unwrap()` after the cuts and bevels |
 | still has N triangles | `--roblox-decimate`, or lower `segs=` and bevel `segs=` |
+| N triangles are left, over --budget | build the part that it names simpler, leave parts out, or raise `--budget` |
 | lost its shape when simplified | leave out `--roblox-decimate` |
 | the name of X clashes | rename one of the parts |
 | a cut through NAME could not be closed | `\| repair()`, or fewer triangles, so that it need not be split |

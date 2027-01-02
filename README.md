@@ -41,7 +41,8 @@ bleedner render --fast --out crate.png crate.pipe   # a quick picture
 bleedner render --out crate.png crate.pipe          # a traced one
 bleedner render --gpu --out crate.png crate.pipe    # on the graphics card
 bleedner eval --out crate.glb crate.pipe            # a model
-bleedner view crate.pipe                            # look around in it
+bleedner view crate.pipe                            # look around in it, click a part and drag it
+bleedner sync crate.pipe                            # show it in Roblox Studio after each save
 bleedner spec                                       # the language
 ```
 
@@ -100,6 +101,7 @@ python3 gpu/build.py    # only for --gpu: bleedner-gpu.kernels; on a Mac it need
 |---|---|
 | [CHANGELOG.md](CHANGELOG.md) | what changed in each version |
 | [docs/VIEW.md](docs/VIEW.md) | the live preview and its keys |
+| [docs/SYNC.md](docs/SYNC.md) | a model in Roblox Studio that follows the script |
 | [docs/MCP.md](docs/MCP.md) | for AI agents: how to add the server, and what it can do |
 | [docs/GPU.md](docs/GPU.md) | graphics cards: which ones, how to test yours |
 | [docs/SAMPLING.md](docs/SAMPLING.md) | `--better` and `--adaptive`: cleaner pictures in the same time |

@@ -100,7 +100,7 @@ class Package(unittest.TestCase):
         self.assertEqual([p.name for p in self.home.iterdir()], [self.top.name])
         has = {p.relative_to(self.top).as_posix() for p in self.top.rglob("*") if p.is_file()} - {"bleedner-gpu.kernels"}
         end = ".txt" if self.windows else ""
-        self.assertEqual(has, {self.program.name, "START.txt", "MCP.md", f"LICENSE{end}", f"THIRD-PARTY{end or '.md'}",
+        self.assertEqual(has, {self.program.name, "START.txt", "MCP.md", "SYNC.md", "Bleedner.rbxmx", f"LICENSE{end}", f"THIRD-PARTY{end or '.md'}",
                                *(f"examples/{p.name}" for p in (ROOT / "examples/roblox").glob("*.pipe"))})
         # The first picture that START.txt tells of.
         self.good("render", "--fast", "--out", "first.png", self.named(self.top / "examples/house.pipe"))
@@ -166,7 +166,7 @@ class Package(unittest.TestCase):
         got = [json.loads(x) for x in r.stdout.splitlines()]
         self.assertEqual([g["id"] for g in got], list(range(len(asks))))
         self.assertEqual(got[0]["result"]["serverInfo"]["name"], "bleedner")
-        self.assertEqual({t["name"] for t in got[1]["result"]["tools"]}, {"guide", "check", "render", "export", "inspect"})
+        self.assertEqual({t["name"] for t in got[1]["result"]["tools"]}, {"guide", "edit", "check", "render", "export", "inspect"})
         self.assertEqual([g["result"]["isError"] for g in got[2:]], [False, False, True, False, False, False, False] + [True] * (len(asks) - 9), r.stdout)
         self.assertEqual({p.name for p in folder.iterdir()}, {"a b.glb", "a b.pipe", "look.png"})
         self.assertFalse((self.work / "out.glb").exists())

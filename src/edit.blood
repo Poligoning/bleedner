@@ -1,0 +1,876 @@
+namespace bleedner.edit
+
+@derive(Copy)
+struct Span { from: u64, to: u64 }
+
+struct Number { start: u64, end: u64, value: f64, digits: u64 }
+
+struct Change { start: u64, end: u64, text: str }
+
+const MOST_DIGITS: u64 = 12
+
+const LOOKS: str = " mat material color shader over fur hair smooth flat "
+
+const LOOK_WORDS: str = " color color2 emissive emission metallic roughness transmission ior depth alpha sheen edge clearcoat clearcoat_tex shader scale bump grime snow plank bay lit wear dirt aniso brush grooves rough_var vary round subsurface sss_radius sss_color texture rough_tex bump_tex tscale where much size length density thick lift clump curl jitter lie tip export angle "
+
+const PIVOTS: str = " center base origin "
+
+fn statements(toks: Vec<bleedner.lang.Token>) -> Vec<Span> {
+    let out: Vec<Span> = Vec.new()
+    let from = 0u64
+    for i in 0..toks.len() {
+        if bleedner.lang.tok_is_nl(toks[i].t) || bleedner.lang.tok_is_eof(toks[i].t) {
+            if i > from {
+                out.push(Span { from, to: i })
+            }
+            from = i + 1
+        }
+    }
+    out
+}
+
+fn is_id(t: bleedner.lang.Tok, name: str) -> bool {
+    match t { .Id(w) => bleedner.text.same(w, name), _ => false }
+}
+
+fn is_sym(t: bleedner.lang.Tok, c: u8) -> bool { bleedner.lang.sym_is(t, c) }
+
+fn opens(t: bleedner.lang.Tok) -> bool { is_sym(t, 40u8) || is_sym(t, 91u8) || is_sym(t, 123u8) }
+
+fn closes(t: bleedner.lang.Tok) -> bool { is_sym(t, 41u8) || is_sym(t, 93u8) || is_sym(t, 125u8) }
+
+fn gives(toks: Vec<bleedner.lang.Token>, s: Span, name: str) -> bool {
+    s.to > s.from + 2 && is_id(toks[s.from].t, name) && is_sym(toks[s.from + 1].t, 61u8)
+}
+
+fn last_of(toks: Vec<bleedner.lang.Token>, name: str) -> Option<Span> {
+    let out: Option<Span> = .None
+    for s in statements(toks) {
+        if gives(toks, s, name) {
+            out = .Some(s)
+        }
+    }
+    out
+}
+
+fn last_outside(toks: Vec<bleedner.lang.Token>, s: Span, what: bleedner.lang.Tok -> bool from {}) -> Option<u64> {
+    let depth = 0i64
+    let out: Option<u64> = .None
+    for i in s.from + 2..s.to {
+        if closes(toks[i].t) {
+            depth -= 1
+        }
+        if depth == 0 && what(toks[i].t) {
+            out = .Some(i)
+        }
+        if opens(toks[i].t) {
+            depth += 1
+        }
+    }
+    out
+}
+
+fn from_loop(toks: Vec<bleedner.lang.Token>, s: Span) -> bool {
+    if !is_sym(toks[s.from + 2].t, 91u8) {
+        return false
+    }
+    let depth = 0i64
+    for i in s.from + 2..s.to {
+        if opens(toks[i].t) {
+            depth += 1
+        } else if closes(toks[i].t) {
+            depth -= 1
+            if depth == 0 {
+                return false
+            }
+        } else if depth == 1 && is_id(toks[i].t, "for") {
+            return true
+        }
+    }
+    false
+}
+
+fn defined(toks: Vec<bleedner.lang.Token>, name: str) -> u64 {
+    for s in statements(toks) {
+        if s.to > s.from + 1 && is_id(toks[s.from].t, "def") && is_id(toks[s.from + 1].t, name) {
+            return toks[s.from].line
+        }
+    }
+    0
+}
+
+fn no_line(toks: Vec<bleedner.lang.Token>, name: str) -> str {
+    let from: Vec<str> = Vec.new()
+    for i in 2..std.num.max(toks.len(), 2) {
+        if toks[i].t is .Str(w) {
+            if is_sym(toks[i - 1].t, 40u8) && is_id(toks[i - 2].t, "use") && !from.contains(w) {
+                from.push(w.clone())
+            }
+        }
+    }
+    let where_else = if from.is_empty() { "" } else { " It may come from ${std.text.join(from, " or ")}." }
+    "$name has no line of its own here ($name = ...), so the line that makes it has to be changed by hand.$where_else"
+}
+
+pub fn why_no_line(src: str, name: str) -> str {
+    match bleedner.lang.lex(src) { .Ok(toks) => no_line(toks, name), .Err(e) => e.clone() }
+}
+
+pub fn line_of(src: str, name: str) -> u64 {
+    match bleedner.lang.lex(src) {
+        .Ok(toks) => match last_of(toks, name) { .Some(s) => toks[s.from].line, .None => 0 },
+        .Err(_) => 0,
+    }
+}
+
+fn stuck_in(toks: Vec<bleedner.lang.Token>, name: str) -> str {
+    let .Some(s) = last_of(toks, name) else { return no_line(toks, name) }
+    let line = toks[s.from].line
+    if from_loop(toks, s) {
+        return "$name is made by a loop in line $line: change the numbers there by hand"
+    }
+    let other = defined(toks, "move")
+    if other > 0 {
+        return "the script has a move() of its own in line $other: give that another name to move parts here"
+    }
+    ""
+}
+
+pub fn stuck(src: str, name: str) -> str {
+    match bleedner.lang.lex(src) { .Ok(toks) => stuck_in(toks, name), .Err(e) => e.clone() }
+}
+
+fn digits_of(text: str) -> u64 {
+    let digits = 0i64
+    let point = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 101u8 || c == 69u8 {
+            let power = bleedner.num.parse_f64(text[i + 1..text.len()]) ?? 0.0
+            digits -= power.to_i64()
+            break
+        }
+        if c == 46u8 {
+            point = true
+        } else if point {
+            digits += 1
+        }
+    }
+    std.num.clamp(digits, 0, MOST_DIGITS.to_i64()).to_u64()
+}
+
+pub fn short(x: f64, digits: u64) -> str {
+    let s = ""
+    bleedner.num.put_fixed(x, std.num.min(digits, MOST_DIGITS), mut s)
+    if s.contains(".") {
+        let end = s.len()
+        while s.byte(end - 1) == 48u8 {
+            end -= 1
+        }
+        if s.byte(end - 1) == 46u8 {
+            end -= 1
+        }
+        s = s[0..end].clone()
+    }
+    if s == "-0" { "0" } else { s }
+}
+
+fn same_before_and_after(toks: Vec<bleedner.lang.Token>, op: Span) -> bool {
+    let name = match toks[op.from].t { .Id(w) => w.clone(), _ => return false }
+    if defined(toks, name) > 0 {
+        return false
+    }
+    if name == "pivot" {
+        return op.to == op.from + 4 && match toks[op.from + 2].t { .Id(w) | .Str(w) => bleedner.text.among(w, PIVOTS), _ => false }
+    }
+    if !bleedner.text.among(name, LOOKS) {
+        return false
+    }
+    let depth = 0i64
+    for i in op.from + 1..op.to {
+        if opens(toks[i].t) {
+            depth += 1
+        } else if closes(toks[i].t) {
+            depth -= 1
+        } else if depth == 0 {
+            return false
+        } else if depth == 1 && is_sym(toks[i].t, 61u8) {
+            let known = match toks[i - 1].t { .Id(w) => bleedner.text.among(w, LOOK_WORDS), _ => false }
+            if !known {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn last_move(src: str, toks: Vec<bleedner.lang.Token>, s: Span) -> Option<Vec<Number>> {
+    let end = s.to
+    loop {
+        let .Some(pipe) = last_outside(toks, Span { from: s.from, to: end }) { t => is_sym(t, 124u8) } else { return .None }
+        let op = Span { from: pipe + 1, to: end }
+        if is_id(toks[op.from].t, "move") {
+            return numbers_of(src, toks, op)
+        }
+        if !same_before_and_after(toks, op) {
+            return .None
+        }
+        end = pipe
+    }
+}
+
+fn numbers_of(src: str, toks: Vec<bleedner.lang.Token>, op: Span) -> Option<Vec<Number>> {
+    if op.from + 2 >= op.to || !is_sym(toks[op.from + 1].t, 40u8) {
+        return .None
+    }
+    let out: Vec<Number> = Vec.new()
+    let i = op.from + 2
+    for k in 0..3u64 {
+        let start = toks[i].start
+        let minus = is_sym(toks[i].t, 45u8)
+        if minus || is_sym(toks[i].t, 43u8) {
+            i += 1
+            for k in toks[i - 1].end..toks[i].start {
+                if src.byte(k) != 32u8 && src.byte(k) != 9u8 {
+                    return .None
+                }
+            }
+        }
+        let value = match toks[i].t { .Num(x) => x, _ => return .None }
+        out.push(Number { start, end: toks[i].end, value: if minus { -value } else { value }, digits: digits_of(src[toks[i].start..toks[i].end]) })
+        if !is_sym(toks[i + 1].t, if k < 2 { 44u8 } else { 41u8 }) {
+            return .None
+        }
+        i += 2
+    }
+    if i == op.to { .Some(out) } else { .None }
+}
+
+fn changed(src: str, changes: Vec<Change>) -> str {
+    let out = ""
+    let at = 0u64
+    for c in changes {
+        if c.start > at {
+            out.push(src[at..c.start])
+        }
+        out.push(c.text)
+        at = std.num.max(at, c.end)
+    }
+    out.push(src[at..src.len()])
+    out
+}
+
+pub fn moved(src: str, name: str, by: [f64; 3], digits: u64) -> Result<str, str> {
+    let toks = bleedner.lang.lex(src)?
+    let why = stuck_in(toks, name)
+    if !why.is_empty() {
+        return .Err(why)
+    }
+    let .Some(s) = last_of(toks, name) else { return .Err(no_line(toks, name)) }
+    let choice = last_outside(toks, s) { t => is_id(t, "if") }.is_some()
+    let changes: Vec<Change> = Vec.new()
+    if !choice && last_move(src, toks, s) is .Some(numbers) {
+        for k in 0..3u64 {
+            if by[k] != 0.0 {
+                let n: view Number = numbers[k]
+                changes.push(Change { start: n.start, end: n.end, text: short(n.value + by[k], std.num.max(n.digits, digits)) })
+            }
+        }
+        return .Ok(changed(src, changes))
+    }
+    let end = toks[s.to - 1].end
+    let tail = " | move(${short(by[0], digits)},${short(by[1], digits)},${short(by[2], digits)})"
+    if choice {
+        let start = toks[s.from + 2].start
+        changes.push(Change { start, end: start, text: "(" })
+        tail = ")$tail"
+    }
+    changes.push(Change { start: end, end, text: tail })
+    .Ok(changed(src, changes))
+}
+
+fn names_a_look(toks: Vec<bleedner.lang.Token>, i: u64) -> bool {
+    if i < 2 || !is_sym(toks[i - 1].t, 40u8) {
+        return false
+    }
+    match toks[i - 2].t { .Id(w) => bleedner.text.among(w, " mat material over text3d "), _ => false }
+}
+
+fn uses(toks: Vec<bleedner.lang.Token>, s: Span, name: str) -> bool {
+    let from = s.from
+    if is_id(toks[from].t, "def") {
+        let i = from + 3
+        while i < s.to && !is_sym(toks[i].t, 41u8) {
+            if is_id(toks[i].t, name) && !is_sym(toks[i - 1].t, 61u8) {
+                return false
+            }
+            i += 1
+        }
+        from += 2
+    } else if s.to > from + 2 && is_sym(toks[from + 1].t, 61u8) {
+        from += 2
+    }
+    for i in from..s.to {
+        if toks[i].t is .Str(w) {
+            if bleedner.text.same(w, name) && !names_a_look(toks, i) {
+                return true
+            }
+        } else if is_id(toks[i].t, name) && !is_sym(toks[i + 1].t, 61u8) && !is_sym(toks[i + 1].t, 40u8) {
+            return true
+        }
+    }
+    false
+}
+
+fn past_spaces(src: str, at: u64) -> u64 {
+    let i = at
+    while i < src.len() && (src.byte(i) == 32u8 || src.byte(i) == 9u8 || src.byte(i) == 13u8) {
+        i += 1
+    }
+    i
+}
+
+fn past_blanks(src: str, at: u64) -> u64 {
+    let i = at
+    while i < src.len() && (src.byte(i) == 32u8 || src.byte(i) == 9u8) {
+        i += 1
+    }
+    i
+}
+
+fn line_end(src: str, at: u64) -> u64 {
+    let i = at
+    while i < src.len() && src.byte(i) != 10u8 {
+        i += 1
+    }
+    i
+}
+
+struct Head { from: u64, alone: bool }
+
+fn head_of(src: str, after: u64, start: u64) -> Option<Head> {
+    let i = if after == 0 && src.len() > 3 && src.byte(0) == 239u8 { 3 } else { after }
+    let head: Option<Head> = if after == 0 { .Some(Head { from: i, alone: true }) } else { .None }
+    while i < start {
+        match src.byte(i) {
+            10u8 => { head = .Some(Head { from: i + 1, alone: true }) },
+            59u8 => { head = .Some(Head { from: i, alone: false }) },
+            35u8 => {
+                i = line_end(src, i)
+                continue
+            },
+            32u8 | 9u8 | 13u8 => (),
+            _ => return .None,
+        }
+        i += 1
+    }
+    head
+}
+
+fn taken_out(src: str, head: Head, start: u64, end: u64) -> Change {
+    let next = past_spaces(src, end)
+    if next < src.len() && src.byte(next) == 59u8 {
+        next += 1
+        return Change { start, end: past_blanks(src, next), text: "" }
+    }
+    Change { start: head.from, end: if head.alone { std.num.min(line_end(src, end) + 1, src.len()) } else { end }, text: "" }
+}
+
+fn end_before(toks: Vec<bleedner.lang.Token>, s: Span) -> u64 {
+    let end = 0u64
+    for other in statements(toks) {
+        if other.to <= s.from {
+            end = toks[other.to - 1].end
+        }
+    }
+    end
+}
+
+pub fn removed(src: str, name: str) -> Result<str, str> {
+    let toks = bleedner.lang.lex(src)?
+    let changes: Vec<Change> = Vec.new()
+    for s in statements(toks) {
+        if gives(toks, s, name) {
+            let start = toks[s.from].start
+            let .Some(head) = head_of(src, end_before(toks, s), start) else {
+                return .Err("where line ${toks[s.from].line} begins is not clear: take $name out by hand")
+            }
+            changes.push(taken_out(src, head, start, toks[s.to - 1].end))
+        } else if uses(toks, s, name) {
+            return .Err("$name is used in line ${toks[s.from].line}: take it out there first")
+        }
+    }
+    if changes.is_empty() {
+        return .Err(no_line(toks, name))
+    }
+    .Ok(changed(src, changes))
+}
+
+fn free_name(toks: Vec<bleedner.lang.Token>, name: str, taken: Vec<str>) -> str {
+    let end = name.len()
+    while end > 1 && name.byte(end - 1) >= 48u8 && name.byte(end - 1) <= 57u8 {
+        end -= 1
+    }
+    let n = 2u64
+    loop {
+        let new = "${name[0..end]}$n"
+        let free = !taken.contains(new)
+        for t in toks {
+            if t.t is .Str(w) {
+                free = free && w != new
+            }
+            free = free && !is_id(t.t, new)
+        }
+        if free {
+            return new
+        }
+        n += 1
+    }
+}
+
+pub fn doubled(src: str, name: str, taken: Vec<str>) -> Result<(str, str), str> {
+    let toks = bleedner.lang.lex(src)?
+    let .Some(s) = last_of(toks, name) else { return .Err(no_line(toks, name)) }
+    if uses(toks, s, name) {
+        return .Err("$name is made in more than one line, and line ${toks[s.from].line} goes on with it: copy them by hand")
+    }
+    let new = free_name(toks, name, taken)
+    let end = toks[s.to - 1].end
+    let copy = "$new = ${src[toks[s.from + 2].start..end]}"
+    let next = past_spaces(src, end)
+    if next < src.len() && src.byte(next) == 59u8 {
+        return .Ok((changed(src, [Change { start: end, end, text: "; $copy" }]), new))
+    }
+    let at = line_end(src, end)
+    let windows = if at < src.len() { at > 0 && src.byte(at - 1) == 13u8 } else { src.contains("\r\n") }
+    if at < src.len() && windows {
+        at -= 1
+    }
+    let start = toks[s.from].start
+    let indent = match head_of(src, end_before(toks, s), start) {
+        .Some(head) if head.alone && past_blanks(src, head.from) == start => src[head.from..start].clone(),
+        _ => "",
+    }
+    let text = "${if windows { "\r\n" } else { "\n" }}$indent$copy"
+    .Ok((changed(src, [Change { start: at, end: at, text }]), new))
+}
+
+fn conflict(path: str) -> str { "$path was changed by something else, so nothing was written" }
+
+fn holds(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.read(path)? == std.bytes.of_str(text) } catch { std.sys.IoError { .. } => false }
+}
+
+fn did(r: Result<(), std.sys.IoError>) -> bool { r.is_ok() }
+
+fn take_away(path: str) needs { std.sys.Fs } {
+    let _ = did(try std.sys.Fs.remove(path))
+}
+
+fn link(from: str, to: str) -> bool needs { std.sys.Fs } {
+    did(try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to)))
+}
+
+fn can_write(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn written(path: str, text: str, mode: u16) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600u32)
+    let fd = match move opened { .Ok(fd) => fd, .Err(_) => return false }
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        if mode != 0u16 {
+            std.sys.set_file_mode(fd, mode.to_u32() & 0o777)?
+        }
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if r.is_err() {
+        take_away(path)
+    }
+    did(r)
+}
+
+fn swapped(path: str, spare: str, before: str, after: str) -> Result<(), str> needs { std.sys.Fs } {
+    if holds(spare, before) {
+        take_away(spare)
+        return .Ok(())
+    }
+    let ours = std.bytes.of_str(after)
+    for _ in 0..16 {
+        let theirs = try { std.sys.Fs.read(spare)? } catch { std.sys.IoError { .. } => Vec.new() }
+        if !did(try std.sys.Fs.exchange(spare, path)) {
+            break
+        }
+        let out = try { std.sys.Fs.read(spare)? } catch { std.sys.IoError { .. } => Vec.new() }
+        if out == ours {
+            take_away(spare)
+            return .Err(conflict(path))
+        }
+        ours = move theirs
+    }
+    .Err("$path was changed by something else at the same moment: another version of it is in $spare")
+}
+
+fn stepped(path: str, spare: str, aside: str, before: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !link(spare, aside) {
+        if !holds(path, before) {
+            take_away(spare)
+            return .Err(conflict(path))
+        }
+        if did(try std.sys.Fs.rename(spare, path)) {
+            return .Ok(())
+        }
+        take_away(spare)
+        return .Err("$path could not be written")
+    }
+    take_away(aside)
+    if !did(try std.sys.Fs.rename(path, aside)) {
+        take_away(spare)
+        return .Err("$path could not be written")
+    }
+    let same = holds(aside, before)
+    if same && link(spare, path) {
+        take_away(spare)
+        take_away(aside)
+        return .Ok(())
+    }
+    take_away(spare)
+    if link(aside, path) {
+        take_away(aside)
+        return .Err(conflict(path))
+    }
+    if same && try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } {
+        take_away(aside)
+        return .Err(conflict(path))
+    }
+    .Err("$path was changed by something else at the same moment: another version of it is in $aside")
+}
+
+fn spare_name(path: str, what: str) -> str needs { std.sys.Fs } {
+    let leaf = path.len()
+    while leaf > 0 && path.byte(leaf - 1) != 47u8 && !(std.os.target() is .Windows && path.byte(leaf - 1) == 92u8) {
+        leaf -= 1
+    }
+    let (process, number) = std.sys.Fs.temp_seed(path[leaf..path.len()].clone())
+    "${path[0..leaf]}.${path[leaf..path.len()]}.$process-$number.$what"
+}
+
+pub fn replace(path: str, before: str, after: str) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
+    let found: Result<(str, std.sys.Stat), std.sys.IoError> = try {
+        let real = std.sys.Fs.resolve(path)?
+        let stat = std.sys.Fs.stat(real)?
+        (real, stat)
+    }
+    let (real, stat) = match move found { .Ok(q) => q, .Err(_) => return .Err("$path is not there any more") }
+    if !holds(real, before) {
+        return .Err(conflict(path))
+    }
+    if stat.mode != 0u16 && stat.mode & 0o200u16 == 0u16 || !can_write(real) {
+        return .Err("$path may only be read, so it was not changed")
+    }
+    if stat.nlink > 1 {
+        return .Err("$path is one file under ${stat.nlink} names (hard links), and a change here would part them: change it by hand")
+    }
+    let spare = spare_name(real, "new")
+    if !written(spare, after, stat.mode) {
+        return .Err("$path could not be written")
+    }
+    let new = try { std.sys.Fs.stat(spare)? } catch {
+        std.sys.IoError { .. } => {
+            take_away(spare)
+            return .Err("$path could not be written")
+        },
+    }
+    if did(try std.sys.Fs.exchange(spare, real)) {
+        swapped(real, spare, before, after)?
+    } else {
+        stepped(real, spare, spare_name(real, "old"), before)?
+    }
+    let dir = try { std.path.parent(real)? } catch { std.NotFound { .. } => "" }
+    let _ = did(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)))
+    .Ok(new)
+}
+
+fn shifted(src: str, x: f64, y: f64, z: f64, digits: u64) -> str {
+    match moved(src, "a", [x, y, z], digits) { .Ok(s) => s, .Err(e) => "! $e" }
+}
+
+fn without(src: str) -> str {
+    match removed(src, "a") { .Ok(s) => s, .Err(e) => "! $e" }
+}
+
+fn twice(src: str) -> str {
+    match doubled(src, "a", ["a2"]) { .Ok(r) => r.0.clone(), .Err(e) => "! $e" }
+}
+
+test "a move at the end of the line gets other numbers" {
+    assert shifted("a = box(1) | move(0.1, -2,+3) # here\r\nb = a\r\n", 0.2, 0.0, 0.0, 3) == "a = box(1) | move(0.3, -2,+3) # here\r\nb = a\r\n"
+    assert shifted("a = box(1) | move(1,-2,3)", 0.0, 2.0, -3.5, 1) == "a = box(1) | move(1,0,-0.5)"
+    assert shifted("a = box(1)\n  | mat(\"x\")\n  | move(\n 1, 2,\n 1e-3)\n", 0.0, 0.0, 0.1, 1) == "a = box(1)\n  | mat(\"x\")\n  | move(\n 1, 2,\n 0.101)\n"
+}
+
+test "any other line gets a move at its end" {
+    assert shifted("a = box(1)   # a | move(1,2,3)\n", 0.0, 0.25, 0.0, 2) == "a = box(1) | move(0,0.25,0)   # a | move(1,2,3)\n"
+    assert shifted("a = box(1)\n\n  # more\n  | mat(\"red\") # red\nb = 1", 1.0, 0.0, 0.0, 0) == "a = box(1)\n\n  # more\n  | mat(\"red\") | move(1,0,0) # red\nb = 1"
+    assert shifted("a = box(1) | move(x,0,0)", 1.0, 0.0, 0.0, 0) == "a = box(1) | move(x,0,0) | move(1,0,0)"
+    assert shifted("a = join(box(1) | move(1,2,3))", 1.0, 0.0, 0.0, 0) == "a = join(box(1) | move(1,2,3)) | move(1,0,0)"
+    assert shifted("a = box(1); b = 2", 1.0, 0.0, 0.0, 0) == "a = box(1) | move(1,0,0); b = 2"
+}
+
+test "what is written between a sign and its number stays" {
+    assert shifted("a = box(1) | move(- # direction\n 0.1,0,0)", 0.2, 0.0, 0.0, 1) == "a = box(1) | move(- # direction\n 0.1,0,0) | move(0.2,0,0)"
+    assert shifted("a = box(1) | move(- 0.1, # direction\n 0,0)", 0.2, 0.0, 0.0, 1) == "a = box(1) | move(0.1, # direction\n 0,0)"
+}
+
+fn lifted(tail: str) -> str {
+    let old = "a = box(1) | move(0,0,2.05) | $tail"
+    let new = shifted(old, 0.0, 0.0, 1.31, 2)
+    if new == "a = box(1) | move(0,0,3.36) | $tail" { "inside" } else if new == "$old | move(0,0,1.31)" { "at the end" } else { new }
+}
+
+test "a move before the look of a part gets other numbers" {
+    for tail in ["mat(\"wood\",color=\"#7d5230\")", "mat(\"x\", shader=\"bricks\", scale=3, grime=f(x, uv=1))", "mat(\"x\", shader=\"alpine\", snow=2)", "mat(\"x\") | over(\"moss\", where=\"bottom\", much=0.2)", "fur(length=0.1, lie=(1,0,0))", "smooth(60) | flat() | flat", "pivot(base)", "pivot(\"center\") | color(1, 0, 0)", "mat(\"a | rot(1,2,3)\")"] {
+        assert lifted(tail) == "inside"
+    }
+}
+
+test "a move before what depends on places stays" {
+    for tail in ["pivot((0,0,1))", "pivot(p)", "unwrap()", "mat(\"x\", texture=\"p.png\", uv=true)", "mat(\"x\", normal_tex=\"n.png\")", "mat(\"x\", nobody_knows=1)", "rot(0,0,30)", "scale(2)", "scale(2, origin=(0,0,1)) | mat(\"x\")", "align(z, min, 0)", "mirror(x)", "cut(box(1), at=(0,0,1)) | mat(\"x\")", "add(b)", "bevel(all, 0.1)", "bevel(edges(near=(0,0,1)), 0.1)", "extrude(faces(near=(0,0,1)), 0.1)", "bind(p)", "deform(bend, x, 30)", "morph(\"s\", m)", "detail(b)", "drop()", "nobody_knows()", "move(x,0,0)", "move(1,2)", "mat(\"x\") + b"] {
+        assert lifted(tail) == "at the end"
+    }
+    assert shifted("def mat(p, n) = p | rot(0,0,9)\na = b | move(1,2,3) | mat(\"x\")", 1.0, 0.0, 0.0, 0).ends_with("mat(\"x\") | move(1,0,0)")
+    assert shifted("a = b | move(1,2,3) | rot(0,0,9) | move(4,5,6) | mat(\"x\")", 1.0, 0.0, 0.0, 0) == "a = b | move(1,2,3) | rot(0,0,9) | move(5,5,6) | mat(\"x\")"
+}
+
+test "a choice is moved as a whole" {
+    assert shifted("a = b if 1 else c | move(1,2,3)\n", 1.0, 0.0, 0.0, 0) == "a = (b if 1 else c | move(1,2,3)) | move(1,0,0)\n"
+    assert shifted("a = (b if 1 else c) | move(1,2,3)\n", 1.0, 0.0, 0.0, 0) == "a = (b if 1 else c) | move(2,2,3)\n"
+}
+
+test "the last line that gives the name counts" {
+    assert shifted("a = box(1)\na = a | cut(b)\nc = a", 1.0, 0.0, 0.0, 0) == "a = box(1)\na = a | cut(b) | move(1,0,0)\nc = a"
+}
+
+test "what has no line of its own stays" {
+    assert shifted("inst(b, name=\"a\")", 1.0, 0.0, 0.0, 0).starts_with("! a has no line")
+    assert shifted("use(\"kit.pipe\")\nuse('b.pipe')\nb = box(1)", 1.0, 0.0, 0.0, 0).ends_with("It may come from kit.pipe or b.pipe.")
+    assert shifted("f(a = 1)", 1.0, 0.0, 0.0, 0).starts_with("! a has no line")
+    assert shifted("\na = [box(1, at=(i,0,0)) for i in range(3)] | mat(\"x\")", 1.0, 0.0, 0.0, 0).contains("a loop in line 2")
+    assert shifted("a = box(1, at=[(i,0,0) for i in range(3)])", 1.0, 0.0, 0.0, 0).ends_with(" | move(1,0,0)")
+    assert shifted("def move(p, x, y, z) = p\na = box(1)", 1.0, 0.0, 0.0, 0).contains("line 1")
+}
+
+test "numbers are short" {
+    assert short(0.1 + 0.2, 3) == "0.3" && short(-0.0001, 2) == "0" && short(100.0, 0) == "100" && short(1200.5, 4) == "1200.5"
+    assert digits_of("12") == 0 && digits_of("1.250") == 3 && digits_of("1.5e-3") == 4 && digits_of("1.5e3") == 0
+}
+
+test "a part is taken out with its line" {
+    assert without("# top\na = box(1) # it\nb = box(2)\n") == "# top\nb = box(2)\n"
+    assert without("b = 1\r\na = box(1)\r\n  | flat()\r\nc = 2") == "b = 1\r\nc = 2"
+    assert without("b = 1; a = box(1)\n") == "b = 1\n"
+    assert without("a = box(1); b = 1\n") == "b = 1\n"
+    assert without("a = box(1)\na = a | flat()\nb = box(2, a=3)") == "b = box(2, a=3)"
+    assert without("a = box(1)\n\nb = a | flat()").contains("used in line 3")
+    assert without("a = box(1)\ngroup(\"g\", [\"a\"])").contains("used in line 2")
+    assert without("q = 1\n\ra = box(1)\n") == "q = 1\n"
+    assert without("q = 1 # one\n# two\n\t a = box(1)\n") == "q = 1 # one\n# two\n"
+    assert without("q = 1 # a; b\n;a = box(1);\n") == "q = 1 # a; b\n;\n"
+    assert without("a = box(1)\ndef f(a) = a\nb = f(1) | mat(\"a\")") == "def f(a) = a\nb = f(1) | mat(\"a\")"
+}
+
+test "a part is written once more" {
+    assert twice("a = box(1) # it\nb = 2\n") == "a = box(1) # it\na3 = box(1)\nb = 2\n"
+    assert twice("  a = box(1)\r\n") == "  a = box(1)\r\n  a3 = box(1)\r\n"
+    assert twice("a = box(1)") == "a = box(1)\na3 = box(1)"
+    assert twice("a = box(1); b = 2") == "a = box(1); a3 = box(1); b = 2"
+    assert twice("a = box(1)\na = a | flat()").contains("line 2")
+}
+
+fn told<T>(r: Result<T, str>) -> str { match r { .Ok(_) => "", .Err(e) => e.clone() } }
+
+test "a file gets its new text only from the old one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/s.pipe", b"one")?
+        assert told(replace("/s.pipe", "one", "two")) == ""
+        assert std.sys.Fs.read_text("/s.pipe")? == "two"
+        assert told(replace("/s.pipe", "one", "three")) == conflict("/s.pipe")
+        assert std.sys.Fs.read_text("/s.pipe")? == "two"
+        assert told(replace("/t.pipe", "one", "three")).contains("not there any more")
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "what came in between is put back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/s.pipe", b"two")?
+        std.sys.Fs.write("/spare", b"theirs")?
+        assert told(swapped("/s.pipe", "/spare", "one", "two")) == conflict("/s.pipe")
+        assert std.sys.Fs.read_text("/s.pipe")? == "theirs"
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "without an exchange the file is put aside first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/s.pipe", b"one")?
+        std.sys.Fs.write("/spare", b"two")?
+        assert told(stepped("/s.pipe", "/spare", "/aside", "one")) == ""
+        assert std.sys.Fs.read_text("/s.pipe")? == "two"
+        assert std.sys.Fs.list("/")?.len() == 1
+        std.sys.Fs.write("/spare", b"three")?
+        assert told(stepped("/s.pipe", "/spare", "/aside", "one")) == conflict("/s.pipe")
+        assert std.sys.Fs.read_text("/s.pipe")? == "two"
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state * 6364136223846793005u64 + 1442695040888963407u64
+    (d.state >> 33) % n
+}
+
+fn Dice.one(mut d: Dice, of: [str]) -> str { of[d.below(of.len())].clone() }
+
+fn Dice.gap(mut d: Dice) -> str { d.one(["", " ", "  ", "\t", " \t "]) }
+
+fn Dice.break(mut d: Dice) -> str { d.one(["\n", "\n", "\r\n", "\n\r", "\r\n\t"]) }
+
+fn Dice.comment(mut d: Dice) -> str { d.one(["", "", " # it", "# a = box(1); b", " # \u{e9} \u{1f600} | move(1,2,3)", " # \"open", " # don't"]) }
+
+fn Dice.inside(mut d: Dice) -> str {
+    if d.below(4) == 0 { "${d.comment()}${d.break()}${d.gap()}" } else { d.gap() }
+}
+
+fn Dice.number(mut d: Dice) -> str {
+    let sign = if d.below(3) == 0 { "${d.one(["-", "+", "-"])}${d.inside()}" } else { "" }
+    "$sign${d.one(["0", "1", "0.25", "1e-3", "12.5", "3.50", "2.e1", ".5"])}"
+}
+
+fn Dice.op(mut d: Dice) -> str {
+    match d.below(7) {
+        0 | 1 => {
+            let s = "move(${d.inside()}${d.number()}${d.inside()},${d.inside()}"
+            "$s${d.number()}${d.gap()},${d.number()}${d.inside()})"
+        },
+        2 => "mat(\"gold; #1 | \u{e9}\"${d.inside()}, color=(1,0.5,${d.number()}))",
+        3 => "rot(0,0,${d.number()})",
+        4 => d.one(["flat()", "smooth(30)", "pivot(base)", "unwrap()"]),
+        5 => "color('#7d5230')",
+        _ => "scale(${d.number()})",
+    }
+}
+
+fn Dice.part(mut d: Dice) -> str {
+    let s = d.one(["box(1)", "sphere(0.5, at=(1,2,3))", "text3d(\"a # b; c\")", "join(box(1), box(2) | move(1,2,3))", "(box(1) if 1 else box(2))", "box(1) if 1 else box(2)"])
+    for _ in 0..d.below(4) {
+        let over = if d.below(3) == 0 { "${d.comment()}${d.break()}${d.gap()}" } else { d.gap() }
+        s = "$s$over|${d.inside()}${d.op()}"
+    }
+    s
+}
+
+fn Dice.script(mut d: Dice) -> str {
+    let out = if d.below(6) == 0 { "\u{feff}" } else { "" }
+    let n = 1 + d.below(6)
+    let at = d.below(n)
+    for i in 0..n {
+        for _ in 0..d.below(3) {
+            out.push("${d.comment()}${d.break()}")
+        }
+        out.push(d.gap())
+        let name = if i == at { "a" } else { "p$i" }
+        out.push(if i == at || d.below(2) == 0 { "$name${d.gap()}=${d.inside()}${d.part()}" } else { d.one(["light(\"sun\", dir=(0,0,-1))", "k = [1, # a\r\n 2]", "def f(x) = x + 1", "q = 'x # a; y'", "units(\"m\")"]) })
+        out.push(d.gap())
+        if i + 1 < n {
+            out.push(if d.below(3) == 0 { d.one([";", "; ", ";;", ";\n"]) } else { "${d.comment()}${d.break()}" })
+        } else {
+            out.push("${d.one(["", ";"])}${d.comment()}${d.one(["", "\n", "\r\n", "\r"])}")
+        }
+    }
+    out
+}
+
+fn pieces(src: str, but: str) -> Vec<str> {
+    let toks = match bleedner.lang.lex(src) { .Ok(toks) => toks, .Err(e) => return ["! $e"] }
+    let out: Vec<str> = Vec.new()
+    for s in statements(toks) {
+        if !gives(toks, s, but) {
+            out.push(src[toks[s.from].start..toks[s.to - 1].end].clone())
+        }
+    }
+    out
+}
+
+fn comments(src: str, from: u64, to: u64) -> Vec<str> {
+    let toks = match bleedner.lang.lex(src) { .Ok(toks) => toks, .Err(e) => return ["! $e"] }
+    let out: Vec<str> = Vec.new()
+    let end = 0u64
+    for t in toks {
+        while end < t.start {
+            let next = end + 1
+            if src.byte(end) == 35u8 {
+                next = line_end(src, end)
+                if end >= from && end < to {
+                    out.push(src[end..next].clone())
+                }
+            }
+            end = next
+        }
+        end = std.num.max(end, t.end)
+    }
+    out
+}
+
+fn place_of(src: str, name: str) -> (u64, u64) {
+    if bleedner.lang.lex(src) is .Ok(toks) {
+        if last_of(toks, name) is .Some(s) {
+            return (toks[s.from].start, toks[s.to - 1].end)
+        }
+    }
+    (0, 0)
+}
+
+test "random scripts keep every other byte" {
+    let d = Dice { state: 7 }
+    let (long, kept, out_by_hand) = (0u64, 0u64, 0u64)
+    for _ in 0..2000 {
+        let src = d.script()
+        let others = pieces(src, "a")
+        let digits = d.below(4)
+        let by = [0.0f64, 0.0, 0.0]
+        by[d.below(3)] = 0.5
+        let new = match moved(src, "a", by, digits) { .Ok(s) => s, .Err(e) => "! $e" }
+        assert pieces(new, "a") == others
+        assert comments(new, 0, new.len()) == comments(src, 0, src.len())
+        if new.len() > src.len() + 8 { long += 1 } else { kept += 1 }
+        let (more, name) = match doubled(src, "a", Vec.new()) { .Ok(r) => r, .Err(e) => ("! $e", "") }
+        assert pieces(more, name) == pieces(src, name)
+        assert comments(more, 0, more.len()).len() >= comments(src, 0, src.len()).len()
+        assert name == "a2" && pieces(more, "").len() == pieces(src, "").len() + 1
+        match removed(src, "a") {
+            .Ok(less) => {
+                assert pieces(less, "") == others
+                let (start, end) = place_of(src, "a")
+                let (before, after, left) = (comments(src, 0, start), comments(src, line_end(src, end), src.len()), comments(less, 0, less.len()))
+                assert left.len() >= before.len() + after.len()
+                assert left[0..before.len()].to_vec() == before
+                assert left[left.len() - after.len()..left.len()].to_vec() == after
+            },
+            .Err(e) => {
+                assert e.contains("is not clear")
+                out_by_hand += 1
+            },
+        }
+    }
+    assert long > 300 && kept > 300 && out_by_hand == 0
+}

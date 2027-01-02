@@ -22,6 +22,8 @@ struct Opts {
     spp: u64,
     size: (u64, u64),
     script: str,
+    place: Option<str>,
+    within: str,
     quiet: bool,
     frames: u64,
     fps: u64,
@@ -56,6 +58,71 @@ struct Opts {
     roblox: bleedner.roblox.Want,
     /// Where baked pictures are kept.
     kept: bleedner.keep.Place,
+    look: Look,
+    tally: bool,
+}
+
+struct Look {
+    focus: Vec<str>,
+    only: Vec<str>,
+    clip: str,
+    times: Vec<f64>,
+    pick: u64,
+    whole: u64,
+    collision: bool,
+    covers: Vec<bleedner.roblox.Cover>,
+    hidden: Vec<str>,
+}
+
+fn Look.none() -> Look {
+    Look { focus: Vec.new(), only: Vec.new(), clip: "", times: Vec.new(), pick: 0, whole: 1, collision: false, covers: Vec.new(), hidden: Vec.new() }
+}
+
+fn Look.timed(l: Look) -> bool { !l.clip.is_empty() || !l.times.is_empty() }
+
+fn Look.any(l: Look) -> bool { l.timed() || l.collision || !l.focus.is_empty() || !l.only.is_empty() }
+
+const MOST_TIMES: u64 = 16
+
+fn Look.take(mut l: Look, args: Vec<str>, mut i: u64) -> Result<bool, str> {
+    let k = bleedner.text.which(args[i], "--focus --only --clip --times --collision")
+    if k > 4 {
+        return .Ok(false)
+    }
+    if k == 4 {
+        l.collision = true
+        return .Ok(true)
+    }
+    let option = args[i].clone()
+    i += 1
+    let given: Vec<str> = Vec.new()
+    for w in (if i < args.len() { args[i].clone() } else { "" }).split(",") {
+        if !w.trim().is_empty() {
+            given.push(w.trim().clone())
+        }
+    }
+    if given.is_empty() || (k == 2 && given.len() > 1) {
+        return .Err(bleedner.text.cat2(option, if k == 3 { " needs the seconds, as in --times 0,0.3,0.6" } else if k == 2 { " needs the name of one clip, as in --clip walk" } else { " needs the name of a part or group, or several with commas" }))
+    }
+    if k == 0 {
+        l.focus = given
+    } else if k == 1 {
+        l.only = given
+    } else if k == 2 {
+        l.clip = given[0].clone()
+    } else {
+        l.times.clear()
+        for w in given {
+            match bleedner.num.parse_f64(w) {
+                .Some(t) if t >= 0.0 && t <= 1e6 => l.times.push(t),
+                _ => return .Err(bleedner.text.cat3("--times needs seconds from 0 on with commas between, as in --times 0,0.3,0.6, not '", w.clone(), "'")),
+            }
+        }
+        if l.times.len() > MOST_TIMES {
+            return .Err(bleedner.text.cat2("--times takes at most ", MOST_TIMES))
+        }
+    }
+    .Ok(true)
 }
 
 /// The formats that Bleedner reads, those that only load() has first, and writes.
@@ -167,7 +234,7 @@ fn usage() -> str {
         .Some(i) => i,
         .None => cli.len(),
     }
-    bleedner.text.cat3("bleedner: 3D modeling and path tracing from a script; `bleedner spec` gives the language.", cli[4..n].clone(), "\nbleedner view [--cpu|--device N] script   a window that shows the script and follows its changes   bleedner devices [--check]   the graphics cards   bleedner cache [--clear]   the pictures kept from --roblox\nbleedner mcp [--dir DIR]   a server by which AI programs write, check, look at and export models   --view iso|front|back|left|right|top   a picture from that side   --views front,right,back,iso   several in one picture, each of --size")
+    bleedner.text.cat3("bleedner: 3D modeling and path tracing from a script; `bleedner spec` gives the language.", cli[4..n].clone(), "\nbleedner view [--cpu|--device N] script   a window that shows the script and follows its changes   bleedner devices [--check]   the graphics cards   bleedner cache [--clear]   the pictures kept from --roblox\nbleedner eval --roblox [--budget N] --out f.glb script   a file for Roblox Studio, with about N triangles at most; `bleedner spec roblox` has the other options\nbleedner sync [--port N] script   shows the model in Roblox Studio and follows its changes, with the plugin in studio/\nbleedner mcp [--dir DIR]   a server by which AI programs write, check, look at and export models   --view iso|front|back|left|right|top   a picture from that side   --views front,right,back,iso   several in one picture, each of --size\n   --focus NAME[,NAME]   the picture close up on these parts or groups   --only NAME[,NAME]   a picture of these alone   --collision   with the boxes that --roblox would write\n   --clip NAME [--times 0,0.3,0.6]   the clip at these seconds side by side, or at 6 even steps\nbleedner eval --tally [--budget N] script   the triangles of each part as --roblox would write them, without a file")
 }
 
 fn parse_opts(args: Vec<str>, start: u64) -> Result<Opts, str> needs { bleedner.gpu.Gpu } {
@@ -183,6 +250,8 @@ fn parse_opts(args: Vec<str>, start: u64) -> Result<Opts, str> needs { bleedner.
         spp: 0,
         size: (0u64, 0u64),
         script: bleedner.text.st("-"),
+        place: .None,
+        within: "",
         quiet: false,
         frames: 0,
         fps: 0,
@@ -204,6 +273,8 @@ fn parse_opts(args: Vec<str>, start: u64) -> Result<Opts, str> needs { bleedner.
         units: ["", ""],
         roblox: bleedner.roblox.Want.none(),
         kept: bleedner.keep.Place.none(),
+        look: Look.none(),
+        tally: false,
     }
     let i = start
     while i < args.len() {
@@ -262,6 +333,16 @@ fn parse_opts(args: Vec<str>, start: u64) -> Result<Opts, str> needs { bleedner.
                 return .Err("--denoiser expects auto, own or oidn")
             }
             o.denoiser = .Some(k)
+        } else if a == "--place" || a == "--within" {
+            i += 1
+            if i >= args.len() {
+                return .Err(bleedner.text.cat2(a.clone(), " needs a value"))
+            }
+            if a == "--place" {
+                o.place = .Some(args[i].clone())
+            } else {
+                o.within = args[i].clone()
+            }
         } else if a == "--no-cache" {
             // `evaluate` sees to it.
         } else if a == "--view" {
@@ -363,7 +444,9 @@ fn parse_opts(args: Vec<str>, start: u64) -> Result<Opts, str> needs { bleedner.
         } else if k == 25 {
             o.scene = true
             o.merge = true
-        } else if o.roblox.take(args, mut i)? {
+        } else if a == "--tally" {
+            o.tally = true
+        } else if o.look.take(args, mut i)? || o.roblox.take(args, mut i)? {
             // It has its own.
         } else {
             if a.starts_with("--") {
@@ -669,6 +752,10 @@ fn from_side(mut sc: bleedner.lang.Scene, k: u64) {
 @inline(never)
 fn eval_at(mut it: bleedner.lang.Interp, src: str, o: Opts, f: f64, n: u64, fps: u64) -> Result<(), str> needs { std.tasks.Tasks } {
     it.reset()
+    it.home = match o.place {
+        .Some(p) => p.clone(),
+        .None => if o.script == "-" { "" } else { o.script.clone() },
+    }
     it.strict = o.strict
     if f == 0.0 && o.scene && !o.merge {
         it.scene.glb_instances = .Some(bleedner.lang.GlbInstances { groups: 0, placements: Vec.new() })
@@ -687,7 +774,7 @@ fn eval_at(mut it: bleedner.lang.Interp, src: str, o: Opts, f: f64, n: u64, fps:
     let prog = match move it.parsed(src, std.u64.MAX, o.sets) {
         .Ok(p) => p,
         .Err(e) => {
-            if it.every {
+            if it.every && it.missing_assets.is_empty() {
                 it.errors = it.look_through(src, e, o.sets)
             }
             return .Err(e)
@@ -1232,20 +1319,25 @@ fn take_back(mut m: bleedner.mesh.Mesh, mut c: bleedner.mesh.Mesh) {
     mb[0].swap_bind(mut bind)
 }
 
+fn drawn(sc: bleedner.lang.Scene, o: Opts) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..sc.parts.len() {
+        let name: view str = sc.parts[i].0
+        let fits = if o.look.only.is_empty() { o.scene || sc.shown(name) } else { o.look.only.contains(name) }
+        if fits && !o.look.hidden.contains(name) {
+            out.push(i)
+        }
+    }
+    out
+}
+
 /// Renders the scene as one of the moments of a frame, which `sum` adds up until the `last`.
 @inline(never)
 fn render_image(mut sc: bleedner.lang.Scene, o: Opts, mut sum: bleedner.render.Past, moment: u64, last: bool, mut held: bleedner.lang.Held) -> Result<bleedner.render.Image, str> needs { bleedner.gpu.Gpu, std.tasks.Tasks } {
     // Renders show every finished part. Parts that only fed another
     // part (helpers) are left out, unless --scene asks for everything.
-    let which: Vec<u64> = Vec.new()
-    let i = 0u64
-    while i < sc.parts.len() {
-        if o.scene || sc.shown(sc.parts[i].0) {
-            which.push(i)
-        }
-        i += 1
-    }
-    if which.is_empty() {
+    let which = drawn(sc, o)
+    if which.is_empty() && o.look.only.is_empty() && o.look.hidden.is_empty() {
         for j in 0..sc.parts.len() {
             which.push(j)
         }
@@ -1254,6 +1346,9 @@ fn render_image(mut sc: bleedner.lang.Scene, o: Opts, mut sum: bleedner.render.P
     let all: Vec<bleedner.mesh.Mesh> = Vec.new()
     for j in which {
         all.push(lend(mut sc.parts[j].1))
+    }
+    for m in bleedner.roblox.painted(o.look.covers, o.look.hidden) {
+        all.push(m.clone())
     }
     let empty = held.hi.x < held.lo.x
     if empty {
@@ -1312,6 +1407,9 @@ fn splats_over(it: bleedner.lang.Interp, mut sum: bleedner.render.Past, open: bo
 /// `seen` for the one side that is asked for, or for each of several, which go into one picture with their names.
 @inline(never)
 fn picture(mut it: bleedner.lang.Interp, src: str, o: Opts, k: u64, n: u64, fps: u64, mut sum: bleedner.render.Past) -> Result<bleedner.render.Image, str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs } {
+    if !o.look.focus.is_empty() || !o.look.times.is_empty() {
+        return sheet(mut it, src, o, fps, mut sum)
+    }
     if o.sides.len() < 2 {
         return seen(mut it, src, o, k, n, fps, mut sum)
     }
@@ -1354,11 +1452,407 @@ fn picture(mut it: bleedner.lang.Interp, src: str, o: Opts, k: u64, n: u64, fps:
     .Ok(all)
 }
 
+fn parts_named(sc: bleedner.lang.Scene, names: Vec<str>, option: str) -> Result<Vec<str>, str> {
+    let groups = bleedner.roblox.groups_of(sc)
+    let out: Vec<str> = Vec.new()
+    for w in names {
+        let before = out.len()
+        let inside = bleedner.text.cat3("/", w.clone(), "/")
+        for p in sc.parts {
+            let g = groups.lookup(p.0) ?? ""
+            if (bleedner.lang.named(p.0, w) || bleedner.text.cat3("/", g, "/").contains(inside)) && !p.1.faces.is_empty() && !out.contains(p.0) {
+                out.push(p.0.clone())
+            }
+        }
+        if out.len() > before {
+            continue
+        }
+        if sc.place(w) < sc.parts.len() {
+            if out.contains(w) {
+                continue
+            }
+            return .Err(bleedner.text.cat4(option.clone(), ": the part ", w.clone(), " is empty"))
+        }
+        if w.starts_with("_") {
+            return .Err(bleedner.text.cat5(option.clone(), ": ", w.clone(), " is a helper, as its name starts with _, and no part of the picture: name the part that is made of it, or call it ", bleedner.text.cat2(w[1..w.len()].clone(), " in the script")))
+        }
+        let near: Vec<(u64, str)> = Vec.new()
+        let known: Set<str> = Set.new()
+        for p in sc.parts {
+            let (stem, number) = bleedner.roblox.counted(p.0)
+            let g = groups.lookup(p.0) ?? ""
+            let whole = if number.is_some() && stem.ends_with("_") && stem.len() > 1 { stem[0..stem.len() - 1].clone() } else { p.0.clone() }
+            for name in [whole, g] {
+                if !name.is_empty() && known.insert(name.clone()) {
+                    let far = if name.contains(w) || w.contains(name) { 0 } else { bleedner.lang.edits(w, name) }
+                    near.push((far, name.clone()))
+                }
+            }
+        }
+        near.sort_by { (a: (u64, str), b: (u64, str)) -> std.Ordering => a.0.cmp(b.0) }
+        let some = ""
+        for i in 0..std.num.min(near.len(), 8) {
+            bleedner.text.put2(mut some, if i == 0 { "" } else { ", " }, near[i].1.clone())
+        }
+        return .Err(bleedner.text.cat6(option.clone(), ": no part or group is named '", w.clone(), if near.len() > 8 { "'; the nearest of them: " } else { "'; there are: " }, some, ""))
+    }
+    .Ok(out)
+}
+
+fn clips_told(sc: bleedner.lang.Scene) -> str {
+    let out = ""
+    for c in sc.clips {
+        bleedner.text.put5(mut out, if out.is_empty() { "" } else { ", " }, c.name.clone(), " (", bleedner.roblox.short(c.secs, 3), " s)")
+    }
+    out
+}
+
+fn Look.settle_times(mut l: Look, sc: bleedner.lang.Scene, n: u64, fps: u64) -> Result<(), str> {
+    let secs = n.to_f64() / fps.to_f64()
+    let loops = false
+    let name = bleedner.text.st("the motion")
+    l.whole = n
+    if l.clip.is_empty() && sc.clips.len() == 1 {
+        l.clip = sc.clips[0].name.clone()
+    }
+    if !l.clip.is_empty() {
+        if sc.clips.is_empty() {
+            return .Err("--clip: the script has no clips(): clips(\"walk\", wave=1.5) names them. For the film of render(frames=) give --times without --clip")
+        }
+        for i in 0..sc.clips.len() {
+            if sc.clips[i].name == l.clip {
+                l.pick = i + 1
+                secs = sc.clips[i].secs
+                loops = sc.clips[i].loops
+            }
+        }
+        if l.pick == 0 {
+            return .Err(bleedner.text.cat4("--clip: no clip is named '", l.clip.clone(), "'; there are: ", clips_told(sc)))
+        }
+        name = bleedner.text.cat2("the clip ", l.clip.clone())
+    } else if !sc.clips.is_empty() {
+        return .Err(bleedner.text.cat2("--times needs --clip and one of: ", clips_told(sc)))
+    } else if n < 2 {
+        return .Err("--times: the script has no motion, neither clips() nor render(frames=)")
+    }
+    if l.times.is_empty() {
+        for i in 0..6u64 {
+            l.times.push((secs * i.to_f64() / (if loops { 6.0 } else { 5.0 }) * 1000.0).floor() / 1000.0)
+        }
+    }
+    for t in l.times {
+        if t > secs + 1e-6 {
+            return .Err(bleedner.text.cat6("--times: ", name, " lasts ", bleedner.roblox.short(secs, 3), " s, and has nothing at ", bleedner.roblox.short(t, 3)))
+        }
+    }
+    .Ok(())
+}
+
+fn settled(mut it: bleedner.lang.Interp, o: Opts, n: u64, fps: u64, rigged: bool) -> Result<Opts, str> needs { std.tasks.Tasks } {
+    let out = o.clone()
+    if o.look.timed() {
+        out.look.settle_times(it.scene, n, fps)?
+    }
+    if !o.look.only.is_empty() {
+        out.look.only = parts_named(it.scene, o.look.only, "--only")?
+        if o.look.focus.is_empty() {
+            out.look.focus = out.look.only.clone()
+        }
+    }
+    if !o.look.focus.is_empty() {
+        out.look.focus = parts_named(it.scene, o.look.focus, "--focus")?
+        let seen: Set<str> = Set.new()
+        for i in drawn(it.scene, out) {
+            let _ = seen.insert(it.scene.parts[i].0.clone())
+        }
+        let gone: Vec<str> = Vec.new()
+        for name in out.look.focus {
+            if !seen.contains(name) {
+                gone.push(name.clone())
+            }
+        }
+        if !gone.is_empty() {
+            let why = if o.look.only.is_empty() { ": other parts are made of it, so the picture has only them; --only shows it alone" } else { ": --only leaves it out" }
+            it.scene.warn.push(bleedner.text.cat3("--focus ", std.text.join(gone, ", "), why))
+        }
+    }
+    if (!out.look.focus.is_empty() || (o.look.only.len() > 0)) && !o.look.timed() && n > 1 {
+        return .Err("--focus and --only make a still picture, and this script has more frames: add --frames 1, or --clip NAME or --times 0,0.5 for its motion")
+    }
+    if o.look.collision {
+        if rigged {
+            it.scene.warn.push("--collision: a character with bones and clips gets no boxes from --roblox; with --no-rig it stays still and gets them")
+        } else if o.roblox.most == 0 {
+            it.scene.warn.push("--collision: there are no boxes with --collide 0")
+        } else {
+            let which = drawn(it.scene, out)
+            out.look.covers = bleedner.roblox.covers(it.scene, which, o.roblox)
+            let some: Vec<(str, u64)> = Vec.new()
+            let none: Vec<(str, u64)> = Vec.new()
+            for c in out.look.covers {
+                if c.blocks.is_empty() {
+                    none.push((c.name.clone(), 0))
+                } else {
+                    some.push((c.name.clone(), c.blocks.len()))
+                }
+                if c.told is .Some(line) {
+                    it.scene.warn.push(line.clone())
+                }
+            }
+            it.scene.log.push(bleedner.text.cat2("collision boxes: ", bleedner.roblox.counts(some)))
+            if !none.is_empty() {
+                it.scene.log.push(bleedner.text.cat2("without boxes, as under 0.5 studs: ", bleedner.roblox.names_of(none)))
+            }
+        }
+    }
+    .Ok(out)
+}
+
+const FOCUS_FILL: f64 = 0.75
+const DEPTHS_AWAY: f64 = 4.0
+
+fn aim(scenes: Vec<bleedner.lang.Scene>, o: Opts, aspect: f64) -> bleedner.lang.Camera {
+    let (lo, hi) = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
+    let cam = bleedner.render.frame_camera(scenes[0], Vec.new(), bleedner.math.V3.splat(-1.0), bleedner.math.V3.splat(1.0), aspect)
+    for sc in scenes {
+        for i in if o.look.focus.is_empty() { drawn(sc, o) } else { bleedner.math.iota(sc.parts.len()) } {
+            if o.look.focus.is_empty() || o.look.focus.contains(sc.parts[i].0) {
+                for p in sc.parts[i].1.verts {
+                    let q = bleedner.math.v3(p.dot(cam.right), p.dot(cam.up), p.dot(cam.fwd))
+                    lo = lo.min(q)
+                    hi = hi.max(q)
+                }
+            }
+        }
+    }
+    if hi.x < lo.x {
+        return scenes[0].camera.clone()
+    }
+    let d = hi.sub(lo)
+    let half = bleedner.math.fmax(bleedner.math.fmax(d.x / aspect, d.y) * 0.5, 1e-6)
+    let near = bleedner.math.fmax(half / bleedner.elementary.tan(bleedner.math.deg(20.0)), d.z * DEPTHS_AWAY)
+    let mid = lo.lerp(hi, 0.5)
+    let target = cam.right.mul(mid.x).add(cam.up.mul(mid.y)).add(cam.fwd.mul(mid.z))
+    let fov = bleedner.elementary.atan(half / near / FOCUS_FILL) * 360.0 / bleedner.math.PI
+    bleedner.lang.Camera { pos: target.sub(cam.fwd.mul(near + d.z * 0.5)), target, up: cam.up, fov, aperture: 0.0, focus: 0.0, set: true, ortho: false }
+}
+
+const SIGHTS: u64 = 200
+const MOST_HIDDEN: f64 = 0.6
+
+fn in_the_way(sc: bleedner.lang.Scene, o: Opts) -> (Vec<str>, f64) {
+    let tris: Vec<bleedner.render.Tri> = Vec.new()
+    let attrs: Vec<bleedner.render.TriAttr> = Vec.new()
+    let (lo, hi) = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
+    let faces: Vec<(f64, [bleedner.math.V3; 3])> = Vec.new()
+    let area = 0.0
+    let own: Vec<bool> = Vec.new()
+    for i in 0..sc.parts.len() {
+        own.push(o.look.focus.contains(sc.parts[i].0))
+    }
+    for i in drawn(sc, o) {
+        let m = sc.parts[i].1
+        if !own[i] && (m.mat.view().alpha < 0.9 || m.mat.view().transmission > 0.3) {
+            continue
+        }
+        let sh = bleedner.export.shade(m)
+        if own[i] {
+            for t in 0..sh.idx.len() / 3 {
+                let (a, b, c) = (sh.at(t * 3), sh.at(t * 3 + 1), sh.at(t * 3 + 2))
+                area += b.sub(a).cross(c.sub(a)).len()
+                faces.push((area, [a, b, c]))
+            }
+        }
+        bleedner.render.add_tris(sh, i.to_u32(), std.u32.MAX, mut tris, mut attrs, mut lo, mut hi)
+    }
+    if !(area > 0.0) {
+        return (Vec.new(), 0.0)
+    }
+    let bvh = bleedner.render.Bvh.new(move tris, move attrs)
+    bvh.build(0, false, 1, Vec.new<bool>())
+    let light = bleedner.math.V3.zero()
+    let stack: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+    let fronts: Vec<Vec<u64>> = Vec.new()
+    let at = 0u64
+    for s in 0..SIGHTS {
+        let far = area * (s.to_f64() + 0.5) / SIGHTS.to_f64()
+        while at + 1 < faces.len() && faces[at].0 < far {
+            at += 1
+        }
+        let (u, v) = ((s.to_f64() * 0.7548776662) % 1.0, (s.to_f64() * 0.5698402910) % 1.0)
+        let (x, y) = if u + v > 1.0 { (1.0 - u, 1.0 - v) } else { (u, v) }
+        let corners = faces[at].1
+        let p = corners[0].mul(1.0 - x - y).add(corners[1].mul(x)).add(corners[2].mul(y))
+        let from = sc.camera.pos
+        let way = p.sub(from).norm()
+        let left = p.sub(from).len() * (1.0 - 1e-6)
+        let step = left * 1e-6
+        let front: Vec<u64> = Vec.new()
+        let clear = true
+        while clear && left > 0.0 && bvh.traverse(from, way, left, .None, mut light, mut stack) is .Some(h) {
+            let i = bvh.attrs[h.tri].mat.to_u64()
+            if own[i] {
+                clear = false
+            } else if !front.contains(i) {
+                front.push(i)
+            }
+            from = from.add(way.mul(h.t + step))
+            left -= h.t + step
+        }
+        if clear {
+            fronts.push(front)
+        }
+    }
+    let gone: Vec<u64> = Vec.new()
+    let out: Vec<str> = Vec.new()
+    let first = 0.0
+    loop {
+        let times: Vec<u64> = bleedner.math.filled(sc.parts.len(), 0u64)
+        let hidden = 0u64
+        for front in fronts {
+            let some = false
+            for i in front {
+                if !gone.contains(i) {
+                    times[i] += 1
+                    some = true
+                }
+            }
+            hidden += if some { 1 } else { 0 }
+        }
+        let part = hidden.to_f64() / std.num.max(fronts.len(), 1).to_f64()
+        if gone.is_empty() {
+            first = part
+        }
+        if part <= MOST_HIDDEN {
+            return (out, first)
+        }
+        let worst = 0u64
+        for i in 0..times.len() {
+            if times[i] > times[worst] {
+                worst = i
+            }
+        }
+        gone.push(worst)
+        out.push(sc.parts[worst].0.clone())
+    }
+    (out, first)
+}
+
+fn box_of(sc: bleedner.lang.Scene, o: Opts) -> Seen {
+    let s = Seen { lo: bleedner.math.V3.splat(1e300), hi: bleedner.math.V3.splat(-1e300) }
+    for i in drawn(sc, o) {
+        if !sc.parts[i].1.faces.is_empty() {
+            let (lo, hi) = sc.parts[i].1.bbox()
+            s.lo = s.lo.min(lo)
+            s.hi = s.hi.max(hi)
+        }
+    }
+    s
+}
+
+fn sheet(mut it: bleedner.lang.Interp, src: str, o: Opts, fps: u64, mut sum: bleedner.render.Past) -> Result<bleedner.render.Image, str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs } {
+    let plain = it.scene.tex.len() - (if it.scene.images.is_empty() { 0 } else { 1 })
+    give_back(mut it)
+    it.scene.tex.truncate(plain)
+    let scenes: Vec<bleedner.lang.Scene> = Vec.new()
+    let first = std.mem.replace(mut it.scene, bleedner.lang.Scene.new())
+    if o.look.times.is_empty() {
+        scenes.push(first.clone())
+    }
+    for t in o.look.times {
+        it.pick = o.look.pick
+        let r = eval_loaded(mut it, src, o, t * fps.to_f64(), o.look.whole, fps)
+        it.pick = 0
+        if r is .Err(e) {
+            return .Err(bleedner.text.cat4("at ", bleedner.roblox.short(t, 3), " s: ", e))
+        }
+        it.scene.render.frames = 1.0
+        scenes.push(std.mem.replace(mut it.scene, bleedner.lang.Scene.new()))
+    }
+    let (lo, hi) = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
+    for sc in mut scenes {
+        sc.render.shutter = 0.0
+        let b = box_of(sc, o)
+        lo = lo.min(b.lo)
+        hi = hi.max(b.hi)
+    }
+    let sides: Vec<Option<u64>> = if o.sides.is_empty() { [o.side] } else { o.sides.map { k => .Some(k) } }
+    let many = scenes.len() * sides.len()
+    let across: u64 = if scenes.len() > 1 && sides.len() > 1 { scenes.len() } else if many == 4 { 2 } else { std.num.min(many, if many > 9 { 4 } else { 3 }) }
+    let down = (many + across - 1) / across
+    let (w, h) = (std.num.max(scenes[0].render.width, 8), std.num.max(scenes[0].render.height, 8))
+    if std.u64.saturating_mul(w * across, h * down) > (1u64 << 25) {
+        return .Err("these pictures are more than 8192x4096 pixels in all: a smaller --size, which is that of each")
+    }
+    let held = it.held.clone()
+    let all = bleedner.render.Image { w: w * across, h: h * down, rgb: bleedner.math.filled(w * across * h * down * 3, 40u8), a: Vec.new(), stats: "" }
+    let one = o.clone()
+    let cell = 0u64
+    for side in sides {
+        if side is .Some(k) {
+            for sc in mut scenes {
+                from_side(mut sc, k)
+            }
+        }
+        one.look.hidden.clear()
+        if !o.look.focus.is_empty() || !scenes[0].camera.set {
+            let cam = aim(scenes, o, w.to_f64() / h.to_f64())
+            for sc in mut scenes {
+                sc.camera = cam.clone()
+            }
+        }
+        let from = match side { .Some(k) => SIDES[k].clone(), .None => "" }
+        let notes = ""
+        if !o.look.focus.is_empty() {
+            let (gone, part) = in_the_way(scenes[0], o)
+            if !gone.is_empty() {
+                let some: Vec<(str, u64)> = Vec.new()
+                for name in gone {
+                    some.push((name.clone(), 0))
+                }
+                notes = bleedner.text.cat6("\n--focus: left out ", bleedner.roblox.names_of(some), ", which hid ", (part * 100.0).round(), "% of it", if from.is_empty() { "" } else { bleedner.text.cat2(" from ", from.clone()) })
+                one.look.hidden = move gone
+            }
+        }
+        it.held = held.clone()
+        it.held.lo = lo
+        it.held.hi = hi
+        for s in 0..scenes.len() {
+            std.mem.swap(mut it.scene, mut scenes[s])
+            let names = it.scene.tex.len()
+            let made = seen(mut it, src, one, 0, 1, fps, mut sum)
+            give_back(mut it)
+            it.scene.tex.truncate(names)
+            std.mem.swap(mut it.scene, mut scenes[s])
+            let img = made?
+            let label = from.clone()
+            if s < o.look.times.len() {
+                bleedner.text.put3(mut label, if from.is_empty() { "" } else { " " }, bleedner.roblox.short(o.look.times[s], 3), "s")
+            }
+            if all.a.is_empty() && !img.a.is_empty() {
+                all.a = bleedner.math.filled(all.w * all.h, 0u8)
+            }
+            beside(mut all, img, cell % across * w, cell / across * h, if many > 1 { label.clone() } else { "" })
+            bleedner.text.put3(mut all.stats, if cell == 0 { "" } else { "\n" }, if label.is_empty() { "" } else { bleedner.text.cat2(label.clone(), ": ") }, img.stats.clone())
+            if s == 0 {
+                all.stats.push(notes)
+            }
+            cell += 1
+        }
+    }
+    if o.look.times.is_empty() {
+        std.mem.swap(mut it.scene, mut scenes[0])
+    } else {
+        it.scene = move first
+    }
+    .Ok(all)
+}
+
 /// Puts `img` into `all` at (x0, y0), with its name in the corner.
 fn beside(mut all: bleedner.render.Image, img: bleedner.render.Image, x0: u64, y0: u64, name: str) {
     // Dots of a letter are so large; the name has a dark field one dot wide round it.
     let dot = std.num.max(std.num.min(img.w, img.h) / 160, 1)
-    let (w, h) = ((name.len() * 6 + 1) * dot, 9 * dot)
+    let (w, h) = if name.is_empty() { (0u64, 0u64) } else { ((name.len() * 6 + 1) * dot, 9 * dot) }
     for y in 0..img.h {
         for x in 0..img.w {
             let from = y * img.w + x
@@ -2439,6 +2933,13 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
         .Ok(s) => bleedner.text.st(s),
         .Err(e) => return .Err(bleedner.text.st(e)),
     }
+    if o.look.any() && o.renders.is_empty() {
+        return .Err("--focus, --only, --clip, --times and --collision are for a picture: add --render f.png")
+    }
+    let o = o.clone()
+    if o.look.timed() && o.outs.is_empty() {
+        o.frames = 0
+    }
     let fps0 = if o.fps > 0 { o.fps } else { 30 }
     it.every = true
     let res = eval_loaded(mut it, src_text, o, 0.0, std.num.max(o.frames, 1), fps0)
@@ -2477,7 +2978,8 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
         }
         n = total
     }
-    let fine = allowed(o, n, fps, past)
+    let shots = if o.look.timed() { 1 } else { n }
+    let fine = allowed(o, if o.outs.is_empty() { shots } else { n }, fps, past)
     if fine is .Err(e) {
         // The line of the render() that said so.
         let at = it.scene.render.line
@@ -2492,6 +2994,10 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
             bound = true
         }
         pi += 1
+    }
+    let rigged = bound && !o.roblox.still && (n > 1 || !it.scene.clips.is_empty())
+    if o.look.any() {
+        o = settled(mut it, o, n, fps, rigged)?
     }
     if o.outs.is_empty() {
         // Nothing to write.
@@ -2596,6 +3102,9 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
     if !o.scene && !o.roblox.on && !o.outs.is_empty() {
         left_out(mut it.scene, chosen)
     }
+    if o.tally {
+        tallied(mut it, o, rigged, t0)
+    }
     // The report is about frame 0, the one that --out writes, so it comes before the renders.
     let spent = since_secs(t0)
     let found: Vec<str> = std.mem.take(mut it.scene.warn)
@@ -2681,7 +3190,7 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
     }
     let t1 = std.perf.now_ns()
     let extra = 0u64
-    if n > 1 && !o.renders.is_empty() {
+    if shots > 1 && !o.renders.is_empty() {
         // The box round all the film shows, from a few of its frames.
         let held = bleedner.lang.Held.new()
         // The highest that all of it is above in one of them.
@@ -2744,9 +3253,9 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
         it.held.lane = o.lane
         let card = bleedner.gpu.Gpu.wanted()
         if card || cores() >= 4 {
-            bleedner.gpu_film.frames(mut it, src_text, o, n, fps, card, extra, mut written)
+            bleedner.gpu_film.frames(mut it, src_text, o, shots, fps, card, extra, mut written)
         } else {
-            render_frames(mut it, src_text, o, n, fps, mut written)
+            render_frames(mut it, src_text, o, shots, fps, mut written)
         }
     }
     let total = (spent + since_secs(t1)) * 1000.0
@@ -2759,6 +3268,51 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
     }
 }
 
+fn tallied(mut it: bleedner.lang.Interp, o: Opts, rigged: bool, start: u64) needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs } {
+    let chosen: Vec<u64> = Vec.new()
+    for i in bleedner.roblox.shown(it.scene, o.scene) {
+        if !rigged || bleedner.mesh.Material.bound(it.scene.parts[i].1.mat.view()) {
+            chosen.push(i)
+        }
+    }
+    let (count, told) = (it.scene.parts.len(), it.scene.log.len())
+    let all = match coats(mut it.scene, chosen, start, mut bleedner.lang.Held.new(), mut it.assets) {
+        .Ok(all) => all,
+        .Err(_) => chosen.clone(),
+    }
+    let posed: Vec<(u64, bleedner.mesh.Mesh)> = Vec.new()
+    if rigged {
+        for i in all {
+            let m = it.scene.parts[i].1.clone()
+            if bleedner.mesh.Material.bind(m.mat.view()) is .Some(b) && b.mark == bleedner.rig.mark(m.verts, 0) {
+                let rest = m.clone()
+                bleedner.coat.unbend(mut rest, b)
+                if m.mat.view().form() is .Some(f) {
+                    rest.hold()
+                    rest.verts = f.base.clone()
+                    rest.drape(.None)
+                }
+                let none: Option<bleedner.rig.Bind> = .None
+                let mb = rest.mat.view_of_mut()
+                mb[0].swap_bind(mut none)
+                it.scene.parts[i].1 = move rest
+                posed.push((i, move m))
+            }
+        }
+    }
+    let (some, stuck) = bleedner.roblox.tally(it.scene, all, o.roblox, rigged)
+    for p in mut posed {
+        std.mem.swap(mut it.scene.parts[p.0].1, mut p.1)
+    }
+    it.scene.parts.truncate(count)
+    it.scene.log.truncate(told)
+    let line = bleedner.text.cat2("tris: ", bleedner.roblox.counts(some))
+    if stuck {
+        bleedner.text.put3(mut line, ", over --budget ", o.roblox.budget, ": with fewer, shapes would be lost")
+    }
+    it.scene.log.push(line)
+}
+
 /// The box round what a frame shows.
 @derive(Copy)
 struct Seen { lo: bleedner.math.V3, hi: bleedner.math.V3 }
@@ -2769,7 +3323,7 @@ fn box_at(mut it: bleedner.lang.Interp, src: str, o: Opts, k: u64, n: u64, fps: 
     let _ = eval_loaded(mut it, src, o, k.to_f64(), n, fps)
     let s = Seen { lo: bleedner.math.V3.splat(1e300), hi: bleedner.math.V3.splat(-1e300) }
     for i in 0..it.scene.parts.len() {
-        if !it.scene.parts[i].1.faces.is_empty() && (o.scene || it.scene.shown(it.scene.parts[i].0)) {
+        if !it.scene.parts[i].1.faces.is_empty() && (if o.look.only.is_empty() { o.scene || it.scene.shown(it.scene.parts[i].0) } else { o.look.only.contains(it.scene.parts[i].0) }) {
             let (lo, hi) = it.scene.parts[i].1.bbox()
             s.lo = s.lo.min(lo)
             s.hi = s.hi.max(hi)
@@ -3416,16 +3970,80 @@ fn load_mesh(data: Vec<u8>, stl: bool, mut f: bleedner.read.Loaded, mut m: bleed
     finish(mut m, 1.0, mut f.why)
 }
 
+@inline(never)
+fn fetch_kits(mut it: bleedner.lang.Interp, wanted: Vec<(str, u64)>, within: str) -> Result<(), str> needs { std.sys.Fs } {
+    let lost: Vec<(str, u64)> = Vec.new()
+    let why: Vec<str> = Vec.new()
+    for w in wanted {
+        let there = false
+        for k in it.kits {
+            there = there || k.path == w.0
+        }
+        if there {
+            continue
+        }
+        match read_kit(w.0, within) {
+            .Ok(text) => it.kits.push(bleedner.lang.Kit { path: w.0.clone(), text }),
+            .Err(e) => {
+                why.push(bleedner.text.cat4("line ", w.1 & (bleedner.lang.USED_FILE - 1), ": use: ", e))
+                lost.push((w.0.clone(), w.1))
+            },
+        }
+    }
+    if lost.is_empty() {
+        return .Ok(())
+    }
+    it.missing_assets = lost
+    it.errors = why
+    .Err(it.errors[0].clone())
+}
+
+@inline(never)
+fn read_kit(path: str, within: str) -> Result<str, str> needs { std.sys.Fs } {
+    if kind(path, READS) < 99 {
+        return .Err(bleedner.text.cat5("takes a script, and ", path.clone(), " is a model: load(\"", path.clone(), "\") reads it"))
+    }
+    let real = if within.is_empty() { path.clone() } else { bleedner.mcp.place_in(within, path)? }
+    let b: Result<std.bytes.Bytes, std.sys.IoError> = try { std.sys.Fs.read_regular_bounded(real, MOST_OF_A_KIT)? }
+    match b {
+        .Ok(b) => utf8(path, b.view_of().to_vec()),
+        .Err(e) if e.kind is .NotFound => .Err(bleedner.text.cat3("there is no file ", path.clone(), " (the path starts from the folder of the script that has the use)")),
+        .Err(e) => .Err(io_failed("reading ", path, e)),
+    }
+}
+
+const MOST_OF_A_KIT: u64 = 8u64 << 20
+
+fn eval_loaded(mut it: bleedner.lang.Interp, src: str, o: Opts, f: f64, n: u64, fps: u64) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs } {
+    let r = eval_files(mut it, src, o, f, n, fps)
+    if it.kits.is_empty() {
+        return r
+    }
+    for i in 0..it.errors.len() {
+        it.errors[i] = it.told(it.errors[i])
+    }
+    for i in 0..it.scene.warn.len() {
+        it.scene.warn[i] = it.told(it.scene.warn[i])
+    }
+    if r is .Err(e) { .Err(it.told(e)) } else { r }
+}
+
 /// Evaluates the script, reading mesh files it asks for into `it.assets` and rerunning until
 /// every requested mesh is loaded.
 @inline(never)
-fn eval_loaded(mut it: bleedner.lang.Interp, src: str, o: Opts, f: f64, n: u64, fps: u64) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs } {
+fn eval_files(mut it: bleedner.lang.Interp, src: str, o: Opts, f: f64, n: u64, fps: u64) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs } {
     give_back(mut it)
     let rounds = 0u64
     let lost = ""
     let res = eval_at(mut it, src, o, f, n, fps)
     while !it.missing_assets.is_empty() && rounds < 1000 {
         let wanted: Vec<(str, u64)> = std.mem.take(mut it.missing_assets)
+        if wanted[0].1 & bleedner.lang.USED_FILE != 0 {
+            fetch_kits(mut it, wanted, o.within)?
+            rounds += 1
+            res = eval_at(mut it, src, o, f, n, fps)
+            continue
+        }
         if fetch(wanted, mut it.assets, it.held.threads, true) is .Err(e) {
             if !it.every {
                 return .Err(e)

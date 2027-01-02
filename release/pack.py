@@ -14,6 +14,7 @@ import hashlib
 import io
 import os
 import re
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -64,7 +65,8 @@ def contents(name, program, kernels, mingw):
              ("START.txt", lines(text(f"release/start/{system}.txt").replace(b"VERSION", version().encode())), False),
              (f"LICENSE{end}", lines(text("LICENSE")), False),
              ("THIRD-PARTY.txt" if windows else "THIRD-PARTY.md", others, False),
-             ("MCP.md", text("docs/MCP.md"), False)]
+             ("MCP.md", text("docs/MCP.md"), False), ("SYNC.md", text("docs/SYNC.md"), False),
+             ("Bleedner.rbxmx", runpy.run_path(str(ROOT / "studio/build.py"))["plugin"]().encode(), False)]
     if kernels:
         files.append(("bleedner-gpu.kernels", for_macs() if name == "macos" else kernels.read_bytes(), False))
     files += [(f"examples/{p.name}", p.read_bytes(), False) for p in (ROOT / "examples/roblox").glob("*.pipe")]

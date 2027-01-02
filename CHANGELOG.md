@@ -1,5 +1,25 @@
 # Changelog
 
+## Not released yet
+
+- **Made for AI agents.** `bleedner mcp` has an `edit` tool: write a script once, then change a few lines, and each edit answers with the check and a picture.
+  `render` looks at one part up close, from inside a room, without a part, at a clip at chosen seconds and at the collision boxes. `check` and `export` count triangles against a
+  budget. More in [docs/MCP.md](docs/MCP.md).
+- **More of Python.** `xs[::-1]`, `x in (1,2)`, `f(*xs)`, `for n, (a, b) in enumerate(xs)`, `a & b`, and `_skin = mat(...)` for many parts. Values that nothing uses are no longer dropped in
+  silence, and a part that is inside out gets a warning.
+- **Click and drag in `bleedner view`.** Click a part, drag an arrow, and the `move()` in your script changes. Ctrl snaps, Ctrl+Z undoes, Ctrl+D copies a part
+  and Delete takes it away. More in [docs/VIEW.md](docs/VIEW.md).
+- **One face or one edge.** `faces(near=(0,-1,2))` and `edges(near=(0,-1,2))` pick what you mean by where it is, in `bevel`, `fillet` and `inset`. The new
+  `extrude()` pulls a face out or pushes it in.
+- **`--budget N`** keeps a Roblox export to about N triangles. Parts get simpler where it shows least.
+- **Collision boxes for thin parts far apart.** Two window panes in one long part get a box each. They used to share one that filled the space between them.
+- **`bleedner sync`** shows the model in Roblox Studio after each save, with the plugin in `studio/`. It has not run in Studio itself yet. More in
+  [docs/SYNC.md](docs/SYNC.md).
+- **Scripts that use scripts.** `use("kit.pipe")` brings in the functions, variables and parts of another file, so a team can share one kit. A `def` can have
+  steps now: `def post(h) = { w = h/8; box(w,w,h) }`.
+- **Rigged characters from other programs.** `skeleton("hero.glb")`, `clips("hero.glb")` and `load("hero.glb", parts=true) | bind(p)` keep the bones, weights and
+  clips of a file. More in [docs/MOTION.md](docs/MOTION.md).
+
 ## 1.2.0 (2 January 2027)
 
 The biggest one yet. Pictures look a lot better: smooth walls, clean edges, soft light and real materials. You can make animated characters now, also for Roblox. And animated

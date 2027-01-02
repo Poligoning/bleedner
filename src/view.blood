@@ -160,12 +160,22 @@ const GLIDE: f64 = 55.0
 const CLICK: f64 = 4.0
 const GRAB: f64 = 8.0
 const ARROW: f64 = 0.2
+const ARC: f64 = 0.7
+const KNOB: f64 = 1.25
+const FREE: u64 = 3
 const LEFT: u64 = 1
 const ESCAPE: u32 = 0x1b
 const REMOVE: u32 = 0x7f
+const ENTER: u32 = 0x0d
+const BACK: u32 = 0x08
+const KEYPAD: u32 = 0x4000_0000
 const CONTROL: u16 = 0xc0
 const OUTLINE: [f64; 3] = [255.0, 176.0, 64.0]
 const ARROWS: [[f64; 3]; 3] = [[226.0, 72.0, 62.0], [92.0, 186.0, 70.0], [72.0, 132.0, 240.0]]
+const DARK: [f64; 3] = [20.0, 20.0, 24.0]
+const SWATCHES: [str; 12] = ["#f2efe9", "#8c8f94", "#2b2d33", "#c8443c", "#e08a3c", "#e8c547", "#5a9e57", "#3f7fc4", "#7a5cb0", "#e8a0a8", "#f0c8a0", "#7d5230"]
+const SWATCH: f64 = 18.0
+const SWATCH_STEP: f64 = 24.0
 
 fn ms() -> f64 { std.perf.now_ns().to_f64() / 1e6 }
 
@@ -538,14 +548,51 @@ struct Done {
 }
 
 @derive(Copy)
-struct Press { x: f64, y: f64, far: bool }
+struct Press { x: f64, y: f64, far: bool, more: bool }
 
 @derive(Copy)
-struct Drag { axis: u64, base: bleedner.math.V3, grip: f64, pixel: f64, by: f64, digits: u64, far: bool }
+struct Drag { how: u64, axis: u64, keys: bool, base: bleedner.math.V3, frame: bleedner.math.Mat, from: (f64, f64), angle: f64, turned: f64, pixel: f64, by: bleedner.math.V3, digits: u64, far: bool }
+
+fn Drag.still(d: Drag) -> bleedner.math.V3 { bleedner.math.V3.splat(if d.how == bleedner.edit.SCALE { 1.0 } else { 0.0 }) }
+
+fn Drag.form(d: Drag) -> bleedner.math.Mat { bleedner.edit.form(d.how, d.by, d.base, d.frame) }
+
+fn Drag.spread(d: Drag, x: f64) -> bleedner.math.V3 {
+    if d.axis == FREE { bleedner.math.V3.splat(x) } else { d.still().add(bleedner.math.AXES[d.axis].mul(x - d.still().x)) }
+}
+
+fn Drag.told(d: Drag, typed: str, units: str) -> str {
+    let out: Vec<str> = Vec.new()
+    for k in 0..3u64 {
+        if d.axis == k || d.axis == FREE && (k == 0 || d.how == bleedner.edit.MOVE) {
+            let x = d.by.axis(k)
+            let sign = if x > 0.0 && d.how != bleedner.edit.SCALE { "+" } else { "" }
+            let much = if typed.is_empty() { "$sign${bleedner.edit.short(x, d.digits)}" } else { "${typed}_" }
+            out.push(if d.axis == FREE && d.how == bleedner.edit.SCALE { much } else { "${["x", "y", "z"][k]} $much" })
+        }
+    }
+    let what = std.text.join(out, " ")
+    if d.how == bleedner.edit.MOVE { "$what $units" } else if d.how == bleedner.edit.TURN { "$what degrees" } else { "$what times the size" }
+}
 
 struct Step { before: str, after: str }
 
-struct Sent { before: str, after: str, pick: str, place: Option<(bleedner.math.V3, bleedner.math.V3, f64)> }
+struct Place { name: str, verts: Vec<bleedner.math.V3>, by: f64 }
+
+struct Sent { before: str, after: str, pick: Vec<str>, places: Vec<Place>, hex: str }
+
+fn Place.off(p: Place, now: bleedner.mesh.Mesh) -> f64 {
+    let most = 0.0
+    if now.verts.len() == p.verts.len() {
+        for i in 0..p.verts.len() {
+            most = bleedner.math.fmax(most, now.verts[i].sub(p.verts[i]).len())
+        }
+        return most
+    }
+    let (lo, hi) = now.bbox()
+    let (a, b) = bleedner.mesh.extent(p.verts)
+    bleedner.math.fmax(lo.sub(a).len(), hi.sub(b).len())
+}
 
 struct View {
     path: str,
@@ -597,8 +644,17 @@ struct View {
     shift: bool,
     ctrl: bool,
     picked: str,
+    chosen: Vec<str>,
     line: u64,
     stuck: str,
+    middle: bleedner.math.V3,
+    frame: bleedner.math.Mat,
+    color: str,
+    no_color: str,
+    typed: str,
+    typing: bool,
+    placed: Vec<str>,
+    held: bleedner.math.Mat,
     press: Option<Press>,
     drag: Option<Drag>,
     sent: Option<Sent>,
@@ -1026,8 +1082,8 @@ fn View.loaded(mut v: View, move d: Done) needs { std.sys.Fs, std.sys.Stdio } {
         if v.boxes {
             v.want = v.want | 2
         }
-        let name = v.picked.clone()
-        v.look_at(name)
+        let names = v.chosen.clone()
+        v.look_at(names)
         v.dressed()
         v.tempo = Pace.new(v.tempo.feigned)
         v.scale = 0
@@ -1061,6 +1117,7 @@ fn View.dressed(mut v: View) {
         }
         v.model = .Some(move m)
     }
+    v.placed.clear()
     v.changed()
 }
 
@@ -1187,9 +1244,22 @@ fn View.take(mut v: View, e: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
         let bit = match e[24] { 1u8 => 1u64, 2u8 => 2, 3u8 => 4, _ => 0 }
         v.buttons = if kind == DOWN { v.buttons | bit } else { v.buttons & (7 ^ bit) }
         v.mouse = (float_at(e, 28), float_at(e, 32))
+        if v.by_keys() {
+            v.buttons = 0
+            if kind == DOWN && bit == LEFT {
+                v.drag_on()
+                v.keep()
+            } else if kind == DOWN {
+                v.drop_drag()
+            }
+            return
+        }
+        if kind == DOWN && v.typing {
+            v.stop_typing()
+        }
         if bit == LEFT && kind == DOWN {
-            v.press = if v.shift { .None } else { .Some(Press { x: v.mouse.0, y: v.mouse.1, far: false }) }
-            if v.press.is_some() {
+            v.press = .Some(Press { x: v.mouse.0, y: v.mouse.1, far: false, more: v.shift })
+            if !v.shift {
                 v.grab()
             }
         } else if bit == LEFT {
@@ -1203,7 +1273,7 @@ fn View.take(mut v: View, e: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
         // SDL says which are down as well: a button may have been let go outside of the window.
         v.buttons = v.buttons & (std.bytes.load_u32_le(e, 24) & 7).to_u64()
         if v.drag.is_some() {
-            if v.buttons & LEFT != 0 {
+            if v.by_keys() || v.buttons & LEFT != 0 {
                 v.drag_on()
             } else {
                 v.let_go()
@@ -1222,7 +1292,7 @@ fn View.take(mut v: View, e: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
             v.goal.turn(dx, dy)
         }
         if v.press is .Some(p) {
-            v.press = .Some(Press { x: p.x, y: p.y, far: p.far || away(p.x, p.y, to.0, to.1) >= CLICK })
+            v.press = .Some(Press { x: p.x, y: p.y, more: p.more, far: p.far || away(p.x, p.y, to.0, to.1) >= CLICK })
         }
         v.changed()
     } else if kind == WHEEL {
@@ -1252,14 +1322,17 @@ fn View.take(mut v: View, e: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-const HELP: str = "left button       turn\nmiddle, Shift     move\nwheel             nearer, farther\nC  script camera  F  all in view\nB  collision      G  figure, 5 studs\nP  path tracing   R  load again\nH  these lines    Q  end\nclick             pick a part\narrow, Ctrl       move it, in steps\nCtrl Z, Ctrl Y    undo, redo\nCtrl D, Delete    copy, remove it"
+const HELP: str = "left button       turn\nmiddle, Shift     move\nwheel             nearer, farther\nC  script camera  F  all in view\nB  collision      P  path tracing\nno part picked:   G  figure  R  load\nH  these lines    Q  end\nclick             pick a part\nShift click       pick more\nhandles, Ctrl     change it, in steps\nG R S             move, turn, scale it\nX Y Z, 1.5        axis, amount\nEnter, Esc        keep, drop\nK                 its colour\nCtrl Z, Ctrl Y    undo, redo\nCtrl D, Delete    copy, remove it"
 
 /// SDL has letters by their ASCII number.
 fn View.press(mut v: View, key: u32, shift: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let key = plain_key(key)
     if v.drag.is_some() {
-        if key == ESCAPE {
-            v.drop_drag()
-        }
+        v.steer(key)
+        return
+    }
+    if v.typing {
+        v.type_color(key, shift)
         return
     }
     if v.ctrl {
@@ -1280,7 +1353,11 @@ fn View.press(mut v: View, key: u32, shift: bool) needs { std.sys.Fs, std.sys.St
         }
     }
     match key {
-        ESCAPE if !v.picked.is_empty() => v.look_at(""),
+        ESCAPE if !v.picked.is_empty() => v.look_at(Vec.new()),
+        0x67u32 if !v.picked.is_empty() && !v.ctrl => v.begin(bleedner.edit.MOVE),
+        0x72u32 if !v.picked.is_empty() && !v.ctrl => v.begin(bleedner.edit.TURN),
+        0x73u32 if !v.picked.is_empty() && !v.ctrl => v.begin(bleedner.edit.SCALE),
+        0x6bu32 => v.start_typing(),
         REMOVE => v.remove(),
         0x71u32 | ESCAPE => { v.done = true },
         0x68u32 => {
@@ -1396,7 +1473,10 @@ fn View.notes(v: View, mut win: Window) -> bool {
     let s = if bad {
         if v.model.is_some() { "${v.wrong}\nThis is the last version that worked." } else { v.wrong.clone() }
     } else if v.drag is .Some(d) {
-        "${v.picked}: ${["x", "y", "z"][d.axis]} ${if d.by > 0.0 { "+" } else { "" }}${bleedner.edit.short(d.by, d.digits)} ${v.units()}"
+        let axes = if d.how == bleedner.edit.SCALE && v.chosen.len() > 1 { "" } else { "X Y Z: axis   " }
+        "${v.who()}: ${d.told(v.typed, v.units())}${if d.keys { "\n${axes}Enter: keep   Esc: drop" } else { "" }}"
+    } else if v.typing {
+        "Colour of ${v.who()}: #${v.typed}_\nSix digits, 0-9 and a-f   Enter: keep   Esc: drop"
     } else if v.since != 0.0 && now - v.since > 400.0 {
         "loading ..."
     } else if now < v.until {
@@ -1603,7 +1683,13 @@ fn View.put(mut v: View, mut win: Window, move rgb: Vec<u8>, w: u64, h: u64) -> 
     let painted: Vec<u8> = Vec.new()
     if v.marks() is .Some(marks) {
         painted = v.plain.clone()
-        marks.paint(mut painted, w, h, w.to_f64() * v.dense / v.w.to_f64(), v.drag)
+        let k = w.to_f64() * v.dense / v.w.to_f64()
+        marks.paint(mut painted, w, h, k, v.drag)
+        for i in 0..v.swatches() {
+            let (x, y) = swatch_place(i)
+            fill(mut painted, w, h, [(x - 1.0) * k, (y - 1.0) * k, (x + SWATCH + 1.0) * k, (y + SWATCH + 1.0) * k], DARK)
+            fill(mut painted, w, h, [x * k, y * k, (x + SWATCH) * k, (y + SWATCH) * k], bytes_of(if i == 0 { v.color } else { SWATCHES[i - 1] }))
+        }
     }
     if painted.is_empty() {
         win.put(v.plain, w, h)?
@@ -1673,7 +1759,33 @@ fn Eye.along(e: Eye, base: bleedner.math.V3, axis: bleedner.math.V3, x: f64, y: 
     if e.cam.ortho || way.dot(rel) + at * slant > 0.0 { .Some(at) } else { .None }
 }
 
-struct Marks { edges: Vec<([f64; 4], bool)>, arrows: Vec<Option<[f64; 4]>> }
+fn Eye.across(e: Eye, base: bleedner.math.V3, x: f64, y: f64) -> bleedner.math.V3 {
+    let (from, way) = e.ray(x, y)
+    from.add(way.mul(base.sub(from).dot(e.cam.fwd) / way.dot(e.cam.fwd)))
+}
+
+struct Marks { edges: Vec<([f64; 4], bool)>, arrows: Vec<Option<[f64; 4]>>, arcs: Vec<Vec<[f64; 4]>>, knobs: Vec<Option<[f64; 4]>> }
+
+fn swatch_place(i: u64) -> (f64, f64) { (12.0 + i.to_f64() * SWATCH_STEP + (if i > 0 { 8.0 } else { 0.0 }), 12.0) }
+
+fn bytes_of(hex: str) -> [f64; 3] {
+    let out = [0.0f64; 3]
+    for k in 0..3u64 {
+        let high = bleedner.lang.hexd(hex.byte(k * 2 + 1)) ?? 0
+        let low = bleedner.lang.hexd(hex.byte(k * 2 + 2)) ?? 0
+        out[k] = (high * 16 + low).to_f64()
+    }
+    out
+}
+
+fn fill(mut rgb: Vec<u8>, w: u64, h: u64, r: [f64; 4], color: [f64; 3]) {
+    let end = (std.num.min((r[2] + 0.5).to_u64(), w), std.num.min((r[3] + 0.5).to_u64(), h))
+    for y in (r[1] + 0.5).to_u64()..std.num.max(end.1, (r[1] + 0.5).to_u64()) {
+        for x in (r[0] + 0.5).to_u64()..std.num.max(end.0, (r[0] + 0.5).to_u64()) {
+            blend(mut rgb, (y * w + x) * 3, color, 1.0)
+        }
+    }
+}
 
 fn Model.find(m: Model, name: str) -> Option<u64> {
     for i in 0..m.names.len() {
@@ -1693,32 +1805,57 @@ fn View.marks(v: View) -> Option<Marks> {
         return .None
     }
     let .Some(m) = v.model else { return .None }
-    let .Some(i) = m.find(v.picked) else { return .None }
     let e = v.eye(m)
-    let (lo, hi) = m.parts[i].bbox()
-    let behind = 0u64
-    for k in 1..8u64 {
-        if e.deep(corner(lo, hi, k)) > e.deep(corner(lo, hi, behind)) {
-            behind = k
-        }
-    }
     let edges: Vec<([f64; 4], bool)> = Vec.new()
-    for k in 0..8u64 {
-        for bit in [1u64, 2, 4] {
-            if k & bit == 0 && e.line(corner(lo, hi, k), corner(lo, hi, k | bit)) is .Some(l) {
-                edges.push((l, k == behind || k | bit == behind))
+    for name in v.chosen {
+        let .Some(i) = m.find(name) else { continue }
+        let (lo, hi) = m.parts[i].bbox()
+        let behind = 0u64
+        for k in 1..8u64 {
+            if e.deep(corner(lo, hi, k)) > e.deep(corner(lo, hi, behind)) {
+                behind = k
+            }
+        }
+        for k in 0..8u64 {
+            for bit in [1u64, 2, 4] {
+                if k & bit == 0 && e.line(corner(lo, hi, k), corner(lo, hi, k | bit)) is .Some(l) {
+                    edges.push((l, k == behind || k | bit == behind))
+                }
             }
         }
     }
-    let arrows: Vec<Option<[f64; 4]>> = Vec.new()
-    if v.stuck.is_empty() {
-        let mid = lo.add(hi).mul(0.5)
-        let long = e.half(mid) * 2.0 * ARROW
-        for axis in bleedner.math.AXES {
-            arrows.push(if e.cam.ortho || e.deep(mid) > e.near { e.line(mid, mid.add(axis.mul(long))) } else { .None })
+    let out = Marks { edges, arrows: Vec.new(), arcs: Vec.new(), knobs: Vec.new() }
+    if !v.stuck.is_empty() {
+        return .Some(out)
+    }
+    let mid = if v.placed == v.chosen { v.held.point(v.middle) } else { v.middle }
+    let long = e.half(mid) * 2.0 * ARROW
+    let ahead = e.cam.ortho || e.deep(mid) > e.near
+    let how = if v.drag is .Some(d) { d.how } else { FREE }
+    for i in 0..3u64 {
+        let axis = bleedner.math.AXES[i]
+        if how == FREE || how == bleedner.edit.MOVE {
+            out.arrows.push(if ahead { e.line(mid, mid.add(axis.mul(long))) } else { .None })
+        }
+        if (how == FREE || how == bleedner.edit.TURN) && ahead {
+            let arc: Vec<[f64; 4]> = Vec.new()
+            let last = mid
+            for k in 0..9u64 {
+                let turn = bleedner.math.deg(15.0 + k.to_f64() * 7.5)
+                let at = bleedner.math.AXES[(i + 1) % 3].mul(bleedner.elementary.cos(turn)).add(bleedner.math.AXES[(i + 2) % 3].mul(bleedner.elementary.sin(turn)))
+                let next = mid.add(at.mul(long * ARC))
+                if k > 0 && e.line(last, next) is .Some(l) {
+                    arc.push(l)
+                }
+                last = next
+            }
+            out.arcs.push(arc)
+        }
+        if (how == FREE || how == bleedner.edit.SCALE) && v.chosen.len() == 1 {
+            out.knobs.push(if ahead { e.line(mid, mid.add(v.frame.vector(axis).mul(long * KNOB))) } else { .None })
         }
     }
-    .Some(Marks { edges, arrows })
+    .Some(out)
 }
 
 fn Marks.paint(m: Marks, mut rgb: Vec<u8>, w: u64, h: u64, k: f64, drag: Option<Drag>) {
@@ -1733,7 +1870,7 @@ fn Marks.paint(m: Marks, mut rgb: Vec<u8>, w: u64, h: u64, k: f64, drag: Option<
             if long < GRAB * 1.5 * k {
                 continue
             }
-            let strong = if drag is .Some(d) { if d.axis == i { 1.0 } else { 0.3 } } else { 1.0 }
+            let strong = strength(drag, i)
             let neck = 1.0 - 11.0 * k / long
             let shaft = [l[0], l[1], l[0] + (l[2] - l[0]) * neck, l[1] + (l[3] - l[1]) * neck]
             stroke(mut rgb, w, h, shaft, 5.0 * k, [20.0, 20.0, 24.0], strong * 0.5)
@@ -1741,6 +1878,25 @@ fn Marks.paint(m: Marks, mut rgb: Vec<u8>, w: u64, h: u64, k: f64, drag: Option<
             head(mut rgb, w, h, [shaft[2], shaft[3], l[2], l[3]], 5.5 * k, ARROWS[i], strong)
         }
     }
+    for i in 0..m.arcs.len() {
+        for part in m.arcs[i] {
+            stroke(mut rgb, w, h, in_pixels(part, size), 2.5 * k, ARROWS[i], strength(drag, i) * 0.9)
+        }
+    }
+    for i in 0..m.knobs.len() {
+        if m.knobs[i] is .Some(part) {
+            let l = in_pixels(part, size)
+            if away(l[0], l[1], l[2], l[3]) < GRAB * 1.5 * k {
+                continue
+            }
+            stroke(mut rgb, w, h, l, k, ARROWS[i], strength(drag, i) * 0.5)
+            stroke(mut rgb, w, h, [l[2] - 4.0 * k, l[3], l[2] + 4.0 * k, l[3]], 8.0 * k, ARROWS[i], strength(drag, i))
+        }
+    }
+}
+
+fn strength(drag: Option<Drag>, i: u64) -> f64 {
+    if drag is .Some(d) { if d.axis == i || d.axis == FREE { 1.0 } else { 0.3 } } else { 1.0 }
 }
 
 fn in_pixels(l: [f64; 4], size: (f64, f64)) -> [f64; 4] { [l[0] * size.0, l[1] * size.1, l[2] * size.0, l[3] * size.1] }
@@ -1798,9 +1954,13 @@ fn View.units(v: View) -> str {
     if v.model is .Some(m) { m.it.scene.units.clone() } else { "" }
 }
 
+fn View.who(v: View) -> str { if v.chosen.len() > 1 { "${v.chosen.len()} parts" } else { v.picked.clone() } }
+
 fn View.about(v: View) -> str {
     if v.picked.is_empty() {
         ""
+    } else if v.chosen.len() > 1 {
+        "${v.who()}: ${std.text.join(v.chosen, ", ")}${if v.stuck.is_empty() { "" } else { "\n${v.stuck}" }}"
     } else if v.line == 0 {
         v.stuck.clone()
     } else if v.stuck.is_empty() {
@@ -1810,25 +1970,92 @@ fn View.about(v: View) -> str {
     }
 }
 
-fn View.look_at(mut v: View, name: str) {
-    let line = 0u64
-    let stuck = ""
-    let there = false
-    if !name.is_empty() && v.model is .Some(m) && m.find(name) is .Some(i) {
-        there = true
-        stuck = bleedner.edit.stuck(m.src, name)
-        line = bleedner.edit.line_of(m.src, name)
+fn Model.means_another(m: Model, name: str) -> bool {
+    let last: Option<u64> = .None
+    for q in m.it.done {
+        if q.0 == name {
+            last = .Some(q.1)
+        }
+    }
+    let .Some(at) = last else { return false }
+    if !m.it.kits.is_empty() {
+        return true
+    }
+    match bleedner.lang.parse(m.src) {
+        .Ok(prog) => {
+            for i in at + 1..std.num.max(prog.len(), at + 1) {
+                if prog[i] is .Assign(w, _, _) && bleedner.text.same(w, name) {
+                    return false
+                }
+            }
+            true
+        },
+        .Err(_) => true,
+    }
+}
+
+fn View.look_at(mut v: View, names: Vec<str>) {
+    v.chosen.clear()
+    v.picked = ""
+    v.line = 0
+    v.stuck = ""
+    v.color = ""
+    v.no_color = ""
+    v.typing = false
+    v.frame = bleedner.math.Mat.ident()
+    v.repaint = true
+    let .Some(m) = v.model else { return }
+    let lo = bleedner.math.V3.splat(1e300)
+    let hi = bleedner.math.V3.splat(-1e300)
+    let nowhere = false
+    for name in names {
+        let .Some(i) = m.find(name) else { continue }
+        let stuck = bleedner.edit.stuck(m.src, name)
+        let line = bleedner.edit.line_of(m.src, name)
+        let color = bleedner.edit.color_now(m.src, name)
         if (m.it.marks.lookup_str(name) ?? 0) == 0 {
             line = 0
             stuck = bleedner.edit.why_no_line(m.src, name)
+            color = .Err(stuck.clone())
+        } else if m.means_another(name) {
+            stuck = "the script gives the name $name to something else too: take another name for that to change the part here"
         } else if stuck.is_empty() && m.parts[i].mat.view().bound() {
-            stuck = "bind() ties it to a skeleton: move that, or the pose"
+            stuck = if names.len() > 1 { "bind() ties $name to a skeleton: move that, or the pose" } else { "bind() ties it to a skeleton: move that, or the pose" }
         }
+        nowhere = nowhere || line == 0
+        v.line = if nowhere { 0 } else { line }
+        if v.stuck.is_empty() {
+            v.stuck = stuck
+        }
+        match color {
+            .Ok(hex) => { v.color = hex.clone() },
+            .Err(why) => {
+                if v.no_color.is_empty() {
+                    v.no_color = why.clone()
+                }
+            },
+        }
+        let (a, b) = m.it.scene.parts[m.from[i]].1.bbox()
+        lo = lo.min(a)
+        hi = hi.max(b)
+        v.chosen.push(name.clone())
+        v.picked = name.clone()
     }
-    v.picked = if there { name.clone() } else { "" }
-    v.line = line
-    v.stuck = stuck
-    v.repaint = true
+    v.middle = lo.add(hi).mul(0.5)
+    if v.chosen.len() == 1 && v.stuck.is_empty() && m.find(v.picked) is .Some(i) {
+        let placed = bleedner.edit.placed_by(m.src, v.picked)
+        let part = m.it.scene.parts[m.from[i]].1.verts.clone()
+        let back = bleedner.edit.inverse(placed)
+        for p in mut part {
+            p = back.point(p)
+        }
+        let (a, b) = bleedner.mesh.extent(part)
+        v.middle = placed.point(a.add(b).mul(0.5))
+        v.frame = bleedner.edit.own_axes(m.src, v.picked)
+    }
+    if !v.no_color.is_empty() {
+        v.color = ""
+    }
 }
 
 fn hit(p: bleedner.mesh.Mesh, from: bleedner.math.V3, way: bleedner.math.V3, most: f64) -> Option<f64> {
@@ -1876,7 +2103,7 @@ fn hit(p: bleedner.mesh.Mesh, from: bleedner.math.V3, way: bleedner.math.V3, mos
     best
 }
 
-fn View.pick(mut v: View) needs { std.sys.Stdio } {
+fn View.pick(mut v: View, more: bool) needs { std.sys.Stdio } {
     let name = ""
     if v.model is .Some(m) {
         let (x, y) = v.pointer()
@@ -1890,55 +2117,190 @@ fn View.pick(mut v: View) needs { std.sys.Stdio } {
         }
     }
     let was = v.picked.clone()
-    v.look_at(name)
-    if !name.is_empty() {
+    let names: Vec<str> = Vec.new()
+    if more {
+        if name.is_empty() {
+            return
+        }
+        names = v.chosen.clone()
+        if names.contains(name) {
+            names.retain { n => n != name }
+        } else {
+            names.push(name)
+        }
+    } else if !name.is_empty() {
+        names.push(name)
+    }
+    v.look_at(names)
+    if !v.picked.is_empty() {
         v.tell(v.about())
     } else if !was.is_empty() {
         v.until = 0.0
     }
 }
 
-fn View.grab(mut v: View) needs { std.sys.Stdio } {
+fn View.by_keys(v: View) -> bool { if v.drag is .Some(d) { d.keys } else { false } }
+
+fn beside(x: f64, y: f64, l: [f64; 4], from: f64) -> f64 {
+    let long = away(l[0], l[1], l[2], l[3])
+    let along = if long > 1e-9 { bleedner.math.clamp(((x - l[0]) * (l[2] - l[0]) + (y - l[1]) * (l[3] - l[1])) / (long * long), from, 1.0) } else { 0.0 }
+    away(x, y, l[0] + (l[2] - l[0]) * along, l[1] + (l[3] - l[1]) * along)
+}
+
+fn View.swatches(v: View) -> u64 { if v.color.is_empty() { 0 } else { SWATCHES.len() + 1 } }
+
+fn View.hold_nothing(mut v: View) {
+    v.press = .None
+    v.buttons = v.buttons & (7 ^ LEFT)
+}
+
+fn View.grab(mut v: View) needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(marks) = v.marks() else { return }
     let (x, y) = v.mouse
+    for i in 0..v.swatches() {
+        let (left, top) = swatch_place(i)
+        if x >= left && x < left + SWATCH && y >= top && y < top + SWATCH {
+            v.hold_nothing()
+            if i == 0 {
+                v.start_typing()
+            } else if v.can_edit() {
+                v.recolor(SWATCHES[i - 1])
+            }
+            return
+        }
+    }
     let size = (v.w.to_f64() / v.dense, v.h.to_f64() / v.dense)
     let best = GRAB
-    let axis = 3u64
+    let axis = FREE
+    let how = bleedner.edit.MOVE
     for i in 0..marks.arrows.len() {
         if marks.arrows[i] is .Some(part) {
             let l = in_pixels(part, size)
-            let long = away(l[0], l[1], l[2], l[3])
-            if long < GRAB * 1.5 {
+            if away(l[0], l[1], l[2], l[3]) < GRAB * 1.5 {
                 continue
             }
-            let along = bleedner.math.clamp(((x - l[0]) * (l[2] - l[0]) + (y - l[1]) * (l[3] - l[1])) / (long * long), 0.15, 1.0)
-            let off = away(x, y, l[0] + (l[2] - l[0]) * along, l[1] + (l[3] - l[1]) * along)
+            let off = beside(x, y, l, 0.15)
             if off < best {
                 best = off
                 axis = i
             }
         }
     }
-    if axis > 2 {
+    for i in 0..marks.arcs.len() {
+        for part in marks.arcs[i] {
+            let off = beside(x, y, in_pixels(part, size), 0.0)
+            if off < best {
+                best = off
+                axis = i
+                how = bleedner.edit.TURN
+            }
+        }
+    }
+    for i in 0..marks.knobs.len() {
+        if marks.knobs[i] is .Some(part) {
+            let l = in_pixels(part, size)
+            let off = away(x, y, l[2], l[3])
+            if off < best && away(l[0], l[1], l[2], l[3]) >= GRAB * 1.5 {
+                best = off
+                axis = i
+                how = bleedner.edit.SCALE
+            }
+        }
+    }
+    if axis == FREE {
         return
     }
     if v.sent.is_some() {
-        v.press = .None
-        v.buttons = v.buttons & (7 ^ LEFT)
+        v.hold_nothing()
         v.tell("the last change is still loading")
         return
     }
-    if v.model is .Some(m) && m.find(v.picked) is .Some(i) {
-        let e = v.eye(m)
-        let (lo, hi) = m.parts[i].bbox()
-        let base = lo.add(hi).mul(0.5)
-        let (px, py) = v.pointer()
-        if e.along(base, bleedner.math.AXES[axis], px, py) is .Some(grip) {
-            v.drag = .Some(Drag { axis, base, grip, pixel: e.half(base) * 2.0 / size.1, by: 0.0, digits: 0, far: false })
-        }
+    v.start(how, axis, false)
+}
+
+fn View.begin(mut v: View, how: u64) needs { std.sys.Stdio } {
+    if !v.can_change() {
+        return
     }
+    v.hold_nothing()
+    v.start(how, if how == bleedner.edit.TURN { 2 } else { FREE }, true)
+}
+
+fn View.start(mut v: View, how: u64, axis: u64, keys: bool) {
     v.goal = v.cam
     v.repaint = true
+    v.typed = ""
+    let .Some(m) = v.model else { return }
+    let e = v.eye(m)
+    let from = v.pointer()
+    let d = Drag { how, axis, keys, base: v.middle, frame: v.frame, from, angle: 0.0, turned: 0.0, pixel: e.half(v.middle) * 2.0 * v.dense / v.h.to_f64(), by: bleedner.math.V3.zero(), digits: 0, far: keys }
+    d.by = d.still()
+    d.angle = v.angle_at(e, d)
+    v.drag = .Some(d)
+}
+
+fn View.from_base(v: View, e: Eye, d: Drag, at: (f64, f64)) -> (f64, f64) {
+    let (x, y) = e.see(d.base)
+    ((at.0 - x) * v.w.to_f64() / v.dense, (y - at.1) * v.h.to_f64() / v.dense)
+}
+
+fn View.angle_at(v: View, e: Eye, d: Drag) -> f64 {
+    let (x, y) = v.from_base(e, d, v.pointer())
+    if x == 0.0 && y == 0.0 { d.angle } else { bleedner.elementary.atan2(y, x) }
+}
+
+fn View.steer(mut v: View, key: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    if key == ESCAPE {
+        v.drop_drag()
+        return
+    }
+    let .Some(d) = v.drag else { return }
+    let d = d
+    if !d.keys {
+        return
+    }
+    v.repaint = true
+    if key == ENTER {
+        v.drag_on()
+        v.keep()
+    } else if key >= 0x78u32 && key <= 0x7au32 {
+        let axis = (key - 0x78u32).to_u64()
+        if d.how != bleedner.edit.SCALE || v.chosen.len() == 1 {
+            d.axis = if d.axis == axis && d.how != bleedner.edit.TURN { FREE } else { axis }
+            if d.axis == FREE && d.how == bleedner.edit.MOVE {
+                v.typed = ""
+            }
+            v.drag = .Some(d)
+        }
+    } else if key == BACK {
+        v.typed = v.typed[0..std.num.max(v.typed.len(), 1) - 1].clone()
+    } else if key == 0x2du32 {
+        v.typed = if v.typed.starts_with("-") { v.typed[1..v.typed.len()].clone() } else { "-${v.typed}" }
+    } else if v.typed.len() < 12 && (key >= 0x30u32 && key <= 0x39u32 || key == 0x2eu32 && !v.typed.contains(".")) {
+        v.typed.push(std.text.from_utf8_lossy([key.to_u8()]))
+    }
+    if !v.typed.is_empty() && v.drag is .Some(d) && d.axis == FREE && d.how == bleedner.edit.MOVE {
+        let d = d
+        d.axis = 0
+        v.drag = .Some(d)
+    }
+}
+
+fn plain_key(key: u32) -> u32 {
+    if key == 0x2cu32 {
+        return 0x2eu32
+    }
+    if key < KEYPAD + 0x56u32 || key > KEYPAD + 0x63u32 {
+        return key
+    }
+    match key - KEYPAD {
+        0x56u32 => 0x2du32,
+        0x57u32 => 0x2bu32,
+        0x58u32 => ENTER,
+        0x62u32 => 0x30u32,
+        0x63u32 => 0x2eu32,
+        n => n - 0x28u32,
+    }
 }
 
 fn View.drag_on(mut v: View) {
@@ -1951,9 +2313,23 @@ fn View.drag_on(mut v: View) {
         }
         d.far = true
     }
+    let e = v.eye(m)
     let (x, y) = v.pointer()
-    if v.eye(m).along(d.base, bleedner.math.AXES[d.axis], x, y) is .Some(at) {
-        let by = bleedner.math.clamp(at - d.grip, -1e9, 1e9)
+    let old = d.by
+    if !v.typed.is_empty() {
+        d.digits = bleedner.edit.digits_of(v.typed)
+        d.by = d.spread(bleedner.math.clamp(bleedner.num.parse_f64(v.typed) ?? d.still().x, -1e9, 1e9))
+    } else if d.how == bleedner.edit.MOVE {
+        let by = d.by
+        if d.axis == FREE {
+            by = e.across(d.base, x, y).sub(e.across(d.base, d.from.0, d.from.1))
+        } else {
+            let axis = bleedner.math.AXES[d.axis]
+            by = bleedner.math.V3.zero()
+            if e.along(d.base, axis, d.from.0, d.from.1) is .Some(grip) && e.along(d.base, axis, x, y) is .Some(at) {
+                by = axis.mul(bleedner.math.clamp(at - grip, -1e9, 1e9))
+            }
+        }
         let k: f64 = 1.0
         d.digits = 0
         if v.ctrl {
@@ -1967,49 +2343,171 @@ fn View.drag_on(mut v: View) {
                 d.digits += 1
             }
         }
-        by = (by * k).round() / k
-        let old = d.by
-        d.by = by
-        v.drag = .Some(d)
-        if by != old {
-            v.place(bleedner.math.AXES[d.axis].mul(by))
+        d.by = bleedner.math.v3((by.x * k).round() / k, (by.y * k).round() / k, (by.z * k).round() / k)
+    } else if d.how == bleedner.edit.TURN {
+        let angle = v.angle_at(e, d)
+        let step = angle - d.angle
+        d.turned += step - (step / (2.0 * std.f64.PI)).round() * 2.0 * std.f64.PI
+        d.angle = angle
+        let axis = bleedner.math.AXES[d.axis]
+        let toward = if e.cam.ortho { -e.cam.fwd.dot(axis) } else { e.cam.pos.sub(d.base).dot(axis) }
+        let steps = if v.ctrl { 15.0 } else { 1.0 }
+        let turn = (d.turned * 180.0 / std.f64.PI / steps).round() * steps
+        d.digits = 0
+        d.by = axis.mul(if toward < 0.0 { -turn } else { turn })
+    } else {
+        let times = 1.0
+        if d.keys {
+            let (ax, ay) = v.from_base(e, d, d.from)
+            let (bx, by) = v.from_base(e, d, (x, y))
+            times = away(0.0, 0.0, bx, by) / bleedner.math.fmax(away(0.0, 0.0, ax, ay), 10.0)
+            if (x, y) == d.from {
+                times = 1.0
+            }
+        } else {
+            let axis = d.frame.vector(bleedner.math.AXES[d.axis])
+            if e.along(d.base, axis, d.from.0, d.from.1) is .Some(grip) && e.along(d.base, axis, x, y) is .Some(at) && grip > 0.0 {
+                times = at / grip
+            }
+        }
+        d.digits = if v.ctrl { 1 } else { 2 }
+        let k = if v.ctrl { 10.0 } else { 100.0 }
+        d.by = d.spread(bleedner.math.clamp((times * k).round() / k, 1.0 / k, 1000.0))
+    }
+    v.drag = .Some(d)
+    if d.by != old {
+        let empty = d.how == bleedner.edit.SCALE && (d.by.x == 0.0 || d.by.y == 0.0 || d.by.z == 0.0)
+        if d.by == d.still() || empty {
+            v.place(.None)
+        } else {
+            v.place(.Some(d.form()))
         }
     }
 }
 
-fn View.place(mut v: View, by: bleedner.math.V3) {
+fn View.place(mut v: View, form: Option<bleedner.math.Mat>) {
+    let turns = if v.drag is .Some(d) { d.how == bleedner.edit.TURN } else { false }
     if std.mem.replace(mut v.model, .None) is .Some(m) {
         let m = move m
-        if m.find(v.picked) is .Some(i) {
-            let k = m.from[i]
-            let part = m.it.scene.parts[k].1.clone()
-            if by != bleedner.math.V3.zero() {
-                part.transform(bleedner.math.Mat.translate(by))
+        for name in v.placed {
+            if m.find(name) is .Some(i) {
+                let part = m.it.scene.parts[m.from[i]].1.clone()
+                m.parts[i] = move part
             }
-            m.parts[i] = move part
+        }
+        v.placed.clear()
+        if form is .Some(f) {
+            for name in v.chosen {
+                if m.find(name) is .Some(i) {
+                    let part = m.it.scene.parts[m.from[i]].1.clone()
+                    if turns {
+                        part.turn(f)
+                    } else {
+                        part.transform(f)
+                    }
+                    m.parts[i] = move part
+                }
+            }
+            v.placed = v.chosen.clone()
+            v.held = f
         }
         v.model = .Some(move m)
     }
     v.changed()
 }
 
+fn View.tint(mut v: View, hex: str) {
+    v.place(.Some(bleedner.math.Mat.ident()))
+    let color = bleedner.lang.hex(hex) ?? bleedner.math.V3.zero()
+    if std.mem.replace(mut v.model, .None) is .Some(m) {
+        let m = move m
+        for name in v.placed {
+            if m.find(name) is .Some(i) {
+                let look = m.parts[i].mat.view_of_mut()
+                look[0].color = color
+            }
+        }
+        v.model = .Some(move m)
+    }
+}
+
+fn View.start_typing(mut v: View) needs { std.sys.Stdio } {
+    if !v.can_edit() {
+        return
+    }
+    if v.color.is_empty() {
+        v.tell(v.no_color)
+        return
+    }
+    v.typing = true
+    v.typed = ""
+}
+
+fn View.stop_typing(mut v: View) {
+    v.typing = false
+    v.typed = ""
+    v.place(.None)
+}
+
+fn View.type_color(mut v: View, key: u32, shift: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if key == ESCAPE {
+        v.stop_typing()
+    } else if key == ENTER {
+        if v.typed.len() == 6 {
+            let hex = "#${v.typed}"
+            v.typing = false
+            v.typed = ""
+            v.recolor(hex)
+        }
+    } else if key == BACK {
+        if v.typed.len() == 6 {
+            v.place(.None)
+        }
+        v.typed = v.typed[0..std.num.max(v.typed.len(), 1) - 1].clone()
+    } else if v.typed.len() < 6 && key < 128u32 && bleedner.lang.hexd(key.to_u8()).is_some() && !(shift && v.typed.is_empty() && key == 0x33u32) {
+        v.typed.push(std.text.from_utf8_lossy([key.to_u8()]))
+        if v.typed.len() == 6 {
+            let hex = "#${v.typed}"
+            v.tint(hex)
+        }
+    }
+}
+
+fn View.recolor(mut v: View, hex: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(m) = v.model else { return }
+    let before = m.src.clone()
+    let after = before.clone()
+    for name in v.chosen {
+        match bleedner.edit.recolored(after, name, hex) {
+            .Ok(text) => { after = text.clone() },
+            .Err(e) => {
+                v.tell(e)
+                v.place(.None)
+                return
+            },
+        }
+    }
+    if after == before {
+        v.place(.None)
+        return
+    }
+    v.tint(hex)
+    v.send(Sent { before, after, pick: v.chosen.clone(), places: Vec.new(), hex: hex.clone() })
+}
+
 fn View.drop_drag(mut v: View) needs { std.sys.Stdio } {
     v.drag = .None
-    v.press = .None
-    v.buttons = v.buttons & (7 ^ LEFT)
-    v.place(bleedner.math.V3.zero())
-    v.tell("${v.picked} stays where it was")
+    v.typed = ""
+    v.hold_nothing()
+    v.place(.None)
+    v.tell("${v.who()} ${if v.chosen.len() > 1 { "stay as they were" } else { "stays as it was" }}")
 }
 
 fn View.let_go(mut v: View) needs { std.sys.Fs, std.sys.Stdio } {
     let press = v.press
     v.press = .None
-    if v.drag is .Some(d) {
-        v.drag = .None
-        v.repaint = true
-        if d.by != 0.0 {
-            v.move_part(d)
-        }
+    if v.drag.is_some() {
+        v.keep()
     } else if press is .Some(p) {
         if p.far {
             return
@@ -2018,34 +2516,79 @@ fn View.let_go(mut v: View) needs { std.sys.Fs, std.sys.Stdio } {
         let dx = (p.x - v.mouse.0) / high
         let dy = (p.y - v.mouse.1) / high
         if dx != 0.0 || dy != 0.0 {
-            v.cam.turn(dx, dy)
-            v.goal.turn(dx, dy)
+            if p.more {
+                v.cam.pan(dx, dy)
+                v.goal.pan(dx, dy)
+            } else {
+                v.cam.turn(dx, dy)
+                v.goal.turn(dx, dy)
+            }
             v.changed()
         }
         v.mouse = (p.x, p.y)
-        v.pick()
+        v.pick(p.more)
     }
 }
 
-fn View.move_part(mut v: View, d: Drag) needs { std.sys.Fs, std.sys.Stdio } {
-    let by = bleedner.math.AXES[d.axis].mul(d.by)
-    let .Some(m) = v.model else { return }
-    let .Some(i) = m.find(v.picked) else { return }
-    let (lo, hi) = m.it.scene.parts[m.from[i]].1.bbox()
-    let before = m.src.clone()
-    let place: Option<(bleedner.math.V3, bleedner.math.V3, f64)> = .Some((lo.add(by), hi.add(by), d.by.abs() * 0.02 + hi.sub(lo).len() * 1e-6))
-    let name = v.picked.clone()
-    match bleedner.edit.moved(before, name, [by.x, by.y, by.z], d.digits) {
-        .Ok(after) => v.send(Sent { before, after, pick: name, place }),
-        .Err(e) => {
-            v.tell(e)
-            v.place(bleedner.math.V3.zero())
-        },
+fn View.keep(mut v: View) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(d) = v.drag else { return }
+    v.drag = .None
+    v.typed = ""
+    v.repaint = true
+    if d.how == bleedner.edit.SCALE && (d.by.x == 0.0 || d.by.y == 0.0 || d.by.z == 0.0) {
+        v.place(.None)
+        v.tell("0 times the size leaves nothing: type another number")
+    } else if d.by != d.still() {
+        v.reshape(d)
     }
+}
+
+fn View.reshape(mut v: View, d: Drag) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(m) = v.model else { return }
+    let before = m.src.clone()
+    let after = before.clone()
+    let form = d.form()
+    let places: Vec<Place> = Vec.new()
+    for name in v.chosen {
+        let .Some(i) = m.find(name) else { return }
+        let part: view bleedner.mesh.Mesh = m.it.scene.parts[m.from[i]].1
+        let (lo, hi) = part.bbox()
+        let size = hi.sub(lo).len()
+        let from = bleedner.edit.made_from(before, name, v.chosen)
+        let new: Result<str, str> = if from.is_empty() {
+            if d.how == bleedner.edit.MOVE {
+                bleedner.edit.moved(after, name, [d.by.x, d.by.y, d.by.z], d.digits)
+            } else {
+                bleedner.edit.reshaped(after, name, d.how, d.by, d.base, lo.add(hi).mul(0.5), size * 5e-4)
+            }
+        } else if d.how == bleedner.edit.MOVE && bleedner.edit.moves_along(before, name) {
+            .Ok(after.clone())
+        } else {
+            .Err("$name is made from $from and changes with it: choose only one of them")
+        }
+        match new {
+            .Ok(text) => { after = text.clone() },
+            .Err(e) => {
+                v.tell(e)
+                v.place(.None)
+                return
+            },
+        }
+        let verts = part.verts.clone()
+        for p in mut verts {
+            p = form.point(p)
+        }
+        places.push(Place { name: name.clone(), verts, by: if d.how == bleedner.edit.MOVE { d.by.len() * 0.02 + size * 1e-6 } else { size * 4e-3 } })
+    }
+    if after == before {
+        v.place(.None)
+        return
+    }
+    v.send(Sent { before, after, pick: v.chosen.clone(), places, hex: "" })
 }
 
 fn View.double(mut v: View) needs { std.sys.Fs, std.sys.Stdio } {
-    if !v.can_edit() {
+    if !v.can_change() {
         return
     }
     let .Some(m) = v.model else { return }
@@ -2054,23 +2597,32 @@ fn View.double(mut v: View) needs { std.sys.Fs, std.sys.Stdio } {
         taken.push(p.0.clone())
     }
     let before = m.src.clone()
-    match bleedner.edit.doubled(before, v.picked, taken) {
-        .Ok(r) => {
-            v.send(Sent { before, after: r.0.clone(), pick: r.1.clone(), place: .None })
-        },
-        .Err(e) => v.tell(e),
+    let after = before.clone()
+    let pick: Vec<str> = Vec.new()
+    for name in v.chosen {
+        match bleedner.edit.doubled(after, name, taken) {
+            .Ok(r) => {
+                after = r.0.clone()
+                pick.push(r.1.clone())
+            },
+            .Err(e) => {
+                v.tell(e)
+                return
+            },
+        }
     }
+    v.send(Sent { before, after, pick, places: Vec.new(), hex: "" })
 }
 
 fn View.remove(mut v: View) needs { std.sys.Fs, std.sys.Stdio } {
-    if !v.can_edit() {
+    if !v.can_change() {
         return
     }
     let .Some(m) = v.model else { return }
     let before = m.src.clone()
-    match bleedner.edit.removed(before, v.picked) {
+    match bleedner.edit.removed(before, v.chosen) {
         .Ok(after) => {
-            v.send(Sent { before, after, pick: "", place: .None })
+            v.send(Sent { before, after, pick: Vec.new(), places: Vec.new(), hex: "" })
         },
         .Err(e) => v.tell(e),
     }
@@ -2087,6 +2639,16 @@ fn View.can_edit(mut v: View) -> bool needs { std.sys.Stdio } {
         return true
     }
     false
+}
+
+fn View.can_change(mut v: View) -> bool needs { std.sys.Stdio } {
+    if !v.can_edit() {
+        return false
+    }
+    if !v.stuck.is_empty() {
+        v.tell(v.about())
+    }
+    v.stuck.is_empty()
 }
 
 fn View.write(mut v: View, before: str, after: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
@@ -2128,11 +2690,11 @@ fn View.go_back(mut v: View, ahead: bool) needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 fn View.arrived(mut v: View, src: str) needs { std.sys.Stdio } {
-    if v.drag.is_some() {
+    if v.drag.is_some() || v.typing {
         v.drag = .None
-        v.press = .None
-        v.buttons = v.buttons & (7 ^ LEFT)
-        v.tell("${v.path} was changed by something else, so ${v.picked} was not moved")
+        v.typing = false
+        v.hold_nothing()
+        v.tell("${v.path} was changed by something else, so this change was dropped")
     }
     if v.sent is .Some(s) && s.before != src {
         v.sent = .None
@@ -2145,14 +2707,15 @@ fn View.accept(mut v: View, m: Model) -> Result<i64, str> needs { std.sys.Fs } {
     if s.after != m.src {
         return .Err("")
     }
-    let found = m.find(s.pick)
-    if !s.pick.is_empty() && found.is_none() {
-        return .Err("${s.pick} is not there any more with that")
-    }
-    if s.place is .Some((lo, hi, by)) && found is .Some(i) {
-        let (a, b) = m.parts[i].bbox()
-        if a.sub(lo).len() > by || b.sub(hi).len() > by {
-            return .Err("${s.pick} does not go where it was dragged to, because something else in the script places it")
+    for name in s.pick {
+        let .Some(i) = m.find(name) else { return .Err("$name is not there any more with that") }
+        for p in s.places {
+            if p.name == name && p.off(m.parts[i]) > p.by {
+                return .Err("$name does not go where it was put, because something else in the script places it")
+            }
+        }
+        if bleedner.lang.hex(s.hex) is .Some(color) && m.parts[i].mat.view().color.sub(color).len() > 1e-6 {
+            return .Err("$name does not get that colour, because something else in the script gives it its look")
         }
     }
     let new = match bleedner.edit.replace(v.path, s.before, s.after) {
@@ -2162,7 +2725,7 @@ fn View.accept(mut v: View, m: Model) -> Result<i64, str> needs { std.sys.Fs } {
             return .Err(e.clone())
         },
     }
-    v.picked = s.pick.clone()
+    v.chosen = s.pick.clone()
     v.past.push(Step { before: s.before.clone(), after: s.after.clone() })
     v.ahead.clear()
     v.sent = .None
@@ -2174,7 +2737,7 @@ fn View.refuse(mut v: View, src: str, why: str) needs { std.sys.Stdio } {
     if ours {
         v.sent = .None
         v.want = v.want & 3
-        v.place(bleedner.math.V3.zero())
+        v.place(.None)
         v.tell("$why. The script is as it was.")
     }
 }
@@ -2249,7 +2812,7 @@ fn View.play_line(mut v: View, win: Window, line: str) -> Until needs { bleedner
         "down" => { e = .Some(made(DOWN, [(24u64, f[0].to_u32() | 0x100u32), (28u64, bits[1]), (32u64, bits[2])])) },
         "up" => { e = .Some(made(UP, [(24u64, f[0].to_u32()), (28u64, bits[1]), (32u64, bits[2])])) },
         "wheel" => { e = .Some(made(WHEEL, [(28u64, bits[0]), (36u64, bits[1]), (40u64, bits[2])])) },
-        "key" => { e = .Some(made(if f[2] > 0.0 { KEY + 1 } else { KEY }, [(28u64, if q.len() > 1 && !q[1].is_empty() { q[1].byte(0).to_u32() } else { 0u32 }), (32u64, f[1].to_u32())])) },
+        "key" => { e = .Some(made(if f[2] > 0.0 { KEY + 1 } else { KEY }, [(28u64, if q.len() > 1 && !q[1].is_empty() { (if q[1].len() > 1 { bleedner.text.parse_usize(q[1]) ?? 0 } else { q[1].byte(0).to_u64() }).to_u32() } else { 0u32 }), (32u64, f[1].to_u32())])) },
         "close" => { e = .Some(made(CLOSE, [])) },
         "size" => {
             let _ = Sdl.resize(far_name(win.lib, "SDL_SetWindowSize"), win.window, f[0].to_i32(), f[1].to_i32())
@@ -2263,7 +2826,7 @@ fn View.play_line(mut v: View, win: Window, line: str) -> Until needs { bleedner
             let p = v.cam.pos()
             let t = v.cam.target
             let (parts, boxes) = if v.model is .Some(m) { (m.parts.len(), m.boxes) } else { (0u64, 0u64) }
-            say("{\"pos\":[${p.x},${p.y},${p.z}],\"target\":[${t.x},${t.y},${t.z}],\"dist\":${v.cam.dist},\"w\":${v.lw},\"h\":${v.lh},\"window\":[${v.w},${v.h}],\"spp\":${v.spp},\"frames\":${v.frames},\"ms\":${v.took},\"scale\":${v.scale},\"card\":${v.card},\"parts\":$parts,\"boxes\":$boxes,\"picked\":${bleedner.text.cat2(bleedner.text.quoted(v.picked, true), "")},\"arrows\":${v.arrows_told()},\"shown\":${bleedner.text.cat2(bleedner.text.quoted(win.note, true), "")},\"wrong\":${bleedner.text.cat2(bleedner.text.quoted(v.wrong, true), "")},\"title\":${bleedner.text.cat2(bleedner.text.quoted(v.title(), true), "")}}")
+            say("{\"pos\":[${p.x},${p.y},${p.z}],\"target\":[${t.x},${t.y},${t.z}],\"dist\":${v.cam.dist},\"w\":${v.lw},\"h\":${v.lh},\"window\":[${v.w},${v.h}],\"spp\":${v.spp},\"frames\":${v.frames},\"ms\":${v.took},\"scale\":${v.scale},\"card\":${v.card},\"parts\":$parts,\"boxes\":$boxes,\"picked\":${bleedner.text.cat2(bleedner.text.quoted(v.picked, true), "")},\"arrows\":${v.arrows_told()},${v.handles_told()},\"shown\":${bleedner.text.cat2(bleedner.text.quoted(win.note, true), "")},\"wrong\":${bleedner.text.cat2(bleedner.text.quoted(v.wrong, true), "")},\"title\":${bleedner.text.cat2(bleedner.text.quoted(v.title(), true), "")}}")
         },
         _ => std.sys.Stdio.eprintln("view: no such line: $line"),
     }
@@ -2289,12 +2852,39 @@ fn View.arrows_told(v: View) -> str {
     "[${std.text.join(out, ",")}]"
 }
 
+fn View.handles_told(v: View) -> str {
+    let (arcs, knobs, chosen, swatches): (Vec<str>, Vec<str>, Vec<str>, Vec<str>) = (Vec.new(), Vec.new(), Vec.new(), Vec.new())
+    let size = (v.w.to_f64() / v.dense, v.h.to_f64() / v.dense)
+    if v.marks() is .Some(marks) {
+        for arc in marks.arcs {
+            if arc.len() > 4 {
+                let l = in_pixels(arc[4], size)
+                arcs.push("[${l[0]},${l[1]}]")
+            }
+        }
+        for a in marks.knobs {
+            if a is .Some(part) {
+                let l = in_pixels(part, size)
+                knobs.push("[${l[0]},${l[1]},${l[2]},${l[3]}]")
+            }
+        }
+    }
+    for name in v.chosen {
+        chosen.push(bleedner.text.cat2(bleedner.text.quoted(name, true), ""))
+    }
+    for i in 0..v.swatches() {
+        let (x, y) = swatch_place(i)
+        swatches.push("[${x + SWATCH * 0.5},${y + SWATCH * 0.5},\"${if i == 0 { v.color } else { SWATCHES[i - 1] }}\"]")
+    }
+    "\"arcs\":[${std.text.join(arcs, ",")}],\"knobs\":[${std.text.join(knobs, ",")}],\"chosen\":[${std.text.join(chosen, ",")}],\"swatches\":[${std.text.join(swatches, ",")}]"
+}
+
 fn say(s: str) needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out("$s\n")? } catch { std.sys.IoError { .. } => () }
 }
 
 /// `bleedner view`: the arguments after it.
-pub fn run(args: Vec<str>) -> u8 needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, Sdl, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, Sdl, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     match watch(args) {
         .Ok(_) => 0,
         .Err(e) => {
@@ -2304,7 +2894,7 @@ pub fn run(args: Vec<str>) -> u8 needs { bleedner.gpu.C, bleedner.gpu.Card, blee
     }
 }
 
-fn watch(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, Sdl, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+fn watch(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, Sdl, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args.contains("--cpu") || args.contains("--device") || bleedner.gpu.MAC && !args.contains("--gpu") {
         return watch_on(args)
     }
@@ -2318,7 +2908,7 @@ fn watch(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu
     }
 }
 
-fn watch_on(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, Sdl, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+fn watch_on(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, Sdl, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let some: Vec<str> = ["bleedner", "view"]
     let play = false
     let chosen = false
@@ -2335,6 +2925,7 @@ fn watch_on(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.
         some.push(a.clone())
     }
     let o = bleedner.cli.parse_opts(some, 2)?
+    o.fonts = bleedner.font.folders()
     if o.scripts.len() != 1 || o.script == "-" || !o.outs.is_empty() || !o.renders.is_empty() {
         return .Err("bleedner view takes one script, for example: bleedner view chair.pipe")
     }
@@ -2364,7 +2955,7 @@ fn watch_on(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.
         }
     }
     let zero = Orbit.from(bleedner.math.v3(3.0, -4.0, 3.0), bleedner.math.V3.zero(), 40.0, false)
-    let v = View { path: o.script.clone(), o, model: .None, wrong: "", cam: zero, goal: zero, glided: 0.0, files: Vec.new(), when: Vec.new(), next: 0.0, fresh: Vec.new(), hush: false, id: 0, since: 0.0, want: 1, cover: .None, note: "", until: 0.0, named: "", boxes: false, figure: false, card: !cpu, w: 0, h: 0, dense: 1.0, scale: 0, tempo: Pace.new((0.0, 0.0)), began: 0.0, dirty: true, moved: 0.0, full: false, mouse: (0.0, 0.0), buttons: 0, shift: false, ctrl: false, picked: "", line: 0, stuck: "", press: .None, drag: .None, sent: .None, past: Vec.new(), ahead: Vec.new(), done: false, shown: false, drawer: !cpu, sums: Vec.new(), spp: 0, pieces: 0, each: 1, drawn: Vec.new(), plain: Vec.new(), repaint: false, trace: true, play, last: Vec.new(), lw: 0, lh: 0, took: 0.0, frames: 0 }
+    let v = View { path: o.script.clone(), o, model: .None, wrong: "", cam: zero, goal: zero, glided: 0.0, files: Vec.new(), when: Vec.new(), next: 0.0, fresh: Vec.new(), hush: false, id: 0, since: 0.0, want: 1, cover: .None, note: "", until: 0.0, named: "", boxes: false, figure: false, card: !cpu, w: 0, h: 0, dense: 1.0, scale: 0, tempo: Pace.new((0.0, 0.0)), began: 0.0, dirty: true, moved: 0.0, full: false, mouse: (0.0, 0.0), buttons: 0, shift: false, ctrl: false, picked: "", chosen: Vec.new(), line: 0, stuck: "", middle: bleedner.math.V3.zero(), frame: bleedner.math.Mat.ident(), color: "", no_color: "", typed: "", typing: false, placed: Vec.new(), held: bleedner.math.Mat.ident(), press: .None, drag: .None, sent: .None, past: Vec.new(), ahead: Vec.new(), done: false, shown: false, drawer: !cpu, sums: Vec.new(), spp: 0, pieces: 0, each: 1, drawn: Vec.new(), plain: Vec.new(), repaint: false, trace: true, play, last: Vec.new(), lw: 0, lh: 0, took: 0.0, frames: 0 }
     // The size of a picture is the window's.
     v.o.size = (0u64, 0u64)
     let (pw, ph, dense) = win.pixels()

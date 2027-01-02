@@ -9,6 +9,16 @@
   silence, and a part that is inside out gets a warning.
 - **Click and drag in `bleedner view`.** Click a part, drag an arrow, and the `move()` in your script changes. Ctrl snaps, Ctrl+Z undoes, Ctrl+D copies a part
   and Delete takes it away. More in [docs/VIEW.md](docs/VIEW.md).
+- **Compare with a picture.** `bleedner render --reference art.png` puts your model next to the picture and over it, and says how much of the shape
+  matches, where it is too wide or too narrow, and which colours the picture has.
+- **Sculpting.** `pull`, `inflate`, `pinch`, `flatten`, `relax` and `stretch` change a soft area of a part, on both sides at once if you like.
+- **Paint in one place.** `paint()` puts a spot, a line, a gradient or a picture at a place of a part, without UVs: blush, eyes, a logo. Roblox exports have it too.
+- **Take a model apart.** `clean()` mends a loaded mesh, `split()` gives its pieces and `take()` keeps or removes what you point at.
+- **FBX files.** `load("hero.fbx")` reads meshes, materials and pictures. Skeletons and clips work as from a `.glb`.
+- **Warnings about what looks wrong.** Parts that float, flicker, are hidden or too thin, and skin that tears in a clip.
+- **Japanese and other fonts.** `text3d(font=)` reads `.otf` and `.ttc` files too and finds fonts of your system by file name.
+- **More in `bleedner view`.** Turn, scale, type numbers, pick several parts and change colours.
+- **`a, b = b, a`** and other lists of names on the left of `=`.
 - **One face or one edge.** `faces(near=(0,-1,2))` and `edges(near=(0,-1,2))` pick what you mean by where it is, in `bevel`, `fillet` and `inset`. The new
   `extrude()` pulls a face out or pushes it in.
 - **`--budget N`** keeps a Roblox export to about N triangles. Parts get simpler where it shows least.

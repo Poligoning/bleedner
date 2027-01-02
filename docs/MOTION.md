@@ -12,9 +12,9 @@
 To go from one to the next, mix them: `keys(t, [(1, cycle(rig,"walk")), (1.3, cycle(rig,"idle"))])`. A game engine does the same between two clips.
 
 ## Movement from files
-`p = motion(rig, "run.bvh")` puts the movement in a `.bvh`, `.glb` or `.gltf` file on your skeleton. Files may have another size, another rest pose and
+`p = motion(rig, "run.bvh")` puts the movement in a `.bvh`, `.glb`, `.gltf` or `.fbx` file on your skeleton. Files may have another size, another rest pose and
 other names: those of Mixamo, Unreal, Unity, VRM and of the CMU recordings are known. If a joint is not found, a warning lists the names in the file,
-and `map=[("arm_l", "its name")]` says which it is. `.fbx` is not read: convert it first, or take the `.glb` where there is one.
+and `map=[("arm_l", "its name")]` says which it is. `.fbx` works in the same way, from FBX 7 on.
 
     clips("idle", run="run.bvh")
     p = motion(rig, "run.bvh", loop=true) if clip=="run" else cycle(rig, clip)
@@ -23,7 +23,7 @@ It stays on the spot unless you say `travel=true`. Fingers are one bone here, so
 Check the licence of a file before you put it in a game.
 
 ## A rigged character from another program
-A `.glb` or `.gltf` with a skeleton, from Blender or Mixamo for example, keeps its own bones, weights and clips with these four lines:
+A `.glb`, `.gltf` or `.fbx` with a skeleton, from Blender or Mixamo for example, keeps its own bones, weights and clips with these four lines:
 
     clips("hero.glb")
     rig = skeleton("hero.glb")

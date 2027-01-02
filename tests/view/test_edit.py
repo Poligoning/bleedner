@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from test_view import BLEEDNER, CARD, LAMPS, PARTS, ROOMY, SCENE, VIA, View, apart
 
 CONTROL, SHIFT, ESCAPE, REMOVE = 64, 1, "\x1b", "\x7f"
+ENTER, BACK = 13, "08"
 STILL = 'camera((3,-4,2.5), (0.3,0,0.4), fov=35)\n'
 LAMP = 'light("area", at=(2,-3,4), look=(0,0,0), size=1, power=200)\n'
 
@@ -495,6 +496,348 @@ class Edit(unittest.TestCase):
             self.assertLess(np.abs(p[int(y) - 1:int(y) + 2, int(x) - 1:int(x) + 2] - at).sum(axis=2).min(), 12)
         t = v.state(f"key {ESCAPE}", "wait 30")
         self.assertGreaterEqual(t["spp"], s["spp"])
+
+    def keys(self, v, *names):
+        return v.state(*(f"key {k}" for k in names), "wait 60", "drawn")
+
+    def more(self, v, point):
+        x, y = seen(v.state(), point)
+        return v.state("key \x01 1", f"down 1 {x} {y}", f"up 1 {x} {y}", "key \x01 0 1", "wait 30", "drawn")
+
+    def pull(self, v, start, end, *held):
+        (x, y), (p, q) = start, end
+        path = [f"motion {x + (p - x) * k / 6} {y + (q - y) * k / 6} 1" for k in range(1, 7)]
+        return v.state(f"down 1 {x} {y}", *held, *path, f"up 1 {p} {q}", "key x 0 1", "wait 60", "drawn")
+
+    def line(self, v, n=0):
+        return v.file.read_text().split("\n")[n]
+
+    def test_a_turn_by_keys(self):
+        v = self.view(SCENE)
+        self.click(v, (0, 0, 0.5))
+        s = v.state("key r", "key 3", "key 0", "wait 30", "drawn")
+        self.assertIn("a: z 30_ degrees", s["shown"])
+        self.assertEqual(v.file.read_text(), SCENE)
+        s = self.keys(v, ENTER)
+        first = SCENE.replace("(0.8,0.2,0.1))\n", "(0.8,0.2,0.1)) | rot(0,0,30)\n")
+        self.assertEqual((v.file.read_text(), s["picked"], s["wrong"]), (first, "a", ""))
+        half = (math.cos(math.radians(30)) + math.sin(math.radians(30))) / 2
+        self.near(self.boxes(v)["a"][1], (half, half, 1))
+        self.keys(v, "r", 1073741910, 1073741913, 1073741917, 1073741912)
+        self.assertEqual(v.file.read_text(), first.replace("rot(0,0,30)", "rot(0,0,15)"))
+        self.keys(v, "r", "x", 9, 0, ENTER)
+        self.assertEqual(v.file.read_text().count("rot("), 1)
+        self.near(self.boxes(v)["a"][0][2], 0.5 - (math.cos(math.radians(15)) + math.sin(math.radians(15))) / 2, 1e-3)
+        for _ in range(3):
+            v.state("key z 64", "wait 60", "drawn")
+        self.assertEqual(v.file.read_text(), SCENE)
+
+    def test_a_turn_is_about_the_middle_of_the_part(self):
+        for what, old, new in (
+            ("made elsewhere", "box(1, at=(0.6,0,0.5))", "box(1, at=(0.6,0,0.5)) | rot(0,0,45, origin=(0.6,0,0.5))"),
+            ("moved there", "box(1) | move(0.6,0,0.5)", "box(1) | rot(0,0,45) | move(0.6,0,0.5)"),
+            ("turned and moved", "box(1) | rot(0,0,15) | move(0.6,0,0.5)", "box(1) | rot(0,0,60) | move(0.6,0,0.5)"),
+            ("not in its own middle", "box(1, at=(1,0,0)) | rot(0,0,90) | move(0.6,-1,0.5)", "box(1, at=(1,0,0)) | rot(0,0,135) | move("),
+        ):
+            with self.subTest(what):
+                v = self.view(f"a = {old}\n" + LAMP + STILL)
+                lo, hi = self.boxes(v)["a"]
+                s = self.click(v, (lo + hi) / 2)
+                self.assertEqual(s["picked"], "a")
+                t = self.keys(v, "r", 4, 5, ENTER)
+                self.assertTrue(self.line(v).startswith("a = " + new), (self.line(v), t["shown"]))
+                at, to = self.boxes(v)["a"]
+                self.near((at + to) / 2, (lo + hi) / 2, 2e-3)
+                v.close_all()
+
+    def test_a_size_by_keys(self):
+        v = self.view(SCENE)
+        old = self.boxes(v)["a"]
+        self.click(v, (0, 0, 0.5))
+        self.keys(v, "s", 2, ENTER)
+        self.assertTrue(self.line(v).endswith(" | scale(2, origin=(0,0,0.5))"), self.line(v))
+        self.near(self.boxes(v)["a"][0], (-1, -1, -0.5))
+        self.keys(v, "s", "x", 0, ".", 5, ENTER)
+        self.assertTrue(self.line(v).endswith(" | scale(1,2,2, origin=(0,0,0.5))"), self.line(v))
+        self.near(self.boxes(v)["a"][1], (0.5, 1, 1.5))
+        v.state("key z 64", "wait 60", "key z 64", "wait 60", "drawn")
+        self.assertEqual(v.file.read_text(), SCENE)
+        s = self.keys(v, "s", 0, ENTER)
+        self.assertIn("type another number", s["shown"].replace("\n", " "))
+        self.assertEqual(v.file.read_text(), SCENE)
+        self.near(self.boxes(v)["a"], old)
+
+    def test_a_turned_part_grows_along_itself(self):
+        v = self.view("a = box(1,0.5,0.5) | rot(0,0,45) | move(0,0,0.5)\n" + LAMP + STILL)
+        self.click(v, (0, 0, 0.5))
+        s = self.keys(v, "s", "x", 2, ENTER)
+        self.assertEqual(self.line(v), "a = box(1,0.5,0.5) | scale(2,1,1) | rot(0,0,45) | move(0,0,0.5)", s["shown"])
+
+    def test_a_move_by_keys(self):
+        v = self.view(SCENE)
+        self.click(v, (0, 0, 0.5))
+        s = v.state("key g", "key z", "key 1", "key 2", f"key {BACK}", "key .", "key 5", "wait 30", "drawn")
+        self.assertIn("a: z 1.5_ m", s["shown"])
+        self.keys(v, ENTER)
+        self.assertTrue(self.line(v).endswith(" | move(0,0,1.5)"), self.line(v))
+        v.state("motion 200 200 0", "key g", "motion 240 190 0", "wait 30", "down 1 240 190", "up 1 240 190", "wait 60", "drawn")
+        self.assertEqual(self.line(v).count("move("), 1)
+        self.assertFalse(self.line(v).endswith("move(0,0,1.5)"))
+
+    def test_escape_and_a_right_click_drop_it(self):
+        v = self.view(SCENE)
+        s = self.click(v, (0, 0, 0.5))
+        still = v.shot()
+        for name in "grs":
+            for drop in ([f"key {ESCAPE}"], ["down 3 300 200", "up 3 300 200"]):
+                with self.subTest(name + drop[0][:4]):
+                    v.state("motion 400 250 0", f"key {name}", "motion 460 220 0", "wait 30", "drawn")
+                    self.assertGreater(apart(v.shot(), still), 0.3)
+                    t = v.state(*drop, "wait 30", "drawn")
+                    self.assertEqual((t["picked"], t["arrows"], t["pos"]), ("a", s["arrows"], s["pos"]))
+                    self.assertIn("stays as it was", t["shown"])
+                    self.assertEqual(apart(v.shot("wait 2600", "drawn"), still), 0)
+        self.assertEqual(v.file.read_text(), SCENE)
+
+    def test_steps_of_15_degrees_and_a_tenth(self):
+        v = self.view(SCENE)
+        s = self.click(v, (0, 0, 0.5))
+        x, y = s["arrows"][0][:2]
+        v.state(f"motion {x + 100} {y} 0", "key r", "key \x01 64", f"motion {x + 90} {y - 40} 0", f"motion {x + 60} {y - 75} 0", f"down 1 {x + 60} {y - 75}", f"up 1 {x + 60} {y - 75}", "key \x01 0 1", "wait 60", "drawn")
+        self.assertRegex(self.line(v), r" \| rot\(0,0,(45|60)\)$")
+        v.state("key z 64", "wait 60", "drawn")
+        v.state(f"motion {x + 100} {y} 0", "key s", "key \x01 64", f"motion {x + 143} {y} 0", f"down 1 {x + 143} {y}", f"up 1 {x + 143} {y}", "key \x01 0 1", "wait 60", "drawn")
+        self.assertIn(" | scale(1.4, origin=(0,0,0.5))", self.line(v))
+
+    def test_handles(self):
+        v = self.view(SCENE)
+        s = self.click(v, (0, 0, 0.5))
+        self.assertEqual((len(s["arcs"]), len(s["knobs"])), (3, 3))
+        mid = np.array(s["arrows"][0][:2])
+        at = np.array(s["arcs"][2])
+        side = (at - mid)[::-1] * (1, -1)
+        self.pull(v, at, at + side * 0.8)
+        turn = float(self.line(v).split(" | rot(0,0,")[1].rstrip(")"))
+        self.assertGreater(turn, 15)
+        v.state("key z 64", "wait 60", "drawn")
+        x0, y0, x1, y1 = s["knobs"][2]
+        self.pull(v, (x1, y1), (x1 + (x1 - x0) * 0.5, y1 + (y1 - y0) * 0.5))
+        times = self.line(v).split(" | scale(1,1,")[1].split(",")[0]
+        self.assertAlmostEqual(float(times), 1.5, delta=0.12)
+        self.assertLessEqual(len(times), 4)
+        self.near(np.mean(self.boxes(v)["a"], axis=0), (0, 0, 0.5))
+
+    def test_several_parts_are_one_step(self):
+        v = self.view(SCENE)
+        old = self.boxes(v)
+        self.click(v, (0, 0, 0.5))
+        s = self.more(v, (1.2, 0, 0.3))
+        self.assertEqual((s["chosen"], s["knobs"]), (["a", "b"], []))
+        self.assertIn("2 parts: a, b", s["shown"])
+        self.keys(v, "g", "y", "-", 1, ENTER)
+        new = self.boxes(v)
+        for name in "ab":
+            self.near(new[name], np.add(old[name], (0, -1, 0)))
+        self.assertEqual(v.state("key z 64", "wait 60", "drawn")["chosen"], ["a", "b"])
+        self.assertEqual(v.file.read_text(), SCENE)
+        lo = np.minimum(old["a"][0], old["b"][0])
+        hi = np.maximum(old["a"][1], old["b"][1])
+        x, y = ((lo + hi) / 2)[:2]
+        s = self.keys(v, "r", 9, 0, ENTER)
+        new = self.boxes(v)
+        for name in "ab":
+            mid = np.mean(old[name], axis=0)
+            self.near(np.mean(new[name], axis=0), (x - (mid[1] - y), y + mid[0] - x, mid[2]), 2e-3)
+        v.state("key z 64", "wait 60", "drawn")
+        self.assertEqual(v.file.read_text(), SCENE)
+        s = v.state("key d 64", "wait 60", "drawn")
+        self.assertEqual((s["chosen"], s["parts"]), (["a2", "b2"], 4))
+        s = v.state(f"key {REMOVE}", "wait 60", "drawn")
+        self.assertEqual((v.file.read_text(), s["chosen"], s["parts"]), (SCENE, [], 2))
+        v.state("key z 64", "wait 60", "key z 64", "wait 60", "drawn")
+        self.assertEqual(v.file.read_text(), SCENE)
+
+    def test_shift_takes_one_out_of_the_choice(self):
+        v = self.view(SCENE)
+        self.click(v, (0, 0, 0.5))
+        self.more(v, (1.2, 0, 0.3))
+        self.assertEqual(self.more(v, (0, 0, 0.5))["chosen"], ["b"])
+        x = v.state("key \x01 1", "down 1 5 5", "up 1 5 5", "key \x01 0 1", "wait 30", "drawn")
+        self.assertEqual(x["chosen"], ["b"])
+        self.assertEqual(self.click(v, (0, 0, 0.5))["chosen"], ["a"])
+
+    def test_a_part_made_from_another_chosen_one(self):
+        text = 'a = box(0.6, at=(0,0,0.5)) | mat("clay")\nb = a | move(1,0,0)\n' + LAMP + STILL
+        v = self.view(text, "--scene")
+        old = self.boxes(v)
+        self.click(v, (0, 0, 0.5))
+        self.more(v, (1, 0, 0.5))
+        self.keys(v, "g", "z", 1, ENTER)
+        self.assertEqual(v.file.read_text(), text.replace('mat("clay")', 'mat("clay") | move(0,0,1)'))
+        for name in "ab":
+            self.near(self.boxes(v)[name], np.add(old[name], (0, 0, 1)))
+        v.state("key z 64", "wait 60", "drawn")
+        s = self.keys(v, "r", 3, 0, ENTER)
+        self.assertIn("b is made from a", s["shown"].replace("\n", " "))
+        self.assertEqual(v.file.read_text(), text)
+
+    def test_one_of_several_that_cannot_be_changed(self):
+        text = SCENE + "c = [box(0.3, at=(i-1,-1,0.2)) for i in range(1)]\n"
+        v = self.view(text)
+        self.click(v, (0, 0, 0.5))
+        s = self.more(v, (-1, -1, 0.2))
+        self.assertEqual((s["chosen"], s["arrows"]), (["a", "c"], []))
+        for name in "grs":
+            self.assertIn("c is made by a loop", self.keys(v, name)["shown"].replace("\n", " "))
+        self.assertEqual(v.file.read_text(), text)
+
+    def test_colours(self):
+        v = self.view(SCENE)
+        s = self.click(v, (0, 0, 0.5))
+        self.assertEqual((len(s["swatches"]), s["swatches"][0][2]), (13, "#cc331a"))
+        x, y, color = s["swatches"][8]
+        p = v.shot()
+        self.assertEqual(tuple(p[int(y), int(x)]), tuple(bytes.fromhex(color[1:])))
+        s = v.state(f"down 1 {x} {y}", f"up 1 {x} {y}", "wait 60", "drawn")
+        self.assertEqual(v.file.read_text(), SCENE.replace("(0.8,0.2,0.1)", f'"{color}"'))
+        self.assertEqual((s["picked"], s["swatches"][0][2]), ("a", color))
+        s = v.state("key k", *(f"key {c}" for c in "3fa07"), "wait 30", "drawn")
+        self.assertIn("Colour of a: #3fa07_", s["shown"])
+        self.keys(v, "c", ENTER)
+        self.assertIn('color="#3fa07c")', self.line(v))
+        v.state("key z 64", "wait 60", "key z 64", "wait 60", "drawn")
+        self.assertEqual(v.file.read_text(), SCENE)
+        still = v.shot("wait 2600", "drawn")
+        v.state("key k", *(f"key {c}" for c in "00ff00"), "wait 30", "drawn")
+        self.assertGreater(apart(v.shot(), still), 1)
+        self.keys(v, ESCAPE)
+        self.assertEqual(apart(v.shot("wait 2600", "drawn"), still), 0)
+        self.assertEqual(v.file.read_text(), SCENE)
+
+    def test_a_colour_that_is_not_plain(self):
+        v = self.view(SCENE)
+        s = self.click(v, (1.2, 0, 0.3))
+        self.assertEqual((s["picked"], s["swatches"]), ("b", []))
+        self.assertIn("no mat() with a plain color= in line 2", self.keys(v, "k")["shown"].replace("\n", " "))
+        v.close_all()
+        text = SCENE.replace("light(", 'a = a | mat("steel", color="#112233")\nlight(', 1)
+        v = self.view(text)
+        self.click(v, (0, 0, 0.5))
+        s = self.keys(v, "k", *"445566", ENTER)
+        self.assertEqual(v.file.read_text(), text.replace("#112233", "#445566"))
+
+    def test_a_turn_that_the_script_undoes(self):
+        for what, more, why in (
+            ("it fails", 'assert size_x(a) < 1.2, "too wide"\n', "too wide"),
+            ("it falls", 'drop("a")\n', "something else in the script places it"),
+        ):
+            with self.subTest(what):
+                text = "a = box(1,0.4,0.4, z0=0)\n" + more + LAMP + STILL
+                v = self.view(text)
+                self.click(v, (0, 0, 0.2))
+                s = self.keys(v, "s", *((2,) if what == "it fails" else (".", 5)), ENTER)
+                self.assertIn(why, s["shown"].replace("\n", " "))
+                self.assertEqual(v.file.read_text(), text)
+                self.assertEqual((s["picked"], s["wrong"]), ("a", ""))
+                v.close_all()
+
+    def test_a_save_from_outside_ends_it(self):
+        for keys in (["r", "4"], ["k", "1"]):
+            with self.subTest(keys[0]):
+                v = self.view(SCENE)
+                self.click(v, (0, 0, 0.5))
+                v.state(*(f"key {k}" for k in keys), "wait 30", "drawn")
+                v.file.write_text(SCENE + "# mine\n")
+                s = v.state("wait 500", "drawn")
+                self.assertIn("this change was dropped", s["shown"].replace("\n", " "))
+                self.keys(v, ENTER)
+                self.assertEqual(v.file.read_text(), SCENE + "# mine\n")
+                v.close_all()
+
+    def test_the_old_keys_work_without_a_part(self):
+        v = self.view(SCENE)
+        self.assertGreater(v.state("key g", "wait 50", "drawn")["parts"], 2)
+        self.assertEqual(v.state("key g", "wait 50", "drawn")["parts"], 2)
+        self.assertIn("click a part first", self.keys(v, "k")["shown"])
+
+    def test_what_cannot_be_moved_is_not_copied_or_taken_out(self):
+        loop = "c = [box(0.3, at=(i-1,-1,0.2)) for i in range(2)]\n"
+        for what, text, points, why in (
+            ("a loop", loop, [(-1, -1, 0.2)], "c is made by a loop in line 1"),
+            ("a loop in brackets", "c = ([box(0.3, at=(i-1,-1,0.2)) for i in range(2)])\n", [(-1, -1, 0.2)], "c is made by a loop in line 1"),
+            ("a loop that is changed later", loop + "c = c | flat()\n", [(-1, -1, 0.2)], "c is made by a loop in line 1"),
+            ("a loop among others", SCENE.split("light")[0] + loop, [(0, 0, 0.5), (-1, -1, 0.2)], "c is made by a loop in line 3"),
+            ("a name used again", "a = box(1, at=(0,0,0.5))\na = 42\n", [(0, 0, 0.5)], "the script gives the name a to something else too"),
+            ("a name that becomes a size", "a = box(1, at=(0,0,0.5))\na = size_x(a)\n", [(0, 0, 0.5)], "the script gives the name a to something else too"),
+            ("a skeleton", 'rig = skeleton("biped", 1)\na = box(0.3,0.3,1,z0=0) | bind(rig)\n', [(0, 0, 0.5)], "skeleton"),
+        ):
+            with self.subTest(what):
+                text += LAMP + STILL
+                v = self.view(text)
+                self.click(v, points[0])
+                for p in points[1:]:
+                    self.more(v, p)
+                for key in ("d 64", REMOVE, "g"):
+                    s = v.state("key h", "key h", f"key {key}", "wait 60", "drawn")
+                    self.assertIn(why, s["shown"].replace("\n", " "))
+                    self.assertEqual(v.file.read_text(), text)
+                self.assertEqual(len(s["chosen"]), len(points))
+                v.close_all()
+
+    def test_a_number_that_becomes_a_part(self):
+        text = "a = 1\na = box(a, at=(0,0,0.5))\n" + LAMP + STILL
+        v = self.view(text)
+        self.click(v, (0, 0, 0.5))
+        self.keys(v, "g", "z", 1, ENTER)
+        self.assertEqual(v.file.read_text(), text.replace("0.5))\nlight", "0.5)) | move(0,0,1)\nlight"))
+        v.close_all()
+        text = "a = box(1, at=(0,0,0.5))\nb = box(0.2, at=(3,3,0))\na = a | flat()\n" + LAMP + STILL
+        v = self.view(text)
+        self.click(v, (0, 0, 0.5))
+        self.keys(v, REMOVE)
+        self.assertEqual(v.file.read_text(), "b = box(0.2, at=(3,3,0))\n" + LAMP + STILL)
+
+    def test_parts_made_together(self):
+        text = "a, b = split(join([box(0.8, at=(0,0,0.5)), box(0.5, at=(1.2,0,0.3))]))\n" + LAMP + STILL
+        v = self.view(text)
+        for point, name in (((0, 0, 0.5), "a"), ((1.2, 0, 0.3), "b")):
+            self.assertEqual(self.click(v, point)["picked"], name)
+            for key in ("g", "r", "s", "k", "d 64", REMOVE):
+                s = v.state("key h", "key h", f"key {key}", "wait 60", "drawn")
+                self.assertIn(f"{name} is made together with others in line 1", s["shown"].replace("\n", " "))
+                self.assertEqual(v.file.read_text(), text)
+        v.file.write_text(text.replace("light", "b = b | move(0,0,0)\nlight"))
+        v.state("wait 500", "drawn")
+        old = self.boxes(v)
+        self.assertEqual(self.click(v, (1.2, 0, 0.3))["picked"], "b")
+        self.keys(v, "g", "z", 1, ENTER)
+        self.assertEqual(v.file.read_text(), text.replace("light", "b = b | move(0,0,1)\nlight"))
+        self.near(self.boxes(v)["b"], np.add(old["b"], (0, 0, 1)))
+        self.near(self.boxes(v)["a"], old["a"])
+        s = self.keys(v, REMOVE)
+        self.assertIn("made together with others in line 1", s["shown"].replace("\n", " "))
+
+    def test_notes_and_small_numbers_stay(self):
+        v = self.view("a = box(1) | rot(10, # pitch\n20)\n" + LAMP + STILL)
+        self.click(v, (0, 0, 0))
+        self.keys(v, "r", "z", 3, 0, ENTER)
+        self.assertIn("# pitch\n", v.file.read_text())
+        self.assertEqual(v.file.read_text().count("rot("), 1)
+        v.close_all()
+        text = "a = box(1) | mat(color=(1, # red\n0,0))\n" + LAMP + STILL
+        v = self.view(text)
+        self.assertEqual(self.click(v, (0, 0, 0))["swatches"], [])
+        s = self.keys(v, "k", *"00ff00", ENTER)
+        self.assertIn("has a note", s["shown"])
+        self.assertEqual(v.file.read_text(), text)
+        v.close_all()
+        v = self.view("a = box(1)\n" + LAMP + STILL)
+        self.click(v, (0, 0, 0))
+        self.keys(v, "s", *"1.000001", ENTER)
+        self.assertEqual(self.line(v), "a = box(1) | scale(1.000001)")
+        v.state("key z 64", "wait 60", "drawn")
+        s = self.keys(v, "s", "x", *".000001", ENTER)
+        self.assertEqual(self.line(v), "a = box(1) | scale(0.000001,1,1)", s["shown"])
 
 
 if __name__ == "__main__":

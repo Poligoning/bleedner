@@ -27,6 +27,7 @@ pub struct Baked {
     /// Which it has: 1 colour, 2 normals, 4 roughness and metal, 8 glow; and those as PNGs, if they are packed.
     has: u64,
     files: Vec<Vec<u8>>,
+    clear: Vec<u8> = Vec.new(),
 }
 
 /// Points a texel is seen at, each way.
@@ -48,7 +49,7 @@ fn patterned(sc: bleedner.lang.Scene, mt: bleedner.mesh.Material) -> bool {
                 return false
             }
         }
-        return mt.gl == 0 && !mt.own_sheet()
+        return (mt.gl == 0 || mt.has_paint()) && !mt.own_sheet()
     }
     mt.has_over() || mt.sk != 0u8 && mt.sk != bleedner.mesh.SH_OTHER || mt.fin == bleedner.mesh.FN_CLOTH || mt.fx.y > 0.0 || mt.rough_var > 0.0 || mt.aniso > 0.0 && mt.grooves > 0.0
 }
@@ -67,6 +68,9 @@ pub fn bake(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh, size: u64) -> Option
 
 /// Pixels a side by the size of `m` in studs.
 fn size_of(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh) -> u64 {
+    if m.mat.view().has_paint() {
+        return WIDE
+    }
     let (lo, hi) = m.bbox()
     size_for(hi.sub(lo).max_comp() * bleedner.export.unit_mm(sc.units) * 0.001 / 0.28)
 }
@@ -92,7 +96,7 @@ pub struct Worn {
 
 pub const NONE: u64 = std.u64.MAX
 /// Pixels a side of the sheets that small parts share.
-const WIDE: u64 = 1024
+pub const WIDE: u64 = 1024
 /// Texels worked on at a time, which bounds the memory: some 25 bytes for each.
 const MANY: u64 = 1u64 << 23
 
@@ -575,6 +579,7 @@ struct Rows {
     normal: Vec<u8>,
     rough: Vec<u8>,
     metal: Vec<u8>,
+    clear: Vec<u8>,
     glow: Vec<f32>,
     /// The sums of colour, and of roughness, metal and how many.
     base: bleedner.math.V3,
@@ -592,6 +597,7 @@ struct Job {
     lists: Vec<Vec<u32>>,
     n: u64,
     glows: bool,
+    glassy: bool,
     /// Its pattern has edges, which one point a texel may miss.
     sharp: bool,
     /// How wide the pattern is told that a point is, in points: what is finer it leaves out. Two texels are the shortest wave
@@ -613,7 +619,7 @@ fn Job.new(sc: bleedner.lang.Scene, move m: bleedner.mesh.Mesh, n: u64, own: boo
     let k = mt.sk
     let photo = mt.ti != [0u8; 6]
     let glows = mt.emissive.max_comp() * mt.emission_strength > 0.0 && (mt.lit > 0.0 || k == bleedner.mesh.SH_WINDOWS || k == bleedner.mesh.SH_CRACKS || photo || mt.has_over())
-    let sharp = photo || !(k == 0u8 || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_GRADIENT || k == bleedner.mesh.SH_WAVE || k == bleedner.mesh.SH_ALPINE || k == bleedner.mesh.SH_RIPPLE)
+    let sharp = photo || mt.has_paint() || !(k == 0u8 || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_GRADIENT || k == bleedner.mesh.SH_WAVE || k == bleedner.mesh.SH_ALPINE || k == bleedner.mesh.SH_RIPPLE)
     let fl = flats(m, skin, n)
     let lists: Vec<Vec<u32>> = Vec.with_capacity(n)
     let i = 0u64
@@ -632,7 +638,7 @@ fn Job.new(sc: bleedner.lang.Scene, move m: bleedner.mesh.Mesh, n: u64, own: boo
         }
         t += 1
     }
-    Job { mesh: m, skin, flats: fl, lists, n, glows, sharp, wide: if k == bleedner.mesh.SH_WOOD { 1.0 } else if mt.aniso > 0.0 && mt.grooves > 0.0 && k == 0u8 { 1.5 } else if k == bleedner.mesh.SH_BRICK { 3.0 } else { 6.0 }, own, still: false }
+    Job { mesh: m, skin, flats: fl, lists, n, glows, glassy: mt.has_paint() && mt.transmission > 0.0, sharp, wide: if k == bleedner.mesh.SH_WOOD { 1.0 } else if mt.aniso > 0.0 && mt.grooves > 0.0 && k == 0u8 { 1.5 } else if k == bleedner.mesh.SH_BRICK { 3.0 } else { 6.0 }, own, still: false }
 }
 
 /// The part `d` with UVs that suit its picture, and as few pixels as its pattern needs, or if `exact` as many as it says.
@@ -644,6 +650,12 @@ fn Job.fit(sc: bleedner.lang.Scene, d: Need, exact: bool, spare: std.sync.Mutex<
     let full: f64 = 1.0
     let none = bleedner.mesh.Mesh.new()
     let fl = bleedner.unwrap.flats(if own { none } else { d.mesh }, 45.0)
+    if own && m.mat.view().has_paint() && m.mat.view().ti != [0u8; 6] {
+        let uv = m.mat.view().uv()
+        let mb = m.mat.view_of_mut()
+        mb[0].put_under()
+        mb[0].set(.None, uv)
+    }
     if !own {
         full = unfold(mut m, fl, n)
         if full <= 0.0 {
@@ -658,7 +670,7 @@ fn Job.fit(sc: bleedner.lang.Scene, d: Need, exact: bool, spare: std.sync.Mutex<
     let (k, still) = j.enough(sc.images, mut w)
     Who.give(move w, spare)
     j.still = still
-    while k < n {
+    while k < n && !d.mesh.mat.view().has_paint() {
         // Laid out anew, for the gaps between the pieces are in texels. They may not take the room of the part.
         let small = d.mesh.clone()
         if own || unfold(mut small, fl, k) > full * 0.6 {
@@ -806,6 +818,7 @@ struct Texel {
     glow: bleedner.math.V3,
     nrm: bleedner.math.V3,
     much: bleedner.math.V3,
+    clear: f64 = 0.0,
 }
 
 fn Texel.none() -> Texel {
@@ -819,6 +832,7 @@ fn Texel.add(mut a: Texel, b: Texel) {
     a.glow = a.glow.add(b.glow)
     a.nrm = a.nrm.add(b.nrm)
     a.much = a.much.add(b.much)
+    a.clear += b.clear
 }
 
 /// Point (px, py) of the picture, on triangle t; below 0: the middle of the triangle.
@@ -834,6 +848,7 @@ fn Job.point(j: Job, mut near: bleedner.render.Kept, imgs: Vec<bleedner.mesh.Img
         glow: l.emit,
         nrm: bleedner.math.v3(l.bumped.dot(e), l.bumped.dot(l.n.cross(e)) * f.side, bleedner.math.fmax(l.bumped.dot(l.n), 0.02)),
         much: bleedner.math.v3(l.rough, l.metal, 1.0),
+        clear: l.clear,
     }
 }
 
@@ -912,7 +927,7 @@ fn Texel.look(p: Texel, still: bool) -> simd<f32, 8> {
     let r = (std.simd.f64x4.sqrt(std.simd.f64x4.from_array([p.base.x, p.base.y, p.base.z, p.glow.max_comp()])) * std.simd.f64x4.splat(g)).to_array()
     std.simd.f32x8.from_array([
         r[0].to_f32(), r[1].to_f32(), r[2].to_f32(),
-        (p.nrm.x * e).to_f32(), (p.nrm.y * e).to_f32(), (p.much.x * k).to_f32(), (p.much.y * k).to_f32(), r[3].to_f32(),
+        (p.nrm.x * e).to_f32(), (p.nrm.y * e).to_f32(), (p.much.x * k).to_f32(), ((p.much.y + p.clear) * k).to_f32(), r[3].to_f32(),
     ])
 }
 
@@ -1243,7 +1258,7 @@ fn Job.band(j: Job, imgs: Vec<bleedner.mesh.Img>, k: u64, mut w: Who) -> Rows {
         j.texels(imgs, mut w, Tile { y0: from - above, rows: all, x0: x0 - left, cols: left + cols + right, from: above, to: above + rows, left, right: left + cols }, 0, n)
         x0 += cols
     }
-    let out = Rows { on: bleedner.math.filled(m, 0u8), color: bleedner.math.filled(m * 3, 0u8), normal: bleedner.math.filled(m * 3, 128u8), rough: bleedner.math.filled(m, 0u8), metal: bleedner.math.filled(m, 0u8), glow: bleedner.math.filled(if j.glows { m * 3 } else { 0 }, 0.0f32), base: bleedner.math.V3.zero(), much: bleedner.math.V3.zero(), twice: w.twice }
+    let out = Rows { on: bleedner.math.filled(m, 0u8), color: bleedner.math.filled(m * 3, 0u8), normal: bleedner.math.filled(m * 3, 128u8), rough: bleedner.math.filled(m, 0u8), metal: bleedner.math.filled(m, 0u8), clear: bleedner.math.filled(if j.glassy { m } else { 0 }, 0u8), glow: bleedner.math.filled(if j.glows { m * 3 } else { 0 }, 0.0f32), base: bleedner.math.V3.zero(), much: bleedner.math.V3.zero(), twice: w.twice }
     let x = 0u64
     while x < m {
         let p: view Texel = w.out[x]
@@ -1263,6 +1278,9 @@ fn Job.band(j: Job, imgs: Vec<bleedner.mesh.Img>, k: u64, mut w: Who) -> Rows {
             }
             out.rough[x] = bleedner.export.level(p.much.x * k, false)
             out.metal[x] = bleedner.export.level(p.much.y * k, false)
+            if j.glassy {
+                out.clear[x] = bleedner.export.level(p.clear * k, false)
+            }
             out.base = out.base.add(c)
             out.much = out.much.add(bleedner.math.v3(p.much.x * k, p.much.y * k, 1.0))
         }
@@ -1490,6 +1508,7 @@ fn painted(sc: bleedner.lang.Scene, move j: Job, spare: std.sync.Mutex<Vec<Who>>
             out.normal.append_copy(r.normal)
             out.roughness.append_copy(r.rough)
             out.metalness.append_copy(r.metal)
+            out.clear.append_copy(r.clear)
             light.append_copy(r.glow)
             base = base.add(r.base)
             much = much.add(r.much)
@@ -1537,6 +1556,7 @@ fn painted(sc: bleedner.lang.Scene, move j: Job, spare: std.sync.Mutex<Vec<Who>>
             out.normal.append_copy(r.normal)
             out.roughness.append_copy(r.rough)
             out.metalness.append_copy(r.metal)
+            out.clear.append_copy(r.clear)
             light.append_copy(r.glow)
             base = base.add(r.base)
             much = much.add(r.much)
@@ -1549,13 +1569,27 @@ fn painted(sc: bleedner.lang.Scene, move j: Job, spare: std.sync.Mutex<Vec<Who>>
 
 /// Whether it gets a sheet of its own.
 fn Baked.alone(b: Baked) -> bool {
-    b.own || b.size >= WIDE || b.size & (b.size - 1) != 0
+    !b.clear.is_empty() || b.own || b.size >= WIDE || b.size & (b.size - 1) != 0
 }
 
 /// Makes files of its pictures, which it then no longer has.
 fn Baked.pack(mut b: Baked, inner: u64) needs { std.tasks.Tasks } {
     let n = b.size
     let has = b.has
+    let inks: u64 = if b.clear.is_empty() { 3 } else { 4 }
+    if inks == 4 {
+        let px: Vec<u8> = Vec.with_capacity(n * n * 4)
+        let mb = b.mesh.mat.view_of_mut()
+        for i in 0..n * n {
+            px.append_copy(b.color.view_of()[i * 3..i * 3 + 3].to_vec())
+            px.push(bleedner.export.level(bleedner.math.clamp(mb[0].alpha, 0.0, 1.0) * (1.0 - bleedner.roblox.GLASS * b.clear[i].to_f64() / 255.0), false))
+        }
+        b.color = px
+        b.clear = Vec.new()
+        mb[0].transmission = 0.0
+        mb[0].alpha = 1.0
+        mb[0].cut = 2.0
+    }
     let both: Vec<u8> = Vec.new()
     if has >> 2 & 1 == 1 {
         let mt = b.mesh.mat.view()
@@ -1583,7 +1617,7 @@ fn Baked.pack(mut b: Baked, inner: u64) needs { std.tasks.Tasks } {
     let files: Vec<Vec<u8>> = [Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>()]
     if inner <= 1 || want.len() <= 1 {
         if has & 1 == 1 {
-            files[0] = bleedner.export.png_small(n, n, 3, b.color)
+            files[0] = bleedner.export.png_small(n, n, inks, b.color)
             b.color = Vec.new()
         }
         if has >> 1 & 1 == 1 {
@@ -1610,7 +1644,7 @@ fn Baked.pack(mut b: Baked, inner: u64) needs { std.tasks.Tasks } {
                 }
                 let r = want[t]
                 let data = if r == 0 {
-                    bleedner.export.png_small(n, n, 3, b.color)
+                    bleedner.export.png_small(n, n, inks, b.color)
                 } else if r == 1 {
                     bleedner.export.png_small(n, n, 3, b.normal)
                 } else if r == 2 {
@@ -1653,7 +1687,14 @@ fn finish_baked(move out: Baked, move on: Vec<u8>, move light: Vec<f32>, n: u64,
     // The material is what is left: one value for each picture that is not needed.
     let k = 1.0 / much.z
     let mb = out.mesh.mat.view_of_mut()
-    if even(out.color, on, 3) {
+    if even(out.clear, on, 1) {
+        let at = on.find_index { x => x == 1u8 } ?? 0
+        if !out.clear.is_empty() && out.clear[at].to_f64() < mb[0].transmission * 255.0 - 2.0 {
+            mb[0].transmission = out.clear[at].to_f64() / 255.0
+        }
+        out.clear = Vec.new()
+    }
+    if out.clear.is_empty() && even(out.color, on, 3) {
         out.color = Vec.new()
     }
     if flat(out.normal, on, much.x * k) {
@@ -1681,6 +1722,7 @@ fn finish_baked(move out: Baked, move on: Vec<u8>, move light: Vec<f32>, n: u64,
         spread(mut out.normal, from, 3)
         spread(mut out.roughness, from, 1)
         spread(mut out.metalness, from, 1)
+        spread(mut out.clear, from, 1)
         spread(mut out.glow, from, 3)
     }
     .Some(out)

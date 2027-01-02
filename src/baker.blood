@@ -22,6 +22,7 @@ pub struct Look {
     pub emit: bleedner.math.V3,
     pub n: bleedner.math.V3,
     pub bumped: bleedner.math.V3,
+    pub clear: f64 = 0.0,
 }
 
 /// The part `m`, which has its UVs.
@@ -141,7 +142,7 @@ fn Skin.rich(s: Skin, imgs: Vec<bleedner.mesh.Img>, t: u64, u: f64, v: f64, n: b
     uv[2] = turned(uv0[2], from, to)
     let even = turned(n, from, to)
     let r = rich_material(m, s.tex[k], c[0].add(e1.mul(u)).add(e2.mul(v)), even, edge_near(n, round), across(e1, e2), even.neg(), fp, imgs, uv)
-    Look { base: r.0.base, rough: r.0.rough, metal: r.0.metallic, emit: r.0.emit, n, bumped: turned(r.1, to, from) }
+    Look { base: r.0.base, rough: r.0.rough, metal: r.0.metallic, emit: r.0.emit, n, bumped: turned(r.1, to, from), clear: if m.has_paint() { r.0.transmission } else { 0.0 } }
 }
 
 /// A number for the looks of `m`, the same for a copy of it elsewhere, or turned with rot(), if its look goes with it. 0: it
@@ -170,6 +171,10 @@ pub fn like(sc: bleedner.lang.Scene, m: bleedner.mesh.Mesh) -> u64 {
     }
     let mb = o.mat.view_of_mut()
     mb[0].only_over()
+    if mb[0].has_paint() {
+        mb[0].carry(rested(ax, lo))
+        mb[0].round_marks(hi.sub(lo).max_comp())
+    }
     let h = part_shape(o, sc, step)
     let zero = bleedner.math.V3.zero()
     tally(mut h, zero, m.uvs())

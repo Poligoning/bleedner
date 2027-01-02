@@ -1,0 +1,530 @@
+namespace bleedner.refer
+
+pub struct Plate {
+    w: u64,
+    h: u64,
+    rgb: Vec<u8>,
+    solid: Vec<bool>,
+    plain: bool,
+    holes: bool,
+}
+
+struct Fit {
+    scale: f64,
+    dx: f64,
+    dy: f64,
+    overlap: f64,
+}
+
+struct Frame {
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    filled: u64,
+}
+
+const NEAR: i64 = 24
+const FAR: i64 = 110
+const SLOW: i64 = 6
+const SMALL: u64 = 96
+const PAPER: u64 = 236
+
+pub fn plate(im: bleedner.mesh.Img, crop: [f64; 4], w: u64, h: u64) -> Result<Plate, str> {
+    if im.raw.is_empty() || im.raw.len() < im.w * im.h || w < 8 || h < 8 {
+        return .Err("--reference takes a PNG or JPEG picture")
+    }
+    let (x0, y0) = ((crop[0] * im.w.to_f64()).floor().to_u64(), (crop[1] * im.h.to_f64()).floor().to_u64())
+    let (x1, y1) = (std.num.min((crop[2] * im.w.to_f64()).ceil().to_u64(), im.w), std.num.min((crop[3] * im.h.to_f64()).ceil().to_u64(), im.h))
+    if x1 < x0 + 8 || y1 < y0 + 8 {
+        return .Err("--crop leaves less than 8 pixels of the reference")
+    }
+    let (cw, ch) = (x1 - x0, y1 - y0)
+    let step = bleedner.math.fmax(cw.to_f64() / w.to_f64(), ch.to_f64() / h.to_f64())
+    let (pw, ph) = (std.num.max((cw.to_f64() / step).round().to_u64(), 1), std.num.max((ch.to_f64() / step).round().to_u64(), 1))
+    pw = std.num.min(pw, w)
+    ph = std.num.min(ph, h)
+    let (ox, oy) = ((w - pw) / 2, (h - ph) / 2)
+    let rgb: Vec<u8> = bleedner.math.filled(w * h * 3, PAPER.to_u8())
+    let alpha: Vec<u8> = bleedner.math.filled(pw * ph, 255u8)
+    for y in 0..ph {
+        let (a, b) = span(y, ph, ch)
+        for x in 0..pw {
+            let (c, d) = span(x, pw, cw)
+            let sum: [u64; 4] = [0, 0, 0, 0]
+            let n: u64 = 0
+            for j in a..b {
+                for i in c..d {
+                    let p = im.raw[(y0 + j) * im.w + x0 + i]
+                    let q: u64 = if im.cut > 0 { (p >> 24).to_u64() } else { 255 }
+                    sum[0] += (p & 255).to_u64() * q
+                    sum[1] += ((p >> 8) & 255).to_u64() * q
+                    sum[2] += ((p >> 16) & 255).to_u64() * q
+                    sum[3] += q
+                    n += 1
+                }
+            }
+            let at = ((oy + y) * w + ox + x) * 3
+            for k in 0..3u64 {
+                rgb[at + k] = ((sum[k] + PAPER * (n * 255 - sum[3])) / (n * 255)).to_u8()
+            }
+            alpha[y * pw + x] = (sum[3] / n).to_u8()
+        }
+    }
+    let solid: Vec<bool> = bleedner.math.filled(w * h, false)
+    let clear: u64 = 0
+    for a in alpha {
+        if a < 128 {
+            clear += 1
+        }
+    }
+    let holes = im.cut > 0 && clear * 50 > pw * ph
+    let (shape, plain) = if holes { finished(alpha.map({ a => a >= 128 }), pw, ph) } else { shape_of(rgb, [ox, oy, pw, ph], w) }
+    for y in 0..ph {
+        for x in 0..pw {
+            solid[(oy + y) * w + ox + x] = shape[y * pw + x]
+        }
+    }
+    .Ok(Plate { w, h, rgb, solid, plain, holes })
+}
+
+fn span(i: u64, small: u64, large: u64) -> (u64, u64) {
+    let a = i * large / small
+    (a, std.num.max((i + 1) * large / small, a + 1))
+}
+
+fn shape_of(rgb: Vec<u8>, at: [u64; 4], w: u64) -> (Vec<bool>, bool) {
+    let (pw, ph) = (at[2], at[3])
+    let free: Vec<bool> = bleedner.math.filled(pw * ph, false)
+    let edge: Vec<u64> = Vec.new()
+    for x in 0..pw {
+        edge.push(x)
+        edge.push((ph - 1) * pw + x)
+    }
+    for y in 1..ph - 1 {
+        edge.push(y * pw)
+        edge.push(y * pw + pw - 1)
+    }
+    let back: [i64; 3] = [0, 0, 0]
+    for k in 0..3u64 {
+        let all: Vec<i64> = Vec.new()
+        for i in edge {
+            all.push(tone(rgb, at, w, i)[k])
+        }
+        all.sort_by { (a: i64, b: i64) -> std.Ordering => a.cmp(b) }
+        back[k] = all[all.len() / 2]
+    }
+    let offs: Vec<i64> = Vec.new()
+    for i in edge {
+        offs.push(apart(tone(rgb, at, w, i), back))
+    }
+    offs.sort_by { (a: i64, b: i64) -> std.Ordering => a.cmp(b) }
+    let near = std.num.min(offs[offs.len() * 6 / 10] + 7, NEAR)
+    let flat = offs[offs.len() * 8 / 10] < 5
+    let alike: u64 = 0
+    for i in edge {
+        if apart(tone(rgb, at, w, i), back) < 45 {
+            alike += 1
+        }
+    }
+    if alike * 10 < edge.len() * 6 {
+        return (bleedner.math.filled(pw * ph, true), false)
+    }
+    let todo: Vec<u64> = Vec.new()
+    for i in edge {
+        if !free[i] && apart(tone(rgb, at, w, i), back) < FAR {
+            free[i] = true
+            todo.push(i)
+        }
+    }
+    while todo.try_pop() is .Some(i) {
+        let here = tone(rgb, at, w, i)
+        for k in 0..4u64 {
+            let .Some(j) = beside(i, k, pw, ph) else { continue }
+            if !free[j] {
+                let c = tone(rgb, at, w, j)
+                let off = apart(c, back)
+                if off < near || off < FAR && apart(c, here) < SLOW && (!flat || shaded(c, back)) {
+                    free[j] = true
+                    todo.push(j)
+                }
+            }
+        }
+    }
+    finished(around(free, pw, ph), pw, ph)
+}
+
+fn tone(rgb: Vec<u8>, at: [u64; 4], w: u64, i: u64) -> [i64; 3] {
+    let p = ((at[1] + i / at[2]) * w + at[0] + i % at[2]) * 3
+    [rgb[p].to_i64(), rgb[p + 1].to_i64(), rgb[p + 2].to_i64()]
+}
+
+fn apart(a: [i64; 3], b: [i64; 3]) -> i64 {
+    std.num.max(std.num.max((a[0] - b[0]).abs(), (a[1] - b[1]).abs()), (a[2] - b[2]).abs())
+}
+
+fn shaded(c: [i64; 3], back: [i64; 3]) -> bool {
+    let (a, b) = (c[0] + c[1] + c[2], std.num.max(back[0] + back[1] + back[2], 1))
+    let same = a <= b
+    for k in 0..3u64 {
+        same = same && (c[k] - back[k] * a / b).abs() < 6
+    }
+    same
+}
+
+fn finished(move solid: Vec<bool>, w: u64, h: u64) -> (Vec<bool>, bool) {
+    let n: u64 = 0
+    for s in solid {
+        if s {
+            n += 1
+        }
+    }
+    let good = n * 200 > w * h && n * 100 < w * h * 98
+    (solid, good)
+}
+
+fn beside(i: u64, k: u64, w: u64, h: u64) -> Option<u64> {
+    let (x, y) = (i % w, i / w)
+    if k == 0 {
+        if x == 0 { .None } else { .Some(i - 1) }
+    } else if k == 1 {
+        if x + 1 == w { .None } else { .Some(i + 1) }
+    } else if k == 2 {
+        if y == 0 { .None } else { .Some(i - w) }
+    } else {
+        if y + 1 == h { .None } else { .Some(i + w) }
+    }
+}
+
+fn around(free: Vec<bool>, w: u64, h: u64) -> Vec<bool> {
+    let solid: Vec<bool> = bleedner.math.filled(w * h, true)
+    let todo: Vec<u64> = Vec.new()
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            if (x == 0 || y == 0 || x + 1 == w || y + 1 == h) && free[i] {
+                solid[i] = false
+                todo.push(i)
+            }
+        }
+    }
+    while todo.try_pop() is .Some(i) {
+        for k in 0..4u64 {
+            let .Some(j) = beside(i, k, w, h) else { continue }
+            if solid[j] && free[j] {
+                solid[j] = false
+                todo.push(j)
+            }
+        }
+    }
+    solid
+}
+
+fn frame_of(solid: Vec<bool>, w: u64, h: u64) -> Option<Frame> {
+    let f = Frame { x0: w, y0: h, x1: 0, y1: 0, filled: 0 }
+    for y in 0..h {
+        for x in 0..w {
+            if solid[y * w + x] {
+                f.x0 = std.num.min(f.x0, x)
+                f.y0 = std.num.min(f.y0, y)
+                f.x1 = std.num.max(f.x1, x + 1)
+                f.y1 = std.num.max(f.y1, y + 1)
+                f.filled += 1
+            }
+        }
+    }
+    if f.x1 == 0 { .None } else { .Some(f) }
+}
+
+fn Frame.tall(f: Frame) -> f64 { (f.y1 - f.y0).to_f64() }
+
+fn Frame.wide(f: Frame) -> f64 { (f.x1 - f.x0).to_f64() }
+
+fn on(solid: Vec<bool>, w: u64, h: u64, x: f64, y: f64) -> bool {
+    x >= 0.0 && y >= 0.0 && x < w.to_f64() && y < h.to_f64() && solid[y.to_u64() * w + x.to_u64()]
+}
+
+fn overlap(want: Vec<bool>, model: Vec<bool>, w: u64, h: u64, b: Frame, f: Fit) -> f64 {
+    let step = std.num.max(std.num.max(w, h) / SMALL, 1)
+    let (both, any, seen) = (0u64, 0u64, 0u64)
+    let y = step / 2
+    while y < h {
+        let x = step / 2
+        while x < w {
+            let a = want[y * w + x]
+            let b = on(model, w, h, (x.to_f64() + 0.5 - f.dx) / f.scale, (y.to_f64() + 0.5 - f.dy) / f.scale)
+            if a && b {
+                both += 1
+            }
+            if a || b {
+                any += 1
+            }
+            if b {
+                seen += 1
+            }
+            x += step
+        }
+        y += step
+    }
+    let inside = b.x0.to_f64() * f.scale + f.dx >= 0.0 && b.x1.to_f64() * f.scale + f.dx <= w.to_f64() && b.y0.to_f64() * f.scale + f.dy >= 0.0 && b.y1.to_f64() * f.scale + f.dy <= h.to_f64()
+    let past = if inside { 0.0 } else { bleedner.math.fmax(b.filled.to_f64() * f.scale * f.scale / (step * step).to_f64() - seen.to_f64(), 0.0) }
+    both.to_f64() / bleedner.math.fmax(any.to_f64() + past, 1.0)
+}
+
+fn fitted(want: Vec<bool>, model: Vec<bool>, w: u64, h: u64, a: Frame, b: Frame) -> Fit {
+    let scale = a.tall() / b.tall()
+    let best = Fit {
+        scale,
+        dx: (a.x0 + a.x1).to_f64() / 2.0 - (b.x0 + b.x1).to_f64() / 2.0 * scale,
+        dy: a.y1.to_f64() - b.y1.to_f64() * scale,
+        overlap: 0.0,
+    }
+    best.overlap = overlap(want, model, w, h, b, best)
+    let (mx, my) = ((b.x0 + b.x1).to_f64() / 2.0, b.y1.to_f64())
+    let step = a.tall() * 0.08
+    while step > 0.4 {
+        let better = false
+        for k in 0..6u64 {
+            let t = best
+            let by = if k % 2 == 0 { step } else { 0.0 - step }
+            if k < 2 {
+                t.dx += by
+            } else if k < 4 {
+                t.dy += by
+            } else {
+                let to = t.scale * (1.0 + by / a.tall())
+                t.dx += mx * (t.scale - to)
+                t.dy += my * (t.scale - to)
+                t.scale = to
+            }
+            if t.scale < scale * 0.7 || t.scale > scale * 1.4 {
+                continue
+            }
+            t.overlap = overlap(want, model, w, h, b, t)
+            if t.overlap > best.overlap + 1e-6 {
+                best = t
+                better = true
+            }
+        }
+        if !better {
+            step /= 2.0
+        }
+    }
+    best
+}
+
+fn ends(solid: Vec<bool>, w: u64, y: u64) -> Option<(f64, f64)> {
+    let (a, b) = (w, 0u64)
+    for x in 0..w {
+        if solid[y * w + x] {
+            a = std.num.min(a, x)
+            b = x + 1
+        }
+    }
+    if b == 0 { .None } else { .Some((a.to_f64(), b.to_f64())) }
+}
+
+fn percent(x: f64) -> str { "${(x * 100.0).round().to_i64()}%" }
+
+@derive(Copy)
+struct Band {
+    low: u64,
+    high: u64,
+    left: f64,
+    right: f64,
+    mine: f64,
+    due: f64,
+}
+
+fn Band.like(a: Band, b: Band) -> bool {
+    (a.left - b.left).abs() < 0.03 && (a.right - b.right).abs() < 0.03 && (a.mine - b.mine).abs() < 0.04
+}
+
+fn told(want: Vec<bool>, model: Vec<bool>, w: u64, h: u64, a: Frame, f: Fit, tall: f64) -> Vec<str> {
+    let bands: Vec<Band> = Vec.new()
+    let n: u64 = 10
+    for k in 0..n {
+        let (lw, rw, lm, rm, have) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0u64)
+        let (y0, y1) = (a.y0 + (a.y1 - a.y0) * k / n, a.y0 + (a.y1 - a.y0) * (k + 1) / n)
+        for y in y0..y1 {
+            let up = (y.to_f64() + 0.5 - f.dy) / f.scale
+            if up < 0.0 || up >= h.to_f64() {
+                continue
+            }
+            if ends(want, w, y) is .Some(p) && ends(model, w, up.to_u64()) is .Some(q) {
+                lw += p.0
+                rw += p.1
+                lm += q.0 * f.scale + f.dx
+                rm += q.1 * f.scale + f.dx
+                have += 1
+            }
+        }
+        if have == 0 {
+            continue
+        }
+        let size = have.to_f64() * a.tall()
+        let b = Band { low: 90 - k * 10, high: 100 - k * 10, left: (lw - lm) / size, right: (rm - rw) / size, mine: (rm - lm) / size, due: (rw - lw) / size }
+        if b.left.abs() < 0.03 && b.right.abs() < 0.03 {
+            continue
+        }
+        let last = bands.len()
+        if last > 0 && bands[last - 1].low == b.high && bands[last - 1].like(b) {
+            bands[last - 1].low = b.low
+        } else {
+            bands.push(b)
+        }
+    }
+    bands.sort_by { (x: Band, y: Band) -> std.Ordering => y.much().cmp(x.much()) }
+    let out: Vec<str> = Vec.new()
+    for b in bands {
+        if out.len() == 5 {
+            break
+        }
+        let line = "${b.low} to ${b.high}% up: ${said(b.mine, tall)} wide, should be ${said(b.due, tall)}"
+        if (b.left - b.right).abs() > 0.04 {
+            line.push(" (left edge ${side(b.left, tall)}, right edge ${side(b.right, tall)})")
+        }
+        out.push(line)
+    }
+    out
+}
+
+fn Band.much(b: Band) -> f64 { (b.left.abs() + b.right.abs()) * (b.high - b.low).to_f64() }
+
+fn said(x: f64, tall: f64) -> str {
+    if tall > 0.0 { bleedner.roblox.short(x * tall, 2) } else { percent(x) }
+}
+
+fn side(x: f64, tall: f64) -> str {
+    if x.abs() < 0.015 {
+        return "fits"
+    }
+    "${said(x.abs(), tall)} too far ${if x > 0.0 { "out" } else { "in" }}"
+}
+
+fn colours(p: Plate) -> str {
+    let many: Vec<[u64; 4]> = bleedner.math.filled(4096, [0u64, 0u64, 0u64, 0u64])
+    let all: u64 = 0
+    for i in 0..p.solid.len() {
+        if p.solid[i] {
+            let c = [p.rgb[i * 3].to_u64(), p.rgb[i * 3 + 1].to_u64(), p.rgb[i * 3 + 2].to_u64()]
+            let k = (c[0] >> 4) * 256 + (c[1] >> 4) * 16 + (c[2] >> 4)
+            for j in 0..3u64 {
+                many[k][j] += c[j]
+            }
+            many[k][3] += 1
+            all += 1
+        }
+    }
+    let found: Vec<[u64; 4]> = Vec.new()
+    many.sort_by { (a: [u64; 4], b: [u64; 4]) -> std.Ordering => b[3].cmp(a[3]) }
+    for m in many {
+        if m[3] * 400 < all || m[3] == 0 {
+            break
+        }
+        let c = mean(m)
+        let near = false
+        for f in mut found {
+            if apart(c, mean(f)) < 34 {
+                for j in 0..4u64 {
+                    f[j] += m[j]
+                }
+                near = true
+                break
+            }
+        }
+        if !near {
+            found.push(m)
+        }
+    }
+    found.sort_by { (a: [u64; 4], b: [u64; 4]) -> std.Ordering => b[3].cmp(a[3]) }
+    let out: Vec<str> = Vec.new()
+    for f in found {
+        if out.len() < 6 && f[3] * 50 >= all {
+            let c = mean(f)
+            out.push("#${hex(c[0])}${hex(c[1])}${hex(c[2])} ${percent(f[3].to_f64() / all.to_f64())}")
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+fn mean(m: [u64; 4]) -> [i64; 3] {
+    let n = std.num.max(m[3], 1)
+    [(m[0] / n).to_i64(), (m[1] / n).to_i64(), (m[2] / n).to_i64()]
+}
+
+fn hex(c: i64) -> str {
+    let d = "0123456789abcdef"
+    let (a, b) = ((c / 16).to_u64(), (c % 16).to_u64())
+    bleedner.text.cat2(d[a..a + 1].clone(), d[b..b + 1].clone())
+}
+
+pub fn compared(p: Plate, img: bleedner.render.Image, tall: f64) -> (Vec<bleedner.render.Image>, Vec<str>) {
+    let (w, h) = (p.w, p.h)
+    let free: Vec<bool> = bleedner.math.filled(w * h, false)
+    let mine: Vec<u8> = bleedner.math.filled(w * h * 3, 0u8)
+    for i in 0..w * h {
+        let q: u64 = if img.a.is_empty() { 255 } else { img.a[i].to_u64() }
+        free[i] = q < 128
+        for k in 0..3u64 {
+            mine[i * 3 + k] = ((img.rgb[i * 3 + k].to_u64() * q + PAPER * (255 - q)) / 255).to_u8()
+        }
+    }
+    let solid = if p.holes { free.map({ x => !x }) } else { around(free, w, h) }
+    let lines: Vec<str> = Vec.new()
+    let panels = [picture(w, h, p.rgb.clone()), picture(w, h, mine)].to_vec()
+    let a = frame_of(p.solid, w, h)
+    let b = frame_of(solid, w, h)
+    if b.is_none() {
+        lines.push("reference: nothing of the model is in the picture")
+    } else if !p.plain {
+        lines.push("reference: its background is not plain, so only look and compare. For numbers and an overlay crop it to one figure on a plain background")
+        lines.push("reference: main colours, the background among them, ${colours(p)}")
+    } else if a is .Some(want) && b is .Some(have) {
+        let f = fitted(p.solid, solid, w, h, want, have)
+        let laid: Vec<bool> = bleedner.math.filled(w * h, false)
+        for y in 0..h {
+            for x in 0..w {
+                laid[y * w + x] = on(solid, w, h, (x.to_f64() + 0.5 - f.dx) / f.scale, (y.to_f64() + 0.5 - f.dy) / f.scale)
+            }
+        }
+        panels.push(picture(w, h, overlaid(p, laid)))
+        let tall_here = tall * want.tall() / (have.tall() * f.scale)
+        lines.push("reference: the outlines overlap by ${percent(f.overlap)}. Width to height is ${bleedner.roblox.short(have.wide() / have.tall(), 2)}, should be ${bleedner.roblox.short(want.wide() / want.tall(), 2)}")
+        let off = told(p.solid, solid, w, h, want, f, tall_here)
+        if !off.is_empty() {
+            lines.push("reference: most off, by height: ${std.text.join(off, "; ")}")
+        } else if f.overlap < 0.9 {
+            lines.push("reference: the outer edges fit, so look for holes and gaps that differ")
+        }
+        lines.push("reference: main colours ${colours(p)}. Give these as color=: light makes them look different in the picture")
+    }
+    (panels, lines)
+}
+
+fn picture(w: u64, h: u64, move rgb: Vec<u8>) -> bleedner.render.Image {
+    bleedner.render.Image { w, h, rgb, a: Vec.new(), stats: "" }
+}
+
+fn overlaid(p: Plate, laid: Vec<bool>) -> Vec<u8> {
+    let (w, h) = (p.w, p.h)
+    let out = p.rgb.clone()
+    let thick = std.num.max(std.num.min(w, h) / 200, 1)
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let line = false
+            if laid[i] {
+                for d in 1..thick + 1 {
+                    line = line || x < d || y < d || x + d >= w || y + d >= h || !laid[i - d] || !laid[i + d] || !laid[i - d * w] || !laid[i + d * w]
+                }
+            }
+            let tint: [u64; 3] = if line { [225, 30, 30] } else if laid[i] && !p.solid[i] { [255, 120, 110] } else { [90, 130, 255] }
+            let much: u64 = if line { 100 } else if laid[i] != p.solid[i] { 55 } else { 0 }
+            for k in 0..3u64 {
+                out[i * 3 + k] = ((p.rgb[i * 3 + k].to_u64() * (100 - much) + tint[k] * much) / 100).to_u8()
+            }
+        }
+    }
+    out
+}

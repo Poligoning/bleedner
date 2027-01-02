@@ -194,6 +194,7 @@ pub struct Over {
     pub kind: u8,
     pub much: f64,
     pub size: f64,
+    pub marks: Vec<bleedner.paint.Mark>,
 }
 
 pub const OVER_PATCHES: u8 = 0
@@ -202,6 +203,7 @@ pub const OVER_GAPS: u8 = 2
 pub const OVER_UP: u8 = 3
 pub const OVER_TOP: u8 = 4
 pub const OVER_BOTTOM: u8 = 5
+pub const OVER_PAINT: u8 = 6
 /// As over(where=) has them, in this order.
 pub const OVERS: str = "patches edges gaps up top bottom"
 /// So many lie on a part at most.
@@ -241,6 +243,65 @@ pub fn Material.is_rich(m: Material) -> bool {
 
 pub fn Material.has_over(m: Material) -> bool {
     if m.more is .Some(x) { !x.over.is_empty() } else { false }
+}
+
+pub fn Material.has_paint(m: Material) -> bool {
+    if m.more is .Some(x) {
+        for o in x.over {
+            if o.kind == OVER_PAINT {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Material.paints(m: Material, picture: u64) -> bool {
+    if m.more is .Some(x) {
+        for o in x.over {
+            if o.kind == OVER_PAINT && o.mat.ti[0].to_u64() == picture {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Material.uses_pictures(m: Material) -> bool {
+    if m.more is .Some(x) {
+        for o in x.over {
+            if o.kind == OVER_PAINT && o.mat.ti[0] > 0u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@inline(never)
+pub fn Material.carry(mut m: Material, by: bleedner.math.Mat) {
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        for o in mut x.over {
+            for k in mut o.marks {
+                k.carry(by)
+            }
+        }
+        m.more = .Some(move x)
+    }
+}
+
+@inline(never)
+pub fn Material.round_marks(mut m: Material, size: f64) {
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        for o in mut x.over {
+            for k in mut o.marks {
+                k.round(size)
+            }
+        }
+        m.more = .Some(move x)
+    }
 }
 
 /// Whether a layer lies along its edges.
@@ -330,9 +391,10 @@ pub fn Material.under(m: Material) -> Vec<bleedner.math.V3> {
 /// Puts the UVs of a picture that goes round the part aside, for others to come.
 @inline(never)
 pub fn Material.put_under(mut m: Material) {
+    let painted = m.has_paint() && m.ti != [0u8; 6]
     let old: Option<More> = std.mem.replace(mut m.more, .None)
     if move old is .Some(x) {
-        if x.tile > 0.0 {
+        if x.tile > 0.0 || painted {
             x.under = std.mem.take(mut x.uv)
         }
         m.more = .Some(move x)
@@ -929,6 +991,10 @@ pub fn Mesh.transform(mut m: Mesh, mat: bleedner.math.Mat) {
         i += 1
     }
     m.drape(.None)
+    if m.mat.view().has_paint() && !m.mat.view().bound() {
+        let mb = m.mat.view_of_mut()
+        mb[0].carry(mat)
+    }
     if form.is_some() {
         if form is .Some(f) {
             f.moved(mat, m.verts)

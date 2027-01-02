@@ -759,10 +759,13 @@ struct Look {
     material: str,
     clear: f64,
     shine: f64,
+    thin: bool,
 }
 
+const GLASS: f64 = 0.7
+
 fn Look.of(mt: bleedner.mesh.Material) -> Look {
-    let l = Look { color: bleedner.export.mean_color(mt), material: "SmoothPlastic", clear: bleedner.math.clamp(1.0 - mt.alpha, 0.0, 1.0), shine: 0.0 }
+    let l = Look { color: bleedner.export.mean_color(mt), material: "SmoothPlastic", clear: bleedner.math.clamp(1.0 - mt.alpha, 0.0, 1.0), shine: 0.0, thin: false }
     let glow = mt.emissive.max_comp() * mt.emission_strength
     if glow >= 0.5 {
         // Neon is as bright as its colour.
@@ -771,7 +774,7 @@ fn Look.of(mt: bleedner.mesh.Material) -> Look {
     } else if mt.transmission > 0.0 {
         // All clear would not be seen at all.
         l.material = "Glass"
-        l.clear = 1.0 - (1.0 - l.clear) * (1.0 - 0.7 * bleedner.math.clamp(mt.transmission, 0.0, 1.0))
+        l.clear = 1.0 - (1.0 - l.clear) * (1.0 - GLASS * bleedner.math.clamp(mt.transmission, 0.0, 1.0))
     } else if mt.metallic >= 0.5 {
         l.material = "Metal"
         l.shine = if mt.roughness < 0.3 { 0.3 - mt.roughness } else { 0.0 }
@@ -1274,7 +1277,7 @@ fn Out.material(mut w: Out, name: str, mt: bleedner.mesh.Material, l: Look, s: S
     }
     if mt.cut > 0.0 && mt.cut <= 1.0 && s.has(0) {
         bleedner.text.put2(mut m, ",\"alphaMode\":\"MASK\",\"alphaCutoff\":", mt.cut)
-    } else if l.clear > 0.0 {
+    } else if l.clear > 0.0 || l.thin {
         m.push(",\"alphaMode\":\"BLEND\"")
     }
     m.push("}")
@@ -2458,7 +2461,7 @@ fn prepared(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, rigged: bool,
             }
         }
         let (lo, hi) = m.bbox()
-        made.push((m, if want.pixels > 0 { want.pixels } else { bleedner.bake.size_for(hi.sub(lo).max_comp() * k) }))
+        made.push((m, if want.pixels > 0 { want.pixels } else if m.mat.view().has_paint() { bleedner.bake.WIDE } else { bleedner.bake.size_for(hi.sub(lo).max_comp() * k) }))
         told.push(note)
     }
     (made, told, slims.stuck)
@@ -2472,7 +2475,7 @@ pub fn tally(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, rigged: bool
     for j in 0..chosen.len() {
         let m = made[j].0
         let mt = m.mat.view()
-        let baked = if mt.ti != [0u8; 6] { mt.gl == 0 && !mt.own_sheet() } else { bleedner.bake.patterned(sc, mt) }
+        let baked = if mt.ti != [0u8; 6] { (mt.gl == 0 || mt.has_paint()) && !mt.own_sheet() } else { bleedner.bake.patterned(sc, mt) }
         let n = if baked || mt.has_uv() || mt.bound() { m.tri_mesh().1.len() } else { m.even_mesh().1.len() }
         if n > MOST && !rigged {
             let one = m.clone()
@@ -2635,15 +2638,26 @@ pub fn write(mut sc: bleedner.lang.Scene, chosen: Vec<u64>, want: Want, path: st
         m = made[j - 1].0.clone()
         let mt = m.mat.view()
         let photos = mt.ti != [0u8; 6]
+        if !obj && mt.has_paint() && sc.cut(mt).1 > 0.0 {
+            warn.push(bleedner.text.cat3("roblox: ", name.clone(), " has a picture with holes, which paint() fills: put the paint into the picture, or on a part without holes"))
+        }
         if !obj {
             if !(photos && bleedner.mesh.Material.own_sheet(mt)) {
                 if worn[j - 1].sheet != bleedner.bake.NONE {
+                    let glassy = mt.has_paint() && mt.transmission > 0.0
                     m = worn[j - 1].mesh.clone()
+                    if glassy {
+                        look = Look.of(m.mat.view())
+                        look.thin = m.mat.view().cut == 2.0
+                        if look.thin {
+                            warn.push(bleedner.text.cat3("roblox: ", name.clone(), " is clear with paint on it, which the alpha of its picture says: if it looks solid in Studio, set AlphaMode of its SurfaceAppearance to Transparency"))
+                        }
+                    }
                 } else if photos {
                     warn.push(bleedner.text.cat3("roblox: ", name.clone(), " has a photo without UVs, which is left out: add unwrap() after its cuts and bevels"))
                 }
             }
-        } else if photos || m.mat.view().sk > 0 {
+        } else if photos || m.mat.view().sk > 0 || m.mat.view().has_paint() {
             warn.push(bleedner.text.cat3("roblox: ", name.clone(), " loses its pattern in an OBJ and gets one colour: write a .glb"))
         }
         let sheets: view Sheets = cuts[j - 1].sheets

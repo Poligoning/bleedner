@@ -1,0 +1,1062 @@
+namespace bleedner.lint
+
+const MOST_TRIANGLES: u64 = 600000
+const MOST_PIECES: u64 = 4000
+const MOST_STEPS: u64 = 12000000
+const MOST_FLOATING: u64 = 24
+const FREE: str = "orb aura cloud smoke spark flame fire fireball firefly fireflies wisp ghost spirit rune magic halo crystal star moon sun planet bird fly flying butterfly butterflies petal leaf leaves snow snowflake rain raindrop bubble particle glow drone balloon float floating hover hovering fx effect ember dust debris splash slash bolt shard"
+const LONG: f64 = 0.6
+const IN_ONE_PART: f64 = 0.05
+
+struct Piece {
+    part: u64,
+    from: u64,
+    to: u64,
+    lo: bleedner.math.V3,
+    hi: bleedner.math.V3,
+    closed: bool,
+    clear: bool,
+    hollow: bool,
+}
+
+struct Shape {
+    pieces: Vec<Piece>,
+    tris: Vec<(bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)>,
+    solids: Vec<Option<bleedner.csg.RayGrid>>,
+    lo: bleedner.math.V3,
+    hi: bleedner.math.V3,
+    size: f64,
+    steps: u64,
+}
+
+fn Piece.size(p: Piece) -> f64 { p.hi.sub(p.lo).len() }
+
+fn unseen(m: bleedner.mesh.Material) -> bool { m.alpha <= 0.0 }
+
+fn see_through(m: bleedner.mesh.Material) -> bool {
+    m.alpha < 0.98 || m.transmission > 0.05 || m.ti[0] > 0u8 && m.cut != 0.0
+}
+
+fn box_of(t: (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)) -> (bleedner.math.V3, bleedner.math.V3) {
+    (t.0.min(t.1).min(t.2), t.0.max(t.1).max(t.2))
+}
+
+fn Shape.new() -> Shape {
+    Shape { pieces: Vec.new(), tris: Vec.new(), solids: Vec.new(), lo: bleedner.math.V3.splat(1e300), hi: bleedner.math.V3.splat(-1e300), size: 0.0, steps: 0 }
+}
+
+@inline(never)
+fn Shape.take(mut s: Shape, part: u64, vs: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, closed: bool, clear: bool) {
+    let flat: Vec<u32> = bleedner.math.room(ts.len() * 3)
+    for t in ts {
+        flat.push(t[0])
+        flat.push(t[1])
+        flat.push(t[2])
+    }
+    let shells = bleedner.mesh.shells_of(flat, vs.len())
+    let keys: Vec<u64> = bleedner.math.room(ts.len())
+    for t in ts { keys.push(bleedner.mesh.find(mut shells, t[0].to_u64())) }
+    let order = bleedner.math.sort_order(keys)
+    let at = 0u64
+    while at < order.len() {
+        let p = Piece { part, from: s.tris.len(), to: 0, lo: bleedner.math.V3.splat(1e300), hi: bleedner.math.V3.splat(-1e300), closed, clear, hollow: false }
+        let key = keys[order[at]]
+        let volume = 0.0f64
+        let first = vs[ts[order[at]][0].to_u64()]
+        while at < order.len() && keys[order[at]] == key {
+            let t = ts[order[at]]
+            let c = (vs[t[0].to_u64()], vs[t[1].to_u64()], vs[t[2].to_u64()])
+            let (lo, hi) = box_of(c)
+            p.lo = p.lo.min(lo)
+            p.hi = p.hi.max(hi)
+            volume += c.0.sub(first).dot(c.1.sub(first).cross(c.2.sub(first)))
+            s.tris.push(c)
+            at += 1
+        }
+        p.to = s.tris.len()
+        p.hollow = volume < 0.0
+        s.lo = s.lo.min(p.lo)
+        s.hi = s.hi.max(p.hi)
+        s.size = s.hi.sub(s.lo).len()
+        s.pieces.push(p)
+        s.solids.push(.None)
+    }
+}
+
+@inline(never)
+fn shape_of(sc: bleedner.lang.Scene) -> Shape {
+    let s = Shape.new()
+    for i in 0..sc.parts.len() {
+        let m = sc.parts[i].1
+        if m.faces.is_empty() || m.mat.view().rest > 0 || unseen(m.mat.view()) || !sc.shown(sc.parts[i].0) { continue }
+        let (vs, ts) = m.tri_mesh()
+        if s.tris.len() + ts.len() > MOST_TRIANGLES { return Shape.new() }
+        s.take(i, vs, ts, bleedner.mesh.is_watertight(m), see_through(m.mat.view()))
+    }
+    s
+}
+
+@inline(never)
+fn Shape.near(s: Shape, i: u64, lo: bleedner.math.V3, hi: bleedner.math.V3, pad: f64) -> Vec<u64> {
+    let some: Vec<u64> = Vec.new()
+    let keys: Vec<u64> = Vec.new()
+    for k in s.pieces[i].from..s.pieces[i].to {
+        let (a, b) = box_of(s.tris[k])
+        if bleedner.csg.boxes_overlap(a, b, lo, hi, pad) {
+            some.push(k)
+            keys.push(bleedner.math.fkey(a.x))
+        }
+    }
+    let out: Vec<u64> = bleedner.math.room(some.len())
+    for k in bleedner.math.sort_order(keys) {
+        out.push(some[k])
+    }
+    out
+}
+
+fn close(a: (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3), b: (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3), tol: f64) -> bool {
+    bleedner.csg.enters(a, b, 0.0) || bleedner.csg.enters(b, a, 0.0)
+        || bleedner.lang.point_tri_dist(a.0, b.0, b.1, b.2) <= tol || bleedner.lang.point_tri_dist(a.1, b.0, b.1, b.2) <= tol || bleedner.lang.point_tri_dist(a.2, b.0, b.1, b.2) <= tol
+        || bleedner.lang.point_tri_dist(b.0, a.0, a.1, a.2) <= tol || bleedner.lang.point_tri_dist(b.1, a.0, a.1, a.2) <= tol || bleedner.lang.point_tri_dist(b.2, a.0, a.1, a.2) <= tol
+        || bleedner.gauge.rims(a, b) <= tol
+}
+
+@inline(never)
+fn Shape.surfaces_meet(mut s: Shape, i: u64, j: u64, tol: f64, through: bool) -> bool {
+    let p = s.near(i, s.pieces[j].lo, s.pieces[j].hi, tol)
+    let q = s.near(j, s.pieces[i].lo, s.pieces[i].hi, tol)
+    s.steps += (s.pieces[i].to - s.pieces[i].from + s.pieces[j].to - s.pieces[j].from) / 8
+    let start = 0u64
+    for a in p {
+        let (alo, ahi) = box_of(s.tris[a])
+        while start < q.len() && box_of(s.tris[q[start]]).0.x < s.pieces[j].lo.x - tol {
+            start += 1
+        }
+        for k in start..q.len() {
+            let (blo, bhi) = box_of(s.tris[q[k]])
+            s.steps += 1
+            if blo.x > ahi.x + tol {
+                break
+            }
+            if bleedner.csg.boxes_overlap(alo, ahi, blo, bhi, tol) {
+                s.steps += 20
+                let hit = if through {
+                    bleedner.csg.enters(s.tris[a], s.tris[q[k]], tol) || bleedner.csg.enters(s.tris[q[k]], s.tris[a], tol)
+                } else {
+                    close(s.tris[a], s.tris[q[k]], tol)
+                }
+                if hit {
+                    return true
+                }
+            }
+        }
+        if s.steps > MOST_STEPS {
+            return true
+        }
+    }
+    false
+}
+
+@inline(never)
+fn Shape.holds(mut s: Shape, i: u64, p: bleedner.math.V3) -> bool {
+    if s.pieces[i].hollow || !s.within(i, p) { return false }
+    for step in 1..s.pieces.len() {
+        let j = i + step
+        if j >= s.pieces.len() || s.pieces[j].part != s.pieces[i].part { break }
+        if s.pieces[j].hollow && s.within(j, p) { return false }
+    }
+    for step in 1..i + 1 {
+        let j = i - step
+        if s.pieces[j].part != s.pieces[i].part { break }
+        if s.pieces[j].hollow && s.within(j, p) { return false }
+    }
+    true
+}
+
+@inline(never)
+fn Shape.within(mut s: Shape, i: u64, p: bleedner.math.V3) -> bool {
+    let o = s.pieces[i]
+    if !o.closed || !bleedner.csg.boxes_overlap(p, p, o.lo, o.hi, 0.0) {
+        return false
+    }
+    if s.solids[i].is_none() {
+        let m = bleedner.mesh.Mesh.new()
+        for k in o.from..o.to {
+            let n = m.verts.len().to_u32()
+            m.verts.push(s.tris[k].0)
+            m.verts.push(s.tris[k].1)
+            m.verts.push(s.tris[k].2)
+            m.faces.push([n, n + 1, n + 2])
+        }
+        s.steps += (o.to - o.from) * 4
+        s.solids[i] = .Some(bleedner.csg.RayGrid.new(m, o.lo, o.hi))
+    }
+    s.steps += 8
+    if s.solids[i] is .Some(g) { g.inside(p) } else { false }
+}
+
+@inline(never)
+fn Shape.touch(mut s: Shape, i: u64, j: u64, tol: f64) -> bool {
+    s.surfaces_meet(i, j, tol, false) || s.holds(j, s.tris[s.pieces[i].from].0) || s.holds(i, s.tris[s.pieces[j].from].0)
+}
+
+fn Shape.grid(s: Shape) -> bleedner.csg.Grid {
+    let boxes: Vec<(bleedner.math.V3, bleedner.math.V3)> = bleedner.math.room(s.pieces.len())
+    for p in s.pieces {
+        boxes.push((p.lo, p.hi))
+    }
+    bleedner.csg.Grid.new(move boxes)
+}
+
+fn spot(p: bleedner.math.V3, prec: u64) -> str {
+    bleedner.text.cat7("(", bleedner.text.fixed(p.x, prec), ", ", bleedner.text.fixed(p.y, prec), ", ", bleedner.text.fixed(p.z, prec), ")")
+}
+
+fn digits(size: f64) -> u64 { if size < 2.0 { 3 } else if size < 200.0 { 2 } else { 0 } }
+
+fn chained(a: Piece, b: Piece) -> bool {
+    a.part == b.part && a.to - a.from == b.to - b.from && bleedner.math.fmin(a.size(), b.size()) > bleedner.math.fmax(a.size(), b.size()) * 0.7
+}
+
+struct Lone {
+    names: Vec<u64>,
+    pieces: Vec<u64>,
+    lo: bleedner.math.V3,
+    hi: bleedner.math.V3,
+    gap: f64,
+    to: u64,
+}
+
+@inline(never)
+fn Shape.sets(mut s: Shape, grounded: bool, held: Vec<u64>) -> Option<Vec<u32>> {
+    let n = s.pieces.len()
+    let sets = bleedner.math.iota32(n.to_u32() + 1)
+    let widest = 0u64
+    for i in 0..n {
+        if grounded && s.pieces[i].lo.z <= s.lo.z + s.size * 0.004 {
+            bleedner.mesh.unite(mut sets, i, n)
+        }
+        if s.pieces[i].size() > s.pieces[widest].size() { widest = i }
+    }
+    bleedner.mesh.unite(mut sets, widest, n)
+    for i in 0..held.len() {
+        if held[i] < n { bleedner.mesh.unite(mut sets, i, held[i]) }
+    }
+    let grid = s.grid()
+    let near: Vec<u32> = Vec.new()
+    for i in 0..n {
+        let p = s.pieces[i]
+        grid.query(p.lo, p.hi, p.size() * IN_ONE_PART, mut near)
+        for jj in near {
+            let j = jj.to_u64()
+            let o = s.pieces[j]
+            let least = bleedner.math.fmin(p.size(), o.size())
+            let tol = if o.part == p.part { least * IN_ONE_PART } else { bleedner.math.fmin(least * 0.02, s.size * 0.002) }
+            if j <= i || bleedner.mesh.find(mut sets, i) == bleedner.mesh.find(mut sets, j) || !bleedner.csg.boxes_overlap(p.lo, p.hi, o.lo, o.hi, tol) {
+                continue
+            }
+            if chained(p, o) || s.touch(i, j, tol) {
+                bleedner.mesh.unite(mut sets, i, j)
+            }
+            if s.steps > MOST_STEPS { return .None }
+        }
+    }
+    .Some(sets)
+}
+
+fn words(name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let from = 0u64
+    let low = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let big = c >= 65u8 && c <= 90u8
+        let small = c >= 97u8 && c <= 122u8 || c >= 128u8
+        if !big && !small || big && low {
+            if i > from { out.push(bleedner.text.lower(name[from..i].clone())) }
+            from = if big { i } else { i + 1 }
+        }
+        low = small
+    }
+    if from < name.len() { out.push(bleedner.text.lower(name[from..name.len()].clone())) }
+    out
+}
+
+fn free_by_name(name: str) -> bool {
+    for w in words(name) {
+        let one = if w.len() > 3 && bleedner.text.ends(w, "s") { w[0..w.len() - 1].clone() } else { w.clone() }
+        if bleedner.text.among(w, FREE) || bleedner.text.among(one, FREE) { return true }
+    }
+    false
+}
+
+@inline(never)
+fn Shape.lone(mut s: Shape, mut sets: Vec<u32>, r: u64) -> Lone {
+    let o = Lone { names: Vec.new(), pieces: Vec.new(), lo: bleedner.math.V3.splat(1e300), hi: bleedner.math.V3.splat(-1e300), gap: 1e300, to: 0 }
+    for i in 0..s.pieces.len() {
+        if bleedner.mesh.find(mut sets, i) == r {
+            o.lo = o.lo.min(s.pieces[i].lo)
+            o.hi = o.hi.max(s.pieces[i].hi)
+            o.pieces.push(i)
+            if !o.names.contains(s.pieces[i].part) { o.names.push(s.pieces[i].part) }
+        }
+    }
+    o
+}
+
+@inline(never)
+fn Shape.nearest(mut s: Shape, mut o: Lone, mut sets: Vec<u32>, r: u64, reach: f64, own: bool) {
+    o.gap = reach
+    o.to = std.u64.MAX
+    for j in 0..s.pieces.len() {
+        let q = s.pieces[j]
+        if o.names.contains(q.part) != own || bleedner.mesh.find(mut sets, j) == r || !bleedner.csg.boxes_overlap(o.lo, o.hi, q.lo, q.hi, o.gap) { continue }
+        for i in o.pieces {
+            if !bleedner.csg.boxes_overlap(s.pieces[i].lo, s.pieces[i].hi, q.lo, q.hi, o.gap) { continue }
+            let some = s.near(i, q.lo, q.hi, o.gap)
+            let others = s.near(j, s.pieces[i].lo, s.pieces[i].hi, o.gap)
+            s.steps += (some.len() + others.len()) * 30
+            let d = bleedner.lang.clearance(s.soup(some), s.soup(others), o.gap, 0.0)
+            if d < o.gap {
+                o.gap = d
+                o.to = j
+            }
+        }
+    }
+}
+
+fn axis(k: u64) -> bleedner.math.V3 {
+    let w: f64 = if k % 2 == 0 { 1.0 } else { -1.0 }
+    bleedner.math.v3(if k < 2 { w } else { 0.0 }, if k / 2 == 1 { w } else { 0.0 }, if k > 3 { w } else { 0.0 })
+}
+
+fn met(p: bleedner.math.V3, d: bleedner.math.V3, t: (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3)) -> f64 {
+    let e = t.1.sub(t.0)
+    let f = t.2.sub(t.0)
+    let h = d.cross(f)
+    let det = e.dot(h)
+    if det.abs() < 1e-300 { return 1e300 }
+    let w = p.sub(t.0)
+    let u = w.dot(h) / det
+    let q = w.cross(e)
+    let v = d.dot(q) / det
+    let far = f.dot(q) / det
+    if u < 0.0 || v < 0.0 || u + v > 1.0 || far < 0.0 { 1e300 } else { far }
+}
+
+@inline(never)
+fn Shape.way(mut s: Shape, o: Lone) -> (u64, f64) {
+    let best: (u64, f64) = (0, 1e300)
+    let q = s.pieces[o.to]
+    let reach = bleedner.math.fmax(o.gap * 4.0, 1e-9)
+    let others = s.near(o.to, o.lo, o.hi, reach)
+    for i in o.pieces {
+        let some = s.near(i, q.lo, q.hi, reach)
+        if some.len() * others.len() > 40000 { continue }
+        s.steps += some.len() * others.len() * 18
+        for k in 0..6u64 {
+            let d = axis(k)
+            for a in some {
+                for b in others {
+                    let (t, u) = (s.tris[a], s.tris[b])
+                    for p in [t.0, t.1, t.2] {
+                        let far = met(p, d, u)
+                        if far < best.1 { best = (k, far) }
+                    }
+                    for p in [u.0, u.1, u.2] {
+                        let far = met(p, d.neg(), t)
+                        if far < best.1 { best = (k, far) }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+fn plain(x: f64) -> bleedner.text.Fixed {
+    bleedner.text.fixed(x, if x < 0.01 { 4 } else if x < 1.0 { 3 } else { 2 })
+}
+
+fn short(x: f64) -> f64 { (x * 10000.0).round() / 10000.0 + 0.0 }
+
+fn step(k: u64, far: f64) -> str {
+    let d = plain(far)
+    let w = if k % 2 == 0 { "" } else { "-" }
+    if k < 2 { bleedner.text.cat4("move(", w, d, ",0,0)") } else if k < 4 { bleedner.text.cat4("move(0,", w, d, ",0)") } else { bleedner.text.cat4("move(0,0,", w, d, ")") }
+}
+
+fn called(sc: bleedner.lang.Scene, i: u64) -> str { bleedner.text.cat3("\"", sc.parts[i].0.clone(), "\"") }
+
+fn listed(sc: bleedner.lang.Scene, some: Vec<u64>) -> str {
+    let out = ""
+    for k in 0..std.num.min(some.len(), 3) {
+        bleedner.text.put2(mut out, if k > 0 { ", " } else { "" }, called(sc, some[k]))
+    }
+    if some.len() > 3 { bleedner.text.put3(mut out, " and ", some.len() - 3, " more parts") }
+    out
+}
+
+fn already(sc: bleedner.lang.Scene, names: Vec<u64>, to: u64, out: Vec<str>) -> bool {
+    for w in out {
+        if bleedner.text.has(w, "almost touch") && bleedner.text.has(w, called(sc, to)) {
+            for i in names {
+                if bleedner.text.has(w, called(sc, i)) { return true }
+            }
+        }
+    }
+    false
+}
+
+@inline(never)
+fn floating(sc: bleedner.lang.Scene, mut s: Shape, mut out: Vec<str>) {
+    let .Some(sets) = s.sets(true, Vec.new()) else { return }
+    let n = s.pieces.len()
+    let base = bleedner.mesh.find(mut sets, n)
+    let roots: Vec<u64> = Vec.new()
+    for i in 0..n {
+        let r = bleedner.mesh.find(mut sets, i)
+        if r != base && !roots.contains(r) { roots.push(r) }
+    }
+    let widths: Vec<f64> = bleedner.math.filled(n + 1, 0.0)
+    let (lows, highs) = (bleedner.math.filled(n + 1, bleedner.math.V3.splat(1e300)), bleedner.math.filled(n + 1, bleedner.math.V3.splat(-1e300)))
+    for i in 0..n {
+        let r = bleedner.mesh.find(mut sets, i)
+        lows[r] = lows[r].min(s.pieces[i].lo)
+        highs[r] = highs[r].max(s.pieces[i].hi)
+        widths[r] = highs[r].sub(lows[r]).len()
+    }
+    let moving = sc.render.frames > 1.0 || !sc.clips.is_empty()
+    let told: Vec<(Lone, u64)> = Vec.new()
+    let looked = 0u64
+    for r in roots {
+        let o = s.lone(mut sets, r)
+        let size = o.hi.sub(o.lo).len()
+        let bound = true
+        let free = false
+        for i in o.names {
+            bound = bound && bleedner.mesh.Material.bound(sc.parts[i].1.mat.view())
+            free = free || free_by_name(sc.parts[i].0)
+        }
+        if free || moving && !bound || size > s.size * 0.4 { continue }
+        let w = 0u64
+        while w < told.len() && told[w].0.names != o.names { w += 1 }
+        if looked == MOST_FLOATING || s.steps > MOST_STEPS { break }
+        looked += 1
+        s.nearest(mut o, mut sets, r, bleedner.math.fmin(size * 0.3, s.size * 0.05), false)
+        let least = bleedner.math.fmax(bleedner.math.fmax(size * 0.02, s.size * 0.0006), bleedner.math.fmin(size * 0.025, s.size * 0.002))
+        if o.to == std.u64.MAX || o.gap <= least || widths[bleedner.mesh.find(mut sets, o.to)] < size * 2.5 { continue }
+        let (gap, to) = (o.gap, o.to)
+        s.nearest(mut o, mut sets, r, gap * 1.5, true)
+        if o.to == std.u64.MAX {
+            o.gap = gap
+            o.to = to
+        }
+        if already(sc, o.names, s.pieces[o.to].part, out) { continue }
+        if w < told.len() { told[w].1 += 1 } else { told.push((move o, 1)) }
+    }
+    if told.is_empty() { return }
+    let line = ""
+    for k in 0..std.num.min(told.len(), 3) {
+        let o: view Lone = told[k].0
+        let many = told[k].1
+        bleedner.text.put1(mut line, if k > 0 { "; " } else { "" })
+        if many > 1 { bleedner.text.put2(mut line, many, " pieces of ") }
+        bleedner.text.put7(mut line, listed(sc, o.names), if o.names.len() > 1 { " float together" } else if many > 1 { " float" } else { " floats" }, " near ", spot(o.lo.lerp(o.hi, 0.5), digits(s.size)), ", ", plain(o.gap), " from ")
+        bleedner.text.put2(mut line, if o.names.contains(s.pieces[o.to].part) { "the rest of " } else { "" }, called(sc, s.pieces[o.to].part))
+        let (way, far) = s.way(o)
+        if far < o.gap * 4.0 {
+            bleedner.text.put2(mut line, if many > 1 { ": for this one | " } else { ": | " }, step(way, far * 1.02 + s.size * 0.0002))
+        }
+    }
+    if told.len() > 3 { bleedner.text.put3(mut line, "; and ", told.len() - 3, " more") }
+    bleedner.text.put1(mut line, ". Move them until they touch or add what holds them, unless they are meant to hang free")
+    out.push(line)
+}
+
+@inline(never)
+fn Shape.soup(s: Shape, some: Vec<u64>) -> (Vec<bleedner.math.V3>, Vec<[u32; 3]>) {
+    let vs: Vec<bleedner.math.V3> = Vec.new()
+    let ts: Vec<[u32; 3]> = Vec.new()
+    for k in some {
+        let n = vs.len().to_u32()
+        vs.push(s.tris[k].0)
+        vs.push(s.tris[k].1)
+        vs.push(s.tris[k].2)
+        ts.push([n, n + 1, n + 2])
+    }
+    (vs, ts)
+}
+
+fn seen_as(c: bleedner.math.V3) -> bleedner.math.V3 {
+    let c = c.max(bleedner.math.V3.zero())
+    bleedner.math.v3(c.x.sqrt(), c.y.sqrt(), c.z.sqrt())
+}
+
+fn alike(a: bleedner.mesh.Material, b: bleedner.mesh.Material) -> bool {
+    seen_as(a.color).sub(seen_as(b.color)).len() < 0.12 && a.ti == b.ti
+        && a.emissive.mul(a.emission_strength).sub(b.emissive.mul(b.emission_strength)).len() < 0.05
+}
+
+@overflow(wrap)
+fn plane_key(n: bleedner.math.V3, cell: f64) -> u64 {
+    bleedner.rig.mix(bleedner.rig.mix(7, bleedner.math.v3((n.x * 200.0).round() + 0.0, (n.y * 200.0).round() + 0.0, (n.z * 200.0).round() + 0.0)), bleedner.math.v3(cell + 0.0, 1.0, 2.0))
+}
+
+@inline(never)
+fn shared(a: (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3), b: (bleedner.math.V3, bleedner.math.V3, bleedner.math.V3), n: bleedner.math.V3) -> (f64, bleedner.math.V3) {
+    let ring: Vec<bleedner.math.V3> = [a.0, a.1, a.2]
+    let bs = [b.0, b.1, b.2]
+    for k in 0..3 {
+        let p = bs[k]
+        let side = n.cross(bs[(k + 1) % 3].sub(p))
+        let next: Vec<bleedner.math.V3> = Vec.new()
+        for i in 0..ring.len() {
+            let u = ring[i]
+            let v = ring[(i + 1) % ring.len()]
+            let du = u.sub(p).dot(side)
+            let dv = v.sub(p).dot(side)
+            if du >= 0.0 { next.push(u) }
+            if du > 0.0 && dv < 0.0 || du < 0.0 && dv > 0.0 {
+                next.push(u.lerp(v, du / (du - dv)))
+            }
+        }
+        ring = move next
+        if ring.len() < 3 { return (0.0, n) }
+    }
+    let area = 0.0
+    let mid = bleedner.math.V3.zero()
+    for i in 1..ring.len() - 1 {
+        let w = ring[i].sub(ring[0]).cross(ring[i + 1].sub(ring[0])).dot(n) * 0.5
+        area += w
+        mid = mid.add(ring[0].add(ring[i]).add(ring[i + 1]).mul(w / 3.0))
+    }
+    if area > 0.0 { (area, mid.mul(1.0 / area)) } else { (0.0, n) }
+}
+
+struct Flicker {
+    a: u64,
+    b: u64,
+    area: f64,
+    at: bleedner.math.V3,
+    most: f64,
+    n: bleedner.math.V3,
+    level: f64,
+    sides: u64,
+}
+
+@inline(never)
+fn Shape.open(mut s: Shape, mut grid: bleedner.csg.Grid, p: bleedner.math.V3, n: bleedner.math.V3) -> bool {
+    let side = bleedner.math.perp(n)
+    let over = n.cross(side)
+    let near: Vec<u32> = Vec.new()
+    let reach = s.size * 0.04
+    for d in [n, n.add(side).norm(), n.sub(side).norm(), n.add(over).norm(), n.sub(over).norm()] {
+        let end = p.add(d.mul(reach))
+        grid.query(p.min(end), p.max(end), 0.0, mut near)
+        let hit = false
+        for o in near {
+            let q = s.pieces[o.to_u64()]
+            if hit || q.clear { continue }
+            s.steps += (q.to - q.from) / 4
+            for k in q.from..q.to {
+                if met(p, d, s.tris[k]) < reach { hit = true }
+            }
+        }
+        if !hit { return true }
+    }
+    false
+}
+
+@inline(never)
+fn Shape.flickers(mut s: Shape, sc: bleedner.lang.Scene, tol: f64) -> Vec<Flicker> {
+    let found: Vec<Flicker> = Vec.new()
+    let part: Vec<u64> = bleedner.math.room(s.tris.len())
+    for p in s.pieces {
+        for k in p.from..p.to { part.push(p.part) }
+    }
+    let grid = s.grid()
+    let keys: Vec<u64> = bleedner.math.room(s.tris.len())
+    let cells: Vec<f64> = bleedner.math.room(s.tris.len())
+    let normals: Vec<bleedner.math.V3> = bleedner.math.room(s.tris.len())
+    let mid = s.lo.lerp(s.hi, 0.5)
+    for t in s.tris {
+        let n = bleedner.math.tri_normal(t.0, t.1, t.2).norm()
+        normals.push(n)
+        cells.push((t.0.sub(mid).dot(n) / (tol * 4.0)).floor())
+    }
+    for turn in 0..2u64 {
+        keys.clear()
+        for k in 0..s.tris.len() {
+            let c = if turn == 0 { cells[k] } else { (s.tris[k].0.sub(mid).dot(normals[k]) / (tol * 4.0) + 0.5).floor() }
+            keys.push(plane_key(normals[k], c))
+        }
+        let order = bleedner.math.sort_order(keys)
+        let at = 0u64
+        while at < order.len() {
+            let end = at + 1
+            let mixed = false
+            while end < order.len() && keys[order[end]] == keys[order[at]] {
+                mixed = mixed || part[order[end]] != part[order[at]]
+                end += 1
+            }
+            if mixed {
+                let lows: Vec<u64> = Vec.new()
+                for k in at..end { lows.push(bleedner.math.fkey(box_of(s.tris[order[k]]).0.x)) }
+                let row = bleedner.math.sort_order(lows)
+                for x in 0..row.len() {
+                    let i = order[at + row[x]]
+                    let (ilo, ihi) = box_of(s.tris[i])
+                    for y in x + 1..row.len() {
+                        let j = order[at + row[y]]
+                        let (jlo, jhi) = box_of(s.tris[j])
+                        s.steps += 1
+                        if jlo.x > ihi.x + tol { break }
+                        if part[i] == part[j] || turn == 1 && cells[i] == cells[j] || !bleedner.csg.boxes_overlap(ilo, ihi, jlo, jhi, tol) { continue }
+                        let n = normals[i]
+                        if n.dot(normals[j]) < 0.9999 || s.tris[j].0.sub(s.tris[i].0).dot(n).abs() > tol || s.tris[j].1.sub(s.tris[i].0).dot(n).abs() > tol || s.tris[j].2.sub(s.tris[i].0).dot(n).abs() > tol { continue }
+                        if n.z < -0.7 && ilo.z < s.lo.z + s.size * 0.05 { continue }
+                        s.steps += 10
+                        let (area, c) = shared(s.tris[i], s.tris[j], n)
+                        if area <= 0.0 || alike(sc.parts[part[i]].1.mat.view(), sc.parts[part[j]].1.mat.view()) { continue }
+                        let near: Vec<u32> = Vec.new()
+                        let covered = false
+                        for p in [c.add(n.mul(tol * 3.0)), c.add(n.mul(s.size * 0.003))] {
+                            grid.query(p, p, 0.0, mut near)
+                            for o in near {
+                                covered = covered || !s.pieces[o.to_u64()].clear && s.holds(o.to_u64(), p)
+                            }
+                        }
+                        if covered { continue }
+                        let (a, b) = (std.num.min(part[i], part[j]), std.num.max(part[i], part[j]))
+                        let level = c.dot(n)
+                        let w = 0u64
+                        while w < found.len() && (found[w].a != a || found[w].b != b || found[w].n.dot(n) < 0.999 || (found[w].level - level).abs() > tol * 4.0) { w += 1 }
+                        if w == found.len() { found.push(Flicker { a, b, area: 0.0, at: c, most: 0.0, n, level, sides: 1 }) }
+                        found[w].area += area
+                        if area > found[w].most {
+                            found[w].most = area
+                            found[w].at = c
+                            found[w].n = n
+                        }
+                    }
+                    if s.steps > MOST_STEPS { return found }
+                }
+            }
+            at = end
+        }
+    }
+    found
+}
+
+@inline(never)
+fn flickering(sc: bleedner.lang.Scene, mut s: Shape, mut out: Vec<str>) {
+    let stud = 280.0 / bleedner.export.unit_mm(sc.units)
+    let found = s.flickers(sc, bleedner.math.fmin(stud * 0.0005, s.size * 2e-5))
+    let grid = s.grid()
+    let pairs: Vec<Flicker> = Vec.new()
+    for f in found {
+        if f.area < s.size * s.size * 1e-4 || !s.open(mut grid, f.at.add(f.n.mul(s.size * 1e-4)), f.n) { continue }
+        let w = 0u64
+        while w < pairs.len() && (pairs[w].a != f.a || pairs[w].b != f.b) { w += 1 }
+        if w == pairs.len() {
+            pairs.push(f.clone())
+            pairs[w].most = f.area
+        } else {
+            let (area, sides) = (pairs[w].area + f.area, pairs[w].sides + 1)
+            let most = bleedner.math.fmax(pairs[w].most, f.area)
+            if f.area >= most { pairs[w] = f.clone() }
+            pairs[w].area = area
+            pairs[w].most = most
+            pairs[w].sides = sides
+        }
+    }
+    if pairs.is_empty() { return }
+    let keys: Vec<u64> = Vec.new()
+    for p in pairs { keys.push(bleedner.math.fkey(-p.area)) }
+    let order = bleedner.math.sort_order(keys)
+    let line = "these would flicker in a game, for they have faces in one plane: "
+    for k in 0..std.num.min(order.len(), 4) {
+        let p = pairs[order[k]]
+        let (al, ah) = sc.parts[p.a].1.bbox()
+        let (bl, bh) = sc.parts[p.b].1.bbox()
+        let less = if ah.sub(al).len() < bh.sub(bl).len() { p.a } else { p.b }
+        let far = bleedner.math.fmin(stud * 0.02, s.size * 0.002)
+        bleedner.text.put9(mut line, if k > 0 { "; " } else { "" }, called(sc, p.a), " and ", called(sc, p.b), " near ", spot(p.at, digits(s.size)), ", area ", plain(p.area), ": ")
+        if p.sides > 1 {
+            bleedner.text.put6(mut line, "make ", called(sc, less), " ", short(far), " thicker or thinner, as they are flush on ", p.sides)
+            bleedner.text.put1(mut line, " sides")
+        } else {
+            let by = p.n.mul(far)
+            bleedner.text.put9(mut line, called(sc, less), " | move(", short(by.x), ",", short(by.y), ",", short(by.z), ")", "")
+        }
+    }
+    if order.len() > 4 { bleedner.text.put3(mut line, "; and ", order.len() - 4, " more pairs") }
+    out.push(line)
+}
+
+@inline(never)
+fn buried(sc: bleedner.lang.Scene, mut s: Shape, mut out: Vec<str>) {
+    if sc.render.frames > 1.0 || !sc.clips.is_empty() { return }
+    let grid = s.grid()
+    let near: Vec<u32> = Vec.new()
+    let found: Vec<(u64, u64, u64, u64, bleedner.math.V3)> = Vec.new()
+    for i in 0..s.pieces.len() {
+        if s.steps > MOST_STEPS { break }
+        let p = s.pieces[i]
+        if sc.parts[p.part].1.mat.view().emission_strength > 0.0 && sc.parts[p.part].1.mat.view().emissive.lum() > 0.0 { continue }
+        grid.query(p.lo, p.hi, 0.0, mut near)
+        for jj in near {
+            let j = jj.to_u64()
+            let o = s.pieces[j]
+            if i == j || o.clear || !o.closed || p.lo.min(o.lo) != o.lo || p.hi.max(o.hi) != o.hi { continue }
+            let all = true
+            for k in p.from..p.to {
+                all = all && s.holds(j, s.tris[k].0) && s.holds(j, s.tris[k].1) && s.holds(j, s.tris[k].2)
+                if !all { break }
+            }
+            if all && !s.surfaces_meet(i, j, 0.0, true) {
+                let w = 0u64
+                while w < found.len() && (found[w].0 != p.part || found[w].1 != o.part) { w += 1 }
+                if w == found.len() { found.push((p.part, o.part, 0, 0, p.lo.lerp(p.hi, 0.5))) }
+                found[w].2 += 1
+                found[w].3 += p.to - p.from
+                break
+            }
+        }
+    }
+    let line = ""
+    let n = 0u64
+    for f in found {
+        if f.3 < 100 { continue }
+        n += 1
+        if n > 3 { continue }
+        bleedner.text.put1(mut line, if n > 1 { "; " } else { "hidden from every side, so its triangles are for nothing: " })
+        if f.2 > 1 { bleedner.text.put2(mut line, f.2, " pieces of ") }
+        bleedner.text.put8(mut line, called(sc, f.0), " near ", spot(f.4, digits(s.size)), ", ", f.3, " triangles, inside ", called(sc, f.1), "")
+    }
+    if n > 3 { bleedner.text.put3(mut line, "; and ", n - 3, " more") }
+    if n > 0 {
+        bleedner.text.put1(mut line, ". Leave them out, or move them out to where they show")
+        out.push(line)
+    }
+}
+
+@inline(never)
+fn Shape.across(s: Shape, from: u64, to: u64) -> (f64, f64) {
+    let start = s.tris[from].0
+    let mid = bleedner.math.V3.zero()
+    let all = 0.0f64
+    for k in from..to {
+        let t = s.tris[k]
+        let w = bleedner.math.tri_normal(t.0, t.1, t.2).len()
+        mid = mid.add(t.0.sub(start).add(t.1.sub(start)).add(t.2.sub(start)).mul(w / 3.0))
+        all += w
+    }
+    if !(all > 0.0) { return (0.0, 0.0) }
+    mid = start.add(mid.mul(1.0 / all))
+    let rows = [bleedner.math.V3.zero(), bleedner.math.V3.zero(), bleedner.math.V3.zero()]
+    let far = 0.0f64
+    for k in from..to {
+        let t = s.tris[k]
+        let w = bleedner.math.tri_normal(t.0, t.1, t.2).len() / all
+        for p in [t.0.sub(mid), t.1.sub(mid), t.2.sub(mid)] {
+            for r in 0..3u64 { rows[r] = rows[r].add(p.mul(p.axis(r) * w)) }
+            far = bleedner.math.fmax(far, p.len())
+        }
+    }
+    let trace = rows[0].x + rows[1].y + rows[2].z
+    if !(trace > 0.0) { return (far * 2.0, far * 2.0) }
+    let m = rows
+    for turn in 0..9u64 {
+        let sum = m[0].x + m[1].y + m[2].z
+        let a = [m[0].mul(1.0 / sum), m[1].mul(1.0 / sum), m[2].mul(1.0 / sum)]
+        for r in 0..3u64 { m[r] = a[0].mul(a[r].x).add(a[1].mul(a[r].y)).add(a[2].mul(a[r].z)) }
+    }
+    let long = m[0]
+    for r in 1..3u64 {
+        if m[r].len() > long.len() { long = m[r] }
+    }
+    let way = long.norm()
+    let along = way.dot(bleedner.math.v3(rows[0].dot(way), rows[1].dot(way), rows[2].dot(way)))
+    if along < trace * LONG { return (far * 2.0, far * 2.0) }
+    let wide = 0.0f64
+    for k in from..to {
+        let t = s.tris[k]
+        for p in [t.0.sub(mid), t.1.sub(mid), t.2.sub(mid)] { wide = bleedner.math.fmax(wide, p.cross(way).len()) }
+    }
+    (wide * 2.0, far * 2.0)
+}
+
+@inline(never)
+fn tiny(sc: bleedner.lang.Scene, s: Shape, mut out: Vec<str>) {
+    if bleedner.export.unit_mm(sc.units) != 280.0 { return }
+    let most = bleedner.math.fmin(0.05, s.across(0, s.tris.len()).1 * 0.01)
+    let counts: Vec<(u64, u64, f64)> = bleedner.math.filled(sc.parts.len(), (0u64, 0u64, 0.0))
+    for p in s.pieces {
+        let (wide, _) = s.across(p.from, p.to)
+        if wide < most {
+            counts[p.part].0 += 1
+            counts[p.part].1 += p.to - p.from
+            counts[p.part].2 = bleedner.math.fmax(counts[p.part].2, wide)
+        }
+    }
+    let line = ""
+    let n = 0u64
+    for i in 0..counts.len() {
+        let c = counts[i]
+        if c.1 < 400 { continue }
+        n += 1
+        if n > 3 { continue }
+        bleedner.text.put7(mut line, if n > 1 { "; " } else { "too thin to see in the game: " }, called(sc, i), ", ", c.1, " triangles in ", c.0, if c.0 > 1 { " pieces at most " } else { " piece " })
+        bleedner.text.put2(mut line, plain(c.2), " studs thick")
+    }
+    if n > 3 { bleedner.text.put3(mut line, "; and ", n - 3, " more parts") }
+    if n > 0 {
+        bleedner.text.put1(mut line, ". Make them thicker, give round shapes segs=6 or leave them out")
+        out.push(line)
+    }
+}
+
+@inline(never)
+pub fn crosses(a: (Vec<bleedner.math.V3>, Vec<[u32; 3]>), b: (Vec<bleedner.math.V3>, Vec<[u32; 3]>)) -> bool {
+    let s = Shape.new()
+    s.take(0, a.0, a.1, false, false)
+    let n = s.pieces.len()
+    s.take(1, b.0, b.1, false, false)
+    for i in 0..n {
+        for j in n..s.pieces.len() {
+            let (p, q) = (s.pieces[i], s.pieces[j])
+            if bleedner.csg.boxes_overlap(p.lo, p.hi, q.lo, q.hi, 0.0) && s.surfaces_meet(i, j, 0.0, true) { return true }
+        }
+    }
+    false
+}
+
+pub fn look(sc: bleedner.lang.Scene, mut out: Vec<str>) {
+    let s = shape_of(sc)
+    if s.pieces.is_empty() || s.pieces.len() > MOST_PIECES || !(s.size > 0.0 && s.size < 1e9) { return }
+    floating(sc, mut s, mut out)
+    s.steps = 0
+    flickering(sc, mut s, mut out)
+    s.steps = 0
+    buried(sc, mut s, mut out)
+    tiny(sc, s, mut out)
+}
+
+const MOST_SHOTS: u64 = 9
+const MOST_MOVED: u64 = 1500000
+const MOST_MOVING_PIECES: u64 = 600
+const MOST_STRETCH: f64 = 3.5
+
+fn fans(m: bleedner.mesh.Mesh) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = Vec.new()
+    for f in m.faces {
+        for k in 2..f.len() { out.push([f[0], f[k - 1], f[k]]) }
+    }
+    out
+}
+
+@inline(never)
+fn posed(t: bleedner.export.Take, b: bleedner.rig.Bind, was: bleedner.mesh.Mesh, f: u64) -> Vec<bleedner.math.V3> {
+    if t.poses.is_empty() {
+        if t.path.len() <= f { return was.verts.clone() }
+        let (from, to) = (t.path[0], t.path[f])
+        let out: Vec<bleedner.math.V3> = bleedner.math.room(was.verts.len())
+        for p in was.verts {
+            let q = from.q.inv().turn(p.sub(from.by))
+            out.push(to.of(bleedner.math.v3(q.x / from.s.x, q.y / from.s.y, q.z / from.s.z)))
+        }
+        return out
+    }
+    let m = bleedner.mesh.Mesh.new()
+    m.verts = t.rest.verts.clone()
+    bleedner.rig.bend(mut m, 0, b.rest.clone(), t.poses[f].clone())
+    m.verts.clone()
+}
+
+struct Fault {
+    clip: u64,
+    part: u64,
+    other: u64,
+    f: u64,
+    much: f64,
+    at: bleedner.math.V3,
+    bones: (u64, u64),
+}
+
+fn keep(mut all: Vec<Fault>, x: Fault) {
+    for o in mut all {
+        if o.clip == x.clip && o.part == x.part {
+            if x.much > o.much { o = x.clone() }
+            return
+        }
+    }
+    all.push(x.clone())
+}
+
+fn bone_of(b: bleedner.rig.Bind, v: u32, n: u64) -> u64 { b.rest[v.to_u64()].s.b[0].to_u64() % n }
+
+@inline(never)
+fn torn(b: bleedner.rig.Bind, faces: Vec<[u32; 3]>, now: Vec<bleedner.math.V3>, rig: bleedner.rig.Rig) -> (f64, f64, bleedner.math.V3, (u64, u64)) {
+    let (wide, back, all, worst) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let at = bleedner.math.V3.zero()
+    let bones = (0u64, 0u64)
+    let n = rig.bones.len()
+    let (lo, hi) = bleedner.mesh.extent(now)
+    let least = hi.sub(lo).len() * 0.004
+    for t in faces {
+        let was = [b.rest[t[0].to_u64()].p, b.rest[t[1].to_u64()].p, b.rest[t[2].to_u64()].p]
+        let is = [now[t[0].to_u64()], now[t[1].to_u64()], now[t[2].to_u64()]]
+        let before = was[1].sub(was[0]).cross(was[2].sub(was[0]))
+        let after = is[1].sub(is[0]).cross(is[2].sub(is[0]))
+        all += before.len()
+        let long = false
+        for k in 0..3u64 {
+            let j = (k + 1) % 3
+            let more = is[j].sub(is[k]).len() / bleedner.math.fmax(was[j].sub(was[k]).len(), least)
+            long = long || more > MOST_STRETCH
+            if more > worst {
+                worst = more
+                at = is[k].lerp(is[j], 0.5)
+                bones = (bone_of(b, t[k], n), bone_of(b, t[j], n))
+            }
+        }
+        if long { wide += before.len() }
+        if rig.turned(bone_of(b, t[0], n)).turn(before).dot(after) < before.len() * after.len() * -0.2 {
+            back += before.len()
+            if worst <= MOST_STRETCH {
+                at = is[0]
+                bones = (bone_of(b, t[0], n), bone_of(b, t[1], n))
+            }
+        }
+    }
+    if all > 0.0 { (wide / all, back / all, at, bones) } else { (0.0, 0.0, at, bones) }
+}
+
+fn when(c: bleedner.lang.Clip, f: u64, fps: u64) -> str {
+    let secs = bleedner.text.fixed((f - c.at).to_f64() / fps.to_f64(), 2)
+    if c.name.is_empty() { bleedner.text.cat3("at ", secs, " s") } else { bleedner.text.cat5("in clip ", c.name.clone(), " at ", secs, " s") }
+}
+
+@inline(never)
+pub fn motion(sc: bleedner.lang.Scene, chosen: Vec<u64>, takes: Vec<bleedner.export.Take>, spans: Vec<bleedner.lang.Clip>, fps: u64, mut out: Vec<str>) {
+    let binds: Vec<bleedner.rig.Bind> = Vec.new()
+    let faces: Vec<Vec<[u32; 3]>> = Vec.new()
+    let rest = Shape.new()
+    let total = 0u64
+    let steady = true
+    for i in 0..chosen.len() {
+        steady = steady && takes[i].morph.is_none()
+        let was: view bleedner.mesh.Mesh = sc.parts[chosen[i]].1
+        let skin = !takes[i].poses.is_empty()
+        binds.push(if skin { bleedner.mesh.Material.bind(was.mat.view()) ?? unbound() } else { unbound() })
+        faces.push(if was.mat.view().rest > 0 || unseen(was.mat.view()) || takes[i].morph.is_some() || skin && binds[i].rest.len() != was.verts.len() { Vec.new() } else { fans(was) })
+        total += faces[i].len()
+        rest.take(i, if skin { takes[i].rest.verts } else { was.verts }, faces[i], bleedner.mesh.is_watertight(was), false)
+    }
+    if total == 0 || rest.pieces.len() > MOST_MOVING_PIECES { return }
+    let .Some(joined) = rest.sets(false, Vec.new()) else { return }
+    let n = rest.pieces.len()
+    let sole: Vec<u64> = Vec.new()
+    for b in binds { sole.push(only_bone(b)) }
+    let held: Vec<u64> = Vec.new()
+    for p in 0..n {
+        let bone = sole[rest.pieces[p].part]
+        let first = std.u64.MAX
+        if bone != std.u64.MAX && bleedner.mesh.find(mut joined, p) == bleedner.mesh.find(mut joined, n) {
+            for q in 0..p {
+                if first == std.u64.MAX && held[q] == q && sole[rest.pieces[q].part] == bone { first = q }
+            }
+            if first == std.u64.MAX { first = p }
+        }
+        held.push(first)
+    }
+    let (tears, folds, gone): (Vec<Fault>, Vec<Fault>, Vec<Fault>) = (Vec.new(), Vec.new(), Vec.new())
+    for ci in 0..spans.len() {
+        let c: view bleedner.lang.Clip = spans[ci]
+        let shots = std.num.min(std.num.min(c.n, MOST_SHOTS), MOST_MOVED / (total * spans.len()))
+        if shots < 2 { continue }
+        for k in 0..shots {
+            let f = c.at + k * (c.n - 1) / (shots - 1)
+            let s = Shape.new()
+            for i in 0..chosen.len() {
+                if faces[i].is_empty() { continue }
+                let now = posed(takes[i], binds[i], sc.parts[chosen[i]].1, f)
+                s.take(i, now, faces[i], rest_closed(rest, i), false)
+                if takes[i].poses.is_empty() { continue }
+                let m = bleedner.mesh.Mesh.new()
+                m.verts = [bleedner.math.V3.zero()]
+                let one: Vec<bleedner.rig.Rest> = [binds[i].rest[0]]
+                bleedner.rig.bend(mut m, 0, one, takes[i].poses[f].clone())
+                let pose = bleedner.mesh.Material.pose(m.mat.view())
+                let bleedner.lang.Value.Rig(rig) = pose else { continue }
+                if !rig.view().file.is_empty() { continue }
+                let (wide, back, at, bones) = torn(binds[i], faces[i], now, rig.view())
+                if wide > 0.005 { keep(mut tears, Fault { clip: ci, part: i, other: i, f, much: wide, at, bones }) }
+                else if back > 0.025 { keep(mut folds, Fault { clip: ci, part: i, other: i, f, much: back, at, bones }) }
+            }
+            if !steady || s.pieces.len() != n { continue }
+            let .Some(sets) = s.sets(false, held) else { continue }
+            let base = bleedner.mesh.find(mut sets, n)
+            let seen: Vec<u64> = Vec.new()
+            for p in 0..n {
+                let r = bleedner.mesh.find(mut sets, p)
+                if r == base || seen.contains(r) || bleedner.mesh.find(mut joined, p) != bleedner.mesh.find(mut joined, n) { continue }
+                seen.push(r)
+                if seen.len() > MOST_FLOATING { break }
+                let o = s.lone(mut sets, r)
+                let size = o.hi.sub(o.lo).len()
+                if size > s.size * 0.6 { continue }
+                s.nearest(mut o, mut sets, r, bleedner.math.fmin(size, s.size * 0.25), false)
+                if o.to != std.u64.MAX && o.gap > bleedner.math.fmax(size * 0.04, s.size * 0.006) {
+                    keep(mut gone, Fault { clip: ci, part: o.names[0], other: s.pieces[o.to].part, f, much: o.gap, at: o.lo.lerp(o.hi, 0.5), bones: (0, 0) })
+                }
+            }
+        }
+    }
+    told(sc, chosen, takes, spans, fps, tears, "the skin tears: ", ". Parts that lie close at rest share bones there: model them farther apart, or make them parts of their own, each with bind(p, \"bone\")", mut out)
+    told(sc, chosen, takes, spans, fps, folds, "the skin folds through itself: ", ". Turn that bone less, or give the joint more rings with remesh() before bind()", mut out)
+    told(sc, chosen, takes, spans, fps, gone, "parts come off: ", ". Bind them to the bone that moves what they sit on, or let them reach deeper into it", mut out)
+}
+
+fn only_bone(b: bleedner.rig.Bind) -> u64 {
+    if b.rest.is_empty() { return std.u64.MAX }
+    let bone = b.rest[0].s.b[0]
+    for r in b.rest {
+        if r.s.b[0] != bone || r.s.w[0] < 0.999 { return std.u64.MAX }
+    }
+    bone.to_u64()
+}
+
+fn unbound() -> bleedner.rig.Bind { bleedner.rig.Bind { key: 0, rest: Vec.new(), rig: bleedner.lang.Value.None, mark: 0 } }
+
+fn rest_closed(s: Shape, part: u64) -> bool {
+    for p in s.pieces {
+        if p.part == part { return p.closed }
+    }
+    false
+}
+
+@inline(never)
+fn told(sc: bleedner.lang.Scene, chosen: Vec<u64>, takes: Vec<bleedner.export.Take>, spans: Vec<bleedner.lang.Clip>, fps: u64, all: Vec<Fault>, what: str, advice: str, mut out: Vec<str>) {
+    if all.is_empty() { return }
+    let keys: Vec<u64> = Vec.new()
+    for x in all { keys.push(bleedner.math.fkey(-x.much)) }
+    let order = bleedner.math.sort_order(keys)
+    let line = what.clone()
+    for k in 0..std.num.min(order.len(), 3) {
+        let x = all[order[k]]
+        bleedner.text.put5(mut line, if k > 0 { "; " } else { "" }, called(sc, chosen[x.part]), " ", when(spans[x.clip], x.f, fps), "")
+        if x.other != x.part {
+            bleedner.text.put4(mut line, ", ", plain(x.much), " from ", called(sc, chosen[x.other]))
+        } else if takes[x.part].poses[x.f] is .Rig(r) {
+            bleedner.text.put2(mut line, " at ", r.view().name(x.bones.0))
+            if x.bones.1 != x.bones.0 { bleedner.text.put2(mut line, " and ", r.view().name(x.bones.1)) }
+        }
+        bleedner.text.put2(mut line, " near ", spot(x.at, 2))
+    }
+    if order.len() > 3 { bleedner.text.put3(mut line, "; and ", order.len() - 3, " more times") }
+    bleedner.text.put1(mut line, advice.clone())
+    out.push(line)
+}

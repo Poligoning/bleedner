@@ -598,6 +598,8 @@ pub fn decode_png(b: [u8], srgb: bool, mut im: bleedner.mesh.Img) -> bool needs 
     !im.raw.is_empty()
 }
 
+const NO_KEY: u64 = std.u64.MAX
+
 @overflow(wrap)
 priv fn png(b: [u8], srgb: bool, mut im: bleedner.mesh.Img) {
     if !is_png(b) {
@@ -615,6 +617,7 @@ priv fn png(b: [u8], srgb: bool, mut im: bleedner.mesh.Img) {
     // Where the alpha of the colours of a palette is, and of how many.
     let clear: u64 = 0
     let clears: u64 = 0
+    let key: [u64; 3] = [NO_KEY; 3]
     let i: u64 = 8
     while i < b.len() {
         let n = be(b, i)
@@ -627,6 +630,10 @@ priv fn png(b: [u8], srgb: bool, mut im: bleedner.mesh.Img) {
         } else if tag == 0x74524e53 && kind == 3 {
             clear = i
             clears = n
+        } else if tag == 0x74524e53 && kind < 3 && n >= ch * 2 {
+            for c in 0..ch {
+                key[c] = (byte(b, i + c * 2) << 8 | byte(b, i + c * 2 + 1)) & if size == 1 { 0xff } else { 0xffff }
+            }
         }
         i = i + n + 4
     }
@@ -673,7 +680,7 @@ priv fn png(b: [u8], srgb: bool, mut im: bleedner.mesh.Img) {
                 y += 1
             }
         }
-        if srgb && im.wrap & 16 == 0 && (kind > 3 || clears > 0) {
+        if srgb && im.wrap & 16 == 0 && (kind > 3 || clears > 0 || key[0] != NO_KEY) {
             // The high byte of the alpha of each pixel, or its colour's number.
             let last: u32 = 0
             let much: [u64; 3] = [0, 0, 0]
@@ -684,7 +691,14 @@ priv fn png(b: [u8], srgb: bool, mut im: bleedner.mesh.Img) {
                 let x: u64 = 0
                 while x < w {
                     let a = byte(d, at)
-                    if kind <= 3 {
+                    if kind < 3 {
+                        let same = true
+                        for c in 0..ch {
+                            let p = at + size - bpp + c * size
+                            same = same && key[c] == if size == 1 { byte(d, p) } else { byte(d, p) << 8 | byte(d, p + 1) }
+                        }
+                        a = if same { 0 } else { 255 }
+                    } else if kind == 3 {
                         a = if a < clears { byte(b, clear + a) } else { 255 }
                     }
                     // What is not to be seen has the colour of what is beside it, which comes into its edge.

@@ -1276,7 +1276,7 @@ pub fn part_pivot(m: bleedner.mesh.Mesh, default_mode: u8) -> bleedner.math.V3 {
 /// The start of a material, up to the factors: the pictures on the part by its UVs, if they are
 /// `on`. `pics` grows by the ones it doesn't have, each 8 times its number and what for, or by those of
 /// `Merged`, which are 0 to 2 (see `Merged::png`).
-priv fn sheets(mt: bleedner.mesh.Material, on: bool, one: bool, mut pics: Vec<u32>, mut mat: str) {
+priv fn sheets(mt: bleedner.mesh.Material, on: bool, one: bool, own: [u64; 5], mut pics: Vec<u32>, mut mat: str) {
     // 8: the colours again, for what shines.
     let ks: [u8; 4] = b"8401"
     let ki: u64 = 0
@@ -1289,8 +1289,9 @@ priv fn sheets(mt: bleedner.mesh.Material, on: bool, one: bool, mut pics: Vec<u3
         }
         // From a glTF file, what shines has a picture of its own, and that of roughness is as it is there.
         let ti = mt.ti[if shine && mt.gl > 0 { 5 } else { k }]
-        let id = (if one { if shine { 2 } else { k } } else { ti.to_u64() * 8 + (if mt.gl > 0 && k == 1 { 5 } else { k }) }).to_u32()
-        if on && ti > 0 && (!shine || mt.emissive.max_comp() > 0.0) {
+        let map = own[if shine { 3 } else if k == 4 { 1 } else { k * 2 }]
+        let id = (if one { if shine { 2 } else { k } } else if map > 0 { (PAINTED + map) * 8 } else { ti.to_u64() * 8 + (if mt.gl > 0 && k == 1 { 5 } else { k }) }).to_u32()
+        if on && (ti > 0 || map > 0) && (!shine || mt.emissive.max_comp() > 0.0) {
             let i = pics.len()
             let pj: u64 = 0
             while pj < pics.len() {
@@ -1335,7 +1336,7 @@ priv fn wrapping(k: u64) -> u64 {
 }
 
 /// Adds the pictures `pics` (see `sheets`) as buffer views from `from` on, and gives the JSON for them.
-priv fn pictures(scene: Option<bleedner.lang.Scene>, whole: Option<bleedner.merge.Merged>, pics: Vec<u32>, from: u64, mut bin: Vec<u8>, mut views: str) -> str needs { std.tasks.Tasks } {
+priv fn pictures(scene: Option<bleedner.lang.Scene>, whole: Option<bleedner.merge.Merged>, pics: Vec<u32>, painted: Vec<Vec<u8>>, from: u64, mut bin: Vec<u8>, mut views: str) -> str needs { std.tasks.Tasks } {
     // The pictures, the textures and the samplers, and how many of the last.
     let a: str = ""
     let b: str = ""
@@ -1352,6 +1353,9 @@ priv fn pictures(scene: Option<bleedner.lang.Scene>, whole: Option<bleedner.merg
         let wrap: u64 = 0
         if id < 8 && whole is .Some(w) {
             add(mut bin, w.png(id.to_u64()))
+        }
+        if k >= PAINTED && k - PAINTED < painted.len() {
+            add(mut bin, painted[k - PAINTED])
         }
         if scene is .Some(sc) {
             if k < sc.images.len() {
@@ -1469,9 +1473,45 @@ priv fn rows_of(im: bleedner.mesh.Img, ink: u8, by: (f64, f64), alpha: Option<vi
     }
 }
 
+const PAINTED: u64 = 1u64 << 20
+
+priv fn Glb.sheet_of(mut w: Glb, mut b: bleedner.bake.Baked) -> [u64; 5] needs { std.tasks.Tasks } {
+    let at: [u64; 5] = [0; 5]
+    let clear = std.mem.take(mut b.clear)
+    if !clear.is_empty() {
+        let px: Vec<u8> = Vec.with_capacity(clear.len() * 3)
+        for v in clear {
+            px.push(v)
+            px.push(v)
+            px.push(v)
+        }
+        w.painted.push(png_small(b.size, b.size, 3, px))
+        at[4] = w.painted.len()
+    }
+    b.pack(std.tasks.Tasks.width())
+    let k = 0u64
+    let files = std.mem.take(mut b.files)
+    for f in move files {
+        if !f.is_empty() {
+            w.painted.push(move f)
+            at[k] = w.painted.len()
+        }
+        k += 1
+    }
+    let mb = b.mesh.mat.view_of_mut()
+    mb[0].gl = 0
+    if at[0] > 0 {
+        mb[0].color = bleedner.math.V3.splat(1.0)
+    }
+    if at[2] > 0 {
+        mb[0].metallic = 1.0
+    }
+    at
+}
+
 /// The JSON of a material, of `Merged` if `one`; `pics` and `ext_used` take the pictures and extensions it needs.
 @inline(never)
-priv fn material(mt: bleedner.mesh.Material, open: bool, one: bool, scene: Option<bleedner.lang.Scene>, mut pics: Vec<u32>, mut ext_used: Vec<u64>) -> str {
+priv fn material(mt: bleedner.mesh.Material, open: bool, one: bool, own: [u64; 5], scene: Option<bleedner.lang.Scene>, mut pics: Vec<u32>, mut ext_used: Vec<u64>) -> str {
     // Pictures on by UVs go into the file. The boxed ones are named in extras.
     let sheet = bleedner.mesh.Material.has_uv(mt)
     let ext: str = ""
@@ -1480,8 +1520,13 @@ priv fn material(mt: bleedner.mesh.Material, open: bool, one: bool, scene: Optio
         uses(mut ext_used, 0)
     }
     if mt.transmission > 0.0 {
+        let clear = ""
+        if own[4] > 0 {
+            bleedner.text.put3(mut clear, ",\"transmissionTexture\":{\"index\":", pics.len(), "}")
+            pics.push(((PAINTED + own[4]) * 8).to_u32())
+        }
         bleedner.text.put1(mut ext, bleedner.text.sep())
-        bleedner.text.put5(mut ext, "\"KHR_materials_transmission\":{\"transmissionFactor\":", Jf { v: mt.transmission }, "},\"KHR_materials_ior\":{\"ior\":", Jf { v: mt.ior }, "}")
+        bleedner.text.put6(mut ext, "\"KHR_materials_transmission\":{\"transmissionFactor\":", Jf { v: if own[4] > 0 { 1.0 } else { mt.transmission } }, clear, "},\"KHR_materials_ior\":{\"ior\":", Jf { v: mt.ior }, "}")
         uses(mut ext_used, 1)
         uses(mut ext_used, 2)
     }
@@ -1505,13 +1550,13 @@ priv fn material(mt: bleedner.mesh.Material, open: bool, one: bool, scene: Optio
     let mat: str = ""
     bleedner.text.put3(mut mat, "{\"name\":", bleedner.text.quoted(mt.name, false), ",")
     let has_images = if scene is .Some(sc) { !sc.images.is_empty() } else { false }
-    sheets(mt, sheet && (one || has_images), one, mut pics, mut mat)
+    sheets(mt, sheet && (one || has_images || own != [0u64; 5]), one, own, mut pics, mut mat)
     let em = mt.emissive.max(bleedner.math.V3.zero()).min(bleedner.math.V3.splat(1.0))
     bleedner.text.put10(
         mut mat,
         "\"baseColorFactor\":[", jfs([normalized_factor(base.x), normalized_factor(base.y), normalized_factor(base.z), alpha]),
         "],\"metallicFactor\":", Jf { v: normalized_factor(mt.metallic) }, ",\"roughnessFactor\":",
-        Jf { v: if sheet && mt.ti[1] > 0 && mt.gl == 0 { 1.0 } else { normalized_factor(mt.roughness) } },
+        Jf { v: if sheet && mt.ti[1] > 0 && mt.gl == 0 || own[2] > 0 { 1.0 } else { normalized_factor(mt.roughness) } },
         "},\"emissiveFactor\":[", jfs([em.x, em.y, em.z]), "]",
         if open || cut > 0.0 { ",\"doubleSided\":true" } else { "" },
     )
@@ -1583,6 +1628,7 @@ priv struct Glb {
     skins: Vec<u64>,
     /// The pictures in the file (see `sheets`).
     pics: Vec<u32>,
+    painted: Vec<Vec<u8>>,
     /// Whether each part is a mesh of its own, and what the next parts with UVs come to, the last of them first (see `early`).
     plain: bool,
     ahead: Vec<(u64, Shaded)>,
@@ -1636,6 +1682,38 @@ priv fn Glb.early(mut w: Glb, parts: Vec<(str, bleedner.mesh.Mesh)>, takes: Vec<
 /// triangles `given` has.
 @inline(never)
 priv fn Glb.part(mut w: Glb, parts: Vec<(str, bleedner.mesh.Mesh)>, scene: Option<bleedner.lang.Scene>, takes: Vec<Take>, m: bleedner.mesh.Mesh, given: Shaded, name: str, at_i: u64, pi: u64, grp: Option<u64>, pv: bleedner.math.V3, coat: bool, moves: bool, one: bool, morph: Option<Morphs>) needs { std.tasks.Tasks } {
+    let dressed = bleedner.mesh.Mesh.new()
+    let sheet: [u64; 5] = [0; 5]
+    let paint = m.mat.view().has_paint() && !one && !coat
+    let m: view bleedner.mesh.Mesh = m
+    let form: Option<bleedner.mesh.Form> = if paint { m.mat.view().form() } else { .None }
+    let seen = bleedner.mesh.Mesh.new()
+    let morphed = false
+    if form is .Some(f) && f.base == m.verts {
+        morphed = true
+        seen = m.dup()
+        seen.hold()
+        for s in f.shapes {
+            for (i, d) in s.moves {
+                seen.verts[i.to_u64()] = seen.verts[i.to_u64()].add(d.mul(s.part))
+            }
+        }
+        seen.drape(.None)
+    }
+    let shown: view bleedner.mesh.Mesh = m
+    if morphed {
+        shown = seen
+    }
+    if paint && scene is .Some(sc) && bleedner.bake.bake(sc, shown, 0) is .Some(b) {
+        sheet = w.sheet_of(mut b)
+        std.mem.swap(mut dressed, mut b.mesh)
+        if morphed {
+            dressed.hold()
+            dressed.verts = m.verts.clone()
+            dressed.drape(.None)
+        }
+        m = dressed
+    }
     let still = !moves && morph.is_none() && !bleedner.mesh.Material.has_uv(m.mat.view())
     let as_one: Option<u64> = .None
     if still && !m.verts.is_empty() {
@@ -1652,7 +1730,7 @@ priv fn Glb.part(mut w: Glb, parts: Vec<(str, bleedner.mesh.Mesh)>, scene: Optio
             }
         }
     }
-    let early: Option<Shaded> = if still || moves || morph.is_some() || one || grp.is_some() { .None } else { w.early(parts, takes, at_i) }
+    let early: Option<Shaded> = if paint || still || moves || morph.is_some() || one || grp.is_some() { .None } else { w.early(parts, takes, at_i) }
     let own_sh = if one || as_one.is_some() || early.is_some() { Shaded.none() } else { shade_all(m) }
     let soup: view Shaded = if one { given } else { own_sh }
     if as_one.is_none() && early.is_none() && soup.idx.is_empty() {
@@ -1779,7 +1857,7 @@ priv fn Glb.part(mut w: Glb, parts: Vec<(str, bleedner.mesh.Mesh)>, scene: Optio
             more_targets = s.names.len() * 2
         }
     }
-    let mat = material(m.mat.view(), m.mat.view().thin && (one || bleedner.mesh.is_open(m)), one, scene, mut w.pics, mut w.ext_used)
+    let mat = material(m.mat.view(), m.mat.view().thin && (one || bleedner.mesh.is_open(m)), one, sheet, scene, mut w.pics, mut w.ext_used)
     // Parts share one glTF material when its name and all its values are equal.
     let mat_i: u64 = 0
     while mat_i < w.mat_keys.len() && !bleedner.text.is(w.mat_keys[mat_i], mat) {
@@ -1809,7 +1887,7 @@ priv fn Glb.part(mut w: Glb, parts: Vec<(str, bleedner.mesh.Mesh)>, scene: Optio
 /// `takes` holds the skeleton of every part that moves with one, pose by pose, at `fps` a second.
 /// The parts that `whole` has are one, where the first of them stands.
 pub fn glb(parts: Vec<(str, bleedner.mesh.Mesh)>, whole: Option<bleedner.merge.Merged>, scene: Option<bleedner.lang.Scene>, takes: Vec<Take>, mut spans: Vec<bleedner.lang.Clip>, fps: u64) -> Vec<u8> needs { std.tasks.Tasks } {
-    let w = Glb { bin: Vec.new(), meshes: "", accessors: "", views: "", materials: "", mat_keys: Vec.new(), nodes: "", n_acc: 0, n_view: 0, emitted: Vec.new(), ext_used: Vec.new(), known: Vec.new(), kept: Vec.new(), mi: 0, skins: Vec.new(), pics: Vec.new(), plain: whole.is_none(), ahead: Vec.new() }
+    let w = Glb { bin: Vec.new(), meshes: "", accessors: "", views: "", materials: "", mat_keys: Vec.new(), nodes: "", n_acc: 0, n_view: 0, emitted: Vec.new(), ext_used: Vec.new(), known: Vec.new(), kept: Vec.new(), mi: 0, skins: Vec.new(), pics: Vec.new(), painted: Vec.new(), plain: whole.is_none(), ahead: Vec.new() }
     let node_ids: str = ""
     let pi: u64 = 0
     if scene is .Some(sc) {
@@ -2106,7 +2184,7 @@ pub fn glb(parts: Vec<(str, bleedner.mesh.Mesh)>, whole: Option<bleedner.merge.M
         }
         bleedner.text.put1(mut node_ids, nn)
     }
-    let images = pictures(scene, whole, w.pics, w.n_acc, mut w.bin, mut w.views)
+    let images = pictures(scene, whole, w.pics, w.painted, w.n_acc, mut w.bin, mut w.views)
     while w.bin.len() % 4 != 0 {
         w.bin.push(0)
     }

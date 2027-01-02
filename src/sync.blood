@@ -934,7 +934,7 @@ fn open(port: u64) -> Result<std.os.Fd, str> needs { std.sys.Net } {
         e => .Err(if e.kind is .Other { code } && code == std.os.EADDRINUSE { "port $port is taken, perhaps by another bleedner sync: end that one, or give this one another with --port ${if port < 65535 { port + 1 } else { PORT }} and write the same number in the plugin" } else { "no server on port $port: ${bleedner.cli.io_text(e)}" }),
     }
 }
-pub fn run(args: Vec<str>) -> u8 needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
     match serve(args) {
         .Ok(_) => 0,
         .Err(e) => {
@@ -944,7 +944,7 @@ pub fn run(args: Vec<str>) -> u8 needs { bleedner.gpu.C, bleedner.gpu.Card, blee
     }
 }
 
-fn serve(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
+fn serve(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
     let some: Vec<str> = ["bleedner", "sync"]
     let port = PORT
     let i = 0u64
@@ -970,6 +970,7 @@ fn serve(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu
         i += 1
     }
     let o = bleedner.cli.parse_opts(some, 2)?
+    o.fonts = bleedner.font.folders()
     if o.scripts.len() != 1 || o.script == "-" {
         return .Err(USE)
     }

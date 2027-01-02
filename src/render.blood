@@ -1655,7 +1655,7 @@ fn trace_by(c: Ctx, o_in: bleedner.math.V3, d_in: bleedner.math.V3, mut rng: ble
                         // share), else the surface keeps only its gloss and the non-subsurface diffuse.
                         let sw = bleedner.math.clamp(raw.sss, 0.0, 1.0) * (1.0 - m.metallic) * bleedner.mesh.smooth_step(0.5, 1.5, raw.sss_radius.max_comp() / (travel * c.pix))
                         if (if even && m.transmission <= 0.0 { which.1 } else { rng.f() }) < 0.5 * sw {
-                            let alb = if raw.sss_color.max_comp() > 0.0 { raw.sss_color } else { m.base }
+                            let alb = if raw.sss_color.max_comp() > 0.0 && !raw.has_paint() { raw.sss_color } else { m.base }
                             let wres = walk(c, raw, alb, s.p, s.ng, mut_n, mut_wo, m, bounce < 2, mut rng, mut st)
                             if wres is .Some(wv) {
                                 let wp = wv.0
@@ -3675,6 +3675,10 @@ fn blend(mut r: Vec<f32>, o: Vec<f32>, w: u64, k: f64) {
     }
 }
 
+fn rested(ax: [bleedner.math.V3; 3], lo: bleedner.math.V3) -> bleedner.math.Mat {
+    bleedner.math.Mat { m: [ax[0].x, ax[0].y, ax[0].z, -lo.x, ax[1].x, ax[1].y, ax[1].z, -lo.y, ax[2].x, ax[2].y, ax[2].z, -lo.z] }
+}
+
 /// The vertices of `m` as they were before bind() bent it and, for a look that `turns` with it, before rot() turned it,
 /// none if neither did.
 @inline(never)
@@ -3686,7 +3690,7 @@ fn at_rest(m: bleedner.mesh.Mesh, sh: bleedner.export.Shaded, turns: bool) -> Ve
     if bind is .Some(b) {
         let same = b.mark == mark0
         // Strands stay with a part that moved on or turned after it was bent.
-        let furry = !same && m.mat.view().fur().is_some() && b.rest.len() == m.verts.len()
+        let furry = !same && (m.mat.view().fur().is_some() || m.mat.view().has_paint()) && b.rest.len() == m.verts.len()
         if furry {
             ax = bleedner.math.AXES
         }
@@ -5623,6 +5627,12 @@ fn Made.add(mut a: Made, m: bleedner.mesh.Mesh, film: bool, sc: bleedner.lang.Sc
     // A part that bind() bent or rot() turned is looked up as it was before.
     let unbent = at_rest(m, sh, mt.turns())
     let bent = !unbent.is_empty()
+    if bent && mt.has_paint() && mt.turns() {
+        let left = if mt.bind() is .Some(b) { b.mark != bleedner.rig.mark(m.verts, 0u64) } else { false }
+        if !left {
+            mt.carry(rested(mt.axes(), bleedner.math.V3.zero()))
+        }
+    }
     let vs: [bleedner.math.V3] = if bent { unbent[0..unbent.len()] } else { m.verts[0..m.verts.len()] }
     let ext = if bent { bleedner.mesh.extent(unbent) } else { bleedner.mesh.extent(m.verts) }
     let plo = ext.0
@@ -5780,6 +5790,10 @@ fn part_shape(p: bleedner.mesh.Mesh, sc: bleedner.lang.Scene, unit: f64) -> u64 
             h = bleedner.rig.mix(h, bleedner.math.v3(o.kind.to_f64() + 1.0, o.much, o.size))
             let q = o.mat.view_look()
             tally(mut h, zero, q)
+            for k in o.marks {
+                h = bleedner.rig.mix(h, bleedner.math.V3.splat(o.mat.ti[0].to_f64()))
+                tally(mut h, zero, k.told())
+            }
         }
         if x.tile > 0.0 {
             h = bleedner.rig.mix(h, bleedner.math.v3(x.tile, 3.0, 5.0))

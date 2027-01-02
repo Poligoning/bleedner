@@ -58,6 +58,11 @@ SCENES = {
     "bumps": 'a = sphere(0.5, at=(-0.5,0,0.5)) | mat("brick")\nb = box(0.7, at=(0.6,0,0.35)) | mat("oak", bump=3)\nlight("sun", dir=(-0.9,0.3,-0.25), power=4, angle=8)\n',
     "frosted": 'p = box(1.6,0.06,1.2, at=(0,-0.5,0.6)) | mat("glass", roughness=0.35)\nb = sphere(0.35, at=(0,0.4,0.4)) | mat("red_plastic")\n'
                'light("area", at=(1,2,2.5), look=(0,0,0.5), size=0.6, power=150)\n',
+    # A pattern of LOOKS.md with frosted glass, with fur and with both.
+    "lookfrost": 'f = box(4,4,0.1, at=(0,0,-0.05)) | mat("floor", shader="tiles")\np = box(1.6,0.06,1.2, at=(0,-0.5,0.6)) | mat("glass", roughness=0.35)\n',
+    "lookfur": 'f = box(4,4,0.1, at=(0,0,-0.05)) | mat("floor", shader="tiles")\nb = sphere(0.5, at=(0,0,0.5)) | fur(length=0.1, density=0.1)\n',
+    "lookboth": 'f = box(4,4,0.1, at=(0,0,-0.05)) | mat("floor", shader="tiles")\np = box(1.6,0.06,1.2, at=(0,-0.8,0.6)) | mat("glass", roughness=0.35)\n'
+                'b = sphere(0.5, at=(0,0,0.5)) | fur(length=0.1, density=0.1)\n',
 }
 for name, text in SCENES.items():
     (WORK / f"{name}.pipe").write_text(text)
@@ -933,6 +938,15 @@ class Faults(unittest.TestCase):
         self.assertEqual(r.count("launch .* bleedner_stream_(near|dark)"), 0)
         r = self.optix("around", 1)  # there OptiX shades as well, as CUDA has no tree to look around with
         self.assertEqual((r.count("launch .* bleedner_stream_(near|dark|shade)"), r.count("launch .* __raygen__shade") > 0), (0, True))
+
+    def test_patterns_with_frosted_glass_or_fur(self):
+        """Their kernels know weather too, and there is none here."""
+        for scene in ("lookfrost", "lookfur", "lookboth"):
+            for api in MAKERS:
+                with self.subTest(scene=scene, api=api):
+                    r = self.render(api, "--gpu", scene=scene)
+                    self.sane(r)
+                    self.assertEqual(r.code, 0, r.text)
 
     def test_frosted_glass_stays_with_cuda(self):
         plain = self.optix("frosted", rays=0)

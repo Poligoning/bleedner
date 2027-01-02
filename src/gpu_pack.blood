@@ -414,9 +414,11 @@ fn gpu_pack(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, 
     }
 
     let a = c.air
-    // Of the kernels for frosted glass those with strands know weather too, and ask how it is.
+    // Two of frosted glass, strands and the patterns of LOOKS.md together have kernels that know weather too, and ask how it is.
     let frost = c.frost.1 > 0.0
-    let weather = a.lit || a.much > 0.0 || a.low > 0.0 || a.wet > 0.0 || frost && !c.hair.tris.is_empty() && !bleedner.gpu.MAC
+    let fur = !c.hair.tris.is_empty()
+    let several = frost && fur || frost && looks || fur && looks
+    let weather = a.lit || a.much > 0.0 || a.low > 0.0 || a.wet > 0.0 || several && !bleedner.gpu.MAC
     // The kernels for `--better` know neither strands nor weather nor frosted glass. The usual ones find the right light too, with more noise.
     let asked = c.better && !rs.fast
     let better = asked && c.hair.tris.is_empty() && !weather && !frost && !looks

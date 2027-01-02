@@ -45,6 +45,7 @@ or a traced picture may take that long.
 | `edit` | writes a script and checks it in one call. `script` is the whole text of a new file, `edits` are changes to one that is there. With `views` or `focus` the answer has a picture too |
 | `check` | runs a script: all errors at once, or each part with triangles, whether it is closed, volume and box. Writes nothing. `budget` tells how far over or under it is |
 | `render` | a picture: from one or more sides (`views`), close to some parts (`focus`), of some parts alone (`only`), without some (`hide`), from a point of your choice such as inside a room (`camera`), of a clip at several times (`clip`, `times`), with the collision boxes of a Roblox export (`collision`), beside a drawing to match (`reference`). `good` traces light |
+| `motion` | what a clip does to its skeleton, in words: where hands, feet and the tip of a weapon are at the moments that matter, what looks wrong, which of the goals in the script hold, and what is different since the last call. Without a picture, and fast |
 | `export` | writes a model (GLB, OBJ, STL, 3MF, STEP and more); with `roblox` one for Studio, with its script beside it. `views` adds a picture of the written file |
 | `inspect` | measures a model file, or gives the text of a `.pipe` script |
 
@@ -64,6 +65,15 @@ or a traced picture may take that long.
 5. `export` with `roblox`, `budget` and `views`.
 
 Each `old` has to be in the file exactly once. If one does not fit, none of the edits is made, and the answer shows the lines that come close. A script with errors is saved all the same, so that the next edit can mend it.
+
+For a clip, call `motion` after each change, and `render` with `clip` once it says what you want:
+
+```json
+{ "file": "fighter.pipe", "clip": "slash" }
+```
+
+The first answer has all moments. From then on it begins with what your last edit did ("hand_r: up to 0.31 away from before, at 0.38 s; same to the number: foot_l, foot_r"). `how` tells which joint moves a point which way. `since` takes an older script of the folder to compare with instead.
+Notes such as `# goal slash: tip fastest at 0.38; legs unchanged` in the script are judged each time. More in [MOTION.md](MOTION.md#see-what-a-clip-does-in-words).
 
 To match concept art, put the picture in the folder and give it to `render` with the side it is drawn from:
 

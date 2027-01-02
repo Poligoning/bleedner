@@ -151,23 +151,30 @@ fn nearest(ways: Vec<simd<f32, 4>>, n: u64, w: simd<f32, 4>) -> u64 {
 
     /// Its middle.
     @inline(always)
-    fn View.mid(v: View) -> (f64, f64) {
+    fn View.mid(v: view View) -> (f64, f64) {
         (v.w.f() * 0.5, v.h.f() * 0.5)
     }
 
     /// Pixel and way ahead.
     @inline(always)
-    fn View.see(v: View, p: bleedner.math.V3) -> bleedner.math.V3 {
+    fn View.see(v: view View, p: bleedner.math.V3) -> bleedner.math.V3 {
         let q = p.sub(v.o)
         bleedner.math.v3(q.dot(v.r), q.dot(v.u), q.dot(v.f))
     }
 
     /// Where a point is in the picture, and how deep.
-    @inline(never)
-    fn View.place(v: View, p: bleedner.math.V3) -> bleedner.math.V3 {
+    @inline(always)
+    fn View.place(v: view View, p: bleedner.math.V3) -> bleedner.math.V3 {
         let q = seen_by(v.at, p).to_array()
         let k = 1.0 / q[2]
         bleedner.math.v3(k * q[0], k * q[1], k * q[3])
+    }
+
+    /// How deep a point is in the picture.
+    @inline(always)
+    fn View.depth(v: view View, p: bleedner.math.V3) -> f64 {
+        let q = seen_by(v.at, p).to_array()
+        (1.0 / q[2]) * q[3]
     }
 
     /// One that sees any distance. `at` is where it is, and then what a metre along each axis adds to x, y, how far
@@ -192,7 +199,7 @@ fn nearest(ways: Vec<simd<f32, 4>>, n: u64, w: simd<f32, 4>) -> u64 {
 
     /// The ray through a point of the picture, 1 m ahead long.
     @inline(always)
-    fn View.ray(v: View, x: f64, y: f64) -> (bleedner.math.V3, bleedner.math.V3) {
+    fn View.ray(v: view View, x: f64, y: f64) -> (bleedner.math.V3, bleedner.math.V3) {
         let mid = v.mid()
         let cx = mid.0
         let cy = mid.1
@@ -206,7 +213,7 @@ fn nearest(ways: Vec<simd<f32, 4>>, n: u64, w: simd<f32, 4>) -> u64 {
 
     /// The depth of the plane through p that faces n: how it grows with x and y, and what it is at (0, 0).
     @inline(always)
-    fn View.plane(v: View, p: bleedner.math.V3, n: bleedner.math.V3) -> bleedner.math.V3 {
+    fn View.plane(v: view View, p: bleedner.math.V3, n: bleedner.math.V3) -> bleedner.math.V3 {
         let k0 = n.dot(p.sub(v.o))
         let k = if v.far > 0.0 {
             let q = n.dot(v.f) / v.far
@@ -225,6 +232,13 @@ fn nearest(ways: Vec<simd<f32, 4>>, n: u64, w: simd<f32, 4>) -> u64 {
         let cx = mid.0
         let cy = mid.1
         bleedner.math.v3(x, y, c - x * cx - y * cy)
+    }
+
+    /// How the depth of the plane through p that faces n grows with x and y.
+    @inline(always)
+    fn View.slope(v: view View, p: bleedner.math.V3, n: bleedner.math.V3) -> (f64, f64) {
+        let k = if v.far > 0.0 { n.dot(v.f) / v.far } else { n.dot(p.sub(v.o)) }
+        (n.dot(v.r) / v.r.len2() / k, -n.dot(v.u) / v.u.len2() / k)
     }
 
     /// A square of n by n pixels along f, `size` to each side of its middle, 1 m ahead or, up to `deep` ahead,
@@ -313,7 +327,73 @@ fn int(x: f64, most: u64) -> u64 {
         let x1 = int(hi.x + 1.0, s.w)
         let y = std.num.max(int(lo.y, s.y1), s.y0)
         let y1 = int(hi.y + 1.0, s.y1)
+        if x0 >= x1 || y >= y1 {
+            return
+        }
         let step = 8 / std.num.max(s.per, 1u64)
+        let zero = std.simd.f32x8.splat(0.0f32)
+        if s.id.is_empty() && s.limit.is_empty() && !clip_eye && s.holes == NONE && step == 8 {
+            let ox = std.simd.f32x8.from_array([0.5f32, 1.5f32, 2.5f32, 3.5f32, 4.5f32, 5.5f32, 6.5f32, 7.5f32])
+            let oy = std.simd.f32x8.splat(0.5f32)
+            let add3 = all8(l[3].x) * ox + all8(l[3].y) * oy
+            let add0 = all8(l[0].x) * ox + all8(l[0].y) * oy
+            let add1 = all8(l[1].x) * ox + all8(l[1].y) * oy
+            let add2 = all8(l[2].x) * ox + all8(l[2].y) * oy
+            let ends: [(f64, f64, bool); 3] = [(0.0, 0.0, true), (0.0, 0.0, true), (0.0, 0.0, true)]
+            let k = 0u64
+            while k < 3 {
+                if !(l[k].x.abs() <= l[k].y.abs() * 1e-9) {
+                    let side = -1.0 / l[k].x
+                    let left = l[k].x >= 0.0
+                    ends[k] = ((l[k].z + l[k].y * 0.5) * side + if left { 0.499 } else { 0.501 }, l[k].y * side, left)
+                }
+                k += 1
+            }
+            while y < y1 {
+                let v = y.f()
+                let row = y.wrapping_sub(s.y0).wrapping_mul(s.w)
+                let a = x0.f()
+                let b = x1.f()
+                let kk = 0u64
+                while kk < 3 {
+                    let e = ends[kk].0 + ends[kk].1 * v
+                    if ends[kk].2 {
+                        a = bleedner.math.fmax(a, e)
+                    } else {
+                        b = bleedner.math.fmin(b, e)
+                    }
+                    kk += 1
+                }
+                y = y.wrapping_add(1)
+                if a >= b {
+                    continue
+                }
+                let x = int(a, x1) & 0xfffffffffffffff8u64
+                let end = int(b, x1)
+                let at0 = l[0].y * v + l[0].z
+                let at1 = l[1].y * v + l[1].z
+                let at2 = l[2].y * v + l[2].z
+                let at3 = l[3].y * v + l[3].z
+                while x < end {
+                    let i = row.wrapping_add(x)
+                    let xx = x.f()
+                    let d = all8(l[3].x * xx + at3) + add3
+                    let old = load8(s.d, i)
+                    let m = d > old
+                    if m.bitmask() != 0 {
+                        let e0 = all8(l[0].x * xx + at0) + add0
+                        let e1 = all8(l[1].x * xx + at1) + add1
+                        let e2 = all8(l[2].x * xx + at2) + add2
+                        m = m & (e0 >= zero) & (e1 >= zero) & (e2 >= zero)
+                        if m.bitmask() != 0 {
+                            save8(mut s.d, i, std.simd.f32x8.select(m, d, old))
+                        }
+                    }
+                    x = x.wrapping_add(8)
+                }
+            }
+            return
+        }
         let ox = if step == 1 { std.simd.f32x8.from_array(ACROSS) } else { std.simd.f32x8.from_array([0.5f32, 1.5f32, 2.5f32, 3.5f32, 4.5f32, 5.5f32, 6.5f32, 7.5f32]) }
         let oy = if step == 1 { std.simd.f32x8.from_array(DOWN) } else { std.simd.f32x8.splat(0.5f32) }
         let add: [simd<f32, 8>; 4] = [
@@ -322,7 +402,6 @@ fn int(x: f64, most: u64) -> u64 {
             all8(l[2].x) * ox + all8(l[2].y) * oy,
             all8(l[3].x) * ox + all8(l[3].y) * oy,
         ]
-        let zero = std.simd.f32x8.splat(0.0f32)
         let what = std.simd.f32x8.splat(std.f32.from_bits(id))
         // Where a side is on row 0, the first and the last point of a pixel that may be inside, and how far on it is
         // a row on.
@@ -339,6 +418,7 @@ fn int(x: f64, most: u64) -> u64 {
             }
             k += 1
         }
+        let has_id = !s.id.is_empty()
         while y < y1 {
             let v = y.f()
             let row = y.wrapping_sub(s.y0).wrapping_mul(s.w)
@@ -389,9 +469,13 @@ fn int(x: f64, most: u64) -> u64 {
                     if s.holes != NONE && m.bitmask() != 0 {
                         m = m & (s.sift(m.bitmask().to_u64(), e0, e1, e2, id) > zero)
                     }
-                    save8(mut s.d, i, std.simd.f32x8.select(m, d, old))
-                    let was = load8(s.id, i)
-                    save8(mut s.id, i, std.simd.f32x8.select(m, what, was))
+                    if m.bitmask() != 0 {
+                        save8(mut s.d, i, std.simd.f32x8.select(m, d, old))
+                        if has_id {
+                            let was = load8(s.id, i)
+                            save8(mut s.id, i, std.simd.f32x8.select(m, what, was))
+                        }
+                    }
                 }
                 x = x.wrapping_add(step)
             }
@@ -419,7 +503,7 @@ fn int(x: f64, most: u64) -> u64 {
 
     /// Draws a triangle.
     @inline(never)
-    fn Sheet.tri(mut s: Sheet, v: View, c: [bleedner.math.V3; 3], id: u32) {
+    fn Sheet.tri(mut s: Sheet, v: view View, c: [bleedner.math.V3; 3], id: u32) {
         let q = [bleedner.math.V3.zero(); 4]
         let bounds = shape(v.at, c, mut q)
         let lo = bounds.0
@@ -482,7 +566,7 @@ struct Eye {
     m: [[simd<f64, 4>; 4]; 4],
 }
 
-fn Eye.new(v: View) -> Eye {
+fn Eye.new(v: view View) -> Eye {
     let o = v.at[0].to_array()
     let zero = std.simd.f64x4.splat(0.0)
     let m: [[simd<f64, 4>; 4]; 4] = [[zero; 4]; 4]
@@ -513,7 +597,7 @@ fn cross4(a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>, d: simd<f64, 4>) ->
 
     /// Draws the lanes `which` of a pack: what `shape` and `tri` do, for four at once, where there is a point a pixel.
     @inline(never)
-    fn Sheet.four(mut s: Sheet, v: View, eye: Eye, q: Pack, which: u64) {
+    fn Sheet.four(mut s: Sheet, v: view View, eye: Eye, q: view Pack, which: u64) {
         let zero = std.simd.f64x4.splat(0.0)
         let one = std.simd.f64x4.splat(1.0)
         let most = std.simd.f64x4.splat(1e9)
@@ -521,49 +605,79 @@ fn cross4(a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>, d: simd<f64, 4>) ->
         let half = std.simd.f64x4.splat(0.5)
         let lo: [simd<f64, 4>; 3] = [most; 3]
         let hi: [simd<f64, 4>; 3] = [least; 3]
-        // Each corner by x, y, how far off and depth.
-        let c: [[simd<f64, 4>; 4]; 3] = [[zero; 4]; 3]
-        let i = 0u64
-        while i < 3 {
-            let x = std.simd.f64x4.from_array(q.p[i * 3]) - eye.o[0]
-            let y = std.simd.f64x4.from_array(q.p[i * 3 + 1]) - eye.o[1]
-            let z = std.simd.f64x4.from_array(q.p[i * 3 + 2]) - eye.o[2]
-            let k = 0u64
-            while k < 4 {
-                c[i][k] = eye.m[k][0] * x + eye.m[k][1] * y + eye.m[k][2] * z + eye.m[k][3]
-                k += 1
-            }
-            let w = c[i][2]
-            let px = c[i][0] / w
-            let py = c[i][1] / w
-            let ok = w > std.simd.f64x4.splat(1e-3)
-            lo[0] = std.simd.f64x4.select(ok, low(lo[0], px), least)
-            lo[1] = std.simd.f64x4.select(ok, low(lo[1], py), least)
-            lo[2] = std.simd.f64x4.select(ok, low(lo[2], w), least)
-            hi[0] = std.simd.f64x4.select(ok, high(hi[0], px), most)
-            hi[1] = std.simd.f64x4.select(ok, high(hi[1], py), most)
-            hi[2] = std.simd.f64x4.select(ok, high(hi[2], w), hi[2])
-            i += 1
-        }
         let y0 = std.simd.f64x4.splat(s.a.x)
         let y1 = std.simd.f64x4.splat(s.a.y)
         let wide = std.simd.f64x4.splat(s.a.z)
-        let out = (hi[2] <= zero) | (lo[2] > std.simd.f64x4.splat(v.reach)) | (hi[0] <= zero) | (hi[1] <= y0) | (lo[1] >= y1) | (lo[0] >= wide)
-        // Many of a map are too small to be seen.
-        let small = (floor4(hi[0] + half) == floor4(lo[0] + half)) | (floor4(hi[1] + half) == floor4(lo[1] + half))
-        let left = which & ((out | small).bitmask().to_u64() ^ 15)
-        if left == 0 {
-            return
-        }
+        // Each corner by x, y, how far off and depth.
+        let c: [[simd<f64, 4>; 4]; 3] = [[zero; 4]; 3]
         let l: [[simd<f64, 4>; 3]; 4] = [[zero; 3]; 4]
-        i = 0
-        while i < 3 {
-            let a = c[(i + 1) % 3]
-            let b = c[(i + 2) % 3]
-            l[i] = [cross4(a[1], b[2], a[2], b[1]), cross4(a[2], b[0], a[0], b[2]), cross4(a[0], b[1], a[1], b[0])]
-            i += 1
+        let left = which
+        let k = zero
+        let i = 0u64
+        if v.far > 0.0 {
+            while i < 3 {
+                let x = std.simd.f64x4.from_array(q.p[i * 3]) - eye.o[0]
+                let y = std.simd.f64x4.from_array(q.p[i * 3 + 1]) - eye.o[1]
+                let z = std.simd.f64x4.from_array(q.p[i * 3 + 2]) - eye.o[2]
+                let px = eye.m[0][0] * x + eye.m[0][1] * y + eye.m[0][2] * z + eye.m[0][3]
+                let py = eye.m[1][0] * x + eye.m[1][1] * y + eye.m[1][2] * z + eye.m[1][3]
+                c[i][0] = px
+                c[i][1] = py
+                c[i][3] = eye.m[3][0] * x + eye.m[3][1] * y + eye.m[3][2] * z + eye.m[3][3]
+                lo[0] = low(lo[0], px)
+                lo[1] = low(lo[1], py)
+                hi[0] = high(hi[0], px)
+                hi[1] = high(hi[1], py)
+                i += 1
+            }
+            let out = (hi[0] <= zero) | (hi[1] <= y0) | (lo[1] >= y1) | (lo[0] >= wide)
+            let small = (floor4(hi[0] + half) == floor4(lo[0] + half)) | (floor4(hi[1] + half) == floor4(lo[1] + half))
+            left = which & ((out | small).bitmask().to_u64() ^ 15)
+            if left == 0 {
+                return
+            }
+            l[0] = [c[1][1] - c[2][1], c[2][0] - c[1][0], cross4(c[1][0], c[2][1], c[1][1], c[2][0])]
+            l[1] = [c[2][1] - c[0][1], c[0][0] - c[2][0], cross4(c[2][0], c[0][1], c[2][1], c[0][0])]
+            l[2] = [c[0][1] - c[1][1], c[1][0] - c[0][0], cross4(c[0][0], c[1][1], c[0][1], c[1][0])]
+            k = one / (c[0][0] * l[0][0] + c[0][1] * l[0][1] + l[0][2])
+        } else {
+            while i < 3 {
+                let x = std.simd.f64x4.from_array(q.p[i * 3]) - eye.o[0]
+                let y = std.simd.f64x4.from_array(q.p[i * 3 + 1]) - eye.o[1]
+                let z = std.simd.f64x4.from_array(q.p[i * 3 + 2]) - eye.o[2]
+                let kk = 0u64
+                while kk < 4 {
+                    c[i][kk] = eye.m[kk][0] * x + eye.m[kk][1] * y + eye.m[kk][2] * z + eye.m[kk][3]
+                    kk += 1
+                }
+                let w = c[i][2]
+                let px = c[i][0] / w
+                let py = c[i][1] / w
+                let ok = w > std.simd.f64x4.splat(1e-3)
+                lo[0] = std.simd.f64x4.select(ok, low(lo[0], px), least)
+                lo[1] = std.simd.f64x4.select(ok, low(lo[1], py), least)
+                lo[2] = std.simd.f64x4.select(ok, low(lo[2], w), least)
+                hi[0] = std.simd.f64x4.select(ok, high(hi[0], px), most)
+                hi[1] = std.simd.f64x4.select(ok, high(hi[1], py), most)
+                hi[2] = std.simd.f64x4.select(ok, high(hi[2], w), hi[2])
+                i += 1
+            }
+            let out = (hi[2] <= zero) | (lo[2] > std.simd.f64x4.splat(v.reach)) | (hi[0] <= zero) | (hi[1] <= y0) | (lo[1] >= y1) | (lo[0] >= wide)
+            // Many of a map are too small to be seen.
+            let small = (floor4(hi[0] + half) == floor4(lo[0] + half)) | (floor4(hi[1] + half) == floor4(lo[1] + half))
+            left = which & ((out | small).bitmask().to_u64() ^ 15)
+            if left == 0 {
+                return
+            }
+            i = 0
+            while i < 3 {
+                let a = c[(i + 1) % 3]
+                let b = c[(i + 2) % 3]
+                l[i] = [cross4(a[1], b[2], a[2], b[1]), cross4(a[2], b[0], a[0], b[2]), cross4(a[0], b[1], a[1], b[0])]
+                i += 1
+            }
+            k = one / (c[0][0] * l[0][0] + c[0][1] * l[0][1] + c[0][2] * l[0][2])
         }
-        let k = one / (c[0][0] * l[0][0] + c[0][1] * l[0][1] + c[0][2] * l[0][2])
         left = left & (std.simd.f64x4.abs(k) < std.simd.f64x4.splat(1e12)).bitmask().to_u64()
         i = 0
         while i < 3 {
@@ -630,6 +744,90 @@ fn small(d: Vec<f32>, w: u64) -> Vec<f32> {
         i += 1
     }
     out
+}
+
+/// Copies pixels [x0..x1) x [y0..y1) from `src` to `dst` (stride `w`, 8-aligned x range).
+@inline(never)
+fn restore_rect(mut dst: Vec<f32>, src: Vec<f32>, w: u64, x0: u64, y0: u64, x1: u64, y1: u64) {
+    if x0 >= x1 || y0 >= y1 || dst.len() != src.len() {
+        return
+    }
+    let rx0 = x0 / 8 * 8
+    let rx1 = std.num.min(x1.wrapping_add(7) / 8 * 8, w)
+    let y = y0
+    while y < y1 {
+        let row = y.wrapping_mul(w)
+        let x = rx0
+        while x < rx1 {
+            save8(mut dst, row.wrapping_add(x), load8(src, row.wrapping_add(x)))
+            x = x.wrapping_add(8)
+        }
+        y += 1
+    }
+}
+
+/// Updates the cells of `out` (made by `small`) covering pixels [mx0..mx1) x [my0..my1) of `d`.
+@inline(never)
+fn small_patch(mut out: Vec<f32>, d: Vec<f32>, w: u64, mx0: u64, my0: u64, mx1: u64, my1: u64) {
+    let n = w / 4
+    if n < 32 || out.is_empty() || mx0 >= mx1 || my0 >= my1 {
+        return
+    }
+    let ox0 = mx0 / 4
+    let ox1 = std.num.min(mx1.wrapping_add(3) / 4, n)
+    let oy0 = my0 / 4
+    let oy1 = std.num.min(my1.wrapping_add(3) / 4, n)
+    let oy = oy0
+    while oy < oy1 {
+        let ox = ox0
+        while ox < ox1 {
+            let from = oy.wrapping_mul(w).wrapping_add(ox).wrapping_mul(4)
+            let m = std.simd.f32x4.splat(0.0f32)
+            let k = 0u64
+            while k < few(4) {
+                bleedner.math.calm()
+                let q = get4(d, from.wrapping_add(k.wrapping_mul(w)))
+                m = std.simd.f32x4.select(q > m, q, m)
+                k += 1
+            }
+            let lanes = m.to_array()
+            let mv = 0.0f32
+            let kk = 0u64
+            while kk < 4 {
+                mv = mv.max(lanes[kk])
+                kk += 1
+            }
+            out[oy.wrapping_mul(n).wrapping_add(ox)] = mv
+            ox += 1
+        }
+        oy += 1
+    }
+}
+
+/// The fields of `World` that determine a procedural sky.
+@derive(Copy)
+struct SkyKey {
+    top: bleedner.math.V3,
+    horizon: bleedner.math.V3,
+    bottom: bleedner.math.V3,
+    strength: f64,
+    sun_dir: bleedner.math.V3,
+    sun_strength: f64,
+    physical: f64,
+    glow: bleedner.math.V3,
+    glow_height: f64,
+    room: bleedner.math.V3,
+    dusk: bleedner.math.V3,
+}
+
+fn sky_same(a: SkyKey, b: SkyKey) -> bool {
+    a.top == b.top && a.horizon == b.horizon && a.bottom == b.bottom && a.strength == b.strength &&
+    a.sun_dir == b.sun_dir && a.sun_strength == b.sun_strength && a.physical == b.physical &&
+    a.glow == b.glow && a.glow_height == b.glow_height && a.room == b.room && a.dusk == b.dusk
+}
+
+fn sky_key(w: bleedner.lang.World) -> SkyKey {
+    SkyKey { top: w.top, horizon: w.horizon, bottom: w.bottom, strength: w.strength, sun_dir: w.sun_dir, sun_strength: w.sun_strength, physical: w.physical, glow: w.glow, glow_height: w.glow_height, room: w.room, dusk: w.dusk }
 }
 
 /// Where in a pixel its points are.
@@ -793,10 +991,56 @@ pub struct Shades {
     balls: Vec<(bleedner.math.V3, f64)>,
     packs: Vec<Pack>,
     bulk: Vec<bleedner.math.V3>,
+    /// Cached sky tables (independent of camera and geometry).
+    sky_world: Option<SkyKey>,
+    sky_dirs: Vec<simd<f32, 4>>,
+    sky_ways: [[simd<f32, 8>; 3]; 4],
+    sky_table: Vec<simd<f32, 4>>,
+    /// Cached still-part shadow maps and previous dirty rects for scenes with few moving parts.
+    still_number: u64,
+    still_tris: u64,
+    still_kind: Vec<u8>,
+    still_views: Vec<View>,
+    still_maps: Vec<Vec<f32>>,
+    still_boxes: Vec<(u64, u64, u64, u64)>,
+    still_solid: Vec<u32>,
+    still_balls: Vec<(bleedner.math.V3, f64)>,
+    still_packs: Vec<Pack>,
 }
 
 pub fn Shades.new() -> Shades {
-    Shades { number: 0, kind: Vec.new(), views: Vec.new(), maps: Vec.new(), all: Vec.new(), solid: Vec.new(), balls: Vec.new(), packs: Vec.new(), bulk: Vec.new() }
+    Shades { number: 0, kind: Vec.new(), views: Vec.new(), maps: Vec.new(), all: Vec.new(), solid: Vec.new(), balls: Vec.new(), packs: Vec.new(), bulk: Vec.new(), sky_world: .None, sky_dirs: Vec.new(), sky_ways: [[std.simd.f32x8.splat(0.0f32); 3]; 4], sky_table: Vec.new(), still_number: 0, still_tris: 0, still_kind: Vec.new(), still_views: Vec.new(), still_maps: Vec.new(), still_boxes: Vec.new(), still_solid: Vec.new(), still_balls: Vec.new(), still_packs: Vec.new() }
+}
+
+/// Still-part and moving-part data for incremental dirty-rect shadow maps.
+struct Still {
+    active: bool,
+    solid: Vec<u32>,
+    balls: Vec<(bleedner.math.V3, f64)>,
+    packs: Vec<Pack>,
+    mov_solid: Vec<u32>,
+    mov_balls: Vec<(bleedner.math.V3, f64)>,
+    mov_packs: Vec<Pack>,
+    maps: Vec<Vec<f32>>,
+    live: Vec<Vec<f32>>,
+    boxes: Vec<(u64, u64, u64, u64)>,
+}
+
+fn Still.none() -> Still {
+    Still { active: false, solid: Vec.new(), balls: Vec.new(), packs: Vec.new(), mov_solid: Vec.new(), mov_balls: Vec.new(), mov_packs: Vec.new(), maps: Vec.new(), live: Vec.new(), boxes: Vec.new() }
+}
+
+/// Per-map work item mutated in place by `par_for_chunks_mut` so cached shadow maps need no full clone.
+struct MapTask {
+    midx: u64,
+    b0: Vec<f32>,
+    b1: Vec<f32>,
+    b2: Vec<f32>,
+    s0: Vec<f32>,
+    s1: Vec<f32>,
+    s2: Vec<f32>,
+    prev: (u64, u64, u64, u64),
+    next: (u64, u64, u64, u64),
 }
 
 /// What the threads do for a drawing: a band of the picture, given its first two layers; its rows, over another;
@@ -831,11 +1075,14 @@ pub enum Job {
     /// pixel: their depths and ids. If `d` isn't empty, only what is before that, and the same for `limit`, what is
     /// behind.
     @inline(never)
-    fn Stage.sheet(st: Stage, v: View, y0: u64, y1: u64, per: u64, list: Vec<u32>, kinds: u8, move d: Vec<f32>, limit: view [f32]) -> Vec<Vec<f32>> {
+    fn Stage.sheet(st: Stage, v: view View, y0: u64, y1: u64, per: u64, list: Vec<u32>, kinds: u8, move d: Vec<f32>, limit: view [f32]) -> Vec<Vec<f32>> {
         // Room for whole lanes, and for what is in the maps of the lamps none.
         let w = v.w.wrapping_add(7) / 8 * 8
         let n = w.wrapping_mul(y1.wrapping_sub(y0)).wrapping_mul(per)
-        let dd = if d.is_empty() { blank(n) } else { d }
+        let dd = move d
+        if dd.is_empty() {
+            dd = blank(n)
+        }
         let sh = Sheet { w, y0, y1, per, d: dd, id: blank(if kinds == SOLID { 0u64 } else { n }), limit, a: bleedner.math.v3(y0.f(), y1.f(), w.f()), c: st.c, holes: NONE }
         let z = bleedner.math.vf(0.0, 0.0, 1.0)
         if kinds >= 8u8 {
@@ -862,11 +1109,13 @@ pub enum Job {
                     continue
                 }
             }
-            if per == 1 && idx % 4 == 0 && st.packs[idx / 4].hair == 0 {
-                let k = idx / 4
-                sh.four(v, eye, st.packs[k], (1u64 << st.packs[k].n) - 1)
-                idx = idx.wrapping_add(4)
-                continue
+            if per == 1 && idx % 4 == 0 {
+                let pk: view Pack = st.packs[idx / 4]
+                if pk.hair == 0 {
+                    sh.four(v, eye, pk, (1u64 << pk.n) - 1)
+                    idx = idx.wrapping_add(4)
+                    continue
+                }
             }
             let ii = list[idx]
             let (t, m, id) = st.part(ii)
@@ -894,6 +1143,120 @@ pub enum Job {
         let out = bleedner.math.one(std.mem.take(mut sh.d))
         out.push(std.mem.take(mut sh.id))
         out
+    }
+
+    /// Depth-only shadow map pass over a specific solid list + balls + packs, onto `d`.
+    @inline(never)
+    fn Stage.map_sheet(st: Stage, v: view View, list: Vec<u32>, balls: Vec<(bleedner.math.V3, f64)>, packs: Vec<Pack>, move d: Vec<f32>) -> Vec<f32> {
+        let w = v.w.wrapping_add(7) / 8 * 8
+        let n = w.wrapping_mul(v.h)
+        let dd = move d
+        if dd.is_empty() {
+            dd = blank(n)
+        }
+        let empty: Vec<f32> = Vec.new()
+        let es: [f32] = empty[0..empty.len()]
+        let sh = Sheet { w, y0: 0, y1: v.h, per: 1, d: dd, id: Vec.new(), limit: es, a: bleedner.math.v3(0.0, v.h.f(), w.f()), c: st.c, holes: NONE }
+        let cx = if v.far > 0.0 { 0.0 } else { v.mid().0 }
+        let side = v.w.f()
+        let far4 = std.simd.f64x4.from_array([side, side, 2.0, 2.0])
+        let much = (cx * cx + v.r.len2()).sqrt()
+        let eye = Eye.new(v)
+        let idx = 0u64
+        while idx < list.len() {
+            if idx % 32 == 0 {
+                let (mid, r) = balls[idx / 32]
+                let p = seen_by(v.at, mid)
+                let off = p.to_array()[2]
+                let in4 = low(p, std.simd.f64x4.splat(off) * far4 - p).to_array()
+                if bleedner.math.fmin(in4[0], in4[1]) + much * r <= 0.0 || in4[2] + r <= 0.0 || off - r > v.reach {
+                    idx = idx.wrapping_add(32)
+                    continue
+                }
+            }
+            if idx % 4 == 0 {
+                let pk: view Pack = packs[idx / 4]
+                if pk.hair == 0 {
+                    sh.four(v, eye, pk, (1u64 << pk.n) - 1)
+                    idx = idx.wrapping_add(4)
+                    continue
+                }
+            }
+            let ii = list[idx]
+            let (t, m, id) = st.part(ii)
+            sh.holes = if st.c.mats[m].cut > 0.0 && id < HAIR { m } else { NONE }
+            let q = t.p0.add(t.e1)
+            let c = [t.p0, q, t.p0.add(t.e2)]
+            if id >= HAIR {
+                let side = t.e1.cross(if v.far > 0.0 { v.f } else { t.p0.sub(v.o) }).norm_in()
+                let a = side.mul(t.e2.x)
+                let b = side.mul(t.e2.x + t.e2.y)
+                c[0] = t.p0.sub(a)
+                c[1] = t.p0.add(a)
+                c[2] = q.sub(b)
+                sh.tri(v, [c[1], q.add(b), c[2]], id)
+            }
+            sh.tri(v, c, id)
+            idx += 1
+        }
+        std.mem.take(mut sh.d)
+    }
+
+    /// Screen-space bounding box [mx0..mx1) x [my0..my1) of `list` in view `v`.
+    @inline(never)
+    fn Stage.mov_bounds(st: Stage, v: view View, list: Vec<u32>) -> (u64, u64, u64, u64) {
+        let mx0 = v.w
+        let my0 = v.h
+        let mx1 = 0u64
+        let my1 = 0u64
+        let q = [bleedner.math.V3.zero(); 4]
+        let idx = 0u64
+        while idx < list.len() {
+            let (t, _, id) = st.part(list[idx])
+            if id >= HAIR {
+                return (0u64, 0u64, v.w, v.h)
+            }
+            let (lo, hi) = shape(v.at, [t.p0, t.p0.add(t.e1), t.p0.add(t.e2)], mut q)
+            if !(hi.z <= 0.0 || lo.z > v.reach || hi.x <= 0.0 || hi.y <= 0.0 || lo.y >= v.h.f() || lo.x >= v.w.f()) {
+                mx0 = std.num.min(mx0, int(lo.x, v.w))
+                my0 = std.num.min(my0, int(lo.y, v.h))
+                mx1 = std.num.max(mx1, int(hi.x + 2.0, v.w))
+                my1 = std.num.max(my1, int(hi.y + 2.0, v.h))
+            }
+            idx += 1
+        }
+        (mx0, my0, mx1, my1)
+    }
+
+    /// Appends solid triangle `i` into (solid, balls, packs).
+    fn Stage.push_solid(st: Stage, i: u32, mut solid: Vec<u32>, mut balls: Vec<(bleedner.math.V3, f64)>, mut packs: Vec<Pack>) {
+        let (t, m, id) = st.part(i)
+        let rr = if id < HAIR { 0.0 } else { bleedner.math.fmax(t.e2.x, t.e2.x + t.e2.y) }
+        let at: [bleedner.math.V3; 3] = [t.p0, t.p0.add(t.e1), if id < HAIR { t.p0.add(t.e2) } else { t.p0 }]
+        if solid.len() % 32 == 0 {
+            balls.push((at[0], 0.0))
+        }
+        solid.push(i)
+        let bl = balls.len() - 1
+        for k in 0..3 {
+            balls[bl].1 = bleedner.math.fmax(balls[bl].1, at[k].to(balls[bl].0) + rr)
+        }
+        if solid.len() % 4 == 1 {
+            packs.push(Pack { p: [[0.0f64; 4]; 9], id: [0u32; 4], holes: [NONE; 4], hair: 0, n: 0 })
+        }
+        let pk = packs.len() - 1
+        let lane = packs[pk].n % 4
+        if id >= HAIR {
+            packs[pk].hair = 1
+        }
+        for k in 0..3 {
+            packs[pk].p[k * 3][lane] = at[k].x
+            packs[pk].p[k * 3 + 1][lane] = at[k].y
+            packs[pk].p[k * 3 + 2][lane] = at[k].z
+        }
+        packs[pk].id[lane] = id
+        packs[pk].holes[lane] = if st.c.mats[m].cut > 0.0 { m } else { NONE }
+        packs[pk].n = lane + 1
     }
 
     /// All things in their order, and from them `solid`, `balls`, `packs` and `bulk` but for what depends on the camera.
@@ -948,7 +1311,7 @@ pub enum Job {
     /// Which of these things each band of rows has.
     @inline(never)
     fn Stage.bands(st: Stage, things: [u32]) -> Vec<Vec<u32>> {
-        let v = st.v
+        let v: view View = st.v
         let out: Vec<Vec<u32>> = bleedner.math.lists(v.h.wrapping_add(BAND - 1) / BAND)
         let q = [bleedner.math.V3.zero(); 4]
         for i in things {
@@ -1057,8 +1420,8 @@ pub enum Job {
     /// metre that it is off. What is far off, and so has a wide shadow, the coarser maps tell.
     @inline(never)
     fn Stage.lit(st: Stage, map: u64, p: bleedner.math.V3, ng: bleedner.math.V3, soft: f64) -> f64 {
-        let v = st.views[map]
-        let z = v.place(p).z
+        let v: view View = st.views[map]
+        let z = v.depth(p)
         if bleedner.math.fmax(z, v.far) <= 0.0 {
             return -1.0
         }
@@ -1072,9 +1435,16 @@ pub enum Job {
             return -1.0
         }
         // The depth that the surface itself has at each point round about.
-        let splane = v.plane(p, ng)
+        let (spx, spy) = v.slope(p, ng)
         let dark = 0.0
         let had = false
+        let ox = std.simd.f32x8.from_array([0.5f32, 1.5f32, 2.5f32, 3.5f32, 4.5f32, 5.5f32, 6.5f32, 7.5f32])
+        let zero = std.simd.f32x8.splat(0.0f32)
+        let half = std.simd.f32x8.splat(0.5f32)
+        let one8 = std.simd.f32x8.splat(1.0f32)
+        let min_w = std.simd.f32x8.splat(1.5f32)
+        let max_w = std.simd.f32x8.splat(7.0f32)
+        let near = all8(one)
         // From the coarsest on. `had` is whether a coarser one had what has a wide shadow.
         let nn0 = 0u64
         while nn0 < few(3) {
@@ -1096,20 +1466,16 @@ pub enum Job {
                 continue
             }
             let k0 = 0.7 / (size * c) * e
-            let sx = bleedner.math.clamp(splane.x / c, k0 * -40.0, k0 * 40.0)
-            let sy = bleedner.math.clamp(splane.y / c, k0 * -40.0, k0 * 40.0)
+            let sx = bleedner.math.clamp(spx / c, k0 * -40.0, k0 * 40.0)
+            let sy = bleedner.math.clamp(spy / c, k0 * -40.0, k0 * 40.0)
             let k = if last_one { k0 * 0.5 } else { k0 + (sx.abs() + sy.abs()) * 0.6 }
             let x0 = (x - 3.5).floor()
             let y0 = (y - 3.5).floor()
-            let ox = std.simd.f32x8.from_array([0.5f32, 1.5f32, 2.5f32, 3.5f32, 4.5f32, 5.5f32, 6.5f32, 7.5f32])
-            let zero = std.simd.f32x8.splat(0.0f32)
-            let half = std.simd.f32x8.splat(0.5f32)
             let base = all8(a.z + (x0 - x) * sx + (y0 - y) * sy) + ox * all8(sx)
             let from = y0.to_u64().wrapping_mul(row).wrapping_add(x0.to_u64())
             let dx = std.simd.f32x8.abs(all8(x - x0) - ox)
             // How wide, in points, the shadow of what is one step of depth off is; and for which that is for this map.
             let wide = all8(soft * size * c * one / e)
-            let near = all8(one)
             let least = all8(if last_one { 0.0 } else { 1.6 })
             let most = all8(if had { 7.5 } else { 1e9 })
             // What only stands before the surface as that goes on into the ground, casts no shadow on it.
@@ -1117,9 +1483,10 @@ pub enum Job {
             let deep = all8(k)
             let sum = zero
             let any = zero
+            let safe = from.wrapping_add(row.wrapping_mul(7)).wrapping_add(8) <= m.len()
             let i: f64 = 0.5
             while i < 8.0 {
-                let d = load8(m, from)
+                let d = if safe { std.simd.f32x8.load_slice(m, from) } else { load8(m, from) }
                 from = from.wrapping_add(row)
                 let over = d - std.simd.f32x8.max(base + all8(sy * i), floorv)
                 any = std.simd.f32x8.max(any, over)
@@ -1131,10 +1498,12 @@ pub enum Job {
                 let w = over * wide / std.simd.f32x8.max(d, near)
                 let hit = some & (w >= least) & (w < most)
                 if hit.bitmask() != 0 {
-                    let h = std.simd.f32x8.min(std.simd.f32x8.max(w, std.simd.f32x8.splat(1.5f32)), std.simd.f32x8.splat(7.0f32)) * half
-                    let sdx = std.simd.f32x8.max(std.simd.f32x8.min(h + half - dx, std.simd.f32x8.splat(1.0f32)), zero) / (h + h)
+                    let h = std.simd.f32x8.min(std.simd.f32x8.max(w, min_w), max_w) * half
+                    let h2 = h + h
+                    let h_half = h + half
+                    let sdx = std.simd.f32x8.max(std.simd.f32x8.min(h_half - dx, one8), zero) / h2
                     let dy = all8((y - y0 - i).abs())
-                    let sdy = std.simd.f32x8.max(std.simd.f32x8.min(h + half - dy, std.simd.f32x8.splat(1.0f32)), zero) / (h + h)
+                    let sdy = std.simd.f32x8.max(std.simd.f32x8.min(h_half - dy, one8), zero) / h2
                     sum = sum + std.simd.f32x8.select(hit, sdx * sdy, zero)
                 }
                 i += 1.0
@@ -1271,28 +1640,63 @@ pub enum Job {
             k += 1
         }
         let ok = sum >= (if step > 1 { 0.9 } else { 0.02 })
+        if !ok {
+            return false
+        }
         sum = 1.0 / sum
+        let zero = std.simd.f32x8.splat(0.0f32)
+        let one = std.simd.f32x8.splat(1.0f32)
+        let miss = std.simd.f32x8.splat(1e6f32)
+        let neg1 = std.simd.f32x8.splat(-1.0f32)
+        let r0 = j.wrapping_mul(step)
+        let r1 = j.wrapping_add(1).wrapping_mul(step)
+        let c0 = i.wrapping_mul(step).wrapping_mul(64)
+        let c1 = i.wrapping_add(1).wrapping_mul(step).wrapping_mul(64)
+        let rows: [u64; 4] = [r0, r0, r1, r1]
+        let cols: [u64; 4] = [c0, c1, c0, c1]
+        let ws: [simd<f32, 8>; 4] = [
+            std.simd.f32x8.splat((w[0] * sum).to_f32()),
+            std.simd.f32x8.splat((w[1] * sum).to_f32()),
+            std.simd.f32x8.splat((w[2] * sum).to_f32()),
+            std.simd.f32x8.splat((w[3] * sum).to_f32()),
+        ]
+        let has: [bool; 4] = [w[0] > 0.0, w[1] > 0.0, w[2] > 0.0, w[3] > 0.0]
+        let nl = st.lamps.len()
+        let count: u64 = if step > 1 { 8u64 } else if nl == 0 { 6u64 } else if nl <= 8 { 7u64 } else { 8u64 }
         let b = 1u64
-        let count = if ok { 8u64 } else { 1u64 }
         while b < count {
             if !shine && b >= FREE / 8 && b < LIT / 8 {
                 b += 1
                 continue
             }
-            let zero = std.simd.f32x8.splat(0.0f32)
+            let off = b.wrapping_mul(8)
+            if step == 1 && b >= 2 && b < 6 {
+                let allm = zero
+                let kk = 0u64
+                while kk < 4 {
+                    if has[kk] {
+                        let q = load8(st.net[rows[kk]], cols[kk].wrapping_add(off))
+                        allm = allm + q * ws[kk]
+                    }
+                    kk += 1
+                }
+                save8(mut a, off, allm)
+                b += 1
+                continue
+            }
             let allm = zero
-            let lo = std.simd.f32x8.splat(1.0f32)
+            let lo = one
             let hi = zero
             let kk = 0u64
             while kk < 4 {
-                if w[kk] > 0.0 {
-                    let q = load8(st.net[j.wrapping_add(kk / 2).wrapping_mul(step)], i.wrapping_add(kk % 2).wrapping_mul(step).wrapping_mul(64).wrapping_add(b.wrapping_mul(8)))
-                    allm = allm + q * std.simd.f32x8.splat((w[kk] * sum).to_f32())
+                if has[kk] {
+                    let q = load8(st.net[rows[kk]], cols[kk].wrapping_add(off))
+                    allm = allm + q * ws[kk]
                     lo = std.simd.f32x8.select(q < lo, q, lo)
                     hi = std.simd.f32x8.select(q > hi, q, hi)
                 } else {
                     // Near an edge the lamps are looked at again.
-                    hi = std.simd.f32x8.splat(1e6f32)
+                    hi = miss
                 }
                 kk += 1
             }
@@ -1300,7 +1704,7 @@ pub enum Job {
                 ok = false
             }
             let lim = std.simd.f32x8.splat(if b >= 6 { 0.12f32 } else { 1e9f32 })
-            save8(mut a, b.wrapping_mul(8), std.simd.f32x8.select((hi - lo) > lim, std.simd.f32x8.splat(-1.0f32), allm))
+            save8(mut a, off, std.simd.f32x8.select((hi - lo) > lim, neg1, allm))
             b += 1
         }
         ok
@@ -1340,7 +1744,7 @@ pub enum Job {
                 st.sheet(sides[i / 2], 0, SIDE, 1, st.solid, SOLID | 8u8, Vec.new(), es)
             }
             Job.Maps(fresh) => {
-                let v = st.views[fresh[i / 3]]
+                let v: view View = st.views[fresh[i / 3]]
                 let empty: Vec<f32> = Vec.new()
                 let es: [f32] = empty[0..empty.len()]
                 let m = st.sheet(v, 0, v.h, 1, st.solid, SOLID, Vec.new(), es)
@@ -1397,7 +1801,7 @@ pub enum Job {
 
     /// Row j of the net for a picture of `of`: each second point both ways if there is none yet, then the rest too.
     fn Stage.knots(st: Stage, of: Vec<Vec<f32>>, j: u64) -> Vec<f32> {
-        let v = st.v
+        let v: view View = st.v
         // Numbers that are not there are 0, as those of a band with nothing are.
         if of[std.num.min(j.wrapping_mul(GRID), v.h.wrapping_sub(1)) / BAND * 2 + 1].is_empty() {
             return Vec.new()
@@ -1440,7 +1844,7 @@ pub enum Job {
         let w = back(st.dirs[i.wrapping_add(3 * WAYS)])
         let k = 0u64
         while k < sides.len() {
-            let v = sides[k]
+            let v: view View = sides[k]
             let p = v.place(v.o.add(w))
             if p.z > 0.0 && bleedner.math.fmax((p.x - 8.0).abs(), (p.y - 8.0).abs()) < 8.0 {
                 let id = ids[k.wrapping_mul(2).wrapping_add(1)][p.y.to_u64().wrapping_mul(SIDE).wrapping_add(p.x.to_u64())].to_bits()
@@ -1491,7 +1895,7 @@ pub enum Job {
             let at = in_table(r)
             l = mix4(mix4(st.far(at, 4), st.sky(r, at, rough), open), l, dull)
         }
-        l + st.glow(.Some(a), p, ng, r, rough)
+        if rough < 0.45 && !st.lamps.is_empty() { l + st.glow(.Some(a), p, ng, r, rough) } else { l }
     }
 
     /// What is seen along r of the lamps themselves, by a mirror at p that faces ng, or, without `a`, by the camera.
@@ -1511,18 +1915,19 @@ pub enum Job {
                 continue
             }
             let dn = r.dot(m.dir)
-            let k2_0: f64 = if m.kind == bleedner.lang.L_SUN && !has_a && -dn > m.cos_max { 1.0 } else { 0.0 }
-            let k2 = k2_0
-            let t = m.pos.sub(p).dot(m.dir) / dn
-            if m.kind == bleedner.lang.L_AREA && dn < -1e-3 && t > 0.0 {
-                let q = p.on(r, t).sub(m.pos)
-                let w = t * bleedner.math.fmax(rough * rough * 2.0, 0.003)
-                let su = m.size * 0.5
-                let sv = m.size2 * 0.5
-                let u = q.dot(m.t) / su
-                let v = q.dot(m.b) / sv
-                k2 = overlap(u, w / su) * overlap(v, w / sv) * much
-                k2 = k2 * glare(m, bleedner.math.fmin(u.abs(), 1.0), bleedner.math.fmin(v.abs(), 1.0))
+            let k2: f64 = if m.kind == bleedner.lang.L_SUN && !has_a && -dn > m.cos_max { 1.0 } else { 0.0 }
+            if m.kind == bleedner.lang.L_AREA && dn < -1e-3 {
+                let t = m.pos.sub(p).dot(m.dir) / dn
+                if t > 0.0 {
+                    let q = p.on(r, t).sub(m.pos)
+                    let w = t * bleedner.math.fmax(rough * rough * 2.0, 0.003)
+                    let su = m.size * 0.5
+                    let sv = m.size2 * 0.5
+                    let u = q.dot(m.t) / su
+                    let v = q.dot(m.b) / sv
+                    k2 = overlap(u, w / su) * overlap(v, w / sv) * much
+                    k2 = k2 * glare(m, bleedner.math.fmin(u.abs(), 1.0), bleedner.math.fmin(v.abs(), 1.0))
+                }
             }
             if k2 > 0.0 && (m.camera || has_a) {
                 let lv = if a is .Some(av) { st.lamp(av, k, p, ng, m) } else { 1.0 }
@@ -1574,8 +1979,9 @@ pub enum Job {
         if st.lamps.is_empty() {
             return l
         }
-        let side = Side.new(m, n, wo)
+        let side_opt: Option<Side> = .None
         let glossy = bleedner.mesh.smooth_step(0.25, 0.45, m.rough)
+        let round = m.lam > 1u8
         let k = 0u64
         while k < st.lamps.len() {
             let lt = st.lamps[k]
@@ -1605,14 +2011,28 @@ pub enum Job {
             }
             // Of a wide lamp a part is still up where its middle is not.
             let c0 = n.dot(wi)
-            let round = m.lam > 1u8
             let c = if round { 1.0 } else if c0 < wrap { bleedner.math.fmax(c0 + wrap, 0.0) * (c0 + wrap) / (4.0 * wrap) } else { c0 }
             if much * color.max_comp() >= st.dim && c > 0.0 {
-                let f = mix4(dull * all(c / bleedner.math.PI), four3(eval_opaque(side, wi).0), if round { 1.0 } else { sharp })
                 let nfor = if round { wi } else { surf.ng }
                 let free = st.lamp(a, k, surf.p, nfor, lt)
                 let hid = if round { 1.0 } else { clip01((c0 + wrap) / (2.0 * wrap + 0.02)) }
-                l = l + f * four3(color) * all(much * (1.0 - (1.0 - free) * hid))
+                let vis = 1.0 - (1.0 - free) * hid
+                if vis > 0.0 {
+                    let f = if !round && sharp == 0.0 {
+                        dull * all(c / bleedner.math.PI)
+                    } else {
+                        let s = match side_opt {
+                            .Some(s0) => s0,
+                            .None => {
+                                let s0 = Side.new(m, n, wo)
+                                side_opt = .Some(s0)
+                                s0
+                            },
+                        }
+                        mix4(dull * all(c / bleedner.math.PI), four3(eval_opaque(s, wi).0), if round { 1.0 } else { sharp })
+                    }
+                    l = l + f * four3(color) * all(much * vis)
+                }
             }
             k += 1
         }
@@ -1639,9 +2059,12 @@ pub enum Job {
         if m.lam > 1u8 {
             // From strand to strand the light takes on more of their colour.
             l = base * base * e * all(0.7 / (m.base.max_comp() + 0.01))
+        } else if m.rough >= 0.6 && m.clearcoat <= 0.0 {
+            l = dull * e + (e * all(m.sheen * 0.25 * fw) + shine * e) * all(1.0 - coat)
         } else {
             let rv = wo.neg().on(n, 2.0 * nv).norm_in()
-            l = dull * e + (e * all(m.sheen * 0.25 * fw) + shine * st.mirror(a, surf.p, surf.ng, rv, m.rough)) * all(1.0 - coat)
+            let mir = if m.rough >= 0.6 { e } else { st.mirror(a, surf.p, surf.ng, rv, m.rough) }
+            l = dull * e + (e * all(m.sheen * 0.25 * fw) + shine * mir) * all(1.0 - coat)
             if m.clearcoat > 0.0 {
                 l = l + st.mirror(a, surf.p, surf.ng, rv, 0.05) * all(coat)
             }
@@ -1666,7 +2089,7 @@ pub enum Job {
     /// The way to the point (x, y) of the picture v, how far off what is there is, and that, if it is of `id`. For
     /// nothing it has the place that is looked from.
     @inline(never)
-    fn Stage.hit(st: Stage, v: View, x: f64, y: f64, id: u32) -> (bleedner.math.V3, f64, Surf) {
+    fn Stage.hit(st: Stage, v: view View, x: f64, y: f64, id: u32) -> (bleedner.math.V3, f64, Surf) {
         let c = st.c
         let ray = v.ray(x, y)
         let o = ray.0
@@ -1714,7 +2137,7 @@ pub enum Job {
     /// The colour of `id` at the point (x, y) of v, over the picture `under` (depths and colours) that shows through.
     /// With a `probe` just what is dull there, and how light it is by what stands about.
     @inline(never)
-    fn Stage.look(st: Stage, v: View, x: f64, y: f64, id: u32, under: Option<(view Vec<Vec<f32>>, view Vec<Vec<f32>>)>, mut probe: Vec<f32>) -> simd<f32, 4> {
+    fn Stage.look(st: Stage, v: view View, x: f64, y: f64, id: u32, under: Option<(view Vec<Vec<f32>>, view Vec<Vec<f32>>)>, mut probe: Vec<f32>) -> simd<f32, 4> {
         let c = st.c
         let w = c.world
         let (d, t, surf) = st.hit(v, x, y, id)
@@ -2022,6 +2445,38 @@ pub enum Job {
         }
     }
 
+    /// Like `skies`, reusing cached tables from `kept` when the procedural sky is unchanged.
+    @inline(never)
+    fn Stage.skies_cached(mut st: Stage, threads: u64, mut kept: Shades, save: bool) needs { std.tasks.Tasks } {
+        if st.c.env.img.is_none() {
+            let key = sky_key(st.c.world)
+            if kept.sky_world is .Some(kw) && sky_same(kw, key) && !kept.sky_table.is_empty() {
+                st.dirs = kept.sky_dirs.clone()
+                st.ways = kept.sky_ways
+                st.table = kept.sky_table.clone()
+                let li = 0u64
+                while li < st.lamps.len() {
+                    let l = st.lamps[li]
+                    bleedner.math.calm()
+                    if l.kind == bleedner.lang.L_SUN {
+                        st.dim += l.power * l.color.max_comp() * 0.003
+                    }
+                    li += 1
+                }
+                return
+            }
+        }
+        st.skies(threads)
+        if save && st.c.env.img.is_none() {
+            kept.sky_world = .Some(sky_key(st.c.world))
+            kept.sky_dirs = st.dirs.clone()
+            kept.sky_ways = st.ways
+            kept.sky_table = st.table.clone()
+        } else {
+            kept.sky_world = .None
+        }
+    }
+
     /// Row `row` of the table of the sharp sky: each place is the mean of 64 about it.
     fn Stage.sharp(st: Stage, row: u64) -> Vec<f32> {
         let out = blank(LONG * 4)
@@ -2177,7 +2632,7 @@ pub enum Job {
 
     /// What is at the point (x, y) of v, and if it is a thing, puts it into `seen`. How far off that is.
     @inline(never)
-    fn Stage.note(st: Stage, v: View, x: u64, y: u64, id: u32, mut seen: Vec<simd<f32, 4>>) -> f64 {
+    fn Stage.note(st: Stage, v: view View, x: u64, y: u64, id: u32, mut seen: Vec<simd<f32, 4>>) -> f64 {
         let q = st.hit(v, x.f() + 0.5, y.f() + 0.5, id)
         if q.1 < 1e29 && q.2.p.to(st.mid) < st.ball * 1.05 {
             let arr = four3(q.2.p).to_array()
@@ -2187,20 +2642,24 @@ pub enum Job {
         1e30
     }
 
-    /// Takes the maps that are as they were in the drawing before from `kept`, which then has nothing. Gives the views that
-    /// need new ones.
+    /// Takes the maps that are as they were in the drawing before from `kept` (keeping sky cache). Gives the views that
+    /// need new ones, and fills `still.maps`, `still.live` and `still.boxes` when `still.active` is true.
     @inline(never)
-    fn Stage.recall(mut st: Stage, mut kept: Shades, number: u64) -> Vec<u64> {
-        let was = std.mem.replace(mut kept, Shades.new())
-        let same = number != 0 && was.number == number && was.kind == st.kind
+    fn Stage.recall(mut st: Stage, mut kept: Shades, number: u64, still_ok: bool, mut still: Still) -> Vec<u64> {
+        let was_views = std.mem.take(mut kept.views)
+        let was_maps = std.mem.take(mut kept.maps)
+        let was_still_views = std.mem.take(mut kept.still_views)
+        let was_still_maps = std.mem.take(mut kept.still_maps)
+        let was_still_boxes = std.mem.take(mut kept.still_boxes)
+        let same = number != 0 && kept.number == number && kept.kind == st.kind
         let fresh: Vec<u64> = Vec.new()
         for i in 0..st.views.len() {
-            let v: view View = st.views[i]
+            let v = st.views[i]
             let from = NONE
-            for k in 0..(if same { was.views.len() } else { 0u64 }) {
-                let q: view View = was.views[k]
+            for k in 0..(if same { was_views.len() } else { 0u64 }) {
+                let q: view View = was_views[k]
                 // One that is taken already has no points.
-                if !was.maps[k * 3].is_empty() && v.o == q.o && v.f == q.f && v.r == q.r && v.u == q.u && v.far == q.far && v.reach == q.reach && v.w == q.w && v.h == q.h {
+                if !was_maps[k * 3].is_empty() && v.o == q.o && v.f == q.f && v.r == q.r && v.u == q.u && v.far == q.far && v.reach == q.reach && v.w == q.w && v.h == q.h {
                     from = k
                     break
                 }
@@ -2209,7 +2668,31 @@ pub enum Job {
                 fresh.push(i)
             }
             for k in 0..3 {
-                st.maps.push(if from == NONE { Vec.new() } else { std.mem.take(mut was.maps[from * 3 + k]) })
+                st.maps.push(if from == NONE { Vec.new() } else { std.mem.take(mut was_maps[from * 3 + k]) })
+            }
+            if still.active {
+                let sfrom = NONE
+                for k in 0..(if still_ok { was_still_views.len() } else { 0u64 }) {
+                    let q: view View = was_still_views[k]
+                    if !was_still_maps[k * 3].is_empty() && v.o == q.o && v.f == q.f && v.r == q.r && v.u == q.u && v.far == q.far && v.reach == q.reach && v.w == q.w && v.h == q.h {
+                        sfrom = k
+                        break
+                    }
+                }
+                for k in 0..3 {
+                    still.maps.push(if sfrom == NONE { Vec.new() } else { std.mem.take(mut was_still_maps[sfrom * 3 + k]) })
+                }
+                // Reuse the previous frame's live map buffer in place (restoring only its dirty rect).
+                let lfrom = if sfrom != NONE && from == NONE && sfrom < was_views.len() && sfrom < was_still_boxes.len() && !was_maps[sfrom * 3].is_empty() {
+                    let q: view View = was_views[sfrom]
+                    if v.o == q.o && v.f == q.f && v.r == q.r && v.u == q.u && v.far == q.far && v.reach == q.reach && v.w == q.w && v.h == q.h { sfrom } else { NONE }
+                } else {
+                    NONE
+                }
+                for k in 0..3 {
+                    still.live.push(if lfrom == NONE { Vec.new() } else { std.mem.take(mut was_maps[lfrom * 3 + k]) })
+                }
+                still.boxes.push(if sfrom != NONE && sfrom < was_still_boxes.len() { was_still_boxes[sfrom] } else { (0u64, 0u64, 0u64, 0u64) })
             }
         }
         fresh
@@ -2217,10 +2700,10 @@ pub enum Job {
 
     /// Finds out all that lights the picture of the things `front`.
     @inline(never)
-    fn Stage.light(mut st: Stage, front: Vec<Vec<f32>>, threads: u64, mut kept: Shades, number: u64) needs { std.tasks.Tasks } {
+    fn Stage.light(mut st: Stage, front: Vec<Vec<f32>>, threads: u64, mut kept: Shades, number: u64, still_ok: bool, mut still: Still) needs { std.tasks.Tasks } {
         st.lights()
-        st.skies(threads)
-        let v = st.v
+        st.skies_cached(threads, mut kept, number != 0)
+        let v: view View = st.v
         let seen: Vec<simd<f32, 4>> = Vec.new()
         let n = std.num.max(v.w / 16, 1u64)
         let near = 1e30
@@ -2249,10 +2732,97 @@ pub enum Job {
             i2 += 1
         }
         st.aim(seen)
-        let fresh = st.recall(mut kept, number)
-        let maps = draw_rows(fresh.len() * 3, 3, threads, Work.Draw(st, Job.Maps(fresh)))
-        for i in 0..maps.len() {
-            std.mem.swap(mut st.maps[fresh[i / 3] * 3 + i % 3], mut maps[i])
+        let fresh = st.recall(mut kept, number, still_ok, mut still)
+        if still.active {
+            let tasks: Vec<MapTask> = Vec.with_capacity(fresh.len())
+            let fi = 0u64
+            while fi < fresh.len() {
+                let midx = fresh[fi]
+                let b0 = std.mem.take(mut still.live[midx * 3])
+                let b1 = std.mem.take(mut still.live[midx * 3 + 1])
+                let b2 = std.mem.take(mut still.live[midx * 3 + 2])
+                let s0 = std.mem.take(mut still.maps[midx * 3])
+                let s1 = std.mem.take(mut still.maps[midx * 3 + 1])
+                let s2 = std.mem.take(mut still.maps[midx * 3 + 2])
+                tasks.push(MapTask { midx, b0, b1, b2, s0, s1, s2, prev: still.boxes[midx], next: (0u64, 0u64, 0u64, 0u64) })
+                fi += 1
+            }
+            let st_view: view Stage = st
+            let still_view: view Still = still
+            std.tasks.par_for_chunks_mut(mut tasks, 1) { _, mut chunk =>
+                let midx = chunk[0].midx
+                let v: view View = st_view.views[midx]
+                let (mx0, my0, mx1, my1) = st_view.mov_bounds(v, still_view.mov_solid)
+                let rw = v.w.wrapping_add(7) / 8 * 8
+                if !chunk[0].s0.is_empty() {
+                    if !chunk[0].b0.is_empty() {
+                        let (px0, py0, px1, py1) = chunk[0].prev
+                        if px0 < px1 && py0 < py1 {
+                            restore_rect(mut chunk[0].b0, chunk[0].s0, rw, px0, py0, px1, py1)
+                        }
+                        if mx0 < mx1 && my0 < my1 {
+                            let b0 = std.mem.take(mut chunk[0].b0)
+                            chunk[0].b0 = st_view.map_sheet(v, still_view.mov_solid, still_view.mov_balls, still_view.mov_packs, move b0)
+                        }
+                        if px0 < px1 && py0 < py1 {
+                            small_patch(mut chunk[0].b1, chunk[0].b0, v.w, px0, py0, px1, py1)
+                            small_patch(mut chunk[0].b2, chunk[0].b1, v.w / 4, px0 / 4, py0 / 4, px1.wrapping_add(3) / 4, py1.wrapping_add(3) / 4)
+                        }
+                        if mx0 < mx1 && my0 < my1 {
+                            small_patch(mut chunk[0].b1, chunk[0].b0, v.w, mx0, my0, mx1, my1)
+                            small_patch(mut chunk[0].b2, chunk[0].b1, v.w / 4, mx0 / 4, my0 / 4, mx1.wrapping_add(3) / 4, my1.wrapping_add(3) / 4)
+                        }
+                    } else {
+                        let b0 = same(chunk[0].s0)
+                        let b1 = same(chunk[0].s1)
+                        let b2 = same(chunk[0].s2)
+                        if mx0 < mx1 && my0 < my1 {
+                            b0 = st_view.map_sheet(v, still_view.mov_solid, still_view.mov_balls, still_view.mov_packs, move b0)
+                            small_patch(mut b1, b0, v.w, mx0, my0, mx1, my1)
+                            small_patch(mut b2, b1, v.w / 4, mx0 / 4, my0 / 4, mx1.wrapping_add(3) / 4, my1.wrapping_add(3) / 4)
+                        }
+                        chunk[0].b0 = move b0
+                        chunk[0].b1 = move b1
+                        chunk[0].b2 = move b2
+                    }
+                } else {
+                    let s0 = st_view.map_sheet(v, still_view.solid, still_view.balls, still_view.packs, Vec.new())
+                    let s1 = small(s0, v.w)
+                    let s2 = small(s1, v.w / 4)
+                    let b0 = same(s0)
+                    let b1 = same(s1)
+                    let b2 = same(s2)
+                    if mx0 < mx1 && my0 < my1 {
+                        b0 = st_view.map_sheet(v, still_view.mov_solid, still_view.mov_balls, still_view.mov_packs, move b0)
+                        small_patch(mut b1, b0, v.w, mx0, my0, mx1, my1)
+                        small_patch(mut b2, b1, v.w / 4, mx0 / 4, my0 / 4, mx1.wrapping_add(3) / 4, my1.wrapping_add(3) / 4)
+                    }
+                    chunk[0].b0 = move b0
+                    chunk[0].b1 = move b1
+                    chunk[0].b2 = move b2
+                    chunk[0].s0 = move s0
+                    chunk[0].s1 = move s1
+                    chunk[0].s2 = move s2
+                }
+                chunk[0].next = (mx0, my0, mx1, my1)
+            }
+            let fi2 = 0u64
+            while fi2 < tasks.len() {
+                let midx = tasks[fi2].midx
+                st.maps[midx * 3] = std.mem.take(mut tasks[fi2].b0)
+                st.maps[midx * 3 + 1] = std.mem.take(mut tasks[fi2].b1)
+                st.maps[midx * 3 + 2] = std.mem.take(mut tasks[fi2].b2)
+                still.maps[midx * 3] = std.mem.take(mut tasks[fi2].s0)
+                still.maps[midx * 3 + 1] = std.mem.take(mut tasks[fi2].s1)
+                still.maps[midx * 3 + 2] = std.mem.take(mut tasks[fi2].s2)
+                still.boxes[midx] = tasks[fi2].next
+                fi2 += 1
+            }
+        } else {
+            let maps = draw_rows(fresh.len() * 3, 3, threads, Work.Draw(st, Job.Maps(fresh)))
+            for i in 0..maps.len() {
+                std.mem.swap(mut st.maps[fresh[i / 3] * 3 + i % 3], mut maps[i])
+            }
         }
         // How light that is, and how much of the light on it comes from other such things.
         let rows = draw_rows(TABLE, 1, threads, Work.Draw(st, Job.Box(sides, ids)))
@@ -2285,10 +2855,10 @@ pub enum Job {
     }
 
     /// Draws pass 0 to 2 of `lists` over the picture `pic`.
-    fn Stage.layer(mut st: Stage, lists: Vec<Vec<u32>>, mut front: Vec<Vec<f32>>, mut pic: Vec<Vec<f32>>, pass: u64, threads: u64, mut kept: Shades, number: u64) needs { std.tasks.Tasks } {
+    fn Stage.layer(mut st: Stage, lists: Vec<Vec<u32>>, mut front: Vec<Vec<f32>>, mut pic: Vec<Vec<f32>>, pass: u64, threads: u64, mut kept: Shades, number: u64, still_ok: bool, mut still: Still) needs { std.tasks.Tasks } {
         let layer = draw_rows(lists.len().wrapping_mul(2), 2, threads, Work.Draw(st, Job.Band(lists, front, pass)))
         if pass == 0 {
-            st.light(layer, threads, mut kept, number)
+            st.light(layer, threads, mut kept, number, still_ok, mut still)
         }
         let none: Vec<Vec<f32>> = Vec.new()
         swap(mut st.net, mut none)
@@ -2363,7 +2933,7 @@ fn swap(mut x: Vec<Vec<f32>>, mut to: Vec<Vec<f32>>) {
 /// The picture of the scene, in rows as `paint` makes them. `kept` is from the last one, and `number` is that of its
 /// triangles (see `Made.number`), or 0 if there is no next one.
 @inline(never)
-pub fn draw(c: Ctx, cam: Cam, w: u64, h: u64, lo: bleedner.math.V3, hi: bleedner.math.V3, threads: u64, mut kept: Shades, number: u64) -> Vec<Vec<f32>> needs { std.tasks.Tasks } {
+pub fn draw(c: Ctx, cam: Cam, w: u64, h: u64, lo: bleedner.math.V3, hi: bleedner.math.V3, threads: u64, mut kept: Shades, number: u64, still_number: u64, still_tris: u64, still_mats: u64) -> Vec<Vec<f32>> needs { std.tasks.Tasks } {
     let k = h.f() * 0.5 / if cam.ortho { cam.ortho_h } else { cam.tan_half }
     let mid = lo.add(hi).mul(0.5)
     let ball = hi.to(lo) * 0.5 + 1e-3
@@ -2385,6 +2955,33 @@ pub fn draw(c: Ctx, cam: Cam, w: u64, h: u64, lo: bleedner.math.V3, hi: bleedner
     let bulk = bleedner.math.filled(kind.len().wrapping_mul(2), bleedner.math.V3.zero())
     let st = Stage { c: c, v, kind, bulk, solid: Vec.new(), balls: Vec.new(), packs: Vec.new(), mid, ball, views: Vec.new(), maps: Vec.new(), of: Vec.new(), lamps: Vec.new(), dirs: Vec.new(), ways: [[std.simd.f32x8.splat(0.0f32); 3]; 4], table: Vec.new(), net: Vec.new(), step: 1, dim: 0.0 }
     let of = if stays { number } else { 0u64 }
+    let use_still = of != 0 && still_number != 0 && still_tris > 0 && still_tris < c.bvh.tris.len() && still_tris.wrapping_mul(2) >= c.bvh.tris.len() && still_mats <= st.kind.len()
+    let still_kind: Vec<u8> = if use_still { st.kind[0..still_mats].to_vec() } else { Vec.new() }
+    let still_ok = use_still && kept.still_number == still_number && kept.still_tris == still_tris && kept.still_kind == still_kind
+    let still = Still.none()
+    if use_still {
+        still.active = true
+        if still_ok {
+            still.solid = std.mem.take(mut kept.still_solid)
+            still.balls = std.mem.take(mut kept.still_balls)
+            still.packs = std.mem.take(mut kept.still_packs)
+        } else {
+            let si = 0u64
+            while si < still_tris {
+                if st.kind[c.bvh.attrs[si].mat.to_u64()] == SOLID {
+                    st.push_solid(si.to_u32(), mut still.solid, mut still.balls, mut still.packs)
+                }
+                si += 1
+            }
+        }
+        let mi2 = still_tris
+        while mi2 < c.bvh.tris.len() {
+            if st.kind[c.bvh.attrs[mi2].mat.to_u64()] == SOLID {
+                st.push_solid(mi2.to_u32(), mut still.mov_solid, mut still.mov_balls, mut still.mov_packs)
+            }
+            mi2 += 1
+        }
+    }
     let (all, lists) = st.sort(threads, mut kept, of)
     let front: Vec<Vec<f32>> = Vec.new()
     let pic: Vec<Vec<f32>> = Vec.new()
@@ -2392,11 +2989,22 @@ pub fn draw(c: Ctx, cam: Cam, w: u64, h: u64, lo: bleedner.math.V3, hi: bleedner
     let passes = few(if clear { 3u64 } else { 1u64 })
     let pass = 0u64
     while pass < passes {
-        st.layer(lists, mut front, mut pic, pass, threads, mut kept, of)
+        st.layer(lists, mut front, mut pic, pass, threads, mut kept, of, still_ok, mut still)
         pass += 1
     }
+    let sky_world = std.mem.replace(mut kept.sky_world, .None)
+    let sky_dirs = std.mem.take(mut kept.sky_dirs)
+    let sky_ways = kept.sky_ways
+    let sky_table = std.mem.take(mut kept.sky_table)
     if of != 0 {
-        kept = Shades { number: of, kind: std.mem.take(mut st.kind), views: std.mem.take(mut st.views), maps: std.mem.take(mut st.maps), all: move all, solid: std.mem.take(mut st.solid), balls: std.mem.take(mut st.balls), packs: std.mem.take(mut st.packs), bulk: std.mem.take(mut st.bulk) }
+        let sviews = if still.active { st.views.clone() } else { Vec.new() }
+        kept = Shades { number: of, kind: std.mem.take(mut st.kind), views: std.mem.take(mut st.views), maps: std.mem.take(mut st.maps), all: move all, solid: std.mem.take(mut st.solid), balls: std.mem.take(mut st.balls), packs: std.mem.take(mut st.packs), bulk: std.mem.take(mut st.bulk), sky_world: move sky_world, sky_dirs: move sky_dirs, sky_ways, sky_table: move sky_table, still_number: if still.active { still_number } else { 0u64 }, still_tris: if still.active { still_tris } else { 0u64 }, still_kind: move still_kind, still_views: move sviews, still_maps: std.mem.take(mut still.maps), still_boxes: std.mem.take(mut still.boxes), still_solid: std.mem.take(mut still.solid), still_balls: std.mem.take(mut still.balls), still_packs: std.mem.take(mut still.packs) }
+    } else if number != 0 {
+        kept = Shades.new()
+        kept.sky_world = move sky_world
+        kept.sky_dirs = move sky_dirs
+        kept.sky_ways = sky_ways
+        kept.sky_table = move sky_table
     }
     bleedner.math.let_go(move st)
     bleedner.math.let_go(move lists)

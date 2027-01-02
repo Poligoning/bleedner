@@ -36,48 +36,52 @@ struct Net {
 }
 
 /// Whether triangles a and b, counter-clockwise, have no more than an edge in common.
-@inline(never)
-fn apart(a: [bleedner.math.V3; 3], b: [bleedner.math.V3; 3], eps: f64) -> bool {
-    beside(a, b, eps) || beside(b, a, eps)
+@inline(always)
+fn apart(a: [bleedner.math.V3; 3], b: [bleedner.math.V3; 3], eps2: f64) -> bool {
+    beside(a, b, eps2) || beside(b, a, eps2)
 }
 
-fn beside(a: [bleedner.math.V3; 3], b: [bleedner.math.V3; 3], eps: f64) -> bool {
-    let i = 0u64;
+@inline(always)
+fn beside(a: [bleedner.math.V3; 3], b: [bleedner.math.V3; 3], eps2: f64) -> bool {
+    let i = 0u64
     while i < 3 {
         let p = a[i]
-        let d = a[if i == 2 { 0 } else { i + 1 }].sub(p)
-        let e = eps * d.len()
-        let j = 0u64;
-        let ok = true
-        while j < 3 {
-            if d.cross(b[j].sub(p)).z > e {
-                ok = false
+        let q = a[if i == 2 { 0 } else { i + 1 }]
+        let dx = q.x - p.x
+        let dy = q.y - p.y
+        let e2 = eps2 * (dx * dx + dy * dy)
+        let c0 = dx * (b[0].y - p.y) - dy * (b[0].x - p.x)
+        if !(c0 > 0.0 && c0 * c0 > e2) {
+            let c1 = dx * (b[1].y - p.y) - dy * (b[1].x - p.x)
+            if !(c1 > 0.0 && c1 * c1 > e2) {
+                let c2 = dx * (b[2].y - p.y) - dy * (b[2].x - p.x)
+                if !(c2 > 0.0 && c2 * c2 > e2) {
+                    return true
+                }
             }
-            j = j + 1
         }
-        if ok { return true }
         i = i + 1
     }
     false
 }
 
-@inline(never)
+@inline(always)
 fn Net.vert(n: Net, h: u64) -> u32 {
     n.ts[h / 3][h % 3]
 }
 
-@inline(never)
+@inline(always)
 fn Net.at(n: Net, h: u64) -> bleedner.math.V3 {
     n.vs[n.vert(h).to_u64()]
 }
 
+@inline(always)
 fn Net.tw(n: Net, h: u64) -> u64 {
     n.twin[h].to_u64()
 }
 
 /// The triangle of half-edge g laid on it: how far along its third corner is and how high, and how
 /// long g is.
-@inline(never)
 fn Net.lay(n: Net, g: u64) -> bleedner.math.V3 {
     let a = n.at(g)
     let e = n.at(nx(g)).sub(a)
@@ -157,12 +161,15 @@ fn Net.lie(mut n: Net, k: u64, p: bleedner.math.V3, pi: u32, mut pos: Vec<(u32, 
 
 /// Grows piece n from triangle `first`, and gives its triangles.
 @inline(never)
-fn Net.grow(mut n: Net, first: u64, pi: u32, cell: f64, eps: f64, mut cells: Vec<Vec<u32>>, mut pos: Vec<(u32, bleedner.math.V3)>) -> Vec<u64> {
+fn Net.grow(mut n: Net, first: u64, pi: u32, cell: f64, eps: f64, mut cells: Vec<Vec<u32>>, mut pos: Vec<(u32, bleedner.math.V3)>, mut boxes: Vec<(f64, f64, f64, f64)>, mut seen: Vec<u32>, mut stamp: u32) -> Vec<u64> {
+    let eps2 = eps * eps
     let got: Vec<u64> = Vec.new()
     let queue: Vec<u64> = Vec.new()
+    let used: Vec<u64> = Vec.new()
     queue.push(first * 3)
     // The cells that a triangle is in.
     let ks: Vec<u64> = Vec.new()
+    let mask = cells.len() - 1
     let i = 0u64
     while i < queue.len() {
         let h = queue[i]
@@ -188,35 +195,55 @@ fn Net.grow(mut n: Net, first: u64, pi: u32, cell: f64, eps: f64, mut cells: Vec
             continue
         }
         // The other triangles of the piece in the cells it is in.
-        let lo = u[0].min(u[1]).min(u[2])
-        let hi = u[0].max(u[1]).max(u[2])
+        let lo_x = bleedner.math.fmin(u[0].x, bleedner.math.fmin(u[1].x, u[2].x))
+        let lo_y = bleedner.math.fmin(u[0].y, bleedner.math.fmin(u[1].y, u[2].y))
+        let hi_x = bleedner.math.fmax(u[0].x, bleedner.math.fmax(u[1].x, u[2].x))
+        let hi_y = bleedner.math.fmax(u[0].y, bleedner.math.fmax(u[1].y, u[2].y))
         ks.clear()
-        let y0 = bleedner.mesh.PGrid.along(lo.y, cell)
-        let y1 = bleedner.mesh.PGrid.along(hi.y, cell) + 1
-        let x0 = bleedner.mesh.PGrid.along(lo.x, cell)
-        let x1 = bleedner.mesh.PGrid.along(hi.x, cell) + 1
+        let y0 = bleedner.mesh.PGrid.along(lo_y, cell)
+        let y1 = bleedner.mesh.PGrid.along(hi_y, cell) + 1
+        let x0 = bleedner.mesh.PGrid.along(lo_x, cell)
+        let x1 = bleedner.mesh.PGrid.along(hi_x, cell) + 1
         let y = y0
         while y < y1 {
+            let hy = bleedner.math.hash32((y & 0xffff_ffff).to_u32())
             let x = x0
             while x < x1 {
-                let hx = bleedner.math.hash32((x & 0xffff_ffff).to_u32() ^ bleedner.math.hash32((y & 0xffff_ffff).to_u32()))
-                ks.push((hx.to_u64() & (cells.len() - 1)))
+                let hx = bleedner.math.hash32((x & 0xffff_ffff).to_u32() ^ hy)
+                ks.push(hx.to_u64() & mask)
                 x = x + 1
             }
             y = y + 1
         }
         let clear = true
+        let multi = ks.len() > 1
+        if multi {
+            stamp = stamp.wrapping_add(1u32)
+            if stamp == 0u32 {
+                for si in 0..seen.len() {
+                    seen[si] = 0u32
+                }
+                stamp = 1u32
+            }
+        }
         let ki = 0u64
         while ki < ks.len() && clear {
             let kk = ks[ki]
+            let bucket: view Vec<u32> = cells[kk]
             let ti = 0u64
-            while ti < cells[kk].len() && clear {
-                let t = cells[kk][ti].to_u64()
-                if n.piece[t] == pi {
-                    let startuv = t * 3
-                    let tv = [n.uv[startuv], n.uv[startuv + 1], n.uv[startuv + 2]]
-                    if !apart(u, tv, eps) {
-                        clear = false
+            while ti < bucket.len() && clear {
+                let t = bucket[ti].to_u64()
+                if !multi || seen[t] != stamp {
+                    if multi {
+                        seen[t] = stamp
+                    }
+                    let bx = boxes[t]
+                    if !(bx.2 < lo_x || bx.0 > hi_x || bx.3 < lo_y || bx.1 > hi_y) {
+                        let startuv = t * 3
+                        let tv = [n.uv[startuv], n.uv[startuv + 1], n.uv[startuv + 2]]
+                        if !apart(u, tv, eps2) {
+                            clear = false
+                        }
                     }
                 }
                 ti = ti + 1
@@ -224,10 +251,15 @@ fn Net.grow(mut n: Net, first: u64, pi: u32, cell: f64, eps: f64, mut cells: Vec
             ki = ki + 1
         }
         if clear {
-            n.piece[g / 3] = pi
-            got.push(g / 3)
+            let tri = g / 3
+            n.piece[tri] = pi
+            boxes[tri] = (lo_x, lo_y, hi_x, hi_y)
+            got.push(tri)
             for k in ks {
-                cells[k].push((g / 3).to_u32())
+                if cells[k].is_empty() {
+                    used.push(k)
+                }
+                cells[k].push(tri.to_u32())
             }
             let k = g
             let q = 0u64
@@ -240,6 +272,9 @@ fn Net.grow(mut n: Net, first: u64, pi: u32, cell: f64, eps: f64, mut cells: Vec
                 q = q + 1
             }
         }
+    }
+    for k in used {
+        cells[k].clear()
     }
     got
 }
@@ -293,7 +328,7 @@ fn Net.square(mut n: Net, got: Vec<u64>) -> bleedner.math.V3 {
 }
 
 /// p turned so that direction d is along x.
-@inline(never)
+@inline(always)
 fn along(p: bleedner.math.V3, d: bleedner.math.V3) -> bleedner.math.V3 {
     bleedner.math.v3(p.dot(d), d.cross(p).z, 0.0)
 }
@@ -549,11 +584,14 @@ fn flats_by(m: bleedner.mesh.Mesh, angle: f64, limit: f64) -> Flats {
     let cells = bleedner.math.lists(room_for)
     let cell = bleedner.math.fmax((area / (if n > 1 { n } else { 1 }).to_f64()).sqrt() * 2.0, long / 64.0)
     let pos = bleedner.math.filled(net.vs.len(), (0u32, bleedner.math.V3.zero()))
+    let boxes = bleedner.math.filled(n, (0.0f64, 0.0f64, 0.0f64, 0.0f64))
+    let seen = bleedner.math.filled32(n, 0u32)
+    let stamp = 0u32
     let size: Vec<bleedner.math.V3> = Vec.new()
     let ord2 = bleedner.math.sort_order(keys)
     for t in ord2 {
         if net.piece[t] == 0 && dir[t].len() > tiny {
-            let got = net.grow(t, (size.len() + 1).to_u32(), cell, long * 1e-9, mut cells, mut pos)
+            let got = net.grow(t, (size.len() + 1).to_u32(), cell, long * 1e-9, mut cells, mut pos, mut boxes, mut seen, mut stamp)
             let sq = net.square(got)
             size.push(sq)
         }
@@ -597,26 +635,37 @@ pub fn Flats.place(f: Flats, margin: f64) -> Vec<bleedner.math.V3> {
         more = pad < margin * reach
     }
     // Of each triangle the corners, then their places.
-    let limit = if at.len() < size.len() { 0 } else { n * 6 }
-    let out: Vec<bleedner.math.V3> = bleedner.math.room(limit)
-    let i = 0u64
-    while i < limit {
-        let h = (i / 6) * 3 + i % 3
-        let k = net.piece[i / 6].to_u64()
-        let p = net.uv[h]
-        let v = if i % 6 < 3 {
-            net.at(h)
-        } else if k == 0 {
-            p
+    if at.len() < size.len() {
+        return Vec.new()
+    }
+    let out: Vec<bleedner.math.V3> = bleedner.math.room(n * 6)
+    let inv_reach = 1.0 / reach
+    let t = 0u64
+    while t < n {
+        let tri = net.ts[t]
+        out.push(net.vs[tri[0].to_u64()])
+        out.push(net.vs[tri[1].to_u64()])
+        out.push(net.vs[tri[2].to_u64()])
+        let k = net.piece[t].to_u64()
+        let h0 = t * 3
+        if k == 0 {
+            out.push(net.uv[h0])
+            out.push(net.uv[h0 + 1])
+            out.push(net.uv[h0 + 2])
         } else {
             let a = at[k - 1]
             let s = size[k - 1]
-            let pp = if a.z > 0.0 { bleedner.math.v3(s.y - p.y, p.x, 0.0) } else { p }
-            let pp = pp.add(a).mul(1.0 / reach)
-            bleedner.math.v3(pp.x, pp.y, 1.0)
+            let rot = a.z > 0.0
+            let c = 0u64
+            while c < 3 {
+                let p = net.uv[h0 + c]
+                let pp = if rot { bleedner.math.v3(s.y - p.y, p.x, 0.0) } else { p }
+                let pp = pp.add(a).mul(inv_reach)
+                out.push(bleedner.math.v3(pp.x, pp.y, 1.0))
+                c += 1
+            }
         }
-        out.push(v)
-        i = i + 1
+        t += 1
     }
     out
 }

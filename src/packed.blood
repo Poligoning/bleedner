@@ -132,6 +132,7 @@ p = jiggle(p,["tail","ear_l"],stiffness=3,damping=0.2): these bones and those af
 bone(pose,"hand_l",along=0): the point of a posed bone, 0 its joint, 1 its end
 part | bind(pose): bends the part, modelled around the skeleton at rest, with automatic weights: best for one closed mesh (remesh() makes one). bind(pose,"head") or a list: with those bones only (eyes, hats)
  bind after every change of shape; smooth() and mat() can follow
+part | hold(pose,"r"|"l"): a weapon or tool in a fist, made with its grip at the origin, its long end up (+z) and its edge to -y; or the name of another bone. All parts of one thing each by themselves
 --out f.glb writes all bound parts with a skin and a clip of the frames, at rest facing +z; it loops if the pose repeats after frames/fps seconds
 Example (waves):
  render(frames=24, fps=24)
@@ -195,7 +196,7 @@ bleedner eval [options] [--out-dir DIR] [--ext TYPE|png]... [--variant "a=1;b=2"
  3MF, STEP, AMF: watertight parts only, in mm (from units()), each with its name and colour. STEP has plane faces, no cylinders
  SVG (--draw f.svg): front (from -y), right and top view, the longest side 120 mm, with hidden lines and sizes
  GLB: in metres (from units()). USDZ, USDA, DAE, X3D, WRL: also metres, Y up, names and plain materials; no textures, lights or clips. PLY, OFF, OBJ, STL: the numbers as they are
- --no-strict builds a self-crossing extrude2d/revolve outline with a warning instead of an error
+ --no-strict builds a self-crossing extrude2d/revolve outline with a warning instead of an error, and with --roblox writes parts that are too large for it
  --help prints this (also for eval and render), version or --version: the version
  --set w=2 (or "w=2;top=\"steel\""): the value, any expression, replaces the script's first top-level w = ...; an unknown name is an error
  --format TYPE: the type of --out whatever its suffix (model.glb.tmp); batch runs use --ext
@@ -356,6 +357,7 @@ p = jiggle(p,["tail","ear_l"],stiffness=3,damping=0.2): these bones and those af
 bone(pose,"hand_l",along=0): the point of a posed bone, 0 its joint, 1 its end
 part | bind(pose): bends the part, modelled around the skeleton at rest, with automatic weights: best for one closed mesh (remesh() makes one). bind(pose,"head") or a list: with those bones only (eyes, hats)
  bind after every change of shape; smooth() and mat() can follow
+part | hold(pose,"r"|"l"): a weapon or tool in a fist, made with its grip at the origin, its long end up (+z) and its edge to -y; or the name of another bone. All parts of one thing each by themselves
 --out f.glb writes all bound parts with a skin and a clip of the frames, at rest facing +z; it loops if the pose repeats after frames/fps seconds
 Example (waves):
  render(frames=24, fps=24)
@@ -483,7 +485,7 @@ bleedner eval [options] [--out-dir DIR] [--ext TYPE|png]... [--variant "a=1;b=2"
  3MF, STEP, AMF: watertight parts only, in mm (from units()), each with its name and colour. STEP has plane faces, no cylinders
  SVG (--draw f.svg): front (from -y), right and top view, the longest side 120 mm, with hidden lines and sizes
  GLB: in metres (from units()). USDZ, USDA, DAE, X3D, WRL: also metres, Y up, names and plain materials; no textures, lights or clips. PLY, OFF, OBJ, STL: the numbers as they are
- --no-strict builds a self-crossing extrude2d/revolve outline with a warning instead of an error
+ --no-strict builds a self-crossing extrude2d/revolve outline with a warning instead of an error, and with --roblox writes parts that are too large for it
  --help prints this (also for eval and render), version or --version: the version
  --set w=2 (or "w=2;top=\"steel\""): the value, any expression, replaces the script's first top-level w = ...; an unknown name is an error
  --format TYPE: the type of --out whatever its suffix (model.glb.tmp); batch runs use --ext

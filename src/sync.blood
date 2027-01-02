@@ -402,8 +402,11 @@ fn make(name: str, o: bleedner.cli.Opts, mut m: bleedner.view.Model) -> Result<M
         let (_, pivot) = bleedner.roblox.pivots(sc, i, g, mut origins)
         let pv = bleedner.export.yup(pivot.mul(k))
         let (a, z) = mesh.bbox()
-        let wrong: Vec<str> = Vec.new()
-        bleedner.roblox.check(names[j], mesh, z.sub(a).mul(k), mut wrong)
+        let (wrong, refused): (Vec<str>, Vec<str>) = (Vec.new(), Vec.new())
+        bleedner.roblox.check(names[j], mesh, z.sub(a).mul(k), mut wrong, mut refused)
+        for w in refused {
+            wrong.push(w.clone())
+        }
         for w in wrong {
             notes.push(plain(w))
         }

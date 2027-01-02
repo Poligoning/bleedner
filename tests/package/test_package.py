@@ -166,7 +166,7 @@ class Package(unittest.TestCase):
         got = [json.loads(x) for x in r.stdout.splitlines()]
         self.assertEqual([g["id"] for g in got], list(range(len(asks))))
         self.assertEqual(got[0]["result"]["serverInfo"]["name"], "bleedner")
-        self.assertEqual({t["name"] for t in got[1]["result"]["tools"]}, {"guide", "edit", "check", "render", "export", "inspect"})
+        self.assertEqual({t["name"] for t in got[1]["result"]["tools"]}, {"guide", "edit", "check", "render", "motion", "export", "inspect"})
         self.assertEqual([g["result"]["isError"] for g in got[2:]], [False, False, True, False, False, False, False] + [True] * (len(asks) - 9), r.stdout)
         self.assertEqual({p.name for p in folder.iterdir()}, {"a b.glb", "a b.pipe", "look.png"})
         self.assertFalse((self.work / "out.glb").exists())

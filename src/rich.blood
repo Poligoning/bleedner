@@ -874,7 +874,23 @@ fn rich_material(m: bleedner.mesh.Material, tex: (bleedner.math.V3, f64, bleedne
     if m.more is .Some(more) {
         let zero = bleedner.math.V3.zero()
         let none: [bleedner.math.V3; 4] = [zero, zero, zero, zero]
-        for o in more.over {
+        let has_atlas = more.atlas.is_some()
+        let ri = 0u64
+        let oi = 0u64
+        while oi < more.over.len() {
+            if has_atlas {
+                if more.atlas is .Some(atlas) {
+                    if ri < atlas.runs.len() && atlas.runs[ri].from == oi {
+                        let next_oi = atlas.runs[ri].to
+                        bleedner.paint.apply_run(atlas.runs[ri], more.over, imgs, pw, n, fp, mut x.base, mut x.emit, mut x.metallic, mut x.transmission)
+                        oi = next_oi
+                        ri += 1
+                        continue
+                    }
+                }
+            }
+            let o: view bleedner.mesh.Over = more.over[oi]
+            oi += 1
             if o.kind == bleedner.mesh.OVER_PAINT {
                 let (k, c) = (0.0f64, o.mat.color)
                 for s in o.marks {

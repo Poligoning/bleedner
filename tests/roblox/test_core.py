@@ -171,7 +171,7 @@ class Roblox(unittest.TestCase):
     def test_warnings(s):
         cases = {
             'a = plane(1,1,t=0)': 'no thickness', 'a = mesh([(0,0,0),(1,0,0),(0,1,0),(0,0,1)],[(0,2,1),(0,1,3),(1,2,3)])': 'closed|no thickness',
-            'a = box(1,1,0.005)': 'studs thick', 'a = box(700,1,1)': '2048',
+            'a = box(1,1,0.005)': 'studs thick'
         }
         for src, want in cases.items():
             s.run_bleedner(src, '--collide', '0'); s.assertTrue(any(re.search(want, w) for w in s.mine), (src, s.warn))
@@ -179,6 +179,27 @@ class Roblox(unittest.TestCase):
     def test_errors(s):
         s.assertIn('.glb or .obj', s.run_bleedner('a = box(1,1,1)', out='p.stl', fail=True)['error'])
         s.assertIn('--collide', s.run_bleedner('a = box(1,1,1)', '--collide', 'x', fail=True)['error'])
+
+    def test_too_long(s):
+        """What Roblox does not take is an error and writes nothing, but with --no-strict."""
+        src = 'units("stud")\na = box(2050,1,1)'
+        s.assertIn('2048', s.run_bleedner(src, fail=True)['error'])
+        s.run_bleedner(src, '--no-strict'); s.assertTrue(any('2048' in w for w in s.warn), s.warn)
+        s.run_bleedner('units("stud")\na = box(2048,1,1)')
+
+    def test_back_again(s):
+        """A file for Roblox that is loaded and written again keeps its sizes, places and pivots."""
+        first = 'units("stud")\nbase = box(3,2,2,z0=0)\nlid = box(3.1,2.1,0.36,z0=2) | pivot((0,1,2))\nfar = box(1,1,1,at=(5,0,0.5)) | pivot((0,0,0))'
+        want = s.run_bleedner(first); shutil.copy(s.d + '/prop.glb', s.d + '/first.glb')
+        load = 'load("%s/first.glb",parts=true)' % s.d
+        for head in ('units("stud")\n', ''):
+            got = s.run_bleedner(head + load)
+            s.assertEqual(set(got), set(want))
+            for n in want:
+                for a, b in zip(sum(map(list, (want[n]['at'], *box(want[n]['pos']))), []), sum(map(list, (got[n]['at'], *box(got[n]['pos']))), [])):
+                    s.assertAlmostEqual(a, b, 4, n)
+            s.assertEqual([w for w in s.warn if 'load' in w or 'studs' in w], [])
+        s.run_bleedner('a = load("%s/first.glb",part="lid")' % s.d); s.assertTrue(any('units("stud")' in w for w in s.warn), s.warn)
 
     def test_texture(s):
         for more, side in (([], 256), (['--texture', '64'], 64)):

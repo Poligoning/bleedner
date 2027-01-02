@@ -1,0 +1,1976 @@
+// `bleedner motion`: what the numbers of a script did to its skeleton, in words: where hands, feet and other ends are at the
+// moments that matter, what the last edit changed, what looks wrong, and which of the goals in the script hold.
+//
+// Nothing is drawn. Of the script only the statements run that lead to a pose, with the parts left out (`Plan`), and each
+// moment is one more run. Parts are made once, without their costly finish, for how thick the limbs are and where
+// the tip of what a hand holds is. Troubles are hints: a fight breaks rules on purpose.
+
+namespace bleedner.feel
+
+/// The most moments that a motion is looked at.
+const MOST: u64 = 720
+/// The most ends that are followed.
+const ENDS: u64 = 24
+
+/// What `bleedner spec rig` says of it.
+pub const SPEC: str = r####"See what a clip does, in words and without a picture: bleedner motion --clip slash f.pipe   (--since old.pipe: what is different from an older version; --times 0,0.3: these moments)
+ --how tip --times 0.28: which way 10 degrees more of each joint move that point then, when you do not know which number to change
+ It tells where each hand, foot and the tip of a weapon is at the moments that matter, how fast, on which feet the weight is, and what looks wrong: a foot that slides, a blade through the leg, a loop that jumps
+ Bodies face -y with their left at +x. "ahead" and "its left" go by the hips at that moment, numbers in brackets are (x,y,z) of the world
+Goals are notes that change nothing and are judged at each run. One line for a clip (# goal slash: ...) or for all (# goal: ...), several with ; between them:
+ # goal slash: tip fastest at 0.32; foot_l planted 0 to 0.4; hand_r above head at 0.15; hand_r behind chest by 0.1 at 0.15; hand_r at (0.3,-0.5,1.2) within 0.05 at 0.4
+ # goal slash: legs unchanged; hand_l still 0 to 0.2; balanced at 0.7; loop closes; the cut has weight
+ names: bones, tip (of what is held), legs arms feet hands body. above below ahead behind left right go with another bone. What has no number comes back as "look yourself""####
+
+priv fn v(x: f64, y: f64, z: f64) -> bleedner.math.V3 { bleedner.math.v3(x, y, z) }
+
+/// A number with `d` digits after the point, without "-0.00".
+fn num(x: f64, d: u64) -> str {
+    let s = bleedner.text.cat1(bleedner.text.fixed(x, d))
+    let zero = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        zero = zero && !(c >= 49u8 && c <= 57u8)
+    }
+    if zero && s.starts_with("-") { s[1..s.len()].clone() } else { s }
+}
+
+fn spot(p: bleedner.math.V3, d: u64) -> str { "(${num(p.x, d)},${num(p.y, d)},${num(p.z, d)})" }
+
+// ------------------------------------------------------------------ the part of a script that moves the bones
+
+const STAGE: str = "clips render units unit"
+const BINDERS: str = "bind body person hold"
+/// What only makes a shape finer or gives it a look.
+const FINISH: str = "remesh smooth bevel decimate subdivide mat unwrap paint sculpt morph detail"
+
+fn own_def(prog: Vec<bleedner.lang.Stmt>, name: str) -> Option<u64> {
+    for i in 0..prog.len() {
+        if prog[i] is bleedner.lang.Stmt.Def(f, _, _) && f == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `e` calls one of `words`, by itself or in a function of the script.
+fn calls(prog: Vec<bleedner.lang.Stmt>, e: bleedner.lang.Expr, words: str, deep: u64) -> bool {
+    match e {
+        .Num(_) | .Str(_) | .Name(_) => false,
+        .List(xs) => any_calls(prog, xs, words, deep),
+        .Comp(a, _, b, c) => calls(prog, a.view(), words, deep) || calls(prog, b.view(), words, deep) || match c { .Some(x) => calls(prog, x.view(), words, deep), .None => false },
+        .Flat(a) | .Neg(a) | .Not(a) => calls(prog, a.view(), words, deep),
+        .Bin(_, a, b, _) | .Index(a, b) => calls(prog, a.view(), words, deep) || calls(prog, b.view(), words, deep),
+        .Cond(a, b, c) => calls(prog, a.view(), words, deep) || calls(prog, b.view(), words, deep) || calls(prog, c.view(), words, deep),
+        .Call(name, args, kwargs, _) => {
+            if deep > 8 || bleedner.text.among(name, words) || any_calls(prog, args, words, deep) { return true }
+            for w in kwargs {
+                if calls(prog, w.2, words, deep) { return true }
+            }
+            if own_def(prog, name) is .Some(i) {
+                if prog[i] is .Def(_, _, body) { return calls(prog, body, words, deep + 1) }
+            }
+            false
+        }
+    }
+}
+
+fn any_calls(prog: Vec<bleedner.lang.Stmt>, xs: Vec<bleedner.lang.Expr>, words: str, deep: u64) -> bool {
+    for x in xs {
+        if calls(prog, x, words, deep) { return true }
+    }
+    false
+}
+
+/// Puts the names that `e` reads in `out`; with `bare`, without those that only the part in bind() needs.
+fn reads(e: bleedner.lang.Expr, bare: bool, mut out: Set<str>) {
+    match e {
+        .Num(_) | .Str(_) => {}
+        .Name(s) => { let _ = out.insert(s.clone()) }
+        .List(xs) => { for x in xs { reads(x, bare, mut out) } }
+        .Comp(a, _, b, c) => {
+            reads(a.view(), bare, mut out)
+            reads(b.view(), bare, mut out)
+            if c is .Some(x) { reads(x.view(), bare, mut out) }
+        }
+        .Flat(a) | .Neg(a) | .Not(a) => reads(a.view(), bare, mut out),
+        .Bin(_, a, b, _) | .Index(a, b) => {
+            reads(a.view(), bare, mut out)
+            reads(b.view(), bare, mut out)
+        }
+        .Cond(a, b, c) => {
+            reads(a.view(), bare, mut out)
+            reads(b.view(), bare, mut out)
+            reads(c.view(), bare, mut out)
+        }
+        .Call(name, args, kwargs, _) => {
+            let _ = out.insert(name.clone())
+            for i in 0..args.len() {
+                if !(bare && i == 0 && (name == "bind" || name == "hold") && args.len() > 1) { reads(args[i], bare, mut out) }
+            }
+            for w in kwargs { reads(w.2, bare, mut out) }
+        }
+    }
+}
+
+/// `e` without what only finishes a shape and, with `bare`, without the part in bind().
+fn lean(e: bleedner.lang.Expr, bare: bool) -> bleedner.lang.Expr {
+    match e {
+        .List(xs) => .List(lean_all(xs, bare)),
+        .Comp(a, n, b, c) => .Comp(Box.new(lean(a.view(), bare)), n.clone(), Box.new(lean(b.view(), bare)), match c { .Some(x) => .Some(Box.new(lean(x.view(), bare))), .None => .None }),
+        .Flat(a) => .Flat(Box.new(lean(a.view(), bare))),
+        .Cond(a, b, c) => .Cond(Box.new(lean(a.view(), bare)), Box.new(lean(b.view(), bare)), Box.new(lean(c.view(), bare))),
+        .Call(name, args, kwargs, at) => {
+            if args.len() > 1 && !(args[0] is .Str(_)) && !(args[0] is .Num(_)) && bleedner.text.among(name, FINISH) { return lean(args[0], bare) }
+            let some = lean_all(args, bare)
+            if bare && (name == "bind" || name == "hold") && args.len() > 1 { some[0] = .Num(0.0) }
+            let kw: Vec<(str, str, bleedner.lang.Expr)> = Vec.new()
+            for w in kwargs { kw.push((w.0.clone(), w.1.clone(), lean(w.2, bare))) }
+            .Call(name.clone(), some, kw, at)
+        }
+        _ => e.clone(),
+    }
+}
+
+fn lean_all(xs: Vec<bleedner.lang.Expr>, bare: bool) -> Vec<bleedner.lang.Expr> {
+    let out: Vec<bleedner.lang.Expr> = Vec.new()
+    for x in xs { out.push(lean(x, bare)) }
+    out
+}
+
+/// What of a script runs at each moment, and once for the shapes, with the name that each statement gives its part.
+struct Plan {
+    moves: Vec<bleedner.lang.Stmt>,
+    moves_of: Vec<str>,
+    shape: Vec<bleedner.lang.Stmt>,
+    shape_of: Vec<str>,
+    /// Variables that hold poses, if nothing is bound to them.
+    loose: Vec<str>,
+    /// Whether a pose needs a part that is bound: then all of it runs as it is.
+    whole: bool,
+}
+
+fn chosen(prog: Vec<bleedner.lang.Stmt>, bare: bool, words: str) -> (Vec<bool>, Set<str>) {
+    let keep: Vec<bool> = bleedner.math.filled(prog.len(), false)
+    let need: Set<str> = Set.new()
+    for i in 0..prog.len() {
+        match prog[i] {
+            .Assign(_, e, _) => {
+                if calls(prog, e, words, 0) {
+                    keep[i] = true
+                    reads(e, bare, mut need)
+                }
+            }
+            .Expr(e, _) => {
+                if calls(prog, e, words, 0) || e is .Call(f, _, _, _) && bleedner.text.among(f, STAGE) {
+                    keep[i] = true
+                    reads(e, bare, mut need)
+                }
+            }
+            _ => { keep[i] = true }
+        }
+    }
+    let read: Vec<bool> = bleedner.math.filled(prog.len(), false)
+    let more = true
+    while more {
+        more = false
+        for i in 0..prog.len() {
+            if read[i] { continue }
+            match prog[i] {
+                .Assign(n, e, _) => {
+                    if need.contains(n) {
+                        keep[i] = true
+                        read[i] = true
+                        more = true
+                        reads(e, bare, mut need)
+                    }
+                }
+                .Def(n, params, body) => {
+                    if need.contains(n) {
+                        read[i] = true
+                        more = true
+                        reads(body, bare, mut need)
+                        for p in params {
+                            if p.1 is .Some(d) { reads(d, bare, mut need) }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (keep, need)
+}
+
+fn some_of(prog: Vec<bleedner.lang.Stmt>, keep: Vec<bool>, bare: bool, mut names: Vec<str>) -> Vec<bleedner.lang.Stmt> {
+    let out: Vec<bleedner.lang.Stmt> = Vec.new()
+    for i in 0..prog.len() {
+        if !keep[i] { continue }
+        let name = ""
+        match prog[i] {
+            .Assign(n, e, line) => {
+                name = n.clone()
+                out.push(.Assign(n.clone(), lean(e, bare), line))
+            }
+            .Def(n, params, body) => out.push(.Def(n.clone(), params.clone(), lean(body, bare))),
+            .Expr(e, line) => out.push(.Expr(lean(e, bare), line)),
+            _ => out.push(prog[i].clone()),
+        }
+        names.push(name)
+    }
+    out
+}
+
+fn Plan.of(prog: Vec<bleedner.lang.Stmt>) -> Plan {
+    let p = Plan { moves: Vec.new(), moves_of: Vec.new(), shape: Vec.new(), shape_of: Vec.new(), loose: Vec.new(), whole: false }
+    let bound = false
+    for st in prog {
+        if st is .Assign(_, e, _) { bound = bound || calls(prog, e, BINDERS, 0) }
+        if st is .Expr(e, _) { bound = bound || calls(prog, e, BINDERS, 0) }
+    }
+    if !bound {
+        let words = "pose reach cycle motion layer look jiggle skeleton"
+        for st in prog {
+            if st is .Assign(n, e, _) && calls(prog, e, words, 0) { p.loose.push(n.clone()) }
+        }
+        let (keep, _) = chosen(prog, false, words)
+        p.moves = some_of(prog, keep, false, mut p.moves_of)
+        return p
+    }
+    let (keep, need) = chosen(prog, true, BINDERS)
+    for i in 0..prog.len() {
+        if prog[i] is .Assign(n, e, _) && need.contains(n) && calls(prog, e, BINDERS, 0) { p.whole = true }
+        if own_def(prog, "bind").is_some() || own_def(prog, "hold").is_some() { p.whole = true }
+    }
+    if p.whole {
+        p.moves = prog.clone()
+        for st in prog { p.moves_of.push(if st is .Assign(n, _, _) { n.clone() } else { "" }) }
+        return p
+    }
+    p.moves = some_of(prog, keep, true, mut p.moves_of)
+    let (all, _) = chosen(prog, false, BINDERS)
+    p.shape = some_of(prog, all, false, mut p.shape_of)
+    p
+}
+
+// ------------------------------------------------------------------ a clip, moment by moment
+
+/// What is followed: a point that rests at `p` and goes with a bone. `kind`: 0 a hand, 1 a foot, 2 the head, 3 another
+/// end, 4 the tip of what is held.
+pub struct End {
+    pub name: str,
+    pub bone: u64,
+    pub p: bleedner.math.V3,
+    pub kind: u64,
+    /// The first bone of its limb.
+    pub top: u64,
+}
+
+/// A point on the ground under a foot at rest.
+@derive(Copy)
+struct Sole { end: u64, bone: u64, p: bleedner.math.V3 }
+
+/// What a bone holds: from `a` to `b`, at rest.
+struct Held { name: str, bone: u64, a: bleedner.math.V3, b: bleedner.math.V3 }
+
+/// A clip of a script: its skeleton at even steps of time, and what is followed of it.
+pub struct Take {
+    pub clip: str,
+    pub loops: bool,
+    pub clips: bool,
+    pub secs: f64,
+    pub fps: f64,
+    pub step: f64,
+    pub unit: str,
+    pub rest: bleedner.rig.Rig,
+    /// The skeleton at each moment.
+    pub rigs: Vec<bleedner.rig.Rig>,
+    pub ends: Vec<End>,
+    /// For each end its place, and its speed, at each moment.
+    pub way: Vec<Vec<bleedner.math.V3>>,
+    pub pace: Vec<Vec<f64>>,
+    /// How large the body is at rest.
+    pub size: f64,
+    /// How thick each bone is, and whether that comes from the parts.
+    pub thick: Vec<f64>,
+    pub note: str,
+    soles: Vec<Sole>,
+    held: Vec<Held>,
+    short: Vec<Short>,
+}
+
+pub fn Take.at(t: Take, i: u64) -> f64 { i.to_f64() * t.step }
+
+pub fn Take.index(t: Take, secs: f64) -> u64 {
+    std.num.min((bleedner.math.fmax(secs, 0.0) / t.step).round().to_u64(), t.rigs.len() - 1)
+}
+
+/// What a run needs beside the script.
+pub struct Ask {
+    pub home: str,
+    pub within: str,
+    pub fonts: Vec<str>,
+    pub sets: Vec<str>,
+    pub clip: str,
+    pub of: str,
+    pub fps: f64,
+}
+
+fn run_once(mut it: bleedner.lang.Interp, prog: Vec<bleedner.lang.Stmt>, a: Ask, time: [f64; 3], pick: u64) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs } {
+    for _ in 0..50 {
+        it.reset()
+        it.home = a.home.clone()
+        it.pick = pick
+        it.time = time
+        let r = it.run(prog.clone())
+        if it.missing_assets.is_empty() { return r }
+        let wanted = std.mem.take(mut it.missing_assets)
+        bleedner.cli.fetch(wanted, mut it.assets, 0, true, a.fonts)?
+    }
+    .Err("the script asks for more and more files")
+}
+
+fn parsed(mut it: bleedner.lang.Interp, src: str, a: Ask) -> Result<Vec<bleedner.lang.Stmt>, str> needs { std.sys.Fs } {
+    for _ in 0..1000 {
+        it.home = a.home.clone()
+        let r = it.parsed(src, std.u64.MAX, a.sets)
+        if it.missing_assets.is_empty() { return r }
+        let wanted = std.mem.take(mut it.missing_assets)
+        bleedner.cli.fetch_kits(mut it, wanted, a.within)?
+    }
+    .Err("the script uses too many files")
+}
+
+/// The pose of the last run that is asked for: that of the part `of`, else of what most parts hang on.
+fn pose_of(it: bleedner.lang.Interp, names: Vec<str>, loose: Vec<str>, of: str) -> Option<(bleedner.rig.Rig, str)> {
+    if it.felt.calls.is_empty() {
+        let best: Option<(bleedner.rig.Rig, str)> = .None
+        for n in loose {
+            if !of.is_empty() && n != of { continue }
+            if bleedner.lang.rig_of(it.held_by(n)) is .Some(r) { best = .Some((r, n.clone())) }
+        }
+        return best
+    }
+    let count: Vec<u64> = bleedner.math.filled(it.felt.rigs.len(), 0)
+    let first: Vec<str> = Vec.new()
+    for _ in 0..count.len() { first.push("") }
+    for c in it.felt.calls {
+        let n = if c.0 < names.len() { names[c.0].clone() } else { "" }
+        if !of.is_empty() && n == of { return .Some((it.felt.rigs[c.1].clone(), n)) }
+        count[c.1] += 1
+        if first[c.1].is_empty() { first[c.1] = n }
+    }
+    if !of.is_empty() { return .None }
+    let best = 0u64
+    for i in 0..count.len() {
+        if count[i] > count[best] { best = i }
+    }
+    .Some((it.felt.rigs[best].clone(), first[best].clone()))
+}
+
+/// Runs the script for the clip, and finds what is to be followed.
+pub fn Take.of(src: str, a: Ask) -> Result<Take, str> needs { std.tasks.Tasks, std.sys.Fs } {
+    let it = bleedner.lang.Interp.new()
+    it.held.threads = 1
+    let prog = parsed(mut it, src, a)?
+    let plan = Plan.of(prog)
+    it.feeling = if plan.whole { 2 } else { 1 }
+    let fps0 = if a.fps > 0.0 { a.fps } else { 30.0 }
+    if run_once(mut it, plan.moves, a, [0.0, 1.0, fps0], 0) is .Err(e) {
+        // What was left out may matter after all.
+        if plan.whole || e.starts_with("reading ") { return .Err(e) }
+        plan.whole = true
+        plan.moves = prog.clone()
+        plan.moves_of.clear()
+        for st in prog { plan.moves_of.push(if st is .Assign(n, _, _) { n.clone() } else { "" }) }
+        plan.shape.clear()
+        it.feeling = 2
+        run_once(mut it, plan.moves, a, [0.0, 1.0, fps0], 0)?
+    }
+    let fps = if a.fps > 0.0 { a.fps } else if it.scene.render.fps > 0.0 { it.scene.render.fps } else { fps0 }
+    let clips = it.scene.clips.clone()
+    let (pick, name, secs, loops) = (0u64, "", it.scene.render.frames / fps, false)
+    if !clips.is_empty() {
+        let told = bleedner.cli.clips_told(it.scene)
+        if a.clip.is_empty() && clips.len() > 1 { return .Err("which clip? --clip and one of: $told") }
+        for i in 0..clips.len() {
+            if clips[i].name == a.clip || a.clip.is_empty() {
+                pick = i + 1
+                name = clips[i].name.clone()
+                secs = clips[i].secs
+                loops = clips[i].loops
+            }
+        }
+        if pick == 0 { return .Err("no clip is named '${a.clip}'; there are: $told") }
+    } else if !a.clip.is_empty() {
+        return .Err("the script has no clips(): clips(slash=0.8) names one that lasts 0.8 s; for the film of render(frames=) leave --clip out")
+    }
+    let frames = bleedner.math.fmax((secs * fps).round(), 1.0)
+    if frames < 2.0 { return .Err("the script has no motion: clips(slash=0.8) names a clip that lasts 0.8 s, and t is the time in it") }
+    // Up to four looks a frame, so that the top of a fast move is not missed.
+    let per = bleedner.math.clamp((120.0 / frames).floor(), 1.0, 4.0)
+    let n = (frames * per).to_u64()
+    let note = ""
+    if n > MOST {
+        n = MOST
+        note = "a long clip: looked at every ${num(secs / n.to_f64(), 2)} s only"
+    }
+    let t = Take { clip: name, loops, clips: !clips.is_empty(), secs, fps, step: secs / n.to_f64(), unit: it.scene.units.clone(), rest: bleedner.rig.Rig.bare(), rigs: Vec.new(), ends: Vec.new(), way: Vec.new(), pace: Vec.new(), size: 0.0, thick: Vec.new(), note, soles: Vec.new(), held: Vec.new(), short: Vec.new() }
+    if t.unit.is_empty() { t.unit = "m" }
+    let whose = a.of.clone()
+    for i in 0..n + 1 {
+        let f = i.to_f64() * frames / n.to_f64()
+        if run_once(mut it, plan.moves, a, [f, frames, fps], pick) is .Err(e) { return .Err("at ${num(t.at(i), 2)} s: $e") }
+        let .Some((r, part)) = pose_of(it, plan.moves_of, plan.loose, whose) else {
+            return .Err(if a.of.is_empty() { "nothing in the script hangs on a skeleton: p = pose(skeleton(\"biped\", 1.7), arm_r=60*t), then part | bind(p)" } else { "no part named '${a.of}' is bound to a skeleton" })
+        }
+        // The same one at every moment, also where two are in one pose.
+        if whose.is_empty() { whose = part }
+        if i > 0 && r.bones.len() != t.rigs[0].bones.len() { return .Err("at ${num(t.at(i), 2)} s the skeleton has other bones than at the start") }
+        t.rigs.push(r)
+        t.hear(it.felt.short, i)
+    }
+    t.rest = t.rigs[0].clone()
+    for b in mut t.rest.bones {
+        b.q = bleedner.rig.Quat.one()
+        b.mv = bleedner.math.V3.zero()
+    }
+    let _ = t.rest.settle(0)
+    for r in t.rigs {
+        for i in 0..r.bones.len() {
+            if !(r.posed(i, 1.0).len2() < 1e18) { return .Err("a bone goes to no real place: a number in the script is not finite") }
+        }
+    }
+    it.felt.calls.clear()
+    if !plan.shape.is_empty() {
+        it.feeling = 1
+        // Without it there is only less to say.
+        if run_once(mut it, plan.shape, a, [0.0, frames, fps], pick) is .Err(e) {
+            it.felt.calls.clear()
+            t.note = "the parts were not looked at ($e)"
+        }
+    }
+    t.find(it, plan.shape_of)
+    .Ok(t)
+}
+
+fn side_of(n: str) -> u64 { if n.ends_with("_l") { 1 } else if n.ends_with("_r") { 2 } else { 0 } }
+
+fn stem_of(n: str) -> str { if side_of(n) > 0 { n[0..n.len() - 2].clone() } else { n.clone() } }
+
+/// How far `p` is from the line from `a` to `b`.
+fn from_line(p: bleedner.math.V3, a: bleedner.math.V3, b: bleedner.math.V3) -> f64 {
+    let d = b.sub(a)
+    let l = d.len2()
+    let k = if l > 0.0 { bleedner.math.clamp(p.sub(a).dot(d) / l, 0.0, 1.0) } else { 0.0 }
+    p.sub(a.add(d.mul(k))).len()
+}
+
+fn hangs_on(r: bleedner.rig.Rig, i: u64, on: u64) -> bool {
+    let k = i
+    while k < r.bones.len() {
+        if k == on { return true }
+        k = r.bones[k].up
+    }
+    false
+}
+
+/// The bones that end the body: hands and feet by their names, else bones that nothing hangs on, several close together as
+/// the one they share.
+fn Take.find(mut t: Take, it: bleedner.lang.Interp, names: Vec<str>) {
+    let r = t.rest.clone()
+    let n = r.bones.len()
+    let (lo, hi) = (bleedner.math.V3.splat(1e18), bleedner.math.V3.splat(-1e18))
+    for i in 0..n {
+        for p in [r.bones[i].head, r.bones[i].tail] {
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+    }
+    t.size = bleedner.math.fmax(hi.sub(lo).max_comp(), 1e-9)
+    let leaf: Vec<bool> = bleedner.math.filled(n, true)
+    // The half bones of a file that Bleedner wrote are none of the body's.
+    for i in 0..n {
+        if r.name(i).ends_with("_half") { leaf[i] = false } else if r.bones[i].up < n { leaf[r.bones[i].up] = false }
+    }
+    let at: Vec<u64> = Vec.new()
+    for i in 0..n {
+        if !leaf[i] || r.name(i) == "root" { continue }
+        let k = i
+        let up = i
+        let named = false
+        while up < n {
+            if bleedner.text.among(stem_of(r.known(up)), "hand foot head") {
+                k = up
+                named = true
+            }
+            up = r.bones[up].up
+        }
+        if !named {
+            while r.bones[k].up < n && r.bones[k].tail.sub(r.bones[r.bones[k].up].tail).len() < t.size * 0.07 && r.bones[r.bones[k].up].up < n { k = r.bones[k].up }
+        }
+        if !at.contains(k) && at.len() < ENDS { at.push(k) }
+    }
+    // Those that stand on the ground at rest are feet, whatever they are called, unless that is most of the body.
+    let low = 0u64
+    // What rests with parts far below 0 does not stand on the ground there.
+    // The bones of a file have joints only, and ends that were guessed.
+    let filed = !r.own.is_empty()
+    let floor = lo.z
+    if filed {
+        floor = hi.z
+        for b in r.bones { floor = bleedner.math.fmin(floor, b.head.z) }
+    }
+    let stands = floor > t.size * -0.03
+    for k in at {
+        let z = bleedner.math.fmin(r.bones[k].head.z, r.bones[k].tail.z)
+        if z < t.size * 0.09 && z > t.size * -0.03 { low += 1 }
+    }
+    for k in at {
+        let b = r.bones[k]
+        let name = r.known(k)
+        let stem = stem_of(name)
+        let z = if filed { b.head.z } else { bleedner.math.fmin(b.head.z, b.tail.z) }
+        for i in 0..n {
+            if hangs_on(r, i, k) { z = bleedner.math.fmin(z, if filed { r.bones[i].head.z } else { r.bones[i].tail.z }) }
+        }
+        let down = stands && z < t.size * 0.09 && z > t.size * -0.03 && low < n / 2 && stem != "tail"
+        let kind = if stem == "head" { 2u64 } else if down { 1u64 } else if stem == "hand" { 0u64 } else { 3u64 }
+        let top = k
+        while r.bones[top].up < n && side_of(r.known(r.bones[top].up)) == side_of(name) && side_of(name) > 0 { top = r.bones[top].up }
+        let joint = stem == "hand" || stem == "foot"
+        let e = t.ends.len()
+        t.ends.push(End { name: r.name(k), bone: k, p: if joint { b.head } else if kind == 2 { b.head.lerp(b.tail, 0.5) } else { b.tail }, kind, top })
+        if kind == 1 {
+            // The ball of the foot: where the toes begin, if there are such.
+            let ball = b.tail
+            for c in r.bones {
+                if filed && c.up == k { ball = if c.head.sub(b.head).len() > t.size * 0.02 { c.head } else { ball } }
+            }
+            t.soles.push(Sole { end: e, bone: k, p: v(ball.x, ball.y, 0.0) })
+            // The heel, as far behind the joint as anim.stand has it. The toes bend, and say nothing.
+            if joint { t.soles.push(Sole { end: e, bone: k, p: v(b.head.x + (b.head.x - ball.x) * 0.4, b.head.y + (b.head.y - ball.y) * 0.4, 0.0) }) }
+        }
+    }
+    t.shapes(it, names)
+    for e in 0..t.ends.len() {
+        let way: Vec<bleedner.math.V3> = Vec.new()
+        for g in t.rigs { way.push(g.bones[t.ends[e].bone].motion.moved(t.ends[e].p)) }
+        t.pace.push(speeds(way, t.step))
+        t.way.push(way)
+    }
+}
+
+fn speeds(way: Vec<bleedner.math.V3>, step: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let last = way.len() - 1
+    for i in 0..way.len() {
+        let (a, b) = (if i > 0 { i - 1 } else { 0 }, std.num.min(i + 1, last))
+        out.push(way[b].sub(way[a]).len() / ((b - a).to_f64() * step))
+    }
+    out
+}
+
+/// How thick a grown person's bones are, by their height.
+fn usual(stem: str) -> f64 {
+    match stem {
+        "hips" | "chest" | "spine" => 0.065,
+        "head" => 0.052,
+        "neck" => 0.03,
+        "thigh" => 0.047,
+        "shin" => 0.03,
+        "arm" | "foot" => 0.024,
+        "forearm" | "hand" => 0.019,
+        _ => 0.008,
+    }
+}
+
+/// How thick the bones are, by the parts on them, and what is held, with its tip.
+fn Take.shapes(mut t: Take, it: bleedner.lang.Interp, names: Vec<str>) {
+    let r = t.rest.clone()
+    let n = r.bones.len()
+    let near: Vec<Vec<f64>> = Vec.new()
+    for i in 0..n {
+        t.thick.push(usual(stem_of(r.known(i))) * t.size)
+        near.push(Vec.new())
+    }
+    for c in it.felt.calls {
+        let .Some(m) = c.3 else { continue }
+        if m.verts.is_empty() || it.felt.rigs[c.1].names != r.names { continue }
+        let only = std.u64.MAX
+        if c.2.len() == 1 && r.find(c.2[0], false) is .Some(b) { only = b }
+        if only < n {
+            let b = r.bones[only]
+            // The grip is the hand, also if a bone of its own carries the thing.
+            let grip = b.head
+            let far = grip
+            let back = grip
+            for p in m.verts {
+                if p.sub(grip).len2() > far.sub(grip).len2() { far = p }
+            }
+            for p in m.verts {
+                if p.sub(far).len2() > back.sub(far).len2() { back = p }
+            }
+            let end = false
+            for e in t.ends { end = end || e.kind != 2 && hangs_on(r, only, e.bone) }
+            if end && far.sub(grip).len() > t.size * 0.12 + b.tail.sub(b.head).len() {
+                // Several parts in one hand are one thing: what reaches furthest names it.
+                let there = std.u64.MAX
+                for i in 0..t.held.len() {
+                    if t.held[i].bone == only { there = i }
+                }
+                let h = Held { name: if c.0 < names.len() { names[c.0].clone() } else { "" }, bone: only, a: back, b: far }
+                if h.name.is_empty() { h.name = "what ${r.name(only)} holds" }
+                if there == std.u64.MAX { t.held.push(h) } else if far.sub(grip).len() > t.held[there].b.sub(grip).len() { t.held[there] = h }
+                continue
+            }
+        }
+        let some: Vec<u64> = Vec.new()
+        for w in c.2 {
+            if r.find(w, false) is .Some(b) { some.push(b) }
+        }
+        let skip = std.num.max(m.verts.len() / 4000, 1)
+        let k = 0u64
+        while k < m.verts.len() {
+            let p = m.verts[k]
+            let (best, d) = (std.u64.MAX, 1e18f64)
+            for i in 0..n {
+                if r.name(i) == "root" || !some.is_empty() && !some.contains(i) { continue }
+                let x = from_line(p, r.bones[i].head, r.bones[i].tail)
+                if x < d {
+                    d = x
+                    best = i
+                }
+            }
+            if best < n { near[best].push(d) }
+            k += skip
+        }
+    }
+    for i in 0..n {
+        if near[i].len() < 8 { continue }
+        near[i].sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        // Less than the middle: a chest is wider than it is deep.
+        t.thick[i] = bleedner.math.fmin(near[i][near[i].len() * 35 / 100], t.size * 0.25)
+    }
+    for h in t.held {
+        if t.ends.len() < ENDS + 4 { t.ends.push(End { name: "tip of ${h.name}", bone: h.bone, p: h.b, kind: 4, top: h.bone }) }
+    }
+}
+
+// ------------------------------------------------------------------ feet and balance
+
+/// For a foot at a moment: how high its lowest point is, and where that is.
+@derive(Copy)
+pub struct Step { pub h: f64, pub p: bleedner.math.V3, pub way: bleedner.math.V3 }
+
+/// The soles of foot `e` at a moment, each with how it moves along the ground.
+fn Take.soles_at(t: Take, e: u64, i: u64) -> Vec<Step> {
+    let out: Vec<Step> = Vec.new()
+    let (a, b) = (if i > 0 { i - 1 } else { 0 }, std.num.min(i + 1, t.rigs.len() - 1))
+    for o in t.soles {
+        if o.end != e { continue }
+        let p = t.rigs[i].bones[o.bone].motion.moved(o.p)
+        let d = t.rigs[b].bones[o.bone].motion.moved(o.p).sub(t.rigs[a].bones[o.bone].motion.moved(o.p))
+        out.push(Step { h: p.z, p, way: v(d.x, d.y, 0.0).mul(1.0 / ((b - a).to_f64() * t.step)) })
+    }
+    out
+}
+
+pub struct Ground {
+    /// For each end that is a foot its lowest point, with the way of the point that it stands on, and whether it is on the ground.
+    pub steps: Vec<Vec<Step>>,
+    pub down: Vec<Vec<bool>>,
+    /// How the ground goes by under a walk on the spot.
+    pub drift: Option<bleedner.math.V3>,
+    /// Whether no foot ever stands, as in a fall.
+    pub air: bool,
+}
+
+fn middle_of(mut xs: Vec<f64>) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    xs.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    xs[xs.len() / 2]
+}
+
+pub fn Take.ground(t: Take) -> Ground {
+    let g = Ground { steps: Vec.new(), down: Vec.new(), drift: .None, air: false }
+    let (near, press) = (t.size * 0.014, t.size * 0.006)
+    let soles: Vec<Vec<Vec<Step>>> = Vec.new()
+    let (xs, ys): (Vec<f64>, Vec<f64>) = (Vec.new(), Vec.new())
+    let feet = 0u64
+    for e in 0..t.ends.len() {
+        let all: Vec<Vec<Step>> = Vec.new()
+        if t.ends[e].kind == 1 {
+            feet += 1
+            for i in 0..t.rigs.len() {
+                let some = t.soles_at(e, i)
+                for s in some {
+                    if s.h.abs() < press {
+                        xs.push(s.way.x)
+                        ys.push(s.way.y)
+                    }
+                }
+                all.push(some)
+            }
+        }
+        soles.push(all)
+    }
+    // Feet that all go the same way at the same speed while they are down stand on a ground that moves.
+    let mean = v(middle_of(mut xs.clone()), middle_of(mut ys.clone()), 0.0)
+    // If the body goes with them, all of it slides.
+    let trunk = t.trunk()
+    let last = t.rigs.len() - 1
+    let gone = t.rigs[last].posed(trunk, 0.0).sub(t.rigs[0].posed(trunk, 0.0)).mul(1.0 / t.secs)
+    gone.z = 0.0
+    if mean.len() > t.size * 0.12 && mean.sub(gone).len() > mean.len() * 0.6 {
+        let (like, feet_so) = (0u64, 0u64)
+        for e in 0..t.ends.len() {
+            let some = false
+            for i in 0..soles[e].len() {
+                for s in soles[e][i] {
+                    if s.h.abs() < press && s.way.sub(mean).len() < mean.len() * 0.3 {
+                        like += 1
+                        some = true
+                    }
+                }
+            }
+            if some { feet_so += 1 }
+        }
+        if like * 10 > xs.len() * 6 && feet_so > 1 { g.drift = .Some(mean) }
+    }
+    let drift = g.drift ?? bleedner.math.V3.zero()
+    let (stood, standing) = (0u64, 0u64)
+    for e in 0..t.ends.len() {
+        let steps: Vec<Step> = Vec.new()
+        let down: Vec<bool> = Vec.new()
+        standing = 0
+        for some in soles[e] {
+            let (low, calm) = (some[0], 1e18f64)
+            for s in some {
+                if s.h < low.h { low = s }
+            }
+            // It stands on the point that moves least of those on the ground: a foot rolls over heel and ball.
+            let way = low.way
+            for s in some {
+                if s.h < bleedner.math.fmax(press, low.h + press * 0.5) && s.way.sub(drift).len() < calm {
+                    calm = s.way.sub(drift).len()
+                    way = s.way
+                }
+            }
+            low.way = way
+            down.push(low.h < near && (low.h < press || calm < t.size * 0.5))
+            let rise = if steps.is_empty() { 0.0 } else { (low.h - steps[steps.len() - 1].h).abs() / t.step }
+            let high = low.h
+            for s in some { high = bleedner.math.fmax(high, s.h) }
+            // What stands is flat on the ground, if it slides or not, or rolls over a point that does not move.
+            standing = if low.h.abs() < t.size * 0.15 && rise < t.size * 0.08 && (high - low.h < t.size * 0.02 || calm < t.size * 0.06) { standing + 1 } else { 0 }
+            stood = std.num.max(stood, standing)
+            steps.push(low)
+        }
+        g.steps.push(steps)
+        g.down.push(down)
+    }
+    g.air = feet == 0 || stood.to_f64() * t.step < 0.1
+    if g.air {
+        for d in mut g.down {
+            for x in mut d { x = false }
+        }
+    }
+    g
+}
+
+/// What part of the body's weight a bone carries.
+fn weight(stem: str) -> f64 {
+    match stem {
+        "hips" => 0.14,
+        "spine" => 0.14,
+        "chest" => 0.2,
+        "neck" => 0.02,
+        "head" => 0.07,
+        "arm" => 0.027,
+        "forearm" => 0.016,
+        "hand" => 0.006,
+        "thigh" => 0.12,
+        "shin" => 0.045,
+        "foot" => 0.014,
+        _ => 0.0,
+    }
+}
+
+/// The middle of the body's weight.
+fn Take.middle(t: Take, i: u64) -> bleedner.math.V3 {
+    let r: view bleedner.rig.Rig = t.rigs[i]
+    let (sum, all) = (bleedner.math.V3.zero(), 0.0f64)
+    let person = t.rest.find("hips", false).is_some() && t.rest.find("chest", false).is_some()
+    for k in 0..r.bones.len() {
+        let b = t.rest.bones[k]
+        let w = if person { weight(stem_of(t.rest.known(k))) } else { b.tail.sub(b.head).len() * t.thick[k] * t.thick[k] }
+        sum = sum.add(r.posed(k, 0.5).mul(w))
+        all += w
+    }
+    if all > 0.0 { sum.mul(1.0 / all) } else { r.posed(0, 0.0) }
+}
+
+/// How far the middle of the weight is outside of the feet that are down, seen from above: 0 over them. None in the air.
+fn Take.lean_out(t: Take, g: Ground, i: u64) -> Option<bleedner.math.V3> {
+    let ps: Vec<bleedner.math.V3> = Vec.new()
+    for o in t.soles {
+        if !g.down[o.end][i] { continue }
+        let p = t.rigs[i].bones[o.bone].motion.moved(o.p)
+        if p.z < t.size * 0.03 { ps.push(v(p.x, p.y, 0.0)) }
+    }
+    if ps.is_empty() { return .None }
+    let c = t.middle(i)
+    c.z = 0.0
+    // The nearest point of the area round them, found step by step.
+    let q = ps[0]
+    for _ in 0..40 {
+        let d = c.sub(q)
+        let best = ps[0]
+        for p in ps {
+            if p.sub(q).dot(d) > best.sub(q).dot(d) { best = p }
+        }
+        let w = best.sub(q)
+        if !(w.len2() > 1e-18) { break }
+        let k = bleedner.math.clamp(d.dot(w) / w.len2(), 0.0, 1.0)
+        if k <= 0.0 { break }
+        q = q.add(w.mul(k))
+    }
+    .Some(c.sub(q))
+}
+
+// ------------------------------------------------------------------ words
+
+fn Take.digits(t: Take) -> u64 { if t.size > 30.0 { 1 } else if t.size < 0.02 { 6 } else if t.size < 0.3 { 3 } else { 2 } }
+
+fn Take.far(t: Take, x: f64) -> str { num(x, t.digits()) }
+
+fn Take.trunk(t: Take) -> u64 {
+    for w in ["hips", "body"] {
+        if t.rest.find(w, false) is .Some(b) { return b }
+    }
+    if t.rest.name(0) == "root" && t.rest.bones.len() > 1 { 1 } else { 0 }
+}
+
+/// The way that the body faces at a moment, level, by its hips, and its left.
+fn Take.facing(t: Take, i: u64) -> (bleedner.math.V3, bleedner.math.V3) {
+    let f = t.rigs[i].turned(t.trunk()).turn(v(0.0, -1.0, 0.0))
+    f.z = 0.0
+    f = if f.len() > 0.35 { f.norm() } else { v(0.0, -1.0, 0.0) }
+    (f, v(0.0, 0.0, 1.0).cross(f))
+}
+
+fn round_deg(x: f64) -> i64 { bleedner.math.sat_i64(x.round()) }
+
+/// Which way a bone faces and leans, from the world: "35 left, 12 forward".
+fn Take.turn_words(t: Take, i: u64, b: u64) -> str {
+    let q = t.rigs[i].turned(b)
+    let (f, u) = (q.turn(v(0.0f64, -1.0f64, 0.0f64)), q.turn(v(0.0f64, 0.0f64, 1.0f64)))
+    if u.z < 0.35 { return if f.z > 0.5 { "on its back" } else if f.z < -0.5 { "face down" } else { "on its side" } }
+    let yaw = bleedner.elementary.atan2(f.x, -f.y) * 180.0 / bleedner.math.PI
+    let flat = v(f.x, f.y, 0.0).norm()
+    let ahead = bleedner.elementary.atan2(u.dot(flat), u.z) * 180.0 / bleedner.math.PI
+    let aside = bleedner.elementary.atan2(u.dot(v(0.0, 0.0, 1.0).cross(flat)), u.z) * 180.0 / bleedner.math.PI
+    let out: Vec<str> = Vec.new()
+    if yaw.abs() >= 3.0 { out.push("${round_deg(yaw.abs())} ${if yaw > 0.0 { "left" } else { "right" }}") }
+    if ahead.abs() >= 4.0 { out.push("leans ${round_deg(ahead.abs())} ${if ahead > 0.0 { "forward" } else { "back" }}") }
+    if aside.abs() >= 5.0 { out.push("tilts ${round_deg(aside.abs())} ${if aside > 0.0 { "left" } else { "right" }}") }
+    if out.is_empty() { "straight" } else { std.text.join(out, ", ") }
+}
+
+/// A way in words, its largest parts first: "down, ahead".
+fn Take.way_words(t: Take, i: u64, d: bleedner.math.V3) -> str {
+    let (f, l) = t.facing(i)
+    let parts = [(d.z, "up", "down"), (d.dot(f), "ahead", "back"), (d.dot(l), "to its left", "to its right")]
+    let most = d.len()
+    let out: Vec<str> = Vec.new()
+    for least in [0.72f64, 0.38f64] {
+        for p in parts {
+            let x = p.0.abs()
+            if x >= most * least {
+                let w: str = if p.0 > 0.0 { p.1.clone() } else { p.2.clone() }
+                if !out.contains(w) { out.push(w) }
+            }
+        }
+    }
+    std.text.join(out, " and ")
+}
+
+/// A shift with its numbers: "0.30 down, 0.12 ahead".
+fn Take.shift_words(t: Take, i: u64, d: bleedner.math.V3) -> str {
+    let (f, l) = t.facing(i)
+    let parts = [(d.z, "up", "down"), (d.dot(f), "ahead", "back"), (d.dot(l), "to its left", "to its right")]
+    let out: Vec<str> = Vec.new()
+    for p in parts {
+        if p.0.abs() >= d.len() * 0.3 { out.push("${t.far(p.0.abs())} ${if p.0 > 0.0 { p.1 } else { p.2 }}") }
+    }
+    std.text.join(out, ", ")
+}
+
+/// Where the point `p` is, by the body at that moment.
+pub fn Take.where_is(t: Take, i: u64, p: bleedner.math.V3, e: u64) -> str {
+    let r: view bleedner.rig.Rig = t.rigs[i]
+    let small = t.size * 0.05
+    let (f, l) = t.facing(i)
+    let out: Vec<str> = Vec.new()
+    let (head, hips, arm, chest) = (t.rest.find("head", false), t.rest.find("hips", false), t.rest.find("arm_l", false), t.rest.find("chest", false))
+    if head is .Some(h) && hips is .Some(q) && arm is .Some(s) && chest is .Some(c) && r.posed(h, 0.0).z - r.posed(q, 0.0).z > t.size * 0.18 && t.rest.bones[h].head.z - t.rest.bones[q].head.z > t.size * 0.2 {
+        let other = t.rest.find("arm_r", false) ?? s
+        let high = (r.posed(s, 0.0).z + r.posed(other, 0.0).z) * 0.5
+        let (top, hip, ribs) = (r.posed(h, 1.0f64).z, r.posed(q, 0.0f64).z, r.posed(c, 0.0f64).z)
+        out.push(if p.z > top { "above the head" } else if p.z > high + small { "at head height" } else if p.z > high - small { "at shoulder height" } else if p.z > ribs { "at chest height" } else if p.z > hip - small { "at waist height" } else if p.z > hip * 0.55 { "at thigh height" } else if p.z > small { "at knee height or lower" } else { "at the ground" })
+        let d = p.sub(r.posed(s, 0.0).lerp(r.posed(other, 0.0), 0.5))
+        let (ahead, left) = (d.dot(f), d.dot(l))
+        if ahead > small { out.push("${t.far(ahead)} ahead") } else if ahead < small * -1.0 { out.push("${t.far(-ahead)} behind") }
+        let side = side_of(t.rest.known(t.ends[e].bone))
+        let mine = if side == 1 { left } else { -left }
+        let wide = r.posed(s, 0.0).sub(r.posed(other, 0.0)).len() * 0.5
+        if side == 0 {
+            if left.abs() > small { out.push("${t.far(left.abs())} to its ${if left > 0.0 { "left" } else { "right" }}") }
+        } else if mine < small * -0.4 {
+            out.push("${t.far(-mine)} across the body")
+        } else if mine > wide + small {
+            out.push("${t.far(mine)} out to the side")
+        } else if ahead.abs() <= small {
+            out.push("close to the body")
+        }
+    } else {
+        let was = t.ends[e].p
+        let d = p.sub(r.posed(t.trunk(), 0.0)).sub(was.sub(t.rest.posed(t.trunk(), 0.0)))
+        if d.len() > small { out.push("from rest ${t.shift_words(i, d)}") } else { out.push("as at rest") }
+    }
+    std.text.join(out, ", ")
+}
+
+fn Take.active(t: Take, e: u64) -> bool {
+    let (lo, hi) = (t.way[e][0], t.way[e][0])
+    for p in t.way[e] {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    hi.sub(lo).len() > t.size * 0.03
+}
+
+fn Take.top_pace(t: Take, e: u64) -> u64 {
+    let k = 0u64
+    for i in 0..t.pace[e].len() {
+        if t.pace[e][i] > t.pace[e][k] { k = i }
+    }
+    k
+}
+
+/// The tip of what the hand `e` holds, as an end.
+fn Take.tip_of(t: Take, e: u64) -> Option<u64> {
+    for k in 0..t.ends.len() {
+        if t.ends[k].kind == 4 && hangs_on(t.rest, t.ends[k].bone, t.ends[e].bone) { return .Some(k) }
+    }
+    .None
+}
+
+// ------------------------------------------------------------------ the moments that matter
+
+pub struct Moment { pub i: u64, pub what: Vec<str>, pub worth: f64 }
+
+fn note_at(mut all: Vec<Moment>, i: u64, what: str, worth: f64, near: u64) {
+    for k in 0..all.len() {
+        let was = all[k].i
+        if (if was > i { was - i } else { i - was }) > near { continue }
+        if worth > all[k].worth && all[k].worth < 5.0 {
+            all[k].i = i
+            let first: Vec<str> = [what.clone()]
+            for w in std.mem.take(mut all[k].what) {
+                if first.len() < 4 { first.push(w.clone()) }
+            }
+            all[k].what = first
+        } else if all[k].what.len() < 4 { all[k].what.push(what.clone()) }
+        all[k].worth = bleedner.math.fmax(all[k].worth, worth) + 0.05
+        return
+    }
+    all.push(Moment { i, what: [what.clone()], worth })
+}
+
+fn between_max(s: Vec<f64>, a: u64, b: u64) -> f64 {
+    let m = 0.0
+    for i in a..std.num.min(b + 1, s.len()) { m = bleedner.math.fmax(m, s[i]) }
+    m
+}
+
+/// The moments that the motion itself has: where ends are fastest, turn round and stand still, and where feet land and leave.
+pub fn Take.moments(t: Take, g: Ground, most: u64) -> Vec<Moment> {
+    let all: Vec<Moment> = Vec.new()
+    let last = t.rigs.len() - 1
+    let near = std.num.max((0.045 / t.step).round().to_u64(), 1)
+    let wide = std.num.max((0.1 / t.step).round().to_u64(), 2)
+    note_at(mut all, 0, "start", 9.0, 0)
+    note_at(mut all, last, "end", 9.0, 0)
+    let fastest = 1e-9
+    for e in 0..t.ends.len() {
+        if t.ends[e].kind != 4 { fastest = bleedner.math.fmax(fastest, t.pace[e][t.top_pace(e)]) }
+    }
+    for e in 0..t.ends.len() {
+        if !t.active(e) || t.ends[e].kind == 0 && t.tip_of(e).is_some() { continue }
+        let s: view Vec<f64> = t.pace[e]
+        let n = t.ends[e].name
+        let top = t.top_pace(e)
+        let quick = s[top]
+        let part = bleedner.math.fmin(quick / fastest, 1.0) * (match t.ends[e].kind { 4 => 1.3, 0 => 1.0, 1 => 0.8, 2 => 0.5, _ => 0.7 })
+        if quick > t.size * 0.4 && part > 0.3 {
+            for i in 1..last {
+                let (a, b) = (if i > wide { i - wide } else { 0 }, std.num.min(i + wide, last))
+                if s[i] >= quick * 0.5 && s[i] >= between_max(s, a, b) && (i == 1 || s[i] > s[i - 1] || i == top) {
+                    if i == top || s[i] > quick * 0.999 && i > top + wide { note_at(mut all, i, if i == top { "$n fastest" } else { "$n as fast again" }, part, near) } else { note_at(mut all, i, "$n fast again", part * 0.6, near) }
+                }
+            }
+            if top == 0 || top == last { note_at(mut all, top, "$n fastest", part, 0) }
+            let quiet = 0u64
+            for i in 1..last {
+                let (a, b) = (if i > wide / 2 { i - wide / 2 } else { 0 }, std.num.min(i + wide / 2, last))
+                let least = true
+                for k in a..b + 1 { least = least && (s[i] < s[k] || s[i] == s[k] && i <= k) }
+                let (before, after) = (between_max(s, if i > wide * 3 { i - wide * 3 } else { 0 }, i), between_max(s, i, i + wide * 3))
+                if least && i > quiet && s[i] < quick * 0.3 && bleedner.math.fmax(before, after) > quick * 0.45 && bleedner.math.fmin(before, after) > quick * 0.08 {
+                    // How long it stays so.
+                    let k = i
+                    while k < last && t.way[e][k + 1].sub(t.way[e][i]).len() < t.size * 0.006 { k += 1 }
+                    quiet = k
+                    if (k - i).to_f64() * t.step > 0.07 {
+                        note_at(mut all, i, "$n stands still until ${num(t.at(k), 2)}", part * 0.9, near)
+                    } else {
+                        let (x, y) = (t.way[e][i].sub(t.way[e][if i > wide { i - wide } else { 0 }]), t.way[e][std.num.min(i + wide, last)].sub(t.way[e][i]))
+                        note_at(mut all, i, if x.dot(y) < 0.0 { "$n turns round" } else { "$n slows down" }, part * (if x.dot(y) < 0.0 { 0.9 } else { 0.4 }), near)
+                    }
+                }
+            }
+        }
+        if t.ends[e].kind == 1 {
+            let d: view Vec<bool> = g.down[e]
+            let i = 1u64
+            while i <= last {
+                if d[i] != d[i - 1] {
+                    let (k, high) = (i, 0.0f64)
+                    // Only where it is lifted so that one sees it.
+                    if d[i] {
+                        while k > 0 && !d[k - 1] {
+                            k -= 1
+                            high = bleedner.math.fmax(high, g.steps[e][k].h)
+                        }
+                    } else {
+                        while k <= last && !d[k] {
+                            high = bleedner.math.fmax(high, g.steps[e][k].h)
+                            k += 1
+                        }
+                    }
+                    if high > t.size * 0.025 { note_at(mut all, i, if d[i] { "$n lands" } else { "$n leaves the ground" }, 0.55, near) }
+                }
+                i += 1
+            }
+        }
+    }
+    all.sort_by({ a, b => if a.worth > b.worth { .Less } else if a.worth < b.worth { .Greater } else if a.i < b.i { .Less } else { .Greater } })
+    // Two that came to lie together are one.
+    let some: Vec<Moment> = Vec.new()
+    for m in all {
+        if some.len() < std.num.max(most, 2) && !some.any({ o => (if o.i > m.i { o.i - m.i } else { m.i - o.i }) <= near }) { some.push(m.clone()) }
+    }
+    all = some
+    all.sort_by({ a, b => if a.i < b.i { .Less } else if a.i > b.i { .Greater } else { .Equal } })
+    all
+}
+
+/// What is so at a moment; ends that are about where they were at `since` are left out.
+fn Take.told(t: Take, g: Ground, i: u64, since: Option<u64>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let d = t.digits()
+    let ways: Vec<str> = Vec.new()
+    for e in 0..t.ends.len() {
+        let k = t.ends[e].kind
+        if k == 1 || k == 2 || !t.active(e) { continue }
+        let p = t.way[e][i]
+        if since is .Some(w) && p.sub(t.way[e][w]).len() < t.size * 0.05 { continue }
+        if ways.len() >= 6 { break }
+        let fast = t.pace[e][i]
+        ways.push("${t.ends[e].name} ${spot(p, d)} ${t.where_is(i, p, e)}${if fast > t.size * 0.5 { "; ${num(fast, 1)} ${t.unit}/s ${t.way_words(i, t.way[e][std.num.min(i + 1, t.rigs.len() - 1)].sub(t.way[e][if i > 0 { i - 1 } else { 0 }]))}" } else { "" }}")
+    }
+    for w in ways { out.push(w.clone()) }
+    let line: Vec<str> = Vec.new()
+    let (down, feet) = (Vec.new<str>(), 0u64)
+    for e in 0..t.ends.len() {
+        if t.ends[e].kind != 1 { continue }
+        feet += 1
+        if g.down[e][i] { down.push(t.ends[e].name.clone()) }
+    }
+    if feet > 0 && feet <= 8 {
+        for e in 0..t.ends.len() {
+            if t.ends[e].kind == 1 && !g.down[e][i] && !down.is_empty() { line.push("${t.ends[e].name} ${t.far(g.steps[e][i].h)} up") }
+        }
+        if g.air && feet > 0 {
+            line.push("in the air")
+        } else if down.is_empty() {
+            let low = 1e18
+            for e in 0..t.ends.len() {
+                if t.ends[e].kind == 1 { low = bleedner.math.fmin(low, g.steps[e][i].h) }
+            }
+            line.push("no foot on the ground (lowest ${t.far(low)} up)")
+        } else if t.lean_out(g, i) is .Some(o) {
+            let on = if down.len() == feet { if feet == 2 { "both feet" } else { "all feet" } } else { std.text.join(down, ", ") }
+            line.push(if o.len() > t.size * 0.025 { "stands on $on, weight ${t.shift_words(i, o)} of them" } else { "weight over $on" })
+        }
+    }
+    for w in ["chest", "head"] {
+        if t.rest.find(w, false) is .Some(b) { line.push("$w ${t.turn_words(i, b)}") }
+    }
+    if !line.is_empty() { out.push(std.text.join(line, "; ")) }
+    out
+}
+
+// ------------------------------------------------------------------ troubles
+
+/// What may be wrong: what it is, by which it is known again in the next version, from when to when, how bad from 0, in words.
+pub struct Trouble { pub key: str, pub i: u64, pub j: u64, pub bad: f64, pub text: str }
+
+fn worst(mut all: Vec<Trouble>, x: Trouble) {
+    for o in mut all {
+        if o.key == x.key {
+            if x.bad > o.bad { o = x.clone() }
+            return
+        }
+    }
+    all.push(x.clone())
+}
+
+fn Take.when(t: Take, i: u64, j: u64) -> str {
+    if i == 0 && j + 1 >= t.rigs.len() { "all the time" } else if j > i + 1 { "${num(t.at(i), 2)} to ${num(t.at(j), 2)} s" } else { "at ${num(t.at(i), 2)} s" }
+}
+
+fn Take.feet_troubles(t: Take, g: Ground, mut all: Vec<Trouble>) {
+    let last = t.rigs.len() - 1
+    if g.air { return }
+    let drift = g.drift ?? bleedner.math.V3.zero()
+    for e in 0..t.ends.len() {
+        if t.ends[e].kind != 1 { continue }
+        let n = t.ends[e].name
+        let low = 0u64
+        let (from, to) = (std.u64.MAX, 0u64)
+        for i in 0..last + 1 {
+            if g.steps[e][i].h < g.steps[e][low].h { low = i }
+            if g.steps[e][i].h < t.size * -0.012 {
+                if from == std.u64.MAX { from = i }
+                to = i
+            }
+        }
+        if from != std.u64.MAX {
+            let deep = -g.steps[e][low].h
+            worst(mut all, Trouble { key: "under $n", i: from, j: to, bad: 0.35 + deep / t.size * 6.0, text: "$n is ${t.far(deep)} under the ground at ${num(t.at(low), 2)} s (${t.when(from, to)})" })
+        }
+        let i = 0u64
+        while i <= last {
+            if !g.down[e][i] {
+                i += 1
+                continue
+            }
+            let k = i
+            while k < last && g.down[e][k + 1] { k += 1 }
+            // As it comes down and leaves it still moves, for a moment.
+            let (a, b) = (i, k)
+            let brief = (0.08 / t.step).round().to_u64()
+            while i > 0 && a < k && a < i + brief && g.steps[e][a].way.sub(drift).len() > t.size * 0.06 { a += 1 }
+            while k < last && b > a && b + brief > k && g.steps[e][b].way.sub(drift).len() > t.size * 0.06 { b -= 1 }
+            let sum = bleedner.math.V3.zero()
+            let (far, far_way) = (0.0f64, sum)
+            let m = a
+            while m < b {
+                sum = sum.add(g.steps[e][m].way.add(g.steps[e][m + 1].way).mul(0.5).sub(drift).mul(t.step))
+                if sum.len() > far {
+                    far = sum.len()
+                    far_way = sum
+                }
+                m += 1
+            }
+            if (k - i).to_f64() * t.step > 0.09 && far > t.size * 0.03 {
+                worst(mut all, Trouble { key: "slide $n", i, j: k, bad: 0.25 + far / t.size * 2.0, text: "$n slides ${t.far(far)} (${t.way_words(i, far_way)}) while on the ground, ${t.when(i, k)}" })
+            }
+            i = k + 1
+        }
+    }
+    // Standing still, one falls over if the weight is not over the feet.
+    let (from, far, at) = (std.u64.MAX, 0.0f64, 0u64)
+    for i in 0..last + 1 {
+        let (a, b) = (if i > 2 { i - 2 } else { 0 }, std.num.min(i + 2, last))
+        let calm = g.drift.is_none() && t.middle(b).sub(t.middle(a)).len() / ((b - a).to_f64() * t.step) < t.size * 0.08
+        for e in 0..t.ends.len() { calm = calm && (t.ends[e].kind > 1 || t.pace[e][i] < t.size * 0.3) }
+        let out = if calm && !t.seated(i) && t.lean_out(g, i) is .Some(o) { o.len() } else { 0.0 }
+        if out > t.size * 0.05 {
+            if from == std.u64.MAX { from = i }
+            if out > far {
+                far = out
+                at = i
+            }
+            if (i - from).to_f64() * t.step > 0.3 { worst(mut all, Trouble { key: "balance", i: from, j: i, bad: 0.15 + far / t.size, text: "the body stands still out of balance, its weight ${t.far(far)} beside the feet, ${t.when(from, i)}" }) }
+        } else {
+            from = std.u64.MAX
+            far = 0.0
+        }
+    }
+}
+
+/// Whether the thighs are level, as on a seat, which the skeleton does not know of.
+fn Take.seated(t: Take, i: u64) -> bool {
+    for w in ["thigh_l", "thigh_r"] {
+        let .Some(b) = t.rest.find(w, false) else { return false }
+        let d = t.rigs[i].posed(b, 1.0).sub(t.rigs[i].posed(b, 0.0))
+        if d.z.abs() > d.len() * 0.5 { return false }
+    }
+    true
+}
+
+/// The ends are to meet if the clip repeats. What travels goes on from where it ends.
+fn Take.loop_gap(t: Take) -> (f64, str, str) {
+    let on = t.trunk()
+    let gone = t.rigs[t.rigs.len() - 1].posed(on, 0.0).sub(t.rigs[0].posed(on, 0.0))
+    let (a, b) = (t.gap_after(bleedner.math.V3.zero()), t.gap_after(gone))
+    if gone.len() > t.size * 0.2 && b.0 < a.0 { b } else { a }
+}
+
+fn Take.gap_after(t: Take, gone: bleedner.math.V3) -> (f64, str, str) {
+    let last = t.rigs.len() - 1
+    let (most, name, way) = (0.0f64, "", "")
+    for e in 0..t.ends.len() {
+        let d = t.way[e][0].sub(t.way[e][last].sub(gone))
+        if d.len() > most {
+            most = d.len()
+            name = t.ends[e].name.clone()
+            way = t.shift_words(0, d)
+        }
+    }
+    (most, name, way)
+}
+
+fn Take.joint_troubles(t: Take, mut all: Vec<Trouble>) {
+    let last = t.rigs.len() - 1
+    let per = std.num.max((1.0 / (t.fps * t.step)).round().to_u64(), 1)
+    let n = t.rest.bones.len()
+    for b in 0..n {
+        let i = 0u64
+        while i + per <= last {
+            let a = t.rigs[i].bones[b].q.apart(t.rigs[i + per].bones[b].q)
+            if a > 95.0 {
+                worst(mut all, Trouble { key: "flip ${t.rest.name(b)}", i, j: i + per, bad: 0.3 + a / 400.0, text: "${t.rest.name(b)} turns ${round_deg(a)} degrees within one frame, ${num(t.at(i), 2)} to ${num(t.at(i + per), 2)} s" })
+            } else if i >= per && i + per * 2 <= last && a > 25.0 {
+                // There and back again.
+                let back = t.rigs[i].bones[b].q.apart(t.rigs[i + per * 2].bones[b].q)
+                if back < a * 0.3 && t.rigs[i - per].bones[b].q.apart(t.rigs[i].bones[b].q) < a * 0.3 {
+                    worst(mut all, Trouble { key: "twitch ${t.rest.name(b)}", i, j: i + per * 2, bad: 0.3 + a / 400.0, text: "${t.rest.name(b)} twitches ${round_deg(a)} degrees and back within two frames, at ${num(t.at(i + per), 2)} s" })
+                }
+            }
+            i += 1
+        }
+    }
+    for k in 0..n {
+        let stem = stem_of(t.rest.known(k))
+        let knee = stem == "shin"
+        if !knee && stem != "forearm" { continue }
+        let up = t.rest.bones[k].up
+        let down = n
+        for c in 0..n {
+            if t.rest.bones[c].up == k && down == n { down = c }
+        }
+        if up >= n || down == n { continue }
+        let rest = bent(t.rest, up, k, down)
+        let long = t.rest.bones[k].head.sub(t.rest.bones[up].head).len() + t.rest.bones[down].head.sub(t.rest.bones[k].head).len()
+        let four = t.rest.find("hips", false) is .Some(h) && t.rest.find("chest", false) is .Some(c) && t.rest.bones[c].head.z - t.rest.bones[h].head.z < t.size * 0.08
+        for i in 0..last + 1 {
+            let d = bent(t.rigs[i], up, k, down)
+            // The front of the knee by the shin itself, which a turn of the whole leg takes along.
+            let front = t.rigs[i].turned(k).turn(v(0.0, -1.0, 0.0))
+            let wrong = 0.0
+            if knee || four {
+                let was = rest.dot(v(0.0, -1.0, 0.0))
+                let sign = if was.abs() > long * 0.05 { if was > 0.0 { 1.0 } else { -1.0 } } else if four { 0.0 } else { 1.0 }
+                wrong = d.dot(front) * sign * -1.0
+            } else if t.rest.find("chest", false) is .Some(c) {
+                // A shoulder turns nearly any way, so an elbow is wrong only if it points ahead with the arm down.
+                let ahead = t.rigs[i].turned(c).turn(v(0.0, -1.0, 0.0))
+                let (s, h) = (t.rigs[i].posed(up, 0.0f64), t.rigs[i].posed(down, 0.0f64))
+                let u = t.rigs[i].turned(c).turn(v(0.0, 0.0, 1.0))
+                if h.sub(s).dot(u) < long * -0.25 && t.rigs[i].posed(k, 0.0).sub(s).dot(u) < long * -0.15 && d.dot(ahead) > d.len() * 0.8 { wrong = d.dot(ahead) }
+            }
+            if wrong > long * 0.07 {
+                worst(mut all, Trouble { key: "bend ${t.rest.name(k)}", i, j: i, bad: 0.3 + wrong / long * 2.0, text: "the ${if knee { "knee" } else { "elbow" }} of ${t.rest.name(k)} is bent the wrong way at ${num(t.at(i), 2)} s, by ${t.far(wrong)}" })
+            }
+        }
+    }
+}
+
+/// How far the middle joint is off the line between the two others.
+fn bent(r: bleedner.rig.Rig, a: u64, b: u64, c: u64) -> bleedner.math.V3 {
+    let (p, q, s) = (r.posed(a, 0.0f64), r.posed(b, 0.0f64), r.posed(c, 0.0f64))
+    let w = s.sub(p)
+    let l = w.len2()
+    if l > 0.0 { q.sub(p.add(w.mul(q.sub(p).dot(w) / l))) } else { bleedner.math.V3.zero() }
+}
+
+/// How deep `p` is in bone `b`, by its thickness: 0 on the skin, 1 on the bone.
+fn Take.deep(t: Take, i: u64, p: bleedner.math.V3, b: u64) -> f64 {
+    let r: view bleedner.rig.Rig = t.rigs[i]
+    1.0 - from_line(p, r.posed(b, 0.0), r.posed(b, 1.0)) / bleedner.math.fmax(t.thick[b], t.size * 1e-6)
+}
+
+fn Take.body_troubles(t: Take, mut all: Vec<Trouble>) {
+    let n = t.rest.bones.len()
+    let solid: Vec<u64> = Vec.new()
+    for b in 0..n {
+        if t.thick[b] > t.size * 0.015 && t.rest.name(b) != "root" { solid.push(b) }
+    }
+    for h in t.held {
+        let arm = t.rest.bones[h.bone].up
+        // For each bone that it goes through, when and where that is worst.
+        for b in solid {
+            if hangs_on(t.rest, h.bone, b) && (b == h.bone || b == arm || t.rest.bones[arm].up == b) || hangs_on(t.rest, b, h.bone) { continue }
+            let (from, to, most, at, along) = (std.u64.MAX, 0u64, 0.0f64, 0u64, 0.0f64)
+            for i in 0..t.rigs.len() {
+                let m = t.rigs[i].bones[h.bone].motion
+                let (p, q) = (m.moved(h.a), m.moved(h.b))
+                let deep = 0.0
+                for k in 1..25 {
+                    let x = k.to_f64() / 24.0
+                    // The grip may touch what the hand hangs beside.
+                    if h.a.lerp(h.b, x).sub(t.rest.bones[h.bone].head).len() < t.size * 0.12 { continue }
+                    let d = t.deep(i, p.lerp(q, x), b)
+                    if d > deep {
+                        deep = d
+                        if d > most { along = x }
+                    }
+                }
+                if deep > 0.15 {
+                    if from == std.u64.MAX { from = i }
+                    to = i
+                }
+                if deep > most {
+                    most = deep
+                    at = i
+                }
+            }
+            if from != std.u64.MAX {
+                worst(mut all, Trouble { key: "through ${h.name}", i: from, j: to, bad: 0.4 + most * 0.4, text: "${h.name} goes through ${t.rest.name(b)} at ${num(t.at(at), 2)} s, ${t.far(most * t.thick[b])} deep, ${round_deg(along * 100.0)} % along it (${t.when(from, to)})" })
+            }
+        }
+    }
+    for e in 0..t.ends.len() {
+        if t.ends[e].kind == 2 || t.ends[e].kind == 4 { continue }
+        let limb = t.ends[e].top
+        for b in solid {
+            if hangs_on(t.rest, b, limb) { continue }
+            let was = bleedner.math.fmax(1.0 - from_line(t.ends[e].p, t.rest.bones[b].head, t.rest.bones[b].tail) / t.thick[b], 0.0)
+            if was > 0.2 { continue }
+            let (from, to, most, at) = (std.u64.MAX, 0u64, 0.0f64, 0u64)
+            for i in 0..t.rigs.len() {
+                let d = t.deep(i, t.way[e][i], b)
+                if d > 0.45 {
+                    if from == std.u64.MAX { from = i }
+                    to = i
+                }
+                if d > most {
+                    most = d
+                    at = i
+                }
+            }
+            if from != std.u64.MAX {
+                worst(mut all, Trouble { key: "in ${t.ends[e].name}", i: from, j: to, bad: 0.35 + most * 0.4, text: "${t.ends[e].name} is inside ${t.rest.name(b)} at ${num(t.at(at), 2)} s (${t.when(from, to)})" })
+            }
+        }
+    }
+}
+
+pub fn Take.troubles(t: Take, g: Ground) -> Vec<Trouble> {
+    let all: Vec<Trouble> = Vec.new()
+    t.feet_troubles(g, mut all)
+    t.joint_troubles(mut all)
+    t.body_troubles(mut all)
+    for s in t.short {
+        if s.far < t.size * 0.004 { continue }
+        all.push(Trouble { key: "reach ${s.name}", i: s.i, j: s.j, bad: 0.3 + s.far / t.size * 3.0, text: "reach() of ${s.name} (line ${s.line}) is ${t.far(s.far)} short of its point at ${num(t.at(s.at), 2)} s, ${t.when(s.i, s.j)}" })
+    }
+    if t.loops {
+        let (gap, name, way) = t.loop_gap()
+        if gap > t.size * 0.015 { all.push(Trouble { key: "loop", i: t.rigs.len() - 1, j: t.rigs.len() - 1, bad: 0.3 + gap / t.size, text: "the clip repeats, and jumps there: $name by ${t.far(gap)} ($way). If it happens once, say so: clips(..., once=[\"${t.clip}\"])" }) }
+    }
+    all.sort_by({ a, b => if a.bad > b.bad { .Less } else if a.bad < b.bad { .Greater } else if a.i < b.i { .Less } else { .Equal } })
+    all
+}
+
+/// Points that reach() did not get to. A script works out the poses of all clips, so only those count that are in this one.
+fn Take.hear(mut t: Take, short: Vec<(u64, str, f64, bleedner.math.V3)>, i: u64) {
+    for s in short {
+        let .Some(b) = t.rigs[i].find(s.1, false) else { continue }
+        if t.rigs[i].posed(b, 0.0).sub(s.3).len2() > 1e-10 * s.3.len2() + 1e-16 { continue }
+        let there = false
+        for o in mut t.short {
+            if o.name != s.1 || o.line != s.0 { continue }
+            there = true
+            o.j = i
+            if s.2 > o.far {
+                o.far = s.2
+                o.at = i
+            }
+        }
+        if !there { t.short.push(Short { name: s.1.clone(), line: s.0, i, j: i, at: i, far: s.2 }) }
+    }
+}
+
+struct Short { name: str, line: u64, i: u64, j: u64, at: u64, far: f64 }
+
+// ------------------------------------------------------------------ what the last edit did
+
+fn Take.same_time(t: Take, o: Take, i: u64) -> f64 {
+    // Clips of other lengths are laid beside each other by their part, not by their seconds.
+    let x = if (t.secs - o.secs).abs() < 1e-9 { t.at(i) } else { t.at(i) / t.secs * o.secs }
+    bleedner.math.clamp(x / o.step, 0.0, (o.rigs.len() - 1).to_f64())
+}
+
+fn place_at(way: Vec<bleedner.math.V3>, x: f64) -> bleedner.math.V3 {
+    let i = x.floor().to_u64()
+    way[i].lerp(way[std.num.min(i + 1, way.len() - 1)], x - x.floor())
+}
+
+fn Take.bone_apart(t: Take, o: Take, b: u64, c: u64) -> (f64, u64, u64, f64) {
+    let (most, from, to, moved) = (0.0f64, std.u64.MAX, 0u64, 0.0f64)
+    for i in 0..t.rigs.len() {
+        let x = t.same_time(o, i)
+        let k = std.num.min(x.round().to_u64(), o.rigs.len() - 1)
+        // Between two looks there is no pose to compare with.
+        if (x - k.to_f64()).abs() > 1e-6 && t.secs == o.secs { continue }
+        let d = t.rigs[i].bones[b].q.apart(o.rigs[k].bones[c].q)
+        let slid = t.rigs[i].bones[b].mv.sub(o.rigs[k].bones[c].mv).len()
+        if d > 1e-4 || slid > t.size * 1e-7 {
+            if from == std.u64.MAX { from = i }
+            to = i
+        }
+        most = bleedner.math.fmax(most, d)
+        moved = bleedner.math.fmax(moved, slid)
+    }
+    (most, from, to, moved)
+}
+
+/// The differences that matter, largest first, and what stayed the same.
+pub fn changes(t: Take, o: Take, now: Vec<Trouble>, before: Vec<Trouble>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if (t.secs - o.secs).abs() > 1e-9 { out.push("the clip lasts ${num(t.secs, 2)} s, was ${num(o.secs, 2)} s; moments are compared by their part of it") }
+    let moved: Vec<(f64, str)> = Vec.new()
+    let (same, carried): (Vec<str>, Vec<str>) = (Vec.new(), Vec.new())
+    // The joints first: that is what was written.
+    let bones: Vec<(f64, str)> = Vec.new()
+    let still: Vec<bool> = bleedner.math.filled(t.rest.bones.len(), true)
+    for b in 0..t.rest.bones.len() {
+        let name = t.rest.name(b)
+        let .Some(c) = o.rest.find(name, false) else {
+            bones.push((1e9, "$name is new"))
+            still[b] = false
+            continue
+        }
+        let (d, from, to, slid) = t.bone_apart(o, b, c)
+        if from != std.u64.MAX {
+            still[b] = false
+            bones.push((d + slid / t.size * 100.0, "$name ${if d > 1e-4 { "by up to ${num(d, if d < 9.5 { 1 } else { 0 })} degrees" } else { "" }}${if slid > t.size * 1e-7 { "${if d > 1e-4 { " and " } else { "" }}moved ${t.far(slid)}" } else { "" }} (${t.when(from, to)})"))
+        }
+    }
+    for e in 0..t.ends.len() {
+        let name = t.ends[e].name
+        let k = std.u64.MAX
+        for j in 0..o.ends.len() {
+            if o.ends[j].name == name { k = j }
+        }
+        if k == std.u64.MAX {
+            if t.ends[e].kind == 4 { moved.push((1e9, "$name is new")) }
+            continue
+        }
+        let (most, at, from, to, way) = (0.0f64, 0u64, std.u64.MAX, 0u64, bleedner.math.V3.zero())
+        for i in 0..t.rigs.len() {
+            let d = t.way[e][i].sub(place_at(o.way[k], t.same_time(o, i)))
+            if d.len() > most {
+                most = d.len()
+                at = i
+                way = d
+            }
+            if d.len() > t.size * 0.01 {
+                if from == std.u64.MAX { from = i }
+                to = i
+            }
+        }
+        let limb = true
+        for b in 0..t.rest.bones.len() {
+            if hangs_on(t.rest, b, t.ends[e].top) || b == t.ends[e].bone { limb = limb && still[b] }
+        }
+        if most < t.size * 1e-6 && limb {
+            same.push(name.clone())
+            continue
+        }
+        let s = ""
+        if most > t.size * 0.01 {
+            s = "$name: up to ${t.far(most)} away from before, at ${num(t.at(at), 2)} s (${t.shift_words(at, way)}); moved ${t.when(from, to)}"
+        }
+        let (a, b) = (t.top_pace(e), o.top_pace(k))
+        let (x, y) = (t.pace[e][a], o.pace[k][b])
+        if bleedner.math.fmax(x, y) > t.size * 0.5 && ((x - y).abs() > bleedner.math.fmax(x, y) * 0.05 || (t.at(a) - o.at(b)).abs() > 0.03) {
+            s = "${if s.is_empty() { "$name: " } else { "$s; " }}fastest at ${num(t.at(a), 2)} s with ${num(x, 1)} ${t.unit}/s, was at ${num(o.at(b), 2)} s with ${num(y, 1)}"
+        }
+        if s.is_empty() {
+            carried.push(if most < t.size * 0.003 { name.clone() } else { "$name ${t.far(most)}" })
+        } else if limb && t.ends[e].kind != 4 {
+            moved.push((most, "$s (its own joints are the same, the body carries it)"))
+        } else {
+            moved.push((most, s))
+        }
+    }
+    if moved.is_empty() && bones.is_empty() { return ["the motion is the same as before to the number"] }
+    moved.sort_by({ a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } })
+    bones.sort_by({ a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } })
+    for i in 0..std.num.min(moved.len(), 5) { out.push(moved[i].1.clone()) }
+    if moved.len() > 5 { out.push("${moved.len() - 5} more moved less") }
+    if !bones.is_empty() {
+        let some: Vec<str> = Vec.new()
+        for i in 0..std.num.min(bones.len(), 6) { some.push(bones[i].1.clone()) }
+        if bones.len() > 6 { some.push("${bones.len() - 6} more less") }
+        out.push("joints that turn otherwise: ${std.text.join(some, ", ")}")
+    }
+    if !carried.is_empty() { out.push("hardly moved: ${std.text.join(carried, ", ")}") }
+    if !same.is_empty() { out.push("same to the number: ${std.text.join(same, ", ")}") }
+    for x in now {
+        let was = -1.0
+        for y in before { if y.key == x.key { was = y.bad } }
+        if was < 0.0 { out.push("new trouble: ${x.text}") } else if x.bad > was * 1.25 { out.push("worse than before: ${x.text}") }
+    }
+    let gone: Vec<str> = Vec.new()
+    for y in before {
+        if !now.any({ x => x.key == y.key }) { gone.push(y.text.clone()) }
+    }
+    for i in 0..std.num.min(gone.len(), 3) { out.push("mended: ${gone[i]}") }
+    out
+}
+
+// ------------------------------------------------------------------ goals
+
+/// The goals of a script: what comes after `# goal:` or, for one clip, `# goal slash:`, several with ; between them.
+pub fn goals_of(src: str, clip: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for l in src.lines() {
+        let l = l.trim()
+        if !l.starts_with("#") { continue }
+        let l = l[1..l.len()].clone().trim()
+        let from: u64 = if l.starts_with("goals") { 5 } else if l.starts_with("goal") { 4 } else { continue }
+        let .Some(k) = bleedner.text.find(l, ":", 0) else { continue }
+        let who = l[from..k].clone()
+        // "goalkeeper: ..." is some other note.
+        if !who.is_empty() && !who.starts_with(" ") { continue }
+        if !who.trim().is_empty() && !who.replace(",", " ").split(" ").contains(clip) { continue }
+        for g in l[k + 1..l.len()].clone().split(";") {
+            if !g.trim().is_empty() && out.len() < 24 { out.push(g.trim()) }
+        }
+    }
+    out
+}
+
+fn number(w: str) -> Option<f64> {
+    let s = w.clone()
+    for end in ["m/s", "s", "m"] {
+        if s.len() > end.len() && s.ends_with(end) { s = s[0..s.len() - end.len()].clone() }
+    }
+    if s.is_empty() { return .None }
+    let c = s.byte(0)
+    if !(c >= 48u8 && c <= 57u8 || c == 45u8 || c == 46u8) { return .None }
+    let r: Result<f64, std.Malformed> = try { std.num.parse_f64(s)? }
+    if r is .Ok(x) && x.is_finite() { .Some(x) } else { .None }
+}
+
+/// A point of the body by a word: an end, a bone by its joint (the head by its top), or what is held by its tip.
+fn Take.named(t: Take, w: str) -> Option<(u64, bleedner.math.V3)> {
+    for e in t.ends {
+        if e.kind == 4 && (e.name == "tip of $w" || w == "tip") || e.kind != 2 && e.name == w { return .Some((e.bone, e.p)) }
+    }
+    if t.rest.find(w, false) is .Some(b) { .Some((b, if w == "head" { t.rest.bones[b].tail } else { t.rest.bones[b].head })) } else { .None }
+}
+
+fn group(w: str) -> str {
+    match w { "legs" => "thigh_l shin_l foot_l toes_l thigh_r shin_r foot_r toes_r", "arms" => "shoulder_l arm_l forearm_l hand_l shoulder_r arm_r forearm_r hand_r", "feet" => "foot_l foot_r", "hands" => "hand_l hand_r", "body" => "hips spine chest neck head", _ => w.clone() }
+}
+
+/// Whether a goal holds: 0 it does, 1 it does not, 2 no number tells.
+pub struct Verdict { pub goal: str, pub state: u64, pub why: str }
+
+pub fn Take.judge(t: Take, g: Ground, old: Option<Take>, goal: str) -> Verdict {
+    let no = Verdict { goal: goal.clone(), state: 2, why: "" }
+    // Words, with a point in brackets as one.
+    let (words, at): (Vec<str>, Option<bleedner.math.V3>) = (Vec.new(), .None)
+    let text = goal.clone()
+    if bleedner.text.find(text, "(", 0) is .Some(a) && bleedner.text.find(text, ")", a) is .Some(b) {
+        let ps = text[a + 1..b].clone().split(",")
+        if ps.len() == 3 && number(ps[0].trim()) is .Some(x) && number(ps[1].trim()) is .Some(y) && number(ps[2].trim()) is .Some(z) {
+            at = .Some(v(x, y, z))
+            text = "${text[0..a]} POINT ${text[b + 1..text.len()]}"
+        }
+    }
+    for w in text.replace(",", " ").split(" ") {
+        if !w.trim().is_empty() { words.push(w.trim()) }
+    }
+    let last = t.rigs.len() - 1
+    // Times: "at 0.3", "0.1 to 0.4", "until 0.4"; "within" or "by" a distance or a time.
+    let (from, to, span, when) = (0u64, last, false, std.f64.NAN)
+    let (by, within) = (std.f64.NAN, std.f64.NAN)
+    for k in 0..words.len() {
+        let next: Option<f64> = if k + 1 < words.len() { number(words[k + 1]) } else { .None }
+        let w = words[k]
+        if w == "at" && next is .Some(x) { when = x }
+        if (w == "by" || w == "over") && next is .Some(x) { by = x }
+        if (w == "within" || w == "under") && next is .Some(x) { within = x }
+        if w == "until" && next is .Some(x) {
+            to = t.index(x)
+            span = true
+        }
+        if w == "to" && k > 0 && number(words[k - 1]) is .Some(x) && next is .Some(y) {
+            from = t.index(x)
+            to = t.index(y)
+            span = true
+        }
+    }
+    if when > t.secs + 1e-6 {
+        no.why = "the clip ends at ${num(t.secs, 2)} s"
+        no.state = 1
+        return no
+    }
+    if when.is_finite() && !span {
+        from = t.index(when)
+        to = from
+    }
+    if from > to {
+        no.why = "the times are the wrong way round"
+        return no
+    }
+    let has = words.contains("loop") || words.contains("loops")
+    if has {
+        let (gap, name, way) = t.loop_gap()
+        no.state = if gap > t.size * 0.015 { 1 } else { 0 }
+        no.why = if no.state == 1 { "$name ends ${t.far(gap)} off its start ($way)" } else { "" }
+        return no
+    }
+    if words.contains("unchanged") || words.contains("same") {
+        let .Some(o) = old else {
+            no.why = "there is no earlier version to compare with"
+            return no
+        }
+        let found = false
+        for w in words {
+            for n in group(w).split(" ") {
+                let .Some(b) = t.rest.find(n, false) else { continue }
+                let .Some(c) = o.rest.find(n, false) else { continue }
+                found = true
+                let (d, a, z, slid) = t.bone_apart(o, b, c)
+                if a != std.u64.MAX && no.state != 1 {
+                    no.state = 1
+                    no.why = "$n turns by up to ${num(d, 1)} degrees otherwise${if slid > t.size * 1e-7 { " and is moved ${t.far(slid)}" } else { "" }}, ${t.when(a, z)}"
+                }
+            }
+        }
+        if found && no.state != 1 { no.state = 0 }
+        return no
+    }
+    if words.contains("balanced") || words.contains("balance") {
+        no.state = 0
+        for i in from..to + 1 {
+            if t.lean_out(g, i) is .Some(o) && o.len() > t.size * 0.03 && no.state == 0 {
+                no.state = 1
+                no.why = "at ${num(t.at(i), 2)} s the weight is ${t.shift_words(i, o)} of the feet"
+            }
+        }
+        return no
+    }
+    // What follows is about a point of the body.
+    let (who, first) = (std.u64.MAX, 0u64)
+    for k in 0..words.len() {
+        if who == std.u64.MAX && t.named(words[k]).is_some() {
+            who = k
+            first = k
+        }
+    }
+    if who == std.u64.MAX { return no }
+    let (bone, p) = t.named(words[first]) ?? (0u64, bleedner.math.V3.zero())
+    let way: Vec<bleedner.math.V3> = Vec.new()
+    for r in t.rigs { way.push(r.bones[bone].motion.moved(p)) }
+    let pace = speeds(way, t.step)
+    if words.contains("fastest") {
+        let k = 0u64
+        for i in 0..last + 1 { if pace[i] > pace[k] { k = i } }
+        let off = t.at(k) - when
+        if when.is_finite() || span {
+            let slack = if within.is_finite() { within } else { bleedner.math.fmax(1.01 / t.fps, 0.03) }
+            no.state = if span && !when.is_finite() { if k >= from && k <= to { 0 } else { 1 } } else if off.abs() <= slack { 0 } else { 1 }
+            no.why = "fastest at ${num(t.at(k), 2)} s, ${num(pace[k], 1)} ${t.unit}/s"
+        }
+        return no
+    }
+    if words.contains("planted") || words.contains("grounded") {
+        for e in 0..t.ends.len() {
+            if t.ends[e].kind != 1 || t.ends[e].bone != bone { continue }
+            no.state = 0
+            let sum = bleedner.math.V3.zero()
+            for i in from..to + 1 {
+                if no.state == 1 { break }
+                if !g.down[e][i] {
+                    no.state = 1
+                    no.why = "it is ${t.far(g.steps[e][i].h)} up at ${num(t.at(i), 2)} s"
+                    break
+                }
+                if i > from { sum = sum.add(g.steps[e][i].way.sub(g.drift ?? bleedner.math.V3.zero()).mul(t.step)) }
+                if sum.len() > t.size * 0.02 {
+                    no.state = 1
+                    no.why = "it has slid ${t.far(sum.len())} by ${num(t.at(i), 2)} s"
+                }
+            }
+        }
+        return no
+    }
+    if words.contains("still") {
+        no.state = 0
+        for i in from..to + 1 {
+            let d = way[i].sub(way[from]).len()
+            if d > (if within.is_finite() { within } else { t.size * 0.015 }) && no.state == 0 {
+                no.state = 1
+                no.why = "it has moved ${t.far(d)} by ${num(t.at(i), 2)} s"
+            }
+        }
+        return no
+    }
+    if at is .Some(q) {
+        let slack = if within.is_finite() { within } else { t.size * 0.02 }
+        let k = from
+        for i in from..to + 1 { if way[i].sub(q).len() < way[k].sub(q).len() { k = i } }
+        let d = q.sub(way[k])
+        no.state = if d.len() <= slack { 0 } else { 1 }
+        no.why = "${if from == to { "" } else { "nearest " }}at ${num(t.at(k), 2)} s it is ${t.far(d.len())} off: ${spot(way[k], t.digits())}"
+        return no
+    }
+    let sides: Vec<str> = ["above", "below", "behind", "ahead", "left", "right", "before"]
+    for k in first + 1..words.len() {
+        if !sides.contains(words[k]) { continue }
+        let other: Option<(u64, bleedner.math.V3)> = .None
+        for j in k + 1..words.len() { if other.is_none() { other = t.named(words[j]) } }
+        let .Some((b, q)) = other else { return no }
+        let least = if by.is_finite() { by } else { 0.0 }
+        let (best, best_at, all) = (-1e18f64, from, true)
+        for i in from..to + 1 {
+            let d = way[i].sub(t.rigs[i].bones[b].motion.moved(q))
+            let (f, l) = t.facing(i)
+            let x = match words[k] { "above" => d.z, "below" => -d.z, "behind" => -d.dot(f), "left" => d.dot(l), "right" => -d.dot(l), _ => d.dot(f) }
+            all = all && x >= least
+            if x > best {
+                best = x
+                best_at = i
+            }
+        }
+        // For a span at every moment, and without a time at some moment.
+        no.state = if (if span { all } else { best >= least }) { 0 } else { 1 }
+        no.why = "${if best >= 0.0 { t.far(best) } else { "${t.far(-best)} the other way" }}${if from == to { "" } else { " at the most, at ${num(t.at(best_at), 2)} s" }}"
+        return no
+    }
+    no
+}
+
+// ------------------------------------------------------------------ the answer
+
+/// A line of `told` without the speed, which has been told of by then.
+fn placed(l: str) -> str {
+    let k = if l.contains("/s ") { bleedner.text.find(l, "; ", 0) ?? l.len() } else { l.len() }
+    l[0..k].clone()
+}
+
+/// "hand_l, hand_r fastest" of what is the same for several.
+fn together(what: Vec<str>) -> str {
+    let (who, does): (Vec<str>, Vec<str>) = (Vec.new(), Vec.new())
+    for w in what {
+        let k = w.len()
+        for d in [" fast", " stands still", " turns round", " slows down", " as fast", " lands", " leaves the"] {
+            if bleedner.text.find(w, d, 0) is .Some(x) { k = std.num.min(k, x) }
+        }
+        let (n, d) = (w[0..k].clone(), w[k..w.len()].clone())
+        let there = false
+        for i in 0..does.len() {
+            if does[i] == d && !d.is_empty() {
+                who[i].push(", $n")
+                there = true
+            }
+        }
+        if !there {
+            who.push(n)
+            does.push(d)
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    for i in 0..who.len() { out.push("${who[i]}${does[i]}") }
+    std.text.join(out, "; ")
+}
+
+/// Which way a little more turn of each joint moves the point `w`: what to change to get it elsewhere.
+fn Take.how(t: Take, w: str, times: Vec<f64>) -> Result<str, str> {
+    let .Some((bone, p)) = t.named(w) else { return .Err("--how: takes a bone, or tip for that of what a hand holds, not '$w'") }
+    let at = if times.is_empty() {
+        let way: Vec<bleedner.math.V3> = Vec.new()
+        for r in t.rigs { way.push(r.bones[bone].motion.moved(p)) }
+        let (pace, k) = (speeds(way, t.step), 0u64)
+        for i in 0..pace.len() { if pace[i] > pace[k] { k = i } }
+        [k].to_vec()
+    } else {
+        let some: Vec<u64> = Vec.new()
+        for x in times { some.push(t.index(x)) }
+        some
+    }
+    let out = ""
+    for i in at {
+        let r: view bleedner.rig.Rig = t.rigs[i]
+        let q = r.bones[bone].motion.moved(p)
+        out.push("HOW to move $w, at ${num(t.at(i), 2)} s ${spot(q, t.digits())}: where 10 degrees more take it, by p = pose(p, BONE=(x,y,z)) after all else, or added to the x that is there\n")
+        let b = bone
+        let n = 0u64
+        while b < r.bones.len() && n < 7 {
+            let own = r.turned(b)
+            let joint = r.posed(b, 0.0)
+            if q.sub(joint).len() > t.size * 0.01 && t.rest.name(b) != "root" {
+                let parts: Vec<str> = Vec.new()
+                for k in 0..3 {
+                    // pose() turns about the axes of the bone itself, as it is turned by then.
+                    let d = bleedner.rig.Quat.about(own.turn(bleedner.math.AXES[k]), 10.0).turn(q.sub(joint)).add(joint).sub(q)
+                    parts.push("${["(10,0,0)", "(0,10,0)", "(0,0,10)"][k]} ${if d.len() < t.size * 0.006 { "nothing" } else { t.shift_words(i, d) }}")
+                }
+                out.push("  ${t.rest.name(b)}: ${std.text.join(parts, "; ")}\n")
+                n += 1
+            }
+            b = r.bones[b].up
+        }
+    }
+    .Ok(out)
+}
+
+fn Take.told_all(t: Take, old: Option<Take>, src: str, times: Vec<f64>) -> str {
+    let g = t.ground()
+    let troubles = t.troubles(g)
+    troubles.sort_by({ a, b => if a.bad > b.bad { .Less } else if a.bad < b.bad { .Greater } else { .Equal } })
+    let out = "${if t.clip.is_empty() { "the motion" } else { t.clip }}: ${num(t.secs, 2)} s, ${if t.clips { if t.loops { "repeats" } else { "happens once" } } else { "a film" }}; size ${t.far(t.size)} ${t.unit}\n"
+    if !t.note.is_empty() { out.push("${t.note}\n") }
+    if g.drift is .Some(d) { out.push("on the spot: the ground goes by under the feet at ${num(d.len(), 1)} ${t.unit}/s\n") }
+    if old is .Some(o) {
+        out.push("CHANGED since the last version\n")
+        let og = o.ground()
+        for l in changes(t, o, troubles, o.troubles(og)) { out.push("  $l\n") }
+    }
+    let goals = goals_of(src, t.clip)
+    if !goals.is_empty() {
+        out.push("GOALS\n")
+        for x in goals {
+            let j = t.judge(g, old, x)
+            out.push("  ${match j.state { 0 => "holds", 1 => "BROKE", _ => "look yourself" }}: ${j.goal}${if j.why.is_empty() { "" } else { " (${j.why})" }}\n")
+        }
+    }
+    if troubles.is_empty() { out.push("TROUBLES none found\n") } else {
+        out.push("TROUBLES, hints only: fine if meant\n")
+        for i in 0..std.num.min(troubles.len(), 4) { out.push("  ${troubles[i].text}\n") }
+        if troubles.len() > 4 { out.push("  ${troubles.len() - 4} smaller ones\n") }
+    }
+    let all: Vec<Moment> = Vec.new()
+    if times.is_empty() { all = t.moments(g, 7) } else {
+        for x in times { all.push(Moment { i: t.index(x), what: Vec.new(), worth: 1.0 }) }
+    }
+    if old is .Some(o) && times.is_empty() && changes(t, o, Vec.new(), Vec.new()).len() == 1 && changes(t, o, Vec.new(), Vec.new())[0].starts_with("the motion is the same") { return out }
+    let since: Option<u64> = .None
+    let before: Option<Ground> = if old is .Some(o) { .Some(o.ground()) } else { .None }
+    out.push(if old.is_some() && times.is_empty() { "MOMENTS, only what is different now\n" } else { "MOMENTS\n" })
+    let as_was: Vec<str> = Vec.new()
+    for m in all {
+        let lines: Vec<str> = Vec.new()
+        if old is .Some(o) && before is .Some(og) && times.is_empty() {
+            let was = o.told(og, std.num.min(t.same_time(o, m.i).round().to_u64(), o.rigs.len() - 1), .None)
+            for l in t.told(g, m.i, .None) {
+                if !was.any({ w => placed(w) == placed(l) }) { lines.push(l.clone()) }
+            }
+            if lines.is_empty() {
+                as_was.push(num(t.at(m.i), 2))
+                continue
+            }
+        } else { lines = t.told(g, m.i, since) }
+        out.push("  ${num(t.at(m.i), 2)} s${if m.what.is_empty() { "" } else { "  ${together(m.what)}" }}\n")
+        for l in lines { out.push("    $l\n") }
+        since = .Some(m.i)
+    }
+    if !as_was.is_empty() { out.push("  as before at ${std.text.join(as_was, ", ")} s\n") }
+    if g.air && t.ends.any({ e => e.kind == 1 }) { out.push("no foot ever stands, so the ground is not judged\n") }
+    let quiet: Vec<str> = Vec.new()
+    for e in 0..t.ends.len() { if !t.active(e) { quiet.push(t.ends[e].name.clone()) } }
+    if !quiet.is_empty() { out.push("hardly move: ${std.text.join(quiet, ", ")}\n") }
+    out
+}
+
+const HELP: str = "bleedner motion FILE [--clip NAME] [--since OLDFILE] [--times 0,0.3,0.6] [--of PART] [--set name=value] [--how tip]   what a clip does to its skeleton, in words: the moments that matter, troubles, the goals in the script (# goal: hand_r fastest at 0.3) and, with --since, what is different from an older version of the script. --how BONE: which way each joint moves it at --times"
+
+fn words_of(args: Vec<str>) -> Result<str, str> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let a = Ask { home: "", within: "", fonts: bleedner.font.folders(), sets: Vec.new(), clip: "", of: "", fps: 0.0 }
+    let (file, since, place, how) = ("", "", "", "")
+    let times: Vec<f64> = Vec.new()
+    let i = 0u64
+    while i < args.len() {
+        let w = args[i].clone()
+        i += 1
+        if w == "--help" || w == "-h" { return .Ok("$HELP\n") }
+        if !w.starts_with("--") {
+            if !file.is_empty() { return .Err("motion takes one script") }
+            file = w
+            continue
+        }
+        if i >= args.len() { return .Err("$w needs a value") }
+        let x = args[i].clone()
+        i += 1
+        match w {
+            "--clip" => { a.clip = x }
+            "--since" => { since = x }
+            "--of" => { a.of = x }
+            "--how" => { how = x }
+            "--place" => { place = x }
+            "--within" => { a.within = x }
+            "--set" => a.sets.push(x),
+            "--fps" => { a.fps = bleedner.math.clamp(number(x) ?? 0.0, 1.0, 240.0) }
+            "--times" => {
+                for p in x.split(",") {
+                    let .Some(s) = number(p.trim()) else { return .Err("--times takes seconds: --times 0,0.3,0.6") }
+                    if s < 0.0 || times.len() >= 24 { return .Err("--times takes up to 24 moments from 0 on") }
+                    times.push(s)
+                }
+            }
+            _ => return .Err("motion has no $w\n$HELP"),
+        }
+    }
+    if file.is_empty() { return .Err(HELP.clone()) }
+    a.home = if place.is_empty() { if file == "-" { "" } else { file.clone() } } else { place.clone() }
+    let src = bleedner.cli.read_script(file, ["", ""])?
+    let t = Take.of(src, a)?
+    for s in times {
+        if s > t.secs + 1e-6 { return .Err("--times: the clip lasts ${num(t.secs, 2)} s, and has nothing at ${num(s, 2)}") }
+    }
+    if !how.is_empty() { return t.how(how, times) }
+    let old: Option<Take> = .None
+    let why = ""
+    if !since.is_empty() {
+        a.home = if place.is_empty() { since.clone() } else { place }
+        if a.clip.is_empty() { a.clip = t.clip.clone() }
+        match Take.of(bleedner.cli.read_script(since, ["", ""])?, a) {
+            .Ok(o) => { old = .Some(o) }
+            .Err(e) => { why = "no comparison, as the last version does not run: $e\n" }
+        }
+    }
+    .Ok("$why${t.told_all(old, src, times)}")
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match words_of(args) {
+        .Ok(s) => {
+            bleedner.cli.say_s(s)
+            0u8
+        }
+        .Err(e) => {
+            bleedner.cli.complain(e)
+            1u8
+        }
+    }
+}

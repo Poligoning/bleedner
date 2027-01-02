@@ -88,10 +88,25 @@ pub struct Sheet {
 }
 
 /// A part of `bake_all`: with the number of its sheet, by which its UVs go, and what is one value in its material; or as it
-/// was, with `NONE`.
+/// was, with `NONE` and no mesh.
 pub struct Worn {
     pub mesh: bleedner.mesh.Mesh,
     pub sheet: u64,
+}
+
+/// A part for `bake_all`: part `at` of the scene, or its `own` mesh if it is not as it is there, and the most pixels a side that
+/// it may have, 0: by its size.
+pub struct Given {
+    pub at: u64,
+    pub own: Option<bleedner.mesh.Mesh>,
+    pub size: u64,
+}
+
+pub fn Given.mesh(g: Given, sc: bleedner.lang.Scene) -> view bleedner.mesh.Mesh {
+    if g.own is .Some(m) {
+        return m
+    }
+    sc.parts[g.at].1
 }
 
 pub const NONE: u64 = std.u64.MAX
@@ -107,17 +122,17 @@ struct Need {
     anew: bool,
 }
 
-/// All `parts` with the most pixels a side that each may have, 0: by its size. Each gets as many as its pattern needs, or
+/// All `parts` in pictures. Each gets as many as its pattern needs, or
 /// if `exact` just those; copies that look the same are made once, and small ones share sheets. `kept`: where they are
 /// kept from one export to the next.
-pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<(bleedner.mesh.Mesh, u64)>, exact: bool, kept: bleedner.keep.Place) -> (Vec<Worn>, Vec<Sheet>) needs { std.tasks.Tasks, std.sys.Fs } {
+pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<Given>, exact: bool, kept: bleedner.keep.Place) -> (Vec<Worn>, Vec<Sheet>) needs { std.tasks.Tasks, std.sys.Fs } {
     // Which part each is like: the number of a picture, or NONE.
     let w = threads(sc, parts.len())
     let keys: Vec<Vec<u64>> = if w <= 1 {
         let some: Vec<u64> = bleedner.math.room(parts.len())
         let i = 0u64
         while i < parts.len() {
-            let m = parts[i].0
+            let m: view bleedner.mesh.Mesh = parts[i].mesh(sc)
             some.push(if m.faces.is_empty() || !patterned(sc, m.mat.view()) { NONE } else { bleedner.render.like(sc, m) })
             i += 1
         }
@@ -127,7 +142,7 @@ pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<(bleedner.mesh.Mesh, u64)>, 
             let some: Vec<u64> = Vec.new()
             let i = r
             while i < parts.len() {
-                let m = parts[i].0
+                let m: view bleedner.mesh.Mesh = parts[i].mesh(sc)
                 some.push(if m.faces.is_empty() || !patterned(sc, m.mat.view()) { NONE } else { bleedner.render.like(sc, m) })
                 i += w
             }
@@ -143,7 +158,7 @@ pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<(bleedner.mesh.Mesh, u64)>, 
         let old: Option<u64> = if k == 0 || k == NONE { .None } else { seen.lookup(k) }
         if k == NONE {
             which.push(NONE)
-        } else if old is .Some(j) && parts[firsts[j]].1 == parts[i].1 && same_net(parts[firsts[j]].0, parts[i].0) {
+        } else if old is .Some(j) && parts[firsts[j]].size == parts[i].size && same_net(parts[firsts[j]].mesh(sc), parts[i].mesh(sc)) {
             which.push(j)
         } else {
             let j = firsts.len()
@@ -157,8 +172,8 @@ pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<(bleedner.mesh.Mesh, u64)>, 
     }
     let some: Vec<Need> = Vec.new()
     for i in firsts {
-        let p = parts[i]
-        some.push(Need { mesh: p.0.clone(), size: if p.1 == 0 { size_of(sc, p.0) } else { p.1 }, anew: false })
+        let m: view bleedner.mesh.Mesh = parts[i].mesh(sc)
+        some.push(Need { mesh: m.to_owned(), size: if parts[i].size == 0 { size_of(sc, m) } else { parts[i].size }, anew: false })
     }
     let done = bleedner.keep.pictures(sc, some, exact, kept)
     let (spots, plans) = lay(done)
@@ -170,12 +185,12 @@ pub fn bake_all(sc: bleedner.lang.Scene, parts: Vec<(bleedner.mesh.Mesh, u64)>, 
         let placed = false
         if j != NONE {
             if done[j] is .Some(b) {
-                out.push(Worn { mesh: put_on(parts[i].0, b, spots[j], plans), sheet: spots[j].sheet })
+                out.push(Worn { mesh: put_on(parts[i].mesh(sc), b, spots[j], plans), sheet: spots[j].sheet })
                 placed = true
             }
         }
         if !placed {
-            out.push(Worn { mesh: parts[i].0.clone(), sheet: NONE })
+            out.push(Worn { mesh: bleedner.mesh.Mesh.new(), sheet: NONE })
         }
         i += 1
     }
@@ -375,27 +390,19 @@ fn joined(done: Vec<Option<Baked>>, on: Vec<u64>, spots: Vec<Spot>, size: u64, k
             let mt = b.mesh.mat.view()
             let rough = bleedner.export.level(mt.roughness, false)
             let metal = bleedner.export.level(mt.metallic, false)
-            let y = 0u64
-            while y < n {
+            for y in 0..n {
                 let to = ((spots[j].y + y) * size + spots[j].x) * 3
-                let x = 0u64
-                while x < n {
-                    let i = y * n + x
-                    let q: [u8; 3] = if k == 0 {
-                        [b.color[i * 3], b.color[i * 3 + 1], b.color[i * 3 + 2]]
-                    } else if k == 1 {
-                        [b.normal[i * 3], b.normal[i * 3 + 1], b.normal[i * 3 + 2]]
-                    } else if k == 2 {
-                        [255u8, if b.roughness.is_empty() { rough } else { b.roughness[i] }, if b.metalness.is_empty() { metal } else { b.metalness[i] }]
-                    } else {
-                        [b.glow[i * 3], b.glow[i * 3 + 1], b.glow[i * 3 + 2]]
-                    }
-                    px[to + x * 3] = q[0]
-                    px[to + x * 3 + 1] = q[1]
-                    px[to + x * 3 + 2] = q[2]
-                    x += 1
+                let from = y * n
+                if k != 2 {
+                    let all: view Vec<u8> = if k == 0 { b.color } else if k == 1 { b.normal } else { b.glow }
+                    px.copy_from_slice(to, all.view_of(), from * 3, n * 3)
+                    continue
                 }
-                y += 1
+                for x in 0..n {
+                    px[to + x * 3] = 255
+                    px[to + x * 3 + 1] = if b.roughness.is_empty() { rough } else { b.roughness[from + x] }
+                    px[to + x * 3 + 2] = if b.metalness.is_empty() { metal } else { b.metalness[from + x] }
+                }
             }
         }
     }

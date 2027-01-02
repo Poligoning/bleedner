@@ -205,6 +205,8 @@ fn planes(vs: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>) -> Vec<Plane> {
   let (lo, hi) = bleedner.mesh.extent(vs)
   let near = 1e-5 * hi.sub(lo).len()
   let out: Vec<Plane> = []
+  // `off` of each, which few share: what is asked first, close together.
+  let offs: Vec<f64> = []
   let i: u64 = 0
   while i < ts.len() {
     let t = bleedner.mesh.tri_points(vs, ts[i])
@@ -214,7 +216,7 @@ fn planes(vs: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>) -> Vec<Plane> {
       let u = n.mul(0.5 / a)
       let off = u.dot(t[0])
       let j: u64 = 0
-      while j < out.len() && !(out[j].n.dot(u) > 0.999999 && (out[j].off - off).abs() < near) {
+      while j < offs.len() && !((offs[j] - off).abs() < near && out[j].n.dot(u) > 0.999999) {
         j += 1
       }
       if j < out.len() {
@@ -222,6 +224,7 @@ fn planes(vs: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>) -> Vec<Plane> {
         out[j].tris.push(i.to_u32())
       } else if j < 256 {
         out.push(Plane { n: u, off, area: a, tris: [i.to_u32()] })
+        offs.push(off)
       }
     }
     i += 1
@@ -303,10 +306,12 @@ struct Cells {
   volume: f64,
 }
 
+@inline(always)
 fn Cells.n(g: Cells, k: u64) -> u64 {
   g.cut[k].len() - 1
 }
 
+@inline(always)
 fn Cells.at(g: Cells, i: u64, j: u64, k: u64) -> u64 {
   (k * g.n(1) + j) * g.n(0) + i
 }
@@ -401,6 +406,7 @@ fn cells(ps: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, lo: bleedner.math.V3, hi:
   // How often a line up through each column of cells goes into the solid less how often it comes
   // out, at the first cell above.
   let turns: Vec<i32> = bleedner.math.filled(nx * ny * (nz + 1), 0i32)
+  let (xs, ys, zs) = (g.asked(0), g.asked(1), g.asked(2))
   for t in ts {
     let p = bleedner.mesh.tri_points(ps, t)
     let n = bleedner.math.tri_normal(p[0], p[1], p[2])
@@ -409,18 +415,16 @@ fn cells(ps: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, lo: bleedner.math.V3, hi:
     }
     let a = p[0].min(p[1]).min(p[2])
     let b = p[0].max(p[1]).max(p[2])
-    let j: u64 = 0
-    while j < ny {
-      let y = g.cut[1][j] + g.wide(1, j) * ASK[1]
-      let i: u64 = if y < a.y || y > b.y { nx } else { 0 }
-      while i < nx {
-        let x = g.cut[0][i] + g.wide(0, i) * ASK[0]
-        if x >= a.x && x <= b.x && over(p, n.z, x, y) {
+    let first = before(xs, a.x)
+    let j = before(ys, a.y)
+    while j < ny && ys[j] <= b.y {
+      let y = ys[j]
+      let i = first
+      while i < nx && xs[i] <= b.x {
+        let x = xs[i]
+        if over(p, n.z, x, y) {
           let z = p[0].z - ((x - p[0].x) * n.x + (y - p[0].y) * n.y) / n.z
-          let k: u64 = 0
-          while k < nz && g.cut[2][k] + g.wide(2, k) * ASK[2] < z {
-            k += 1
-          }
+          let k = before(zs, z)
           turns[(k * ny + j) * nx + i] += if n.z < 0.0 { 1i32 } else { -1i32 }
         }
         i += 1
@@ -447,6 +451,29 @@ fn cells(ps: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, lo: bleedner.math.V3, hi:
   g.solid = solid
   g.volume = volume
   g
+}
+
+// Where in each cell along `axis` it is asked for the solid. They grow.
+fn Cells.asked(g: Cells, axis: u64) -> Vec<f64> {
+  let out: Vec<f64> = bleedner.math.room(g.n(axis))
+  for i in 0..g.n(axis) {
+    out.push(g.cut[axis][i] + g.wide(axis, i) * ASK[axis])
+  }
+  out
+}
+
+// How many of `line`, which grow, are less than x.
+fn before(line: Vec<f64>, x: f64) -> u64 {
+  let (from, to) = (0u64, line.len())
+  while from < to {
+    let mid = (from + to) / 2
+    if line[mid] < x {
+      from = mid + 1
+    } else {
+      to = mid
+    }
+  }
+  from
 }
 
 // Whether the triangle is over or under (x, y); `up` is the z of its normal.
@@ -884,53 +911,78 @@ fn Sums.fill(mut t: Sums, want: Vec<f64>, cost: Vec<f64>, from: u64) {
   }
 }
 
+// The corners of a box in the order in which their sums are added up: the sides that each is at.
+const CORNERS: [[u64; 3]; 8] = [[3, 4, 5], [0, 4, 5], [3, 1, 5], [0, 1, 5], [3, 4, 2], [0, 4, 2], [3, 1, 2], [0, 1, 2]]
+
+// The box `b` where its gain is known: the place of each corner in `s`, and the sums there.
+@derive(Copy)
+struct Held {
+  b: [u64; 6],
+  at: [u64; 8],
+  v: [simd<f64, 2>; 8],
+}
+
+fn Sums.held(t: Sums, b: [u64; 6]) -> Held {
+  let h = Held { b, at: [0; 8], v: [std.simd.f64x2.splat(0.0); 8] }
+  for c in 0..8 {
+    let q = CORNERS[c]
+    h.at[c] = (b[q[2]] * (t.n[1] + 1) + b[q[1]]) * (t.n[0] + 1) + b[q[0]]
+    h.v[c] = t.s[h.at[c]]
+  }
+  h
+}
+
 // What is wanted in the box less what it costs.
-fn Sums.gain(t: Sums, b: [u64; 6]) -> f64 {
-  let mx = t.n[0] + 1
-  let my = t.n[1] + 1
-  let hi = b[5] * my
-  let lo = b[2] * my
-  let v = t.s[(hi + b[4]) * mx + b[3]] - t.s[(hi + b[4]) * mx + b[0]] - t.s[(hi + b[1]) * mx + b[3]] + t.s[(hi + b[1]) * mx + b[0]]
-    - t.s[(lo + b[4]) * mx + b[3]] + t.s[(lo + b[4]) * mx + b[0]] + t.s[(lo + b[1]) * mx + b[3]] - t.s[(lo + b[1]) * mx + b[0]]
+@inline(always)
+fn Held.gain(h: Held) -> f64 {
+  let v = h.v[0] - h.v[1] - h.v[2] + h.v[3] - h.v[4] + h.v[5] + h.v[6] - h.v[7]
   let two = std.simd.f64x2.to_array(v)
   two[0] - two[1]
+}
+
+// Moves one side of `h` on as long as that may gain. `best` is what the best box so far gains, and `next` that box.
+@inline(always)
+fn Sums.slide(t: Sums, move h: Held, side: u64, now: f64, mut best: f64, mut next: [u64; 6]) {
+  let axis = side % 3
+  let step = if axis == 0 { 1u64 } else if axis == 1 { t.n[0] + 1 } else { (t.n[0] + 1) * (t.n[1] + 1) }
+  let least = now - 0.05 * now.abs()
+  while h.b[side] != if side < 3 { 0 } else { t.n[axis] } {
+    h.b[side] = if side < 3 { h.b[side] - 1 } else { h.b[side] + 1 }
+    // Four corners move, the others stay.
+    for c in 0..8 {
+      if CORNERS[c][axis] == side {
+        h.at[c] = if side < 3 { h.at[c] - step } else { h.at[c] + step }
+        h.v[c] = t.s[h.at[c]]
+      }
+    }
+    let v = h.gain()
+    if v > best + 1e-9 * best.abs() {
+      best = v
+      next = h.b
+    }
+    // On through solid that has a box already, not through open space.
+    if v < least {
+      break
+    }
+  }
 }
 
 // The box from one cell that grew, side by side, as long as that gained. None if it came to one of `seen`, from
 // where it would end as that did: there are far less than 1024 cells on an axis.
 fn grown(sums: Sums, at: [u64; 3], mut seen: Set<u64>) -> Option<([u64; 6], f64)> {
   let b = [at[0], at[1], at[2], at[0] + 1, at[1] + 1, at[2] + 1]
-  let now = sums.gain(b)
+  let now = sums.held(b).gain()
   loop {
     let best = now
     let next = b
-    let side: u64 = 0
-    while side < 6 {
-      let t = b
-      loop {
-        if side < 3 {
-          if t[side] == 0 {
-            break
-          }
-          t[side] -= 1
-        } else {
-          if t[side] == sums.n[side - 3] {
-            break
-          }
-          t[side] += 1
-        }
-        let v = sums.gain(t)
-        if v > best + 1e-9 * best.abs() {
-          best = v
-          next = t
-        }
-        // On through solid that has a box already, not through open space.
-        if v < now - 0.05 * now.abs() {
-          break
-        }
-      }
-      side += 1
-    }
+    let h = sums.held(b)
+    // One by one, so that each is made for its side.
+    sums.slide(h, 0, now, mut best, mut next)
+    sums.slide(h, 1, now, mut best, mut next)
+    sums.slide(h, 2, now, mut best, mut next)
+    sums.slide(h, 3, now, mut best, mut next)
+    sums.slide(h, 4, now, mut best, mut next)
+    sums.slide(h, 5, now, mut best, mut next)
     if best <= now {
       return .Some((b, now))
     }

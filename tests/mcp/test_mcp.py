@@ -64,7 +64,7 @@ class Mcp(unittest.TestCase):
         s.assertEqual((r["resultType"], r["supportedVersions"], r["capabilities"], r["cacheScope"]), ("complete", ["2026-07-28"], {"tools": {}}, "public"))
         s.assertGreaterEqual(r["ttlMs"], 0); s.assertEqual(r["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "bleedner")
         r = v.ask("tools/list")["result"]
-        s.assertEqual([t["name"] for t in r["tools"]], ["guide", "edit", "check", "render", "export", "inspect"]); s.assertIn("ttlMs", r)
+        s.assertEqual([t["name"] for t in r["tools"]], ["guide", "edit", "check", "render", "motion", "export", "inspect"]); s.assertIn("ttlMs", r)
         for t in r["tools"]:
             s.assertEqual((t["inputSchema"]["type"], t["inputSchema"]["additionalProperties"]), ("object", False))
         # Without what each request has to bring, or with a revision that is not known.
@@ -336,12 +336,25 @@ class Mcp(unittest.TestCase):
         bad, t, _ = s.server().call("check", script="x = sum([sum([sum([i*j for i in range(100000)]) for j in range(99999)]) for k in range(50)])\na = box(1)\n"); s.assertTrue(bad); s.assertIn("stopped after 60 s", t); s.assertIn("too slow", t)
 
     def test_schemas_stay_small(s):
-        r = s.server().ask("tools/list")["result"]; s.assertLess(len(json.dumps(r["tools"], separators=(",", ":"))), 6000)
+        r = s.server().ask("tools/list")["result"]; s.assertLess(len(json.dumps(r["tools"], separators=(",", ":"))), 7000)
 
     def test_leaves_nothing_behind(s):
         mine = lambda: {f for f in os.listdir(tempfile.gettempdir()) if f.startswith("bleedner-") and os.stat(tempfile.gettempdir() + "/" + f).st_uid == os.getuid()}
         v = s.server(); was = mine(); v.call("render", script=BOX); v.call("check", script="a = nope()"); s.assertEqual(mine() - was, set())
         r = subprocess.run([BLEEDNER, "mcp", "--port", "1"], capture_output=True, text=True, stdin=subprocess.DEVNULL); s.assertEqual((r.returncode, r.stdout), (1, "")); s.assertIn("--dir", r.stderr)
+
+
+    def test_motion(s):
+        v = s.server(); t = '# goal a: hand_r fastest at 0.5; legs unchanged\nclips(a=1, once=["a"])\nrig = skeleton("biped", 1.7)\np = pose(rig, arm_r=-90*t)\nb = box(1,1,1) | bind(p)\n'
+        write(s.d + "/m.pipe", t); bad, one, _ = v.call("motion", file="m.pipe", clip="a"); s.assertFalse(bad, one); s.assertIn("MOMENTS", one); s.assertNotIn("CHANGED", one); s.assertNotIn(tempfile.gettempdir(), one)
+        write(s.d + "/m.pipe", t.replace("-90", "-120")); bad, two, _ = v.call("motion", file="m.pipe", clip="a"); s.assertFalse(bad, two); s.assertIn("CHANGED", two); s.assertIn("arm_r by up to 30 degrees", two); s.assertIn("holds: legs unchanged", two)
+        s.assertIn("arm_r by up to 30 degrees", v.call("motion", file="m.pipe", clip="a")[1])
+        s.assertFalse(v.call("motion", file="m.pipe", clip="a", times=[0, 0.5])[0])
+        write(s.d + "/old.pipe", t.replace("-90", "-60")); s.assertIn("arm_r by up to 60 degrees", v.call("motion", file="m.pipe", clip="a", since="old.pipe")[1])
+        bad, e, _ = v.call("motion", file="m.pipe", clip="zzz"); s.assertTrue(bad); s.assertIn("there are: a", e)
+        bad, e, _ = v.call("motion", script="p = nope(1)\n" + t.split("\n", 1)[1].replace("p = ", "q = ")); s.assertTrue(bad); s.assertIn("line 1", e); s.assertTrue(v.call("motion", file="m.pipe", since="../x.pipe")[0])
+        bad, h, _ = v.call("motion", file="m.pipe", clip="a", how="hand_r", times=[0.5]); s.assertFalse(bad, h); s.assertIn("forearm_r: (10,0,0)", h)
+        s.assertFalse(v.call("motion", script=t)[0]); s.assertEqual(sorted(os.listdir(s.d)), ["m.pipe", "old.pipe"])
 
 
 if __name__ == "__main__":

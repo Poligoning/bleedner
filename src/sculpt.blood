@@ -77,8 +77,8 @@ pub fn apply(name: str, m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args) -> Res
     let c = Clay { m: m.dup(), twin: twins(m.verts), was: m.verts.clone(), shares, axis: s.axis % 3 }
     if s.split {
         c.split(touches, s.r, s.grain())
-        c.flip(touches, s.r)
-        c.even(touches, s.r)
+        let _ = c.flip(touches, s.r)
+        let _ = c.even(touches, s.r)
     }
     let start = touches[0].at
     c.work(name, mut touches, s)?
@@ -596,16 +596,19 @@ fn Clay.gain(c: Clay, a: u32, b: u32, d: u32, e: u32) -> f64 {
     if level && x.dot(way) > 0.7 && y.dot(way) > 0.7 { -wide } else { 0.0 }
 }
 
-fn Clay.flip(mut c: Clay, touches: Vec<Touch>, r: f64) {
-    let seams = c.seams()
+fn Clay.flip(mut c: Clay, touches: Vec<Touch>, r: f64) -> bool {
+    let seams: Map<u64, (bleedner.math.V3, bleedner.math.V3)> = Map.new()
+    let seams_ready = false
+    let changed = false
     for round in 0..12 {
         let sides: Map<u64, (u32, u32)> = Map.new()
         let all: Vec<u64> = Vec.new()
         for i in 0..c.m.faces.len() {
-            let inside = c.near(c.m.faces[i], touches, r)
-            for k in 0..c.m.faces[i].len() {
-                let (a, b) = (c.m.faces[i][k], c.m.faces[i][(k + 1) % c.m.faces[i].len()])
-                if inside {
+            if c.near(c.m.faces[i], touches, r) {
+                let f: view Vec<u32> = c.m.faces[i]
+                let flen = f.len()
+                for k in 0..flen {
+                    let (a, b) = (f[k], f[(k + 1) % flen])
                     let e = bleedner.math.ekey(a, b)
                     if sides.get_cloned(e) is .Some((one, two)) {
                         sides.insert(e, (one, if two == std.u32.MAX { i.to_u32() } else { one }))
@@ -620,15 +623,21 @@ fn Clay.flip(mut c: Clay, touches: Vec<Touch>, r: f64) {
         let some: Vec<u64> = Vec.new()
         for e in all {
             let (i, j) = sides.get_cloned(e).unwrap_or((0u32, 0u32))
-            if j == std.u32.MAX || i == j || seams.contains(e) || c.m.faces[i.to_u64()].len() != 3 || c.m.faces[j.to_u64()].len() != 3 {
+            if j == std.u32.MAX || i == j || c.m.faces[i.to_u64()].len() != 3 || c.m.faces[j.to_u64()].len() != 3 {
                 continue
             }
             let (a, b, d, o) = c.pair(e, i.to_u64(), j.to_u64())
             if d != o && !sides.contains(bleedner.math.ekey(d, o)) {
                 let g = c.gain(a, b, d, o)
                 if g > 0.0 {
-                    gains.insert(e, g)
-                    some.push(e)
+                    if !seams_ready {
+                        seams = c.seams()
+                        seams_ready = true
+                    }
+                    if !seams.contains(e) {
+                        gains.insert(e, g)
+                        some.push(e)
+                    }
                 }
             }
         }
@@ -656,15 +665,30 @@ fn Clay.flip(mut c: Clay, touches: Vec<Touch>, r: f64) {
                 made.insert(across, true)
                 c.m.faces[i.to_u64()] = [d, o, b].to_vec()
                 c.m.faces[j.to_u64()] = [o, d, a].to_vec()
+                changed = true
             }
         }
         if flips.is_empty() {
             break
         }
     }
+    changed
 }
 
-fn Clay.even(mut c: Clay, touches: Vec<Touch>, r: f64) {
+fn Clay.even(mut c: Clay, touches: Vec<Touch>, r: f64) -> bool {
+    let near: Vec<u64> = Vec.new()
+    let has_slim = false
+    for i in 0..c.m.faces.len() {
+        if c.near(c.m.faces[i], touches, r) {
+            near.push(i)
+            if !has_slim && c.m.faces[i].len() == 3 && c.slim(triple(c.m.faces[i])) {
+                has_slim = true
+            }
+        }
+    }
+    if !has_slim {
+        return false
+    }
     let count = c.m.verts.len()
     let zero = bleedner.math.V3.zero()
     let fixed = bleedner.math.filled(count, false)
@@ -678,10 +702,6 @@ fn Clay.even(mut c: Clay, touches: Vec<Touch>, r: f64) {
             fixed[i] = true
             fixed[k] = true
         }
-    }
-    let near: Vec<u64> = Vec.new()
-    for i in 0..c.m.faces.len() {
-        if c.near(c.m.faces[i], touches, r) { near.push(i) }
     }
     let uses: Map<u64, u32> = Map.new()
     for i in near {
@@ -768,6 +788,7 @@ fn Clay.even(mut c: Clay, touches: Vec<Touch>, r: f64) {
             }
         }
     }
+    true
 }
 
 fn Clay.slim(c: Clay, t: [u32; 3]) -> bool {
@@ -852,8 +873,12 @@ fn Clay.weights(c: Clay, t: Touch, s: Stroke, normals: Vec<bleedner.math.V3>) ->
     let out: Vec<f64> = bleedner.math.filled(count, 0.0)
     let group: Vec<u32> = bleedner.math.iota(count).map { k => k.to_u32() }
     let only = [t].to_vec()
+    let r2 = s.r * s.r
     for i in 0..count {
-        out[i] = strength(c.m.verts[i].to(t.at), s, t)
+        let d2 = c.m.verts[i].sub(t.at).len2()
+        if d2 < r2 {
+            out[i] = strength(d2.sqrt(), s, t)
+        }
     }
     for f in c.m.faces {
         if c.near(f, only, s.r) {
@@ -945,12 +970,21 @@ fn Clay.work(mut c: Clay, name: str, mut touches: Vec<Touch>, s: Stroke) -> Resu
     let steps = std.num.max((s.rate() * STEEPEST / (s.fade(touches[0]) * STEP)).ceil().to_u64(), 1)
     let part = 1.0 / steps.to_f64()
     let room = if s.op == INFLATE { c.room_along(both(weights), normals, s.by.x) } else { Vec.new() }
+    let uv_to: Vec<bleedner.math.V3> = Vec.new()
+    let uv_ts: Vec<[u32; 3]> = Vec.new()
+    let uv_valid = false
+    let has_uv = c.m.mat.view().has_uv()
     for step in 0..steps {
         if step > 0 {
             if s.split && room.is_empty() {
+                let nv0 = c.m.verts.len()
+                let nf0 = c.m.faces.len()
                 c.split(touches, s.r, s.grain() * 1.5)
-                c.flip(touches, s.r)
-                c.even(touches, s.r)
+                let flipped = c.flip(touches, s.r)
+                let evened = c.even(touches, s.r)
+                if c.m.verts.len() != nv0 || c.m.faces.len() != nf0 || flipped || evened {
+                    uv_valid = false
+                }
             }
             normals = c.normals(touches, s.r)
             weights.clear()
@@ -980,7 +1014,26 @@ fn Clay.work(mut c: Clay, name: str, mut touches: Vec<Touch>, s: Stroke) -> Resu
                 moves.push((i.to_u32(), sum.mul(1.0 / all)))
             }
         }
-        c.shift(moves)
+        if has_uv {
+            let uv_skin: Vec<bleedner.math.V3> = Vec.new()
+            if !uv_valid {
+                let (vs, all) = c.m.tri_mesh()
+                bleedner.uv.soup_of(c.m, vs[0..vs.len()], all[0..all.len()], mut uv_skin)
+                uv_to = move vs
+                uv_ts = move all
+                uv_valid = true
+            } else {
+                let look = c.m.mat.view_of_mut()
+                uv_skin = look[0].give_uv()
+            }
+            if !c.shift_cached(moves, mut uv_to, uv_ts, mut uv_skin) {
+                uv_valid = false
+            }
+            let look = c.m.mat.view_of_mut()
+            look[0].take_uv(.None, move uv_skin)
+        } else {
+            c.shift(moves)
+        }
         if s.op == PULL {
             for t in mut touches {
                 t.at = t.at.add(t.by.mul(part))
@@ -1006,25 +1059,81 @@ fn both(weights: Vec<Vec<f64>>) -> Vec<f64> {
     out
 }
 
-fn Clay.shift(mut c: Clay, moves: Vec<(u32, bleedner.math.V3)>) {
-    let skin: Vec<bleedner.math.V3> = Vec.new()
+fn Clay.shift_cached(mut c: Clay, moves: Vec<(u32, bleedner.math.V3)>, mut to: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, mut skin: Vec<bleedner.math.V3>) -> bool {
     let count = c.m.verts.len()
-    let (to, ts) = (Vec.new<bleedner.math.V3>(), Vec.new<[u32; 3]>())
-    if c.m.mat.view().has_uv() {
-        c.m.soup(mut skin)
-        let (vs, all) = c.m.tri_mesh()
-        to = vs
-        ts = all
+    let has_extra = to.len() > count
+    let dirty = bleedner.math.filled(count, false)
+    for (i, _) in moves {
+        dirty[i.to_u64()] = true
+    }
+    // Check if any moved quad/ngon changes triangulation after moving.
+    let q_idx: Vec<u64> = Vec.new()
+    let q_old: Vec<u64> = Vec.new()
+    let keep_valid = !has_extra
+    if keep_valid {
+        let fi = 0u64
+        while fi < c.m.faces.len() {
+            let f: view Vec<u32> = c.m.faces[fi]
+            if f.len() > 3 {
+                let hit = false
+                let fk = 0u64
+                while fk < f.len() {
+                    if dirty[f[fk].to_u64()] {
+                        hit = true
+                        break
+                    }
+                    fk += 1
+                }
+                if hit {
+                    if f.len() == 4 {
+                        q_idx.push(fi)
+                        q_old.push(bleedner.mesh.quad_split(c.m, c.m.faces[fi]))
+                    } else {
+                        keep_valid = false
+                    }
+                }
+            }
+            fi += 1
+        }
+    }
+    if !has_extra {
+        for (i, d) in moves {
+            let k = i.to_u64()
+            let p = c.m.verts[k].add(d)
+            c.m.verts[k] = p
+            to[k] = p
+        }
+        let i = 0u64
+        while i < ts.len() {
+            let t = ts[i]
+            let a = t[0].to_u64()
+            let b = t[1].to_u64()
+            let d = t[2].to_u64()
+            if dirty[a] || dirty[b] || dirty[d] {
+                let base = i * 6
+                skin[base] = to[a]
+                skin[base + 1] = to[b]
+                skin[base + 2] = to[d]
+            }
+            i += 1
+        }
+        if keep_valid {
+            let qi = 0u64
+            while qi < q_idx.len() {
+                if bleedner.mesh.quad_split(c.m, c.m.faces[q_idx[qi]]) != q_old[qi] {
+                    keep_valid = false
+                    break
+                }
+                qi += 1
+            }
+        }
+        return keep_valid
     }
     let by = bleedner.math.filled(to.len(), bleedner.math.V3.zero())
     for (i, d) in moves {
-        c.m.verts[i.to_u64()] = c.m.verts[i.to_u64()].add(d)
-        if !by.is_empty() {
-            by[i.to_u64()] = d
-        }
-    }
-    if skin.is_empty() {
-        return
+        let k = i.to_u64()
+        c.m.verts[k] = c.m.verts[k].add(d)
+        by[k] = d
     }
     let many: Vec<f64> = bleedner.math.filled(to.len(), 0.0)
     for t in ts {
@@ -1040,11 +1149,29 @@ fn Clay.shift(mut c: Clay, moves: Vec<(u32, bleedner.math.V3)>) {
     for i in 0..to.len() {
         to[i] = to[i].add(if many[i] > 0.0 { by[i].mul(1.0 / many[i]) } else { by[i] })
     }
-    for i in 0..ts.len() {
-        for k in 0..3 {
-            skin[i * 6 + k] = to[ts[i][k].to_u64()]
-        }
+    let i = 0u64
+    while i < ts.len() {
+        let t = ts[i]
+        let base = i * 6
+        skin[base] = to[t[0].to_u64()]
+        skin[base + 1] = to[t[1].to_u64()]
+        skin[base + 2] = to[t[2].to_u64()]
+        i += 1
     }
+    false
+}
+
+fn Clay.shift(mut c: Clay, moves: Vec<(u32, bleedner.math.V3)>) {
+    if !c.m.mat.view().has_uv() {
+        for (i, d) in moves {
+            c.m.verts[i.to_u64()] = c.m.verts[i.to_u64()].add(d)
+        }
+        return
+    }
+    let (to, ts) = c.m.tri_mesh()
+    let skin: Vec<bleedner.math.V3> = Vec.new()
+    bleedner.uv.soup_of(c.m, to[0..to.len()], ts[0..ts.len()], mut skin)
+    let _ = c.shift_cached(moves, mut to, ts, mut skin)
     let look = c.m.mat.view_of_mut()
     look[0].take_uv(.None, move skin)
 }
@@ -1134,10 +1261,20 @@ fn Clay.relax(mut c: Clay, w: Vec<f64>, s: Stroke) {
     let whole = c.m.volume()
     let way = if whole < 0.0 { -1.0 } else { 1.0 }
     let least = if rim.contains(true) { -std.f64.INFINITY } else { held(now, touched) * way - MOST_LOST * whole.abs() }
+    let active: Vec<u64> = Vec.new()
+    for i in 0..count {
+        if w[i] > 0.0 {
+            active.push(i)
+        }
+    }
+    let zero = bleedner.math.V3.zero()
+    let sum = bleedner.math.filled(count, zero)
+    let n: Vec<f64> = bleedner.math.filled(count, 0.0)
+    let before = bleedner.math.filled(active.len(), zero)
     for step in 0..steps {
-        let before = now.clone()
-        let sum = bleedner.math.filled(count, bleedner.math.V3.zero())
-        let n: Vec<f64> = bleedner.math.filled(count, 0.0)
+        for ai in 0..active.len() {
+            before[ai] = now[active[ai]]
+        }
         for (a, b, open) in pairs {
             let (i, j) = (a.to_u64(), b.to_u64())
             if open || !rim[i] {
@@ -1149,24 +1286,34 @@ fn Clay.relax(mut c: Clay, w: Vec<f64>, s: Stroke) {
                 n[j] += 1.0
             }
         }
-        for i in 0..count {
+        for i in active {
             let k = c.twin[i].to_u64()
-            if w[i] > 0.0 && n[k] > 0.0 {
+            if n[k] > 0.0 {
                 now[i] = now[i].lerp(sum[k].mul(1.0 / n[k]), part * w[i])
             }
         }
+        for (a, b, _) in pairs {
+            let (i, j) = (a.to_u64(), b.to_u64())
+            sum[i] = zero
+            sum[j] = zero
+            n[i] = 0.0
+            n[j] = 0.0
+        }
         if held(now, touched) * way < least {
             let (low, high) = (0.0f64, 1.0f64)
-            let full = now.clone()
+            let full = bleedner.math.room<bleedner.math.V3>(active.len())
+            for i in active {
+                full.push(now[i])
+            }
             for turn in 0..16 {
                 let mid = (low + high) * 0.5
-                for i in 0..count {
-                    now[i] = before[i].lerp(full[i], mid)
+                for ai in 0..active.len() {
+                    now[active[ai]] = before[ai].lerp(full[ai], mid)
                 }
                 if held(now, touched) * way < least { high = mid } else { low = mid }
             }
-            for i in 0..count {
-                now[i] = before[i].lerp(full[i], low)
+            for ai in 0..active.len() {
+                now[active[ai]] = before[ai].lerp(full[ai], low)
             }
             break
         }
@@ -1264,58 +1411,126 @@ fn room_to(m: bleedner.mesh.Mesh, p: bleedner.math.V3, way: bleedner.math.V3) ->
     least
 }
 
-fn Clay.crosses(c: Clay, deep: f64) -> bool {
-    let shell: Vec<u32> = bleedner.math.iota(c.m.verts.len()).map { k => k.to_u32() }
+fn Clay.shells(c: Clay) -> Vec<u32> {
+    let shell: Vec<u32> = bleedner.math.iota32(c.m.verts.len().to_u32())
     for f in c.m.faces {
+        let f0 = c.twin[f[0].to_u64()].to_u64()
         for v in f {
-            bleedner.mesh.unite(mut shell, c.twin[f[0].to_u64()].to_u64(), c.twin[v.to_u64()].to_u64())
+            bleedner.mesh.unite(mut shell, f0, c.twin[v.to_u64()].to_u64())
         }
     }
     for i in 0..shell.len() {
         shell[i] = bleedner.mesh.find(mut shell, c.twin[i].to_u64()).to_u32()
     }
-    let now = c.crossings(c.m.verts, shell, deep)
+    shell
+}
+
+fn Clay.crosses(c: Clay, deep: f64) -> bool {
+    let count = c.m.verts.len()
+    let vmoved = bleedner.math.room<bool>(count)
+    let any_moved = false
+    for i in 0..count {
+        let mv = c.m.verts[i].x != c.was[i].x || c.m.verts[i].y != c.was[i].y || c.m.verts[i].z != c.was[i].z
+        vmoved.push(mv)
+        any_moved = any_moved || mv
+    }
+    if !any_moved {
+        return false
+    }
+    let shell: Vec<u32> = Vec.new()
+    let now = c.crossings(true, c.m.verts, vmoved, mut shell, deep)
     if now.is_empty() {
         return false
     }
-    let old = c.crossings(c.was, shell, deep)
+    let old = c.crossings(false, c.was, vmoved, mut shell, deep)
     now.any { k => !old.contains(k) }
 }
 
-fn Clay.crossings(c: Clay, verts: Vec<bleedner.math.V3>, shell: Vec<u32>, deep: f64) -> Vec<u32> {
-    let m = bleedner.mesh.Mesh.new()
-    m.verts = verts.clone()
-    m.faces = c.m.faces.clone()
-    let (vs, ts) = m.tri_mesh()
+fn tri_shell(t: [u32; 3], count: u64, shell: Vec<u32>) -> u32 {
+    let own = 0u32
+    for v in t {
+        let i = v.to_u64()
+        if i < count {
+            own = shell[i]
+        }
+    }
+    own
+}
+
+fn Clay.crossings(c: Clay, use_own: bool, verts: Vec<bleedner.math.V3>, vmoved: Vec<bool>, mut shell: Vec<u32>, deep: f64) -> Vec<u32> {
+    let (vs, ts) = if use_own {
+        c.m.tri_mesh()
+    } else {
+        let m = bleedner.mesh.Mesh.new()
+        m.verts = verts.clone()
+        m.faces = c.m.faces.clone()
+        m.tri_mesh()
+    }
     let count = verts.len()
-    let boxes: Vec<(bleedner.math.V3, bleedner.math.V3)> = bleedner.math.room(ts.len())
-    let moved: Vec<bool> = bleedner.math.room(ts.len())
-    let whose: Vec<u32> = bleedner.math.room(ts.len())
-    for t in ts {
-        let corners = bleedner.uv.corners(vs, t)
-        boxes.push(bleedner.csg.tri_box(corners[0], corners[1], corners[2]))
-        let (any, own) = (false, 0u32)
+    let mlo = bleedner.math.V3.splat(1e300)
+    let mhi = bleedner.math.V3.splat(-1e300)
+    let moved_tris: Vec<u32> = Vec.new()
+    let moved = bleedner.math.room<bool>(ts.len())
+    let i = 0u64
+    while i < ts.len() {
+        let t = ts[i]
+        let any = false
         for v in t {
-            let i = v.to_u64()
-            if i < count {
-                any = any || c.m.verts[i].to(c.was[i]) > 0.0
-                own = shell[i]
+            let vi = v.to_u64()
+            if vi < count && vmoved[vi] {
+                any = true
             }
         }
         moved.push(any)
-        whose.push(own)
+        if any {
+            let corners = bleedner.uv.corners(vs, t)
+            let b = bleedner.csg.tri_box(corners[0], corners[1], corners[2])
+            mlo = mlo.min(b.0)
+            mhi = mhi.max(b.1)
+            moved_tris.push(i.to_u32())
+        }
+        i += 1
     }
-    let grid = bleedner.csg.Grid.new(boxes.clone())
+    if moved_tris.is_empty() {
+        return Vec.new()
+    }
+    // Only triangles whose AABB overlaps the bounding box of all moved triangles can intersect one.
+    let cand: Vec<u32> = Vec.new()
+    let cand_boxes: Vec<(bleedner.math.V3, bleedner.math.V3)> = Vec.new()
+    let i = 0u64
+    while i < ts.len() {
+        let corners = bleedner.uv.corners(vs, ts[i])
+        let b = bleedner.csg.tri_box(corners[0], corners[1], corners[2])
+        if bleedner.csg.boxes_overlap(b.0, b.1, mlo, mhi, 0.0) {
+            cand.push(i.to_u32())
+            cand_boxes.push(b)
+        }
+        i += 1
+    }
+    let grid = bleedner.csg.Grid.new(cand_boxes.clone())
     let some: Vec<u32> = Vec.new()
     let out: Vec<u32> = Vec.new()
-    for i in 0..ts.len() {
-        if moved[i] && !out.contains(whose[i]) {
-            grid.query(boxes[i].0, boxes[i].1, 0.0, mut some)
-            for k in some {
-                let j = k.to_u64()
-                if whose[i] == whose[j] && (j > i || !moved[j]) && bleedner.csg.boxes_overlap(boxes[i].0, boxes[i].1, boxes[j].0, boxes[j].1, 0.0) {
-                    if bleedner.math.fmax(c.pierced(vs, ts[i], ts[j]), c.pierced(vs, ts[j], ts[i])) > deep {
-                        out.push(whose[i])
+    for ci in 0..cand.len() {
+        let ti = cand[ci].to_u64()
+        if !moved[ti] {
+            continue
+        }
+        if !shell.is_empty() && out.contains(tri_shell(ts[ti], count, shell)) {
+            continue
+        }
+        let bi = cand_boxes[ci]
+        grid.query(bi.0, bi.1, 0.0, mut some)
+        for k in some {
+            let cj = k.to_u64()
+            let tj = cand[cj].to_u64()
+            if (tj > ti || !moved[tj]) && bleedner.csg.boxes_overlap(bi.0, bi.1, cand_boxes[cj].0, cand_boxes[cj].1, 0.0) {
+                if bleedner.math.fmax(c.pierced(vs, ts[ti], ts[tj]), c.pierced(vs, ts[tj], ts[ti])) > deep {
+                    if shell.is_empty() {
+                        shell = c.shells()
+                    }
+                    let wi = tri_shell(ts[ti], count, shell)
+                    if wi == tri_shell(ts[tj], count, shell) && !out.contains(wi) {
+                        out.push(wi)
                         break
                     }
                 }

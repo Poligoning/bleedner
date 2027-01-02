@@ -185,6 +185,8 @@ pub struct More {
     pub tile: f64,
     /// Those UVs, while the part has others for what bake.blood makes.
     pub under: Vec<bleedner.math.V3>,
+    /// Spatial index over paint() marks, built when prepared for rendering or baking.
+    pub atlas: Option<bleedner.paint.Atlas> = .None,
 }
 
 /// A material over another one. `kind` says where, `much` how much of it there is, 0 to 1, and `size` how large its patches are or how far
@@ -300,6 +302,15 @@ pub fn Material.carry(mut m: Material, by: bleedner.math.Mat) {
                 k.carry(by)
             }
         }
+        m.more = .Some(move x)
+    }
+}
+
+@inline(never)
+pub fn Material.prepare_paint(mut m: Material, imgs: Vec<Img>) {
+    let old: Option<More> = std.mem.replace(mut m.more, .None)
+    if move old is .Some(x) {
+        x.atlas = bleedner.paint.build_atlas(x.over, imgs)
         m.more = .Some(move x)
     }
 }

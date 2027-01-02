@@ -59,6 +59,8 @@ struct Lane { it: bleedner.lang.Interp, sum: bleedner.render.Past }
 
 /// How many lanes there are at most. More hardly help: one waits for the card, one has it, the others run scripts.
 const LANES: u64 = 6
+/// And where the system does not say how much memory is free, as on a Mac and on Windows: a large scene takes some 600 MB for each.
+const BLIND: u64 = 3
 
 /// The most lanes for pictures of `pixels`, if the one that made the first frame took as much memory as this program
 /// has had, less the `extra` that it had for the box round the film. All of them together get a quarter of what is free.
@@ -69,9 +71,15 @@ fn lanes(pixels: u64, shutter: bool, extra: u64) -> u64 needs { std.tasks.Tasks,
     if width < 4 {
         return 1
     }
-    let free = bleedner.cli.memory("/proc/meminfo", "MemAvailable:") / 4
-    let each = std.num.max(std.u64.saturating_sub(bleedner.cli.memory("/proc/self/status", "VmHWM:"), extra), 1)
-    let most = std.num.min(std.num.min(LANES, width / 2), free / each + 1)
+    let avail = bleedner.cli.memory("/proc/meminfo", "MemAvailable:")
+    let cap = if avail > 0 {
+        let free = avail / 4
+        let each = std.num.max(std.u64.saturating_sub(bleedner.cli.memory("/proc/self/status", "VmHWM:"), extra), 1)
+        free / each + 1
+    } else {
+        BLIND
+    }
+    let most = std.num.min(std.num.min(LANES, width / 2), cap)
     if shutter {
         // The sums of a frame's moments stay on the card, up to 80 bytes for a pixel: 1 GB in all.
         most = std.num.min(most, std.num.max((1u64 << 30) / (std.num.max(pixels, 64) * 80), 1))
@@ -86,9 +94,15 @@ fn lanes_cpu(threads: u64, extra: u64) -> u64 needs { std.tasks.Tasks, std.sys.F
     if width < 4 {
         return 1
     }
-    let free = std.num.min(bleedner.cli.memory("/proc/meminfo", "MemAvailable:") / 4, 600000)
-    let each = std.num.max(std.u64.saturating_sub(bleedner.cli.memory("/proc/self/status", "VmHWM:"), extra), 1)
-    std.num.min(std.num.min(std.num.min(LANES, width / 2), threads), free / each + 1)
+    let avail = bleedner.cli.memory("/proc/meminfo", "MemAvailable:")
+    let cap = if avail > 0 {
+        let free = std.num.min(avail / 4, 600000)
+        let each = std.num.max(std.u64.saturating_sub(bleedner.cli.memory("/proc/self/status", "VmHWM:"), extra), 1)
+        free / each + 1
+    } else {
+        BLIND
+    }
+    std.num.min(std.num.min(std.num.min(LANES, width / 2), threads), cap)
 }
 
 /// Makes one frame, and the bytes of its files. If the card fails in it and nobody asked for one (`Gpu.give_up`), the

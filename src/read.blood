@@ -1080,9 +1080,9 @@ fn Gltf.place(g: Gltf, o: u64) -> bleedner.math.Mat {
     at
 }
 
-/// Adds the parts of mesh `k`, by `name` or its own.
+/// Adds the parts of mesh `k`, by `name` or its own, with their pivot at `origin`.
 @inline(never)
-fn Gltf.mesh(g: Gltf, k: u64, name: str, at: bleedner.math.Mat, mut got: Loaded) {
+fn Gltf.mesh(g: Gltf, k: u64, name: str, at: bleedner.math.Mat, origin: Option<bleedner.math.V3>, mut got: Loaded) {
     let j = g.j
     let nm = if name.is_empty() { j.name(k, "name") } else { name.clone() }
     for p in j.list(k, "primitives") {
@@ -1116,6 +1116,9 @@ fn Gltf.mesh(g: Gltf, k: u64, name: str, at: bleedner.math.Mat, mut got: Loaded)
             let mb = m.mat.view_of_mut()
             mb[0].color = mb[0].color.hadamard(mean)
             let _ = got.go(colors.len() * (got.shades.len() - from))
+        }
+        if origin is .Some(o) {
+            m.pivot = .Some(Box.new(bleedner.mesh.Pivot { mode: 1, at: o }))
         }
         got.add(nm, move m)
     }
@@ -1201,6 +1204,14 @@ pub fn gltf(j: Json, files: Vec<(str, Vec<u8>)>, b: [u8], bin: [u8], mut got: Lo
     }
     let g = Gltf { j: j, files: files, bin: bin, at: [if bleedner.uv.byte(b, 0) == 103 { 20 } else { 0 }, b.len() - bin.len()], lists: lists }
     got.bad = j.bad
+    // Files for Roblox are in studs and say so, as glTF itself knows only metres.
+    let studs = bleedner.text.is(j.name(j.get(j.get(0, "asset"), "extras"), "unit"), "stud")
+    if studs {
+        got.unit = "stud"
+    }
+    // Where a node is, is the pivot of its part. At 0 it may just not be said, but in our own files it is.
+    // With a skeleton the bones say where things are.
+    let pivots = j.list(0, "skins").is_empty()
     // The nodes to go through, each with where its parent puts it: those of the scene, then all under
     // them. A node that comes twice is in a circle, or in two places.
     let scene = g.item(5, j.real(0, "scene", 0.0).to_u64())
@@ -1219,7 +1230,9 @@ pub fn gltf(j: Json, files: Vec<(str, Vec<u8>)>, b: [u8], bin: [u8], mut got: Lo
         for n in kids {
             todo.push((g.item(2, j.num(n, -1.0).to_u64()), at))
         }
-        g.mesh(g.item(3, j.int(o, "mesh")), j.name(o, "name"), at, mut got)
+        let p = bleedner.math.v3(at.m[3], -at.m[11], at.m[7])
+        let origin: Option<bleedner.math.V3> = if pivots && (studs || p.len2() > 0.0) { .Some(p) } else { .None }
+        g.mesh(g.item(3, j.int(o, "mesh")), j.name(o, "name"), at, origin, mut got)
         done += 1
     }
 }
@@ -1263,6 +1276,54 @@ fn Gltf.raw(g: Gltf, a0: u64, n: u64) -> Vec<f64> {
         return out
     }
     out.reserve(count * n)
+    if t == 6 && !norm {
+        let pos = from
+        for _ in 0..count {
+            for c in 0..n {
+                out.push(f32_le(b, pos + c * 4))
+            }
+            pos = pos.wrapping_add(step)
+        }
+        return out
+    }
+    if t == 1 {
+        let pos = from
+        if !norm {
+            for _ in 0..count {
+                for c in 0..n {
+                    out.push(b[pos + c].to_f64())
+                }
+                pos = pos.wrapping_add(step)
+            }
+        } else {
+            for _ in 0..count {
+                for c in 0..n {
+                    out.push(b[pos + c].to_f64() / 255.0)
+                }
+                pos = pos.wrapping_add(step)
+            }
+        }
+        return out
+    }
+    if t == 3 {
+        let pos = from
+        if !norm {
+            for _ in 0..count {
+                for c in 0..n {
+                    out.push(std.bytes.load_u16_le(b, pos + c * 2).to_f64())
+                }
+                pos = pos.wrapping_add(step)
+            }
+        } else {
+            for _ in 0..count {
+                for c in 0..n {
+                    out.push(std.bytes.load_u16_le(b, pos + c * 2).to_f64() / 65535.0)
+                }
+                pos = pos.wrapping_add(step)
+            }
+        }
+        return out
+    }
     for i in 0..count {
         for c in 0..n {
             out.push(number(b, from + i * step + c * size, t, false) / top)
@@ -1430,6 +1491,72 @@ fn Gltf.shares(g: Gltf, p: u64, count: u64, skin: Skin, mut out: Skins, mut lost
     if none > 0 { lost.push("points without weights go with the first bone") }
 }
 
+/// Lightweight primitive reader for `Gltf.puppet`: reads positions and triangle indices directly
+/// without allocating a `Vec<u32>` per face or decoding unused UVs.
+@inline(never)
+fn Gltf.puppet_prim(g: Gltf, p0: u64, at: bleedner.math.Mat, from: u32, mut verts: Vec<bleedner.math.V3>, mut tris: Vec<[u32; 3]>, mut got: Loaded) -> (bool, bool) {
+    let j = g.j
+    let of = j.get(p0, "attributes")
+    g.positions(j.int(of, "POSITION"), at, mut verts)
+    let k = j.int(p0, "indices")
+    let ids: Vec<u32> = if k == NO {
+        bleedner.math.iota32(verts.len().to_u32())
+    } else {
+        g.indices(k)
+    }
+    let nverts = verts.len()
+    let mode = j.int(p0, "mode")
+    let flip = at.det() < 0.0
+    let ok = !verts.is_empty() && !ids.is_empty()
+    let ntris: u64 = if mode > 3 && ids.len() >= 3 {
+        if mode != 5 && mode != 6 { ids.len() / 3 } else { ids.len() - 2 }
+    } else {
+        0u64
+    }
+    if !ok || !got.go((nverts + ntris) * 64) {
+        return (false, false)
+    }
+    if ntris > 0 {
+        tris.reserve(ntris)
+        let nv32 = nverts.to_u32()
+        if mode != 5 && mode != 6 {
+            let i = 2u64
+            while i < ids.len() {
+                let a = ids[i - 2]
+                let b = ids[i - 1]
+                let c = ids[i]
+                if a >= nv32 || b >= nv32 || c >= nv32 {
+                    return (false, true)
+                }
+                if flip {
+                    tris.push([a + from, c + from, b + from])
+                } else {
+                    tris.push([a + from, b + from, c + from])
+                }
+                i += 3
+            }
+        } else {
+            let i = 2u64
+            while i < ids.len() {
+                let first = if mode == 6 { 0 } else { i - 2 }
+                let a = ids[first]
+                let b = ids[i - 1]
+                let c = ids[i]
+                if a >= nv32 || b >= nv32 || c >= nv32 {
+                    return (false, true)
+                }
+                if flip != (mode == 5 && i & 1 == 1) {
+                    tris.push([a + from, c + from, b + from])
+                } else {
+                    tris.push([a + from, b + from, c + from])
+                }
+                i += 1
+            }
+        }
+    }
+    (true, false)
+}
+
 @inline(never)
 fn Gltf.puppet(g: Gltf, place: Vec<u64>, order: Vec<u64>, home: Vec<(bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)>, film: bleedner.motion.Film, left: u64, path: str) -> bleedner.motion.Puppet {
     let j = g.j
@@ -1508,23 +1635,23 @@ fn Gltf.puppet(g: Gltf, place: Vec<u64>, order: Vec<u64>, home: Vec<(bleedner.ma
             if on >= n { out.lost.push(bleedner.text.cat3("'", out.nodes[i].name.clone(), "' hangs on no bone and stays where it is")) }
             for p in parts {
                 let from = all.hide.p.len()
-                let mesh = bleedner.mesh.Mesh.new()
+                let pverts: Vec<bleedner.math.V3> = Vec.new()
                 let called: str = if out.nodes[i].name.is_empty() { j.name(m, "name") } else { out.nodes[i].name.clone() }
                 all.hide.parts.push((called, all.hide.t.len(), 0))
-                if !got.go(1 << 10) || !g.primitive(p, world[i], PLAIN, mut mesh) || !got.go((mesh.verts.len() + mesh.faces.len()) * 64) {
+                if !got.go(1 << 10) {
+                    out.bad = ": it asks for far more than is in it"
+                    return out
+                }
+                let (prim_ok, bad_idx) = g.puppet_prim(p, world[i], from.to_u32(), mut pverts, mut all.hide.t, mut got)
+                if bad_idx {
+                    out.bad = ": a face refers to a missing vertex"
+                    return out
+                }
+                if !prim_ok {
                     out.bad = if got.bad { ": it asks for far more than is in it" } else { ": a mesh of it is broken or cut short" }
                     return out
                 }
-                for f in mesh.faces {
-                    for v in f {
-                        if v.to_u64() >= mesh.verts.len() {
-                            out.bad = ": a face refers to a missing vertex"
-                            return out
-                        }
-                    }
-                    all.hide.t.push([f[0] + from.to_u32(), f[1] + from.to_u32(), f[2] + from.to_u32()])
-                }
-                for v in mesh.verts {
+                for v in pverts {
                     if !(v.len2() < 1e24) {
                         out.bad = ": vertex coordinates must be finite numbers"
                         return out
@@ -1533,7 +1660,7 @@ fn Gltf.puppet(g: Gltf, place: Vec<u64>, order: Vec<u64>, home: Vec<(bleedner.ma
                 if skinned {
                     if !j.list(p, "targets").is_empty() { out.lost.push("its shape keys") }
                     let skin: view Skin = skins[j.int(o, "skin")]
-                    g.shares(p, mesh.verts.len(), skin, mut all, mut out.lost, mut out.bad)
+                    g.shares(p, pverts.len(), skin, mut all, mut out.lost, mut out.bad)
                     if !out.bad.is_empty() { return out }
                     let to: Vec<bleedner.math.Mat> = Vec.new()
                     let slot: Vec<u64> = bleedner.math.filled(n, NO)
@@ -1542,25 +1669,25 @@ fn Gltf.puppet(g: Gltf, place: Vec<u64>, order: Vec<u64>, home: Vec<(bleedner.ma
                         slot[skin.joints[k]] = k
                         to.push(if set[skin.joints[k]] is .Some(r) { r.mul(skin.binds[k]).mul(back) } else { bleedner.math.Mat.ident() })
                     }
-                    for v in 0..mesh.verts.len() {
-                        let p = mesh.verts[v]
+                    for v in 0..pverts.len() {
+                        let p = pverts[v]
                         let d = bleedner.math.V3.zero()
+                        let y = bleedner.export.yup(p)
                         for k in all.from[from + v].to_u64()..all.from[from + v + 1].to_u64() {
-                            let y = bleedner.export.yup(p)
                             d = d.add(to[slot[all.of[k].0.to_u64()]].point(y).sub(y).mul(all.of[k].1))
                         }
                         all.off.push(bleedner.motion.zup(d))
                     }
                 } else {
                     let to = if on < n && set[on] is .Some(r) { r.mul(undone(world[on])) } else { bleedner.math.Mat.ident() }
-                    for p in mesh.verts {
+                    for p in pverts {
                         let y = bleedner.export.yup(p)
                         all.off.push(bleedner.motion.zup(to.point(y).sub(y)))
                         all.of.push(((if on < n { on } else { first }).to_u32(), 1.0))
                         all.from.push(all.of.len().to_u32())
                     }
                 }
-                all.hide.p.append_move(std.mem.take(mut mesh.verts))
+                all.hide.p.append_move(move pverts)
             }
         }
     }

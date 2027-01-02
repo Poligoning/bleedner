@@ -70,7 +70,6 @@ fn Mark.normal(k: Mark, n: bleedner.math.V3) -> bleedner.math.V3 {
     bleedner.math.v3(n.dot(y.cross(z)), n.dot(z.cross(x)), n.dot(x.cross(y))).mul(side).norm()
 }
 
-@inline(never)
 pub fn Mark.look(k: Mark, color: bleedner.math.V3, ti: u64, imgs: Vec<bleedner.mesh.Img>, p: bleedner.math.V3, n: bleedner.math.V3, fp: f64) -> (f64, bleedner.math.V3) {
     let q = k.frame.point(p)
     if k.kind == FADE {
@@ -81,13 +80,30 @@ pub fn Mark.look(k: Mark, color: bleedner.math.V3, ti: u64, imgs: Vec<bleedner.m
     if q.x < k.lo.x - soft || q.y < k.lo.y - soft || q.z < k.lo.z - soft || q.x > k.hi.x + soft || q.y > k.hi.y + soft || q.z > k.hi.z + soft {
         return (0.0, color)
     }
-    let nn = k.normal(n)
     if k.kind == SPOT {
         let r = k.wide * 0.5
-        let (d, way) = k.near(q, r + soft)
-        let there = 1.0 - bleedner.mesh.smooth_step(r * (1.0 - k.soft) - soft * 0.5, r + soft * 0.5, d)
+        let reach = r + soft * 0.5
+        let (d, way) = if k.line.len() == 1 {
+            let d2 = q.sub(k.line[0]).len2()
+            if !(d2 < reach * reach) {
+                return (0.0, color)
+            }
+            (d2.sqrt(), k.facing[0])
+        } else {
+            let (dd, ww) = k.near(q, r + soft)
+            if !(dd < reach) {
+                return (0.0, color)
+            }
+            (dd, ww)
+        }
+        let there = 1.0 - bleedner.mesh.smooth_step(r * (1.0 - k.soft) - soft * 0.5, reach, d)
+        if !(there > 0.0) {
+            return (0.0, color)
+        }
+        let nn = k.normal(n)
         return (k.alpha * there * bleedner.mesh.smooth_step(-0.35, -0.15, nn.dot(way)), color)
     }
+    let nn = k.normal(n)
     let seen = k.alpha * bleedner.mesh.smooth_step(0.05, 0.2, nn.z)
     if seen <= 0.0 {
         return (0.0, color)
@@ -472,4 +488,351 @@ pub fn put(mut m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args, mut tex: Vec<st
     let mb = m.mat.view_of_mut()
     mb[0].put_over(bleedner.mesh.Over { mat: move mat, kind: bleedner.mesh.OVER_PAINT, much: 1.0, size: 1.0, marks: move marks })
     .Ok(())
+}
+
+
+/// Spatial grid over a contiguous run of OVER_PAINT layers [from..to) in `More.over`.
+pub struct Run {
+    pub from: u64,
+    pub to: u64,
+    lo: bleedner.math.V3,
+    hi: bleedner.math.V3,
+    inv: bleedner.math.V3,
+    nx: u64,
+    ny: u64,
+    nz: u64,
+    start: Vec<u32>,
+    items: Vec<u64>,
+    always: Vec<u64>,
+}
+
+pub struct Atlas {
+    pub runs: Vec<Run>,
+}
+
+@inline(always)
+fn cell_coord(x: f64, lo: f64, inv: f64, n: u64) -> u64 {
+    let t = (x - lo) * inv
+    if !(t > 0.0) {
+        0u64
+    } else if t >= n.to_f64() {
+        n - 1
+    } else {
+        t.to_u64()
+    }
+}
+
+fn world_box(frame: bleedner.math.Mat, llo: bleedner.math.V3, lhi: bleedner.math.V3, pad: f64) -> Option<(bleedner.math.V3, bleedner.math.V3)> {
+    let det = frame.det()
+    if !(det.abs() > 1e-18) || !det.is_finite() {
+        return .None
+    }
+    let inv = bleedner.read.undone(frame)
+    let check = frame.mul(inv)
+    let err = 0.0
+    for i in 0..12 {
+        let want = if i == 0 || i == 5 || i == 10 { 1.0 } else { 0.0 }
+        err = bleedner.math.fmax(err, (check.m[i] - want).abs())
+    }
+    if !(err < 1e-4) {
+        return .None
+    }
+    let p = bleedner.math.V3.splat(pad)
+    let a = llo.sub(p)
+    let b = lhi.add(p)
+    let wlo = bleedner.math.V3.splat(1e300)
+    let whi = bleedner.math.V3.splat(-1e300)
+    for mask in 0..8u64 {
+        let q = bleedner.math.v3(
+            if (mask & 1) == 0 { a.x } else { b.x },
+            if (mask & 2) == 0 { a.y } else { b.y },
+            if (mask & 4) == 0 { a.z } else { b.z },
+        )
+        let wp = inv.point(q)
+        if !wp.len2().is_finite() {
+            return .None
+        }
+        wlo = wlo.min(wp)
+        whi = whi.max(wp)
+    }
+    .Some((wlo, whi))
+}
+
+fn build_run(overs: Vec<bleedner.mesh.Over>, from: u64, to: u64, imgs: Vec<bleedner.mesh.Img>) -> Run {
+    // Each finite entry is (packed_key, world_lo, world_hi).
+    let entries: Vec<(u64, bleedner.math.V3, bleedner.math.V3)> = Vec.new()
+    let always: Vec<u64> = Vec.new()
+    let glo = bleedner.math.V3.splat(1e300)
+    let ghi = bleedner.math.V3.splat(-1e300)
+    let oi = from
+    while oi < to {
+        let o: view bleedner.mesh.Over = overs[oi]
+        let ti = o.mat.ti[0].to_u64()
+        let mi = 0u64
+        while mi < o.marks.len() {
+            let key = (oi << 32) | mi
+            let k: view Mark = o.marks[mi]
+            if k.kind == FADE {
+                always.push(key)
+            } else if k.kind == SPOT && k.groups.len() > 1 {
+                let reach = bleedner.math.V3.splat(k.wide)
+                let pad = k.wide * 1e-4 + 1e-9
+                let ok = true
+                let sub: Vec<(bleedner.math.V3, bleedner.math.V3)> = bleedner.math.room(k.groups.len())
+                for g in k.groups {
+                    if world_box(k.frame, g.0.sub(reach), g.1.add(reach), pad) is .Some(wb) {
+                        sub.push(wb)
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    for wb in sub {
+                        glo = glo.min(wb.0)
+                        ghi = ghi.max(wb.1)
+                        entries.push((key, wb.0, wb.1))
+                    }
+                } else {
+                    always.push(key)
+                }
+            } else {
+                let max_soft = k.wide * 0.5
+                let pad = k.wide * 1e-4 + 1e-9
+                let ok = true
+                let llo = k.lo.sub(bleedner.math.V3.splat(max_soft))
+                let lhi = k.hi.add(bleedner.math.V3.splat(max_soft))
+                if k.kind == PICTURE {
+                    if ti > 0 && ti <= imgs.len() && imgs[ti - 1].w > 0 {
+                        let high = k.wide * imgs[ti - 1].h.to_f64() / imgs[ti - 1].w.to_f64()
+                        llo.y = -high * 0.5 - max_soft
+                        lhi.y = high * 0.5 + max_soft
+                    } else {
+                        ok = false
+                    }
+                }
+                if ok {
+                    if world_box(k.frame, llo, lhi, pad) is .Some(wb) {
+                        glo = glo.min(wb.0)
+                        ghi = ghi.max(wb.1)
+                        entries.push((key, wb.0, wb.1))
+                    } else {
+                        always.push(key)
+                    }
+                } else {
+                    always.push(key)
+                }
+            }
+            mi += 1
+        }
+        oi += 1
+    }
+    if entries.is_empty() {
+        return Run {
+            from, to,
+            lo: bleedner.math.V3.splat(1.0), hi: bleedner.math.V3.splat(-1.0),
+            inv: bleedner.math.V3.zero(), nx: 0, ny: 0, nz: 0,
+            start: Vec.new(), items: Vec.new(), always,
+        }
+    }
+    let size = ghi.sub(glo).max(bleedner.math.V3.splat(1e-9))
+    let margin = size.mul(1e-5).add(bleedner.math.V3.splat(1e-9))
+    glo = glo.sub(margin)
+    ghi = ghi.add(margin)
+    size = ghi.sub(glo).max(bleedner.math.V3.splat(1e-9))
+    let (nx, ny, nz) = (1u64, 1u64, 1u64)
+    let target = if entries.len() <= 2 { 1u64 } else { std.num.min(entries.len() * 16, 4096u64) }
+    let c = size
+    while nx * ny * nz < target {
+        if c.x >= c.y && c.x >= c.z {
+            nx = nx * 2
+            c.x = c.x * 0.5
+        } else if c.y >= c.z {
+            ny = ny * 2
+            c.y = c.y * 0.5
+        } else {
+            nz = nz * 2
+            c.z = c.z * 0.5
+        }
+    }
+    let total_cells = nx * ny * nz
+    let inv = bleedner.math.v3(nx.to_f64() / size.x, ny.to_f64() / size.y, nz.to_f64() / size.z)
+    let counts = bleedner.math.filled32(total_cells, 0u32)
+    let seen = bleedner.math.filled(total_cells, std.u64.MAX)
+    let use_grid = bleedner.math.filled(entries.len(), true)
+    let ei = 0u64
+    while ei < entries.len() {
+        let (key, wlo, whi) = entries[ei]
+        let x0 = cell_coord(wlo.x, glo.x, inv.x, nx)
+        let x1 = cell_coord(whi.x, glo.x, inv.x, nx)
+        let y0 = cell_coord(wlo.y, glo.y, inv.y, ny)
+        let y1 = cell_coord(whi.y, glo.y, inv.y, ny)
+        let z0 = cell_coord(wlo.z, glo.z, inv.z, nz)
+        let z1 = cell_coord(whi.z, glo.z, inv.z, nz)
+        let span = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1)
+        if span > 128 && span * 4 > total_cells {
+            use_grid[ei] = false
+            if always.is_empty() || always[always.len() - 1] != key {
+                always.push(key)
+            }
+        } else {
+            let z = z0
+            while z <= z1 {
+                let y = y0
+                while y <= y1 {
+                    let row = (z * ny + y) * nx
+                    let x = x0
+                    while x <= x1 {
+                        let cell = row + x
+                        if seen[cell] != key {
+                            seen[cell] = key
+                            counts[cell] += 1u32
+                        }
+                        x += 1
+                    }
+                    y += 1
+                }
+                z += 1
+            }
+        }
+        ei += 1
+    }
+    let start = bleedner.math.room<u32>(total_cells + 1)
+    let sum = 0u32
+    for cnt in counts {
+        start.push(sum)
+        sum += cnt
+    }
+    start.push(sum)
+    let items = bleedner.math.filled(sum.to_u64(), 0u64)
+    let cur = start.clone()
+    for i in 0..total_cells {
+        seen[i] = std.u64.MAX
+    }
+    ei = 0u64
+    while ei < entries.len() {
+        if use_grid[ei] {
+            let (key, wlo, whi) = entries[ei]
+            let x0 = cell_coord(wlo.x, glo.x, inv.x, nx)
+            let x1 = cell_coord(whi.x, glo.x, inv.x, nx)
+            let y0 = cell_coord(wlo.y, glo.y, inv.y, ny)
+            let y1 = cell_coord(whi.y, glo.y, inv.y, ny)
+            let z0 = cell_coord(wlo.z, glo.z, inv.z, nz)
+            let z1 = cell_coord(whi.z, glo.z, inv.z, nz)
+            let z = z0
+            while z <= z1 {
+                let y = y0
+                while y <= y1 {
+                    let row = (z * ny + y) * nx
+                    let x = x0
+                    while x <= x1 {
+                        let cell = row + x
+                        if seen[cell] != key {
+                            seen[cell] = key
+                            let pos = cur[cell].to_u64()
+                            items[pos] = key
+                            cur[cell] += 1u32
+                        }
+                        x += 1
+                    }
+                    y += 1
+                }
+                z += 1
+            }
+        }
+        ei += 1
+    }
+    if !always.is_empty() {
+        bleedner.math.sort_dedup(mut always)
+    }
+    Run { from, to, lo: glo, hi: ghi, inv, nx, ny, nz, start, items, always }
+}
+
+@inline(never)
+pub fn build_atlas(overs: Vec<bleedner.mesh.Over>, imgs: Vec<bleedner.mesh.Img>) -> Option<Atlas> {
+    let runs: Vec<Run> = Vec.new()
+    let i = 0u64
+    while i < overs.len() {
+        if overs[i].kind == bleedner.mesh.OVER_PAINT {
+            let from = i
+            while i < overs.len() && overs[i].kind == bleedner.mesh.OVER_PAINT {
+                i += 1
+            }
+            runs.push(build_run(overs, from, i, imgs))
+        } else {
+            i += 1
+        }
+    }
+    if runs.is_empty() { .None } else { .Some(Atlas { runs }) }
+}
+
+pub fn apply_run(r: Run, overs: Vec<bleedner.mesh.Over>, imgs: Vec<bleedner.mesh.Img>, pw: bleedner.math.V3, n: bleedner.math.V3, fp: f64, mut base: bleedner.math.V3, mut emit: bleedner.math.V3, mut met: f64, mut tr: f64) {
+    let a = 0u64
+    let b = 0u64
+    if r.nx > 0 && pw.x >= r.lo.x && pw.y >= r.lo.y && pw.z >= r.lo.z && pw.x <= r.hi.x && pw.y <= r.hi.y && pw.z <= r.hi.z {
+        let ix = cell_coord(pw.x, r.lo.x, r.inv.x, r.nx)
+        let iy = cell_coord(pw.y, r.lo.y, r.inv.y, r.ny)
+        let iz = cell_coord(pw.z, r.lo.z, r.inv.z, r.nz)
+        let c = (iz * r.ny + iy) * r.nx + ix
+        a = r.start[c].to_u64()
+        b = r.start[c + 1].to_u64()
+    }
+    let an = r.always.len()
+    if a == b && an == 0 {
+        return
+    }
+    let cur_oi = std.u64.MAX
+    let best_k = 0.0f64
+    let best_c = bleedner.math.V3.zero()
+    let ai = 0u64
+    while a < b || ai < an {
+        let key = if ai >= an {
+            let v = r.items[a]
+            a += 1
+            v
+        } else if a >= b {
+            let v = r.always[ai]
+            ai += 1
+            v
+        } else {
+            let va = r.items[a]
+            let vb = r.always[ai]
+            if va < vb {
+                a += 1
+                va
+            } else if vb < va {
+                ai += 1
+                vb
+            } else {
+                a += 1
+                ai += 1
+                va
+            }
+        }
+        let oi = key >> 32
+        let mi = key & 0xffff_ffff
+        if oi != cur_oi {
+            if cur_oi != std.u64.MAX && best_k > 0.0 {
+                base = base.lerp(best_c, best_k)
+                emit = emit.mul(1.0 - best_k)
+                met = met * (1.0 - best_k)
+                tr = tr * (1.0 - best_k)
+            }
+            cur_oi = oi
+            best_k = 0.0
+            best_c = overs[oi].mat.color
+        }
+        let o: view bleedner.mesh.Over = overs[oi]
+        let (much, color) = o.marks[mi].look(o.mat.color, o.mat.ti[0].to_u64(), imgs, pw, n, fp)
+        if much > best_k {
+            best_k = much
+            best_c = color
+        }
+    }
+    if cur_oi != std.u64.MAX && best_k > 0.0 {
+        base = base.lerp(best_c, best_k)
+        emit = emit.mul(1.0 - best_k)
+        met = met * (1.0 - best_k)
+        tr = tr * (1.0 - best_k)
+    }
 }

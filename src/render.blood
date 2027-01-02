@@ -4358,21 +4358,31 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
         }
     }
     let card = sum.card
-    let film = (!card || rs.fast || sum.keep) && (rs.frames > 1.0 || !(last && moment == 0))
+    let motion = rs.frames > 1.0 || !(last && moment == 0)
+    let film = (!card || rs.fast || sum.keep) && (sum.keep || motion)
     let made = std.mem.replace(mut sum.made, .None) ?? Made.new()
-    let first = made.meet(parts, film, sc, unit)
+    let first = made.meet(parts, film, !motion, sc, unit)
     // What is only drawn needs no tree, but how far off the parts are for splats is looked up in one.
     let tree = if rs.fast && sc.splats.is_empty() && sum.painted <= 0.0 { 0u64 } else { threads }
-    let lo = bleedner.math.V3.splat(1e300)
-    let hi = bleedner.math.V3.splat(-1e300)
+    let lo = if first == 0 { bleedner.math.V3.splat(1e300) } else if first == 1 { made.still_lo } else { made.lo }
+    let hi = if first == 0 { bleedner.math.V3.splat(-1e300) } else if first == 1 { made.still_hi } else { made.hi }
     // Those that stand still, then those that move.
-    for pass in first..(if film { 2u64 } else { 1u64 }) {
-        made.fill(parts, pass, film, sc, unit, mut lo, mut hi)
+    let end_pass = if film { 2u64 } else { 1u64 }
+    for pass in first..end_pass {
+        made.fill(parts, pass, motion, sc, unit, mut lo, mut hi)
         // A card has a tree of its own. This one is then just for measuring the light and for a photo's focus.
         if !card || !sc.splats.is_empty() || sum.painted > 0.0 || (rs.photo && sc.camera.focus <= 0.0 && rs.frames <= 1.0) || (held.gain <= 0.0 && rs.meter && (rs.tonemap <= 2 || rs.tonemap >= 6)) {
             made.bvh.build_on(made.still[2], false, tree, solid(made.mats))
         }
         made.settle(pass)
+        if pass == 0 {
+            made.still_lo = lo
+            made.still_hi = hi
+        }
+    }
+    if first < end_pass {
+        made.lo = lo
+        made.hi = hi
     }
     let mats = made.looks(film)
     differ(mut mats, made.like, made.bvh.rank)
@@ -4558,7 +4568,7 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
         rims: made.rims,
         imgs: sc.images,
         clear: rs.transparent,
-        film,
+        film: motion,
         part: false,
         hair: was,
         air: air0,
@@ -4620,7 +4630,7 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
             .Err(e) => return card_failed(e)
         }
     }
-    let rows0 = if rs.fast && !card { draw(ctx, cam, w, h, lo, hi, threads, mut sum.shades, if film { made.number } else { 0 }) } else { Vec.new() }
+    let rows0 = if rs.fast && !card { draw(ctx, cam, w, h, lo, hi, threads, mut sum.shades, if film { made.number } else { 0 }, if film { made.still_number } else { 0 }, if film { made.still[2] } else { 0 }, if film { made.still[4] } else { 0 }) } else { Vec.new() }
     let rows = rows0
     if !rs.meter || (rs.tonemap > 2 && rs.tonemap < 6) {
         held.gain = 1.0
@@ -5549,6 +5559,8 @@ pub struct Made {
     keys: Vec<u64>,
     /// When the triangles and their records were last made, in ns: as long as it is the same, so are they.
     number: u64,
+    /// When the parts that stand still were last made, in ns.
+    still_number: u64,
     still: [u64; 7],
     bvh: Bvh,
     mats: Vec<bleedner.mesh.Material>,
@@ -5560,17 +5572,21 @@ pub struct Made {
     /// The strands, and a number for where they are seen from, 0 if they are of this picture only.
     hair: Bvh,
     sight: u64,
+    still_lo: bleedner.math.V3,
+    still_hi: bleedner.math.V3,
+    lo: bleedner.math.V3,
+    hi: bleedner.math.V3,
 }
 
 @inline(never)
 fn Made.new() -> Made {
-    Made { keys: Vec.new<u64>(), number: 0, still: [0u64; 7], bvh: Bvh.none(), mats: Vec.new<bleedner.mesh.Material>(), tex: Vec.new<(bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3)>(), edges: Vec.new<bleedner.math.V3>(), rims: Rims.new(), like: Vec.new<u64>(), own: Vec.new<u64>(), hair: Bvh.none(), sight: 0 }
+    Made { keys: Vec.new<u64>(), number: 0, still_number: 0, still: [0u64; 7], bvh: Bvh.none(), mats: Vec.new<bleedner.mesh.Material>(), tex: Vec.new<(bleedner.math.V3, f64, bleedner.math.V3, bleedner.math.V3)>(), edges: Vec.new<bleedner.math.V3>(), rims: Rims.new(), like: Vec.new<u64>(), own: Vec.new<u64>(), hair: Bvh.none(), sight: 0, still_lo: bleedner.math.V3.splat(1e300), still_hi: bleedner.math.V3.splat(-1e300), lo: bleedner.math.V3.splat(1e300), hi: bleedner.math.V3.splat(-1e300) }
 }
 
 /// Finds which `parts` are as they were, if they are of a film, and takes out the rest. Gives what is to be made: 0 for all,
 /// 1 for those that move, 2 for nothing.
 @inline(never)
-fn Made.meet(mut a: Made, parts: Vec<bleedner.mesh.Mesh>, film: bool, sc: bleedner.lang.Scene, unit: f64) -> u64 {
+fn Made.meet(mut a: Made, parts: Vec<bleedner.mesh.Mesh>, film: bool, allow_bound: bool, sc: bleedner.lang.Scene, unit: f64) -> u64 {
     let first = 2u64
     if a.keys.len() != parts.len() || parts.is_empty() || !film {
         a.keys = bleedner.math.filled(parts.len(), 0u64)
@@ -5579,7 +5595,7 @@ fn Made.meet(mut a: Made, parts: Vec<bleedner.mesh.Mesh>, film: bool, sc: bleedn
     if film {
         let i = 0u64
         while i < parts.len() {
-            let now = part_shape(parts[i], sc, unit)
+            let now = part_shape_in(parts[i], sc, unit, allow_bound)
             let k = a.keys[i]
             if now == 0 || now != (k >> 1 << 1) {
                 // It is new, or it moves from now on.
@@ -5599,6 +5615,9 @@ fn Made.meet(mut a: Made, parts: Vec<bleedner.mesh.Mesh>, film: bool, sc: bleedn
 /// Adds those of the `parts` that stand still, or those that move in place of what was there, but their tree.
 fn Made.fill(mut a: Made, parts: Vec<bleedner.mesh.Mesh>, pass: u64, film: bool, sc: bleedner.lang.Scene, unit: f64, mut lo: bleedner.math.V3, mut hi: bleedner.math.V3) needs { std.tasks.Tasks } {
     a.number = std.num.max(std.perf.now_ns(), a.number + 1)
+    if pass == 0 {
+        a.still_number = a.number
+    }
     a.bvh.wides.truncate(a.still[0])
     a.bvh.quads.truncate(a.still[1])
     a.bvh.tris.truncate(a.still[2])
@@ -5687,6 +5706,9 @@ fn Made.add(mut a: Made, m: bleedner.mesh.Mesh, film: bool, sc: bleedner.lang.Sc
     comb(mut mt, plo, phi, eb)
     // Each piece gets a copy of it.
     mt.lighten()
+    if mt.has_paint() {
+        mt.prepare_paint(sc.images)
+    }
     let at = (plo.add(phi).mul(0.5), (phi.z - plo.z) * 0.5, bleedner.math.AXES[0], bleedner.math.AXES[2])
     if bent {
         pieces(m, vs, sh.idx, flat, 0u64, mut a.bvh.attrs, from, mt, at, unit, mut a.mats, mut a.tex, mut a.like)
@@ -5766,12 +5788,20 @@ fn stir(h: u64, x: u64) -> u64 {
 /// A new field of a material goes here too.
 @inline(never)
 fn part_shape(p: bleedner.mesh.Mesh, sc: bleedner.lang.Scene, unit: f64) -> u64 {
+    part_shape_in(p, sc, unit, false)
+}
+
+fn part_shape_in(p: bleedner.mesh.Mesh, sc: bleedner.lang.Scene, unit: f64, allow_bound: bool) -> u64 {
     let m = p.mat.view()
-    if m.bound() {
-        return 0
+    let bind_h = 0u64
+    if m.more is .Some(x) && x.bind is .Some(b) {
+        if !allow_bound {
+            return 0
+        }
+        bind_h = stir(b.key, b.mark)
     }
     let mode = (if sc.render.photo { 2u64 } else { 0u64 }) | (if sc.render.fast { 1u64 } else { 0u64 })
-    let h = bleedner.rig.mark(p.verts, bleedner.rig.mix(mode, bleedner.math.v3(unit, sc.render.round, 0.0)))
+    let h = stir(bleedner.rig.mark(p.verts, bleedner.rig.mix(mode, bleedner.math.v3(unit, sc.render.round, 0.0))), bind_h)
     for f in p.faces {
         for i in f {
             h = stir(h, i.to_u64())

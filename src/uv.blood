@@ -7,23 +7,24 @@
 
 namespace bleedner.uv
 
-@inline(never)
+@inline(always)
 priv fn get(x: [bleedner.math.V3], i: u64) -> bleedner.math.V3 {
     if i < x.len() { x[i] } else { bleedner.math.V3.zero() }
 }
 
 /// Three vectors from `x[i]` on.
-@inline(never)
+@inline(always)
 pub fn three(x: [bleedner.math.V3], i: u64) -> [bleedner.math.V3; 3] {
     [get(x, i), get(x, i + 1), get(x, i + 2)]
 }
 
 /// The corners of triangle `c`.
-@inline(never)
+@inline(always)
 pub fn corners(vs: [bleedner.math.V3], c: [u32; 3]) -> [bleedner.math.V3; 3] {
     [get(vs, c[0].to_u64()), get(vs, c[1].to_u64()), get(vs, c[2].to_u64())]
 }
 
+@inline(always)
 priv fn three_more(mut out: Vec<bleedner.math.V3>, p: [bleedner.math.V3; 3]) {
     out.push(p[0]);
     out.push(p[1]);
@@ -78,21 +79,36 @@ pub fn bleedner.mesh.Mesh.drape(mut m: bleedner.mesh.Mesh, b: Option<bleedner.ri
     mb[0].take_uv(b, move out)
 }
 
-/// Adds the part's triangles to `out` as `More::uv` has them.
+/// Adds the triangles `(vs, ts)` of `m` to `out` as `More::uv` has them.
 @inline(never)
-pub fn bleedner.mesh.Mesh.soup(m: bleedner.mesh.Mesh, mut out: Vec<bleedner.math.V3>) {
+pub fn soup_of(m: bleedner.mesh.Mesh, vs: [bleedner.math.V3], ts: [[u32; 3]], mut out: Vec<bleedner.math.V3>) {
     let none: Vec<bleedner.math.V3> = Vec.new()
     let s = bleedner.mesh.Material.uv_or(m.mat.view(), none)
-    let (vs, ts) = m.tri_mesh()
+    out.reserve(ts.len() * 6)
     let near = Near { s: s, g: bleedner.csg.Grid.new(Vec.new()), eps: 0.0 }
+    let slen = near.s.len()
+    let zero = bleedner.math.V3.zero()
     // Most triangles are the ones the UVs came on, in the same order; others are searched for.
     let j: u64 = 0
     let ci: u64 = 0
     while ci < ts.len() {
         let c: [u32; 3] = ts[ci]
         let at = out.len()
-        three_more(mut out, corners(vs, c))
-        if near.s.is_empty() || same(near.s, j, out, at) {
+        let p0 = get(vs, c[0].to_u64())
+        let p1 = get(vs, c[1].to_u64())
+        let p2 = get(vs, c[2].to_u64())
+        out.push(p0)
+        out.push(p1)
+        out.push(p2)
+        if slen == 0 {
+            out.push(zero)
+            out.push(zero)
+            out.push(zero)
+        } else if j + 5 < slen && vec_same(near.s[j], p0) && vec_same(near.s[j + 1], p1) && vec_same(near.s[j + 2], p2) {
+            out.push(near.s[j + 3])
+            out.push(near.s[j + 4])
+            out.push(near.s[j + 5])
+        } else if same(near.s, j, out, at) {
             three_more(mut out, three(near.s, j + 3))
         } else {
             j = near.look(at, mut out)
@@ -102,21 +118,29 @@ pub fn bleedner.mesh.Mesh.soup(m: bleedner.mesh.Mesh, mut out: Vec<bleedner.math
     }
 }
 
+/// Adds the part's triangles to `out` as `More::uv` has them.
+@inline(never)
+pub fn bleedner.mesh.Mesh.soup(m: bleedner.mesh.Mesh, mut out: Vec<bleedner.math.V3>) {
+    let (vs, ts) = m.tri_mesh()
+    soup_of(m, vs[0..vs.len()], ts[0..ts.len()], mut out)
+}
+
 /// The (u, v, 1) of each corner of each of the part's triangles, zero where it has none; empty for
 /// a part without UVs.
 @inline(never)
 pub fn bleedner.mesh.Mesh.uvs(m: bleedner.mesh.Mesh) -> Vec<bleedner.math.V3> {
+    if !bleedner.mesh.Material.has_uv(m.mat.view()) {
+        return Vec.new()
+    }
     let all: Vec<bleedner.math.V3> = Vec.new()
-    let out: Vec<bleedner.math.V3> = Vec.new()
-    if bleedner.mesh.Material.has_uv(m.mat.view()) {
-        m.soup(mut all)
-        let i: u64 = 0
-        while i < all.len() {
-            if i % 6 > 2 {
-                out.push(all[i])
-            }
-            i += 1
-        }
+    m.soup(mut all)
+    let out: Vec<bleedner.math.V3> = bleedner.math.room(all.len() / 2)
+    let i: u64 = 0
+    while i + 5 < all.len() {
+        out.push(all[i + 3])
+        out.push(all[i + 4])
+        out.push(all[i + 5])
+        i += 6
     }
     out
 }

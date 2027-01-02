@@ -2,7 +2,7 @@
 
 namespace bleedner.cli
 
-pub const VERSION: str = "1.3.1"
+pub const VERSION: str = "1.4.0"
 /// TODO: the address of the repository, once there is one. `version` prints it if it is not empty.
 const PROJECT_URL: str = ""
 
@@ -263,7 +263,7 @@ fn usage() -> str {
         .Some(i) => i,
         .None => cli.len(),
     }
-    bleedner.text.cat3("bleedner: 3D modeling and path tracing from a script; `bleedner spec` gives the language.", cli[4..n].clone(), "\nbleedner view [--cpu|--device N] script   a window that shows the script and follows its changes   bleedner devices [--check]   the graphics cards   bleedner cache [--clear]   the pictures kept from --roblox\nbleedner eval --roblox [--budget N] --out f.glb script   a file for Roblox Studio, with about N triangles at most; `bleedner spec roblox` has the other options\nbleedner sync [--port N] script   shows the model in Roblox Studio and follows its changes, with the plugin in studio/\nbleedner mcp [--dir DIR]   a server by which AI programs write, check, look at and export models   --view iso|front|back|left|right|top   a picture from that side   --views front,right,back,iso   several in one picture, each of --size\n   --focus NAME[,NAME]   the picture close up on these parts or groups   --only NAME[,NAME]   a picture of these alone   --collision   with the boxes that --roblox would write\n   --clip NAME [--times 0,0.3,0.6]   the clip at these seconds side by side, or at 6 even steps\nbleedner eval --tally [--budget N] script   the triangles of each part as --roblox would write them, without a file")
+    bleedner.text.cat3("bleedner: 3D modeling and path tracing from a script; `bleedner spec` gives the language.", cli[4..n].clone(), "\nbleedner view [--cpu|--device N] script   a window that shows the script and follows its changes   bleedner devices [--check]   the graphics cards   bleedner cache [--clear]   the pictures kept from --roblox\nbleedner eval --roblox [--budget N] --out f.glb script   a file for Roblox Studio, with about N triangles at most; `bleedner spec roblox` has the other options\nbleedner sync [--port N] script   shows the model in Roblox Studio and follows its changes, with the plugin in studio/\nbleedner mcp [--dir DIR]   a server by which AI programs write, check, look at and export models   --view iso|front|back|left|right|top   a picture from that side   --views front,right,back,iso   several in one picture, each of --size\n   --focus NAME[,NAME]   the picture close up on these parts or groups   --only NAME[,NAME]   a picture of these alone   --collision   with the boxes that --roblox would write\n   --clip NAME [--times 0,0.3,0.6]   the clip at these seconds side by side, or at 6 even steps\nbleedner motion --clip NAME [--since OLDFILE] [--times 0,0.3] script   what the clip does to its skeleton, in words, and what is different from an older version of the script\nbleedner eval --tally [--budget N] script   the triangles of each part as --roblox would write them, without a file")
 }
 
 fn parse_opts(args: Vec<str>, start: u64) -> Result<Opts, str> needs { bleedner.gpu.Gpu } {
@@ -1509,6 +1509,8 @@ fn picture(mut it: bleedner.lang.Interp, src: str, o: Opts, k: u64, n: u64, fps:
     // `load_images` adds the picture of the sky to the names, also where there is none.
     let names = it.scene.tex.len()
     let all = bleedner.render.Image { w: 0, h: 0, rgb: Vec.new(), a: Vec.new(), stats: "" }
+    let was_keep = sum.keep
+    sum.keep = true
     for i in 0..o.sides.len() {
         let one = o.clone()
         one.side = .Some(o.sides[i])
@@ -1536,6 +1538,7 @@ fn picture(mut it: bleedner.lang.Interp, src: str, o: Opts, k: u64, n: u64, fps:
         beside(mut all, img, i % across * img.w, i / across * img.h, SIDES[o.sides[i]])
         bleedner.text.put4(mut all.stats, if i == 0 { "" } else { "\n" }, SIDES[o.sides[i]].clone(), ": ", img.stats.clone())
     }
+    sum.keep = was_keep
     .Ok(all)
 }
 
@@ -1875,6 +1878,10 @@ fn sheet(mut it: bleedner.lang.Interp, src: str, o: Opts, fps: u64, mut sum: ble
     let all = bleedner.render.Image { w: w * across, h: h * down, rgb: bleedner.math.filled(w * across * h * down * 3, 40u8), a: Vec.new(), stats: "" }
     let one = o.clone()
     let cell = 0u64
+    let was_keep = sum.keep
+    if many > 1 {
+        sum.keep = true
+    }
     for side in sides {
         if side is .Some(k) {
             for sc in mut scenes {
@@ -1927,6 +1934,7 @@ fn sheet(mut it: bleedner.lang.Interp, src: str, o: Opts, fps: u64, mut sum: ble
             cell += 1
         }
     }
+    sum.keep = was_keep
     if o.look.times.is_empty() {
         std.mem.swap(mut it.scene, mut scenes[0])
     } else {
@@ -3166,6 +3174,18 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
             while back < held.len() {
                 std.mem.swap(mut it.scene.parts[all[back]].1, mut held[back])
                 back += 1
+            }
+            // What Roblox does not take is not written, so that nobody has to find it in a list of warnings.
+            if o.strict && !made.2.is_empty() {
+                return .Err(bleedner.text.cat2(std.text.join(made.2, "\n"), " (written all the same: --no-strict)"))
+            }
+            for x in made.2 {
+                it.scene.warn.push(x.clone())
+            }
+            for f in it.assets {
+                if f.unit == "stud" && bleedner.export.unit_mm(it.scene.units) != 280.0 && !o.roblox.studs {
+                    it.scene.warn.push(bleedner.text.cat5("roblox: ", f.path.clone(), " is in studs and the script in ", it.scene.units.clone(), ", so its size comes out wrong: put units(\"stud\") at the top"))
+                }
             }
             let beside = bleedner.roblox.beside(path)
             write_file(beside, [std.bytes.of_str(made.1)])?
@@ -4421,6 +4441,8 @@ fn real_main(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.Gpu, std.ta
             }
         }
         evaluate(args, command)
+    } else if command == "motion" {
+        bleedner.sheet.command(args)
     } else if command == "devices" && args.len() > 2 {
         if args[2] != "--check" || args.len() > 4 {
             return .Err("devices takes nothing, or --check and the number of a card")

@@ -13,6 +13,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net,
                 bleedner.view.run(args[1..args.len()].to_vec())
             } else if args.len() > 0 && args[0] == "sync" {
                 bleedner.sync.run(args[1..args.len()].to_vec())
+            } else if args.len() > 0 && args[0] == "motion" && !args.contains("--out") {
+                bleedner.feel.run(args[1..args.len()].to_vec())
             } else {
                 bleedner.cli.run()
             }

@@ -4215,20 +4215,28 @@ fn cut(pl: Plane, move p: Poly, mut front: Vec<Poly>, mut back: Vec<Poly>, eps: 
 /// `boxes` are those of `all`, and `edges` keeps the planes along the edges of each, once needed.
 fn split_local(move p: Poly, others: Vec<u64>, all: [(Poly, u64)], boxes: Vec<(bleedner.math.V3, bleedner.math.V3)>, mut edges: Vec<Vec<Plane>>, eps: f64, seps: f64) -> Vec<Poly> {
     p.tag = ON_NONE
-    // Each fragment with its box and the place of the one after it; a fragment's pieces take
-    // its place in the chain. One without corners is gone.
+    // A tree: each fragment with its box and, once it is cut, the places of its pieces, so that
+    // a face far from all of them passes them by. One without corners is gone.
     let pb = poly_box(p)
-    let frags: Vec<(Poly, (bleedner.math.V3, bleedner.math.V3), u64)> = [(p, pb, std.u64.MAX)]
+    let frags: Vec<(Poly, (bleedner.math.V3, bleedner.math.V3), (u64, u64))> = [(p, pb, (0, 0))]
+    let todo: Vec<u64> = Vec.new()
     for qi in others {
         let q = all[qi].0
         let pl = Plane { n: q.n, w: q.w }
         let qb = boxes[qi]
-        let at = 0u64
-        while at != std.u64.MAX {
-            let i = at
+        todo.push(0)
+        while todo.try_pop() is .Some(i) {
             let fb = frags[i].1
-            let more = frags[i].2
-            at = more
+            let (from, to) = frags[i].2
+            if from != to {
+                // Wider than for a piece: rounding can put one just outside the box it was cut from.
+                if boxes_overlap(fb.0, fb.1, qb.0, qb.1, eps * 2.0) {
+                    for j in from..to {
+                        todo.push(j)
+                    }
+                }
+                continue
+            }
             // Only fragments that actually cross q are cut by its plane.
             if !may_cross(frags[i].0, fb, q, qb, eps) || frags[i].0.v.is_empty() {
                 continue
@@ -4291,32 +4299,32 @@ fn split_local(move p: Poly, others: Vec<u64>, all: [(Poly, u64)], boxes: Vec<(b
                 cut(pl, f, mut next, mut bk, seps)
                 pour(bk, mut next)
             }
-            let last = i
-            let first = true
+            let lone = next.len() == 1
+            let from = frags.len()
             for g in move next {
                 let gb = poly_box(g)
-                if first {
+                if lone {
                     frags[i].0 = g
                     frags[i].1 = gb
-                    frags[i].2 = at
-                    first = false
                 } else {
-                    let j = frags.len()
-                    frags.push((g, gb, at))
-                    frags[last].2 = j
-                    last = j
+                    frags.push((g, gb, (0, 0)))
                 }
             }
+            frags[i].2 = (from, frags.len())
         }
     }
     let out: Vec<Poly> = bleedner.math.room(frags.len())
-    let at = 0u64
-    while at != std.u64.MAX {
-        let next_at = frags[at].2
-        if !frags[at].0.v.is_empty() {
-            out.push(std.mem.replace(mut frags[at].0, Poly { v: Vec.new(), n: bleedner.math.V3.zero(), w: 0.0, id: 0, tag: 0 }))
+    todo.push(0)
+    while todo.try_pop() is .Some(i) {
+        let (from, to) = frags[i].2
+        let j = to
+        while j > from {
+            j -= 1
+            todo.push(j)
         }
-        at = next_at
+        if !frags[i].0.v.is_empty() {
+            out.push(std.mem.replace(mut frags[i].0, Poly { v: Vec.new(), n: bleedner.math.V3.zero(), w: 0.0, id: 0, tag: 0 }))
+        }
     }
     out
 }
@@ -4641,11 +4649,26 @@ fn pt_in_convex(c: bleedner.math.V3, v: Vec<bleedner.math.V3>, n: bleedner.math.
     true
 }
 
+/// pt_in_convex with no tolerance: then only the side of each edge matters, not how far.
+@inline(never)
+fn pt_within(c: bleedner.math.V3, v: Vec<bleedner.math.V3>, n: bleedner.math.V3) -> bool {
+    let i = 0u64
+    while i < v.len() {
+        let a = v[i]
+        let b = v[if i + 1 < v.len() { i + 1 } else { 0 }]
+        if b.sub(a).cross(n).dot(c.sub(a)) > 0.0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 @inline(never)
 fn face_kept(c: bleedner.math.V3, caps: Vec<u64>, all: [(Poly, u64)], np: bleedner.math.V3, keep_same: bool, keep_opp: bool, ray: RayGrid, keep_outside: bool, eps: f64) -> bool {
     for ci in caps {
         let q = all[ci].0
-        if pt_in_convex(c, q.v, q.n, 0.0) {
+        if pt_within(c, q.v, q.n) {
             return if q.n.dot(np) > 0.0 { keep_same } else { keep_opp }
         }
     }

@@ -1760,6 +1760,9 @@ pub struct Interp {
     /// Set while only the poses of bound parts count, for the clips of a GLB: then the statement for a part
     /// that need not be bent for it (see `unread`) sets `still`.
     pub posing: bool,
+    /// Whether to keep the last pose that a variable held, for a script whose skeleton moves no part.
+    pub watch: bool,
+    pub pose: Value,
     /// What `rest_of` gives for the parts that a skeleton bends in the first frame.
     pub steady: Vec<u64>,
     still: bool,
@@ -1827,9 +1830,21 @@ pub struct Interp {
     pub errors: Vec<str>,
     /// The files that what comes after the first error asks for, as in `missing_assets`.
     pub sought: Vec<(str, u64)>,
-    brought: (u64, Vec<str>),
+    brought: (u64, Vec<str>), brought_still: Vec<bool>, brought_marks: Vec<(u64, u64, u64, u64)>, for_bind: bool,
     looks: bool,
     torn: Vec<(u64, str)>,
+    /// For `bleedner motion`: 1 if bind(), body() and person() only note the pose they get in `felt`, 2 if they also do their work.
+    pub feeling: u64,
+    pub felt: Felt,
+}
+
+/// The poses that a run gave to bind(), body() and person(): each once, and for each call the statement it is in, the
+/// place of its pose, the bones it names and the part as it was given.
+pub struct Felt {
+    pub rigs: Vec<bleedner.rig.Rig>,
+    pub calls: Vec<(u64, u64, Vec<str>, Option<bleedner.mesh.Mesh>)>,
+    /// Where reach() fell short: the line, the bone, by how much, and where the bone is then.
+    pub short: Vec<(u64, str, f64, bleedner.math.V3)>,
 }
 
 /// What a call of skeleton() gave.
@@ -3457,7 +3472,7 @@ pub fn once(mut warn: Vec<str>, w: str) {
 }
 @inline(never)
 pub fn Interp.new() -> Interp  {
-    Interp { scene: Scene.new(), vars: Vec.new(), funcs: Vec.new(), depth: 0, eval_depth: 0, line: 0, loose: .None, err_at: .None, strict: true, assets: Vec.new(), missing_assets: Vec.new(), kits: Vec.new(), home: "", file: 0, hosts: Vec.new(), ties: Vec.new(), owners: Map.new(), units_of: Vec.new(), time: [(0.0), (1.0), (30.0)], binds: Vec.new(), mold: bleedner.people.Mold.new(), people: Vec.new(), held: Held.new(), moves: Vec.new(), moves_prog: Vec.new(), defs: [1, 1], bones: Vec.new(), texts: Vec.new(), moving: false, done: Vec.new(), give: "", swings: Vec.new(), drops: Vec.new(), fell: Vec.new(), person: 0, ways: Vec.new(), world: .None, marks: Map.new(), tops: Map.new(), scan: false, mark: 0, pick: 0, posing: false, steady: Vec.new(), still: false, quiet: Vec.new(), rested: false, clip: 0, again: 0, asked: .None, push: bleedner.math.V3.zero(), inst: false, keep: false, set: 0, kept: Vec.new(), kept_at: Vec.new(), owed: Vec.new(), named: "", more: false, timed: false, moved: Set.new(), read: "", uses: Map.new(), stmt: 0, all: false, shifts: false, frame: (std.u64.MAX, 0), inner: false, every: false, errors: Vec.new(), sought: Vec.new(), brought: (0, Vec.new()), looks: false, torn: Vec.new() }
+    Interp { scene: Scene.new(), vars: Vec.new(), funcs: Vec.new(), depth: 0, eval_depth: 0, line: 0, loose: .None, err_at: .None, strict: true, assets: Vec.new(), missing_assets: Vec.new(), kits: Vec.new(), home: "", file: 0, hosts: Vec.new(), ties: Vec.new(), owners: Map.new(), units_of: Vec.new(), time: [(0.0), (1.0), (30.0)], binds: Vec.new(), mold: bleedner.people.Mold.new(), people: Vec.new(), held: Held.new(), moves: Vec.new(), moves_prog: Vec.new(), defs: [1, 1], bones: Vec.new(), texts: Vec.new(), moving: false, done: Vec.new(), give: "", swings: Vec.new(), drops: Vec.new(), fell: Vec.new(), person: 0, ways: Vec.new(), world: .None, marks: Map.new(), tops: Map.new(), scan: false, mark: 0, pick: 0, posing: false, watch: false, pose: Value.None, steady: Vec.new(), still: false, quiet: Vec.new(), rested: false, clip: 0, again: 0, asked: .None, push: bleedner.math.V3.zero(), inst: false, keep: false, set: 0, kept: Vec.new(), kept_at: Vec.new(), owed: Vec.new(), named: "", more: false, timed: false, moved: Set.new(), read: "", uses: Map.new(), stmt: 0, all: false, shifts: false, frame: (std.u64.MAX, 0), inner: false, every: false, errors: Vec.new(), sought: Vec.new(), brought: (0, Vec.new()), looks: false, brought_still: Vec.new(), brought_marks: Vec.new(), for_bind: false, torn: Vec.new(), feeling: 0, felt: Felt { rigs: Vec.new(), calls: Vec.new(), short: Vec.new() } }
 }
 
 /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -3469,7 +3484,9 @@ pub fn Interp.reset(mut interp: Interp)  {
     std.mem.swap(mut interp.kits, mut old.kits);
     std.mem.swap(mut interp.ties, mut old.ties);
     std.mem.swap(mut interp.binds, mut old.binds);
+    std.mem.swap(mut interp.mold, mut old.mold);
     std.mem.swap(mut interp.people, mut old.people);
+    std.mem.swap(mut interp.brought_marks, mut old.brought_marks);
     std.mem.swap(mut interp.swings, mut old.swings);
     std.mem.swap(mut interp.world, mut old.world);
     std.mem.swap(mut interp.moves, mut old.moves);
@@ -3482,17 +3499,33 @@ pub fn Interp.reset(mut interp: Interp)  {
     interp.renew();
     interp.pick = old.pick;
     interp.posing = old.posing;
+    interp.watch = old.watch;
     std.mem.swap(mut interp.steady, mut old.steady);
     std.mem.swap(mut interp.quiet, mut old.quiet);
     interp.held = old.held;
     interp.every = old.every;
+    interp.feeling = old.feeling;
 }
 
 /// Forgets the variables, which hold a copy of each part, once the script has run.
 @inline(never)
 pub fn Interp.forget(mut interp: Interp) {
+    if interp.watch { interp.note_pose(); }
     interp.vars.clear();
     interp.tops.clear();
+}
+
+/// Keeps the pose that the last variable with a skeleton has.
+@inline(never)
+fn Interp.note_pose(mut interp: Interp) {
+    let i = interp.vars.len();
+    while i > 0 {
+        i -= 1;
+        if interp.vars[i].1 is Value.Rig(r) {
+            interp.pose = Value.Rig(Box.new(r.get()));
+            return;
+        }
+    }
 }
 
 /// To be called when `funcs` changes.
@@ -5435,7 +5468,7 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
                     }
                 } else if args.len() == 2 {
                     let mk = fast_math2(name);
-                    if mk != 255u8 {
+                    if mk != 255u8 && (mk < 3u8 || !interp.is_look(name)) {
                         let more = std.mem.replace(mut interp.more, false);
                         let v0 = match args[0] { Expr.Num(x) => Value.Num(x), _ => interp.eval(prog, args[0])? };
                         let v1 = match args[1] { Expr.Num(y) => Value.Num(y), _ => interp.eval(prog, args[1])? };
@@ -5451,7 +5484,11 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
                                 return .Ok(Value.Num(bleedner.elementary.powf(x, y)));
                             } else {
                                 interp.more = false;
-                                return .Ok(Value.Num(bleedner.elementary.atan2(x, y)));
+                                return .Ok(Value.Num(match mk {
+                                    3u8 => if y < x { y } else { x },
+                                    4u8 => if y > x { y } else { x },
+                                    _ => bleedner.elementary.atan2(x, y),
+                                }));
                             }
                         }
                         let pos: Vec<Value> = bleedner.math.room(2);
@@ -5460,6 +5497,17 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
                         return interp.finish_call(prog, name, args, at, pos, Vec.new(), Vec.new());
                     }
                 }
+            }
+            if fidx == std.u64.MAX && args.len() == 1 && kwargs.len() == 1 && !star && bleedner.text.is(name, "rand") && bleedner.text.is(kwargs[0].0, "seed") && !interp.is_look(name) {
+                let more = std.mem.replace(mut interp.more, false);
+                let i = interp.eval(prog, args[0])?;
+                let seed = interp.eval(prog, kwargs[0].2)?;
+                interp.more = more;
+                if i is Value.Num(x) && seed is Value.Num(y) && x == x.floor() && y == y.floor() && std.num.max(x.abs(), y.abs()) <= 4294967296.0 {
+                    interp.more = false;
+                    return .Ok(Value.Num(rand(x, y)));
+                }
+                return interp.finish_call(prog, name, args, at, bleedner.math.one(i), bleedner.math.one((kwargs[0].0.clone(), kwargs[0].1.clone(), seed)), Vec.new());
             }
             if fidx == std.u64.MAX && args.len() == 2 && kwargs.is_empty() && bleedner.text.same(name, "bone") && interp.place_of_bone(args) is .Some(p) {
                 return .Ok(v3val(p));
@@ -5470,17 +5518,22 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
             let pos = bleedner.math.room(args.len());
             let owed: Vec<(bleedner.csg.Op, Vec<bleedner.mesh.Mesh>, u64)> = Vec.new();
             let ai: u64 = 0;
-            if interp.still && fidx == std.u64.MAX && args.len() > 0 && bleedner.text.same(name, "bind") && (interp.rested || interp.rests(args[0])) {
+            let bind_head = fidx == std.u64.MAX && args.len() > 0 && bleedner.text.same(name, "bind") && interp.posing && !interp.moving;
+            if interp.still && bind_head && (interp.rested || interp.rests(args[0])) {
                 interp.rested = true;
                 pos.push(mesh_val(bleedner.mesh.Mesh.new()));
                 ai = 1;
             }
             while ai < args.len() {
+                let prev_fb = if ai == 0 && bind_head { std.mem.replace(mut interp.for_bind, true) } else { false };
                 if star && args[ai] is Expr.Call(_, xs, _, _) && is_spread(args[ai]) {
-                    let v = interp.eval(prog, xs[0])?;
-                    if interp.spread(args[ai], v, mut pos) is .Err(m) { return interp.call_err(args, at, m); }
+                    let v = interp.eval(prog, xs[0]);
+                    if ai == 0 && bind_head { interp.for_bind = prev_fb; }
+                    if interp.spread(args[ai], v?, mut pos) is .Err(m) { return interp.call_err(args, at, m); }
                 } else {
-                    pos.push(match args[ai] { Expr.Num(x) => Value.Num(x), _ => interp.eval(prog, args[ai])? });
+                    let ev: Result<Value, str> = match args[ai] { Expr.Num(x) => .Ok(Value.Num(x)), _ => interp.eval(prog, args[ai]) };
+                    if ai == 0 && bind_head { interp.for_bind = prev_fb; }
+                    pos.push(ev?);
                 }
                 // What the first one leaves to do waits for the others.
                 if ai == 0 {
@@ -5665,6 +5718,11 @@ fn Interp.place_of_bone(mut interp: Interp, args: Vec<Expr>) -> Option<bleedner.
     .Some(p)
 }
 
+/// Whether `name` is a variable that may hold a look.
+fn Interp.is_look(interp: Interp, name: str) -> bool {
+    interp.looks && interp.var_at(name) != std.u64.MAX
+}
+
 const LOOKERS: str = "mat material color shader over";
 
 @inline(never)
@@ -5832,8 +5890,19 @@ fn fast_math2(name: str) -> u8 {
     let n = name.len();
     if n == 4 && bleedner.text.is(name, "rand") { return 0u8; }
     if n == 3 && bleedner.text.is(name, "pow") { return 1u8; }
+    if n == 3 && bleedner.text.is(name, "min") { return 3u8; }
+    if n == 3 && bleedner.text.is(name, "max") { return 4u8; }
     if n == 5 && bleedner.text.is(name, "atan2") { return 2u8; }
     255u8
+}
+
+/// Whether a function of the script has a parameter of just this name: then it is meant, and not one that the name stands for
+/// elsewhere, as r does for a width.
+fn owns_name(params: Vec<(str, Option<Expr>)>, name: str) -> bool {
+    for p in params {
+        if bleedner.text.same(p.0, name) { return true; }
+    }
+    false
 }
 
 /// Stack-allocated user-function call for up to 8 positional and 8 keyword arguments.
@@ -5889,7 +5958,7 @@ fn Interp.call_user_fast(mut interp: Interp, prog: Vec<Stmt>, idx: u64, name: st
                 if !kwargs.is_empty() {
                     let j: u64 = 0;
                     while j < kwargs.len() {
-                        if bleedner.text.same(kwargs[j].0, pname) || (kwargs[j].1.len() > pname.len() && bleedner.text.among(pname, kwargs[j].1)) {
+                        if bleedner.text.same(kwargs[j].0, pname) || (kwargs[j].1.len() > pname.len() && bleedner.text.among(pname, kwargs[j].1) && !owns_name(params, kwargs[j].0)) {
                             used_kw |= 1u64 << j.to_u32();
                             if i < args.len() { twice = bleedner.text.st(pname); }
                             got = .Some(std.mem.replace(mut kw_vals[j], Value.None));
@@ -6407,7 +6476,7 @@ fn Interp.call_user(mut interp: Interp, prog: Vec<Stmt>, idx: u64, mut a: Args) 
                 if !a.kw.is_empty() {
                     let j: u64 = 0;
                     while j < a.kw.len() {
-                        if bleedner.text.same(a.kw[j].0, pname) || (a.kw[j].1.len() > pname.len() && bleedner.text.among(pname, a.kw[j].1)) {
+                        if bleedner.text.same(a.kw[j].0, pname) || (a.kw[j].1.len() > pname.len() && bleedner.text.among(pname, a.kw[j].1) && !owns_name(params, a.kw[j].0)) {
                             a.used = a.used | (1u64 << (j & 63).to_u32());
                             if i < a.pos.len() {
                                 a.twice = bleedner.text.st(pname);
@@ -6464,6 +6533,8 @@ fn Interp.call(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> R
     if e.is_empty() { v } else { .Err(e) }
 }
 
+const BUILDERS: str = "move rot scale mat join cut add";
+
 @inline(never)
 fn Interp.call_in(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Result<Value, str> needs { std.tasks.Tasks } {
     let i = 0;
@@ -6476,16 +6547,19 @@ fn Interp.call_in(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -
         }
         i += 1;
     }
-    // Math.
-    if (math_fn(name, mut a)?) is .Some(v) {
-        return .Ok(v);
+    // What parts are mostly put together with is in none of the lists that follow, nor in that of math_fn.
+    let on_part = a.pos.len() > 0 && value_is_mesh(a.pos[0]);
+    if !(on_part && pick(name, BUILDERS) != std.u64.MAX) {
+        // Math.
+        if (math_fn(name, mut a)?) is .Some(v) {
+            return .Ok(v);
+        }
     }
-    // Primitives.
     a.diameters();
-    // What parts are mostly put together with is in none of the lists that follow.
-    if pick(name, "move rot scale mat join cut add") != std.u64.MAX {
+    if pick(name, BUILDERS) != std.u64.MAX {
         return interp.op(prog, name, mut a);
     }
+    // Primitives.
     let line = interp.line;
     if (primitive(name, mut a, interp.assets, mut interp.missing_assets, line, interp.strict, mut interp.scene.warn, mut interp.scene.tex)?) is .Some(m) {
         interp.timed = interp.timed || m.mat.view().gl > 0;
@@ -6596,12 +6670,18 @@ fn Interp.faces_in(mut interp: Interp, mut a: Args, m: bleedner.mesh.Mesh, then:
 /// Skeletons: skeleton, pose, reach, bone and bind. An unknown name gives None.
 @inline(never)
 fn Interp.rig_op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Result<Option<Value>, str> needs { std.tasks.Tasks } {
-    let k = match pick(name, "skeleton pose reach bone bind cycle follow clips jiggle motion layer look morph body person") {
+    if interp.feeling > 0 && !interp.moving && bleedner.text.among(name, "bind body person") {
+        let v = interp.feel(name, mut a)?;
+        // On a line of its own it binds what load() brought, and gives nothing.
+        if interp.feeling == 1 && interp.stmt < prog.len() && prog[interp.stmt] is Stmt.Expr(_, _) { return .Ok(.Some(Value.None)); }
+        if interp.feeling == 1 { return .Ok(.Some(v)); }
+    }
+    let k = match pick(name, "skeleton pose reach bone bind cycle follow clips jiggle motion layer look morph body person hold") {
          0 => 0,
          1 => 1,
          2 => 2,
          3 => 3,
-         4 => return ok_some(interp.bind(mut a)),
+         4 => return ok_some(interp.bind(prog, mut a)),
          5 => 4,
          6 => return ok_some(follow(mut a)),
          7 => return ok_some(interp.clips(mut a)),
@@ -6612,6 +6692,7 @@ fn Interp.rig_op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) ->
          12 => return ok_some(interp.morph(mut a)),
          13 => return ok_some(interp.body(mut a)),
          14 => return ok_some(interp.person(prog, mut a)),
+         15 => return ok_some(interp.hold(prog, mut a)),
         _ => return .Ok(.None),
     };
     // Moved out of the call: a skeleton is some kilobytes, and the motions of cycle() do this all the time.
@@ -6624,6 +6705,38 @@ fn Interp.rig_op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) ->
     };
     let nv = interp.rig_do(prog, k, v, mut a)?;
     .Ok(.Some(nv))
+}
+
+/// Notes the pose that a call of bind(), body() or person() got, and gives a small part in place of its own.
+@inline(never)
+fn Interp.feel(mut interp: Interp, name: str, mut a: Args) -> Result<Value, str> {
+    let bind = name == "bind";
+    let r = match rig_of(a.get(if bind { 1 } else { 0 }, "rig").unwrap_or(Value.None)) {
+        .Some(r) => r,
+        .None => return if interp.missing_assets.is_empty() { .Err(bad_arg(name, "rig", "a skeleton or a pose of it: part | bind(pose(rig, ...))", "")) } else { .Ok(Value.None) },
+    };
+    let bones: Vec<str> = Vec.new();
+    if bind {
+        for w in items_or(a.get(2, "bones")) { bones.push(word(w)); }
+    }
+    a.used = std.u64.MAX;
+    a.npos = a.pos.len();
+    let part: Option<bleedner.mesh.Mesh> = if bind && a.pos.len() > 0 && a.pos[0] is Value.Mesh(m, _) { .Some(m.get()) } else { .None };
+    let at = 0u64;
+    while at < interp.felt.rigs.len() && !interp.felt.rigs[at].same_pose(r) { at += 1; }
+    if at == interp.felt.rigs.len() { interp.felt.rigs.push(r); }
+    interp.felt.calls.push((interp.stmt, at, bones, part));
+    if name == "person" { return .Ok(Value.None); }
+    let m = bleedner.mesh.Mesh.new();
+    m.verts = [bleedner.math.V3.zero(), bleedner.math.vf(0.01, 0.0, 0.0), bleedner.math.vf(0.0, 0.01, 0.0), bleedner.math.vf(0.0, 0.0, 0.01)];
+    for f in [[0u32, 2, 1], [0u32, 1, 3], [0u32, 3, 2], [1u32, 2, 3]] { m.tri(f[0], f[1], f[2]); }
+    .Ok(mesh_val(m))
+}
+
+/// The value of a variable of the script, after a run.
+pub fn Interp.held_by(interp: Interp, name: str) -> Value {
+    let i = interp.var_at(name);
+    if i == std.u64.MAX { Value.None } else { interp.vars[i].1.clone() }
 }
 
 /// The bit of `missing_assets` that asks for the movement in a file, beside the line.
@@ -7217,6 +7330,10 @@ fn Interp.rig_do(mut interp: Interp, prog: Vec<Stmt>, k: u64, move v: Value, mut
         if !d.is_finite() {
             return .Err(bleedner.text.cat3("reach: takes a pose, a bone with two above it (foot_l has shin_l and thigh_l) and a point, not '", r.name(i), "'"));
         }
+        if d > 1e-6 && interp.feeling > 0 && !interp.moving {
+            let _ = r.settle(0);
+            interp.felt.short.push((interp.line, r.name(i), d, r.posed(i, 0.0)));
+        }
         if d > 1e-6 {
             interp.note(bleedner.text.cat5("reach: ", r.name(i), " is ", bleedner.text.fixed(d, 3), " short of its target"));
         }
@@ -7699,9 +7816,39 @@ fn pointed(mut m: bleedner.mesh.Mesh) {
     }
 }
 
+/// hold(part, pose, hand="r"): a part made with its grip at the origin, its long end up and its edge to the front, in the fist of
+/// a biped; or `hand` is the name of another bone, as the jaw of a dragon.
+@inline(never)
+fn Interp.hold(mut interp: Interp, prog: Vec<Stmt>, mut a: Args) -> Result<Value, str> {
+    interp.timed = true;
+    let r = match a.get(1, "rig") { .Some(Value.Rig(b)) => b.get(), _ => return if interp.missing_assets.is_empty() { .Err(bad_arg("hold", "rig", "a pose: sword | hold(p, \"r\")", "")) } else { .Ok(Value.None) } };
+    let hand = a.word(2, "hand", "r");
+    let bone = if hand == "r" || hand == "l" { bleedner.text.cat2("hand_", hand) } else { hand };
+    let b = r.get(bone_at(r, "hold", bone)?);
+    let first = if a.pos.len() > 0 { a.pos[0].clone() } else { Value.None };
+    // `bleedner motion` leaves out the part where only the pose is asked for.
+    if interp.feeling != 1 || first is Value.Mesh(_, _) {
+        let m = a.base("part")?;
+        m.transform(bleedner.math.Mat.euler_deg(bleedner.math.v3(90.0, 0.0, 0.0)));
+        m.transform(bleedner.math.Mat.translate(b.head.lerp(b.tail, 0.9)));
+        first = mesh_val(m);
+    }
+    a.unknown()?;
+    let to: Vec<Value> = [first, Value.Rig(Box.new(r)), Value.Str(bone)];
+    if interp.feeling > 0 && !interp.moving {
+        let v = interp.feel("bind", mut args_of("bind", move to.clone()))?;
+        if interp.feeling == 1 { return .Ok(v); }
+    }
+    interp.bind(prog, mut args_of("bind", move to))
+}
+
+fn args_of(name: str, move pos: Vec<Value>) -> Args {
+    Args { pos, kw: Vec.new(), fname: name.clone(), asked: "", used: 0, kw_all: 0, npos: 0, piped: true, twice: "", bad: "" }
+}
+
 /// part | bind(pose, bones=): the part bent with the skeleton, or with those bones only.
 @inline(never)
-fn Interp.bind(mut interp: Interp, mut a: Args) -> Result<Value, str>  {
+fn Interp.bind(mut interp: Interp, prog: Vec<Stmt>, mut a: Args) -> Result<Value, str>  {
     interp.timed = true;
     if std.mem.replace(mut interp.rested, false) {
         interp.still = true;
@@ -7713,7 +7860,7 @@ fn Interp.bind(mut interp: Interp, mut a: Args) -> Result<Value, str>  {
         }
     }
     if a.pos.len() > 1 && a.pos[0] is Value.None && interp.brought.0 == interp.line && !interp.brought.1.is_empty() {
-        return interp.bind_all(mut a);
+        return interp.bind_all(prog, mut a);
     }
     let m = a.base("part")?;
     let rigv = a.get(1, "rig").unwrap_or(Value.None).clone();
@@ -7723,13 +7870,28 @@ fn Interp.bind(mut interp: Interp, mut a: Args) -> Result<Value, str>  {
 }
 
 @inline(never)
-fn Interp.bind_all(mut interp: Interp, mut a: Args) -> Result<Value, str> {
+fn Interp.bind_all(mut interp: Interp, prog: Vec<Stmt>, mut a: Args) -> Result<Value, str> {
     a.npos = std.num.max(a.npos, 1);
     let rigv = a.get(1, "rig").unwrap_or(Value.None).clone();
     let names = std.mem.take(mut interp.brought.1);
+    let stills = std.mem.take(mut interp.brought_still);
+    let ni: u64 = 0;
     for name in names {
+        let fast = ni < stills.len() && stills[ni];
+        ni += 1;
         let i = interp.scene.place(name);
         if i >= interp.scene.parts.len() { continue; }
+        let steady = fast || (interp.posing && !interp.moving && !reads_else(prog, name, interp.stmt) && !interp.scene.parts[i].1.faces.is_empty() && interp.as_before(interp.scene.parts[i].1));
+        if steady {
+            let prev_still = std.mem.replace(mut interp.still, true);
+            let m = bleedner.mesh.Mesh.new();
+            let res = interp.bend(mut m, name, rigv.clone(), mut a);
+            interp.still = prev_still;
+            res?;
+            interp.unmark(name);
+            interp.scene.set_part(name, m, .None, false);
+            continue;
+        }
         let m = interp.scene.parts[i].1.clone();
         if !a.has("bones") && a.pos.len() < 3 && interp.hangs_loose(m, name, rigv) { continue; }
         interp.bend(mut m, name, rigv.clone(), mut a)?;
@@ -8131,6 +8293,9 @@ fn Interp.op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Res
                     let to = known_unit(a.word(99, "to", from.clone()))?;
                     let k2 = bleedner.export.unit_mm(from) / bleedner.export.unit_mm(to);
                     let brought: Vec<str> = Vec.new();
+                    let stills: Vec<bool> = Vec.new();
+                    let kb = k2.to_bits();
+                    let by = bleedner.math.Mat.scale(bleedner.math.V3.splat(k2));
                     let i: u64 = 0;
                     while i < f.parts.len() {
                         // A part of more than one colour comes as one part for each.
@@ -8145,17 +8310,49 @@ fn Interp.op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Res
                                 continue;
                             }
                             let name = if of { bleedner.text.cat3(f.parts[i].0.clone(), "_color", nth) } else { f.parts[i].0.clone() };
-                            let by = bleedner.math.Mat.scale(bleedner.math.V3.splat(k2));
-                            let m = if of { f.shades[s].1.transformed(by) } else { f.parts[i].1.transformed(by) };
+                            let pkey = if of { (1u64 << 63) | s } else { i };
+                            if interp.for_bind && !reads_else(prog, name, interp.stmt) {
+                                let mk: u64 = 0;
+                                let hit = false;
+                                for e in interp.brought_marks {
+                                    if e.0 == idx && e.1 == pkey && e.2 == kb {
+                                        mk = e.3;
+                                        hit = true;
+                                        break;
+                                    }
+                                }
+                                if hit && interp.was_steady(mk) {
+                                    brought.push(name.clone());
+                                    stills.push(true);
+                                    interp.unmark(name);
+                                    interp.scene.set_part(name, bleedner.mesh.Mesh.new(), .None, false);
+                                    continue;
+                                }
+                            }
+                            let m = if k2 == 1.0 {
+                                if of { f.shades[s].1.clone() } else { f.parts[i].1.clone() }
+                            } else {
+                                if of { f.shades[s].1.transformed(by) } else { f.parts[i].1.transformed(by) }
+                            };
+                            if of { m.pivot = f.parts[i].1.transformed(bleedner.math.Mat.scale(bleedner.math.V3.splat(k2))).pivot; }
+                            if interp.for_bind && interp.brought_marks.len() < 512 && !m.faces.is_empty() {
+                                let mk = bleedner.rig.mark(m.verts, m.faces.len());
+                                interp.brought_marks.push((idx, pkey, kb, mk));
+                            }
                             dress(mut m, f, mut interp.scene.tex, line, mut interp.scene.warn);
                             brought.push(name.clone());
+                            stills.push(false);
                             interp.unmark(name);
                             interp.scene.set_part(name, m, .None, false);
                         }
                         i += 1;
                     }
+                    if bleedner.export.unit_mm(to) != bleedner.export.unit_mm(interp.scene.units) && (interp.scene.units != "m" || !interp.scene.parts.is_empty() && interp.scene.parts.len() > brought.len()) {
+                        once(mut interp.scene.warn, bleedner.text.cat11(Line { n: line }, ": load: ", f.path.clone(), " is in ", to.clone(), ", so the script goes on in ", to.clone(), " and not in ", interp.scene.units.clone(), ": to= takes the unit to go on in, and from= the one of the file if it is another", ""));
+                    }
                     interp.scene.units = to;
                     interp.brought = (line, brought);
+                    interp.brought_still = stills;
                 }
                 .None => {}
             }
@@ -12108,6 +12305,9 @@ pub fn spec_text(t: str) -> str {
     if bleedner.text.is("faces", low) { return bleedner.text.cat3(bleedner.packed.spec_text("extrude"), "\n", bleedner.packed.spec_text("people")); }
     if bleedner.text.among(low, "human humans people face clothes") { return bleedner.packed.spec_text("people"); }
     if bleedner.text.among(low, "animation animations animate motions") { return bleedner.text.cat3(bleedner.packed.spec_text("anim"), "\n", bleedner.packed.spec_text("characters")); }
+    if bleedner.text.among(low, "rig motion clips goal goals") {
+        return bleedner.text.cat3(bleedner.packed.spec_text(if bleedner.text.among(low, "goal goals") { "rig" } else { t }), "\n", bleedner.feel.SPEC.clone());
+    }
     bleedner.packed.spec_text(t)
 }
 

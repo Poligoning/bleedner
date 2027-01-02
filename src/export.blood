@@ -2594,7 +2594,7 @@ priv fn table(mut views: str, mut accessors: str, k: u64, at: u64, len: u64, cou
 }
 
 priv fn jointed(takes: Vec<Take>, t: u64, n: u64) -> u64 {
-    if takes[t].pose(0) is .Some(r) && r.own.is_empty() {
+    if !takes[t].poses.is_empty() && takes[t].poses[0] is bleedner.lang.Value.Rig(r) && r.view().own.is_empty() {
         return n * 2
     }
     for o in takes {
@@ -2696,9 +2696,9 @@ priv fn skeletons(skins: Vec<u64>, movers: Vec<Mover>, swells: Vec<(u64, u64)>, 
                 let fi: u64 = 0
                 while fi < spans[si].n {
                     let fr = spans[si].at + fi
-                    match takes[take_i].pose(fr) {
-                        .Some(r) => q.push(track(r, k, path)),
-                        .None => {
+                    match takes[take_i].poses[fr] {
+                        bleedner.lang.Value.Rig(r) => q.push(track(r.view(), k, path)),
+                        _ => {
                             assert false
                             q.push([0.0, 0.0, 0.0, 0.0])
                         }

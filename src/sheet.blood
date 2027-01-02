@@ -1,0 +1,1136 @@
+// One picture of a whole motion: its key moments from two sides, the version before as a pale ghost, the ways of a few ends with
+// dots at even times, and their speed. The bodies are drawn plainly here, which takes a few milliseconds.
+
+namespace bleedner.sheet
+
+/// How wide the picture is, and the most moments in a row of it.
+const WIDE: u64 = 1200
+const MOST: u64 = 8
+const USUAL: u64 = 6
+const MOST_TRACES: u64 = 3
+
+const INK: [f64; 3] = [25.0, 25.0, 25.0]
+const SOFT: [f64; 3] = [102.0, 102.0, 102.0]
+const RULE: [f64; 3] = [214.0, 214.0, 214.0]
+const WHITE: [f64; 3] = [255.0, 255.0, 255.0]
+/// The body, its left, its right, what it holds, and what does not hang on its bones.
+const TINTS: [[f64; 3]; 5] = [[196.0, 196.0, 192.0], [70.0, 140.0, 226.0], [240.0, 128.0, 76.0], [120.0, 84.0, 150.0], [226.0, 222.0, 210.0]]
+const GHOST: [f64; 3] = [226.0, 219.0, 238.0]
+const GHOST_EDGE: [f64; 3] = [178.0, 166.0, 204.0]
+/// The ways of the ends, and of the version before.
+const TRACES: [[f64; 3]; 3] = [[194.0, 16.0, 112.0], [40.0, 40.0, 40.0], [0.0, 128.0, 106.0]]
+const WAS: [[f64; 3]; 3] = [[232.0, 170.0, 204.0], [176.0, 176.0, 176.0], [156.0, 208.0, 198.0]]
+
+/// A point to follow: one that goes with a bone, or the point `vert` of a part without bones.
+pub struct Track {
+    pub name: str,
+    pub bone: u64,
+    pub at: bleedner.math.V3,
+    pub part: str,
+    pub vert: u64,
+    /// Whether it is the tip of something held.
+    pub held: bool,
+}
+
+/// A moment to show, and why.
+pub struct Moment { pub t: f64, pub why: str }
+
+/// A body at one moment: triangles with the number of their tint.
+pub struct Body { v: Vec<bleedner.math.V3>, t: Vec<([u32; 3], u8)>, lo: bleedner.math.V3, hi: bleedner.math.V3 }
+
+/// One version of a motion: its skeleton at even times, where the tracked points are at each of them, and the bodies at the moments.
+pub struct Film {
+    pub secs: f64,
+    pub loops: bool,
+    pub t: Vec<f64>,
+    pub rigs: Vec<bleedner.rig.Rig>,
+    /// For each of the tracks, its place at each time.
+    pub ways: Vec<Vec<bleedner.math.V3>>,
+    pub bodies: Vec<Body>,
+    pub units: str,
+}
+
+// ---------------------------------------------------------------- what to show
+
+/// The place at `t` seconds of a point that is at `way` at the even times of `f`.
+pub fn Film.at(f: Film, way: [bleedner.math.V3], t: f64) -> bleedner.math.V3 {
+    let n = way.len()
+    if n == 0 { return bleedner.math.V3.zero() }
+    let x = bleedner.math.clamp(t / bleedner.math.fmax(f.secs, 1e-9), 0.0, 1.0) * (n - 1).to_f64()
+    let i = std.num.min(x.floor().to_u64(), n - 1)
+    way[i].lerp(way[std.num.min(i + 1, n - 1)], x - i.to_f64())
+}
+
+/// The speed along `way` at each time. What repeats goes on over its end.
+pub fn speeds(f: Film, way: [bleedner.math.V3]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let n = way.len()
+    for i in 0..n {
+        let a = if i > 0 { i - 1 } else { i }
+        let b = if i + 1 < n { i + 1 } else { i }
+        let d = way[b].sub(way[a]).len()
+        let h = f.t[b] - f.t[a]
+        if f.loops && n > 2 && (i == 0 || i + 1 == n) {
+            d = (way[1].sub(way[0]).len() + way[n - 1].sub(way[n - 2]).len())
+            h = f.t[2] - f.t[0]
+        }
+        out.push(if h > 0.0 { d / h } else { 0.0 })
+    }
+    out
+}
+
+fn top_of(v: [f64]) -> u64 {
+    let k = 0u64
+    for i in 0..v.len() {
+        if v[i] > v[k] { k = i }
+    }
+    k
+}
+
+/// The way `way` as seen from the first bone.
+fn from_hips(f: Film, way: [bleedner.math.V3]) -> Vec<bleedner.math.V3> {
+    let out: Vec<bleedner.math.V3> = Vec.new()
+    for i in 0..way.len() {
+        out.push(if i < f.rigs.len() && !f.rigs[i].bones.is_empty() { way[i].sub(hips(f.rigs[i])) } else { way[i] })
+    }
+    out
+}
+
+/// Where the body is: its first bone that does not rest at the origin.
+fn hips(r: bleedner.rig.Rig) -> bleedner.math.V3 {
+    let i = if r.bones.len() > 1 && r.base() == 0 { 1u64 } else { 0u64 }
+    r.posed(i, 0.0)
+}
+
+/// The moments that say most about the way of the first track: start, end, where it is fastest and where it turns round; then the
+/// middle of the longest stretches between them, up to `most`.
+pub fn moments(f: Film, most: u64) -> Vec<Moment> {
+    let some: Vec<(f64, str, f64)> = Vec.new()
+    some.push((0.0, "start", 9.0))
+    if !f.loops { some.push((f.secs, "end", 8.0)) }
+    for k in 0..std.num.min(f.ways.len(), 2) {
+        let v = speeds(f, from_hips(f, f.ways[k]))
+        if v.len() < 5 { continue }
+        let top = v[top_of(v)]
+        if !(top > 1e-6) { continue }
+        let less = if k == 0 { 0.0 } else { 3.0 }
+        some.push((f.t[top_of(v)], "fastest", 7.0 - less))
+        // Each hill of the speed, and the lowest place between two of them.
+        let peaks: Vec<u64> = Vec.new()
+        for i in 0..v.len() {
+            if (i == 0 || v[i] >= v[i - 1]) && (i + 1 == v.len() || v[i] > v[i + 1]) && v[i] > top * 0.12 {
+                if peaks.is_empty() {
+                    peaks.push(i)
+                    continue
+                }
+                let last = peaks[peaks.len() - 1]
+                let low = last
+                for j in last..i {
+                    if v[j] < v[low] { low = j }
+                }
+                if v[low] < bleedner.math.fmin(v[i], v[last]) * 0.6 {
+                    some.push((f.t[low], if v[low] < top * 0.25 { "turns" } else { "slower" }, 6.0 - less - v[low] / top))
+                    peaks.push(i)
+                } else if v[i] > v[last] {
+                    peaks[peaks.len() - 1] = i
+                }
+            }
+        }
+        for i in peaks { some.push((f.t[i], "fast", 3.0 - less * 0.5 + v[i] / top)) }
+        // Where it comes to rest after a hill, and where it sets off.
+        if !peaks.is_empty() {
+            for j in peaks {
+                // The end of a strike counts for more than that of a small move.
+                let i = j
+                while i < v.len() && v[i] > top * 0.1 { i += 1 }
+                if i < v.len() && f.t[i] < f.secs * 0.93 { some.push((f.t[i], "stops", (if v[j] > top * 0.5 { 6.5 } else { 4.5 }) - less)) }
+            }
+            let i = peaks[0]
+            while i > 0 && v[i] > top * 0.1 { i -= 1 }
+            if f.t[i] > f.secs * 0.07 { some.push((f.t[i], "sets off", 5.0 - less)) }
+        }
+    }
+    some.sort_by { (a: (f64, str, f64), b: (f64, str, f64)) -> std.Ordering => if a.2 > b.2 { .Less } else if a.2 < b.2 { .Greater } else { .Equal } }
+    let out: Vec<Moment> = Vec.new()
+    let gap = f.secs / 30.0
+    for s in some {
+        let free = out.len() < most
+        for m in mut out {
+            if (m.t - s.0).abs() < gap {
+                // Too near for a picture of its own, but what is fastest is worth a word there.
+                if free && s.1 == "fastest" && (m.why == "start" || m.why == "end") { m.why = bleedner.text.cat2(m.why.clone(), ", fastest") }
+                free = false
+            }
+        }
+        if free { out.push(Moment { t: s.0, why: s.1.clone() }) }
+    }
+    while out.len() < most {
+        in_order(mut out)
+        let (at, wide) = (0u64, 0.0f64)
+        for i in 0..out.len() {
+            let to = if i + 1 < out.len() { out[i + 1].t } else { f.secs }
+            if to - out[i].t > wide + 1e-9 {
+                at = i
+                wide = to - out[i].t
+            }
+        }
+        if !(wide > 1e-6) { break }
+        out.push(Moment { t: out[at].t + wide * 0.5, why: "" })
+    }
+    in_order(mut out)
+    out
+}
+
+fn in_order(mut m: Vec<Moment>) {
+    m.sort_by { (a: Moment, b: Moment) -> std.Ordering => if a.t < b.t { .Less } else if a.t > b.t { .Greater } else { .Equal } }
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// Where the number of a moment can stand beside it.
+const SPOTS: [(f64, f64); 6] = [(7.0, -18.0), (7.0, 6.0), (-17.0, -18.0), (-17.0, 6.0), (18.0, -7.0), (-28.0, -7.0)]
+
+struct Pic { w: u64, h: u64, px: Vec<u8>, clip: [f64; 4] }
+
+fn Pic.dot(mut p: Pic, x: u64, y: u64, c: [f64; 3], a: f64) {
+    if x >= p.w || y >= p.h || a <= 0.0 { return }
+    let (fx, fy) = (x.to_f64(), y.to_f64())
+    if fx < p.clip[0] || fy < p.clip[1] || fx >= p.clip[2] || fy >= p.clip[3] { return }
+    let i = (y * p.w + x) * 3
+    let a = bleedner.math.fmin(a, 1.0)
+    for k in 0..3u64 {
+        let was = p.px[i + k].to_f64()
+        p.px[i + k] = bleedner.math.clamp(was + (c[k] - was) * a + 0.5, 0.0, 255.0).to_u8()
+    }
+}
+
+/// The pixels from `lo` to `hi` within the picture.
+fn span(lo: f64, hi: f64, n: u64) -> (u64, u64) {
+    let most = n.to_f64()
+    (bleedner.math.clamp(lo.floor(), 0.0, most).to_u64(), bleedner.math.clamp(hi.ceil() + 1.0, 0.0, most).to_u64())
+}
+
+fn Pic.rect(mut p: Pic, r: [f64; 4], c: [f64; 3]) {
+    let (x0, x1) = span(r[0], r[2] - 1.0, p.w)
+    let (y0, y1) = span(r[1], r[3] - 1.0, p.h)
+    for y in y0..y1 {
+        for x in x0..x1 { p.dot(x, y, c, 1.0) }
+    }
+}
+
+/// A line with round ends, `wide` pixels wide.
+fn Pic.line(mut p: Pic, a: (f64, f64), b: (f64, f64), wide: f64, c: [f64; 3]) {
+    if !(a.0.is_finite() && a.1.is_finite() && b.0.is_finite() && b.1.is_finite()) { return }
+    let r = wide * 0.5 + 0.5
+    let (x0, x1) = span(bleedner.math.fmax(bleedner.math.fmin(a.0, b.0) - r, p.clip[0]), bleedner.math.fmin(bleedner.math.fmax(a.0, b.0) + r, p.clip[2]), p.w)
+    let (y0, y1) = span(bleedner.math.fmax(bleedner.math.fmin(a.1, b.1) - r, p.clip[1]), bleedner.math.fmin(bleedner.math.fmax(a.1, b.1) + r, p.clip[3]), p.h)
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let l = dx * dx + dy * dy
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (px, py) = (x.to_f64() + 0.5 - a.0, y.to_f64() + 0.5 - a.1)
+            let k = if l > 0.0 { bleedner.math.clamp((px * dx + py * dy) / l, 0.0, 1.0) } else { 0.0 }
+            let (ex, ey) = (px - dx * k, py - dy * k)
+            p.dot(x, y, c, r - (ex * ex + ey * ey).sqrt())
+        }
+    }
+}
+
+fn Pic.disc(mut p: Pic, a: (f64, f64), r: f64, c: [f64; 3]) { p.line(a, a, r * 2.0, c) }
+
+/// Block letters, `s` pixels a dot: each takes 6 dots across and 7 down.
+fn Pic.text(mut p: Pic, x: f64, y: f64, s: u64, c: [f64; 3], t: str) {
+    let (x0, y0) = (bleedner.math.fmax(x, 0.0).to_u64(), bleedner.math.fmax(y, 0.0).to_u64())
+    let i = 0u64
+    for ch in t.chars() {
+        for r in 0..7u64 {
+            let row = if ch == 32u32 { 0u64 } else { bleedner.mesh.letter_row(if ch == 95u32 || ch < 127u32 { ch } else { 63u32 }, r) }
+            for k in 0..5u64 {
+                if (row >> (4 - k).to_u32()) & 1 == 1 {
+                    for yy in 0..s {
+                        for xx in 0..s { p.dot(x0 + (i * 6 + k) * s + xx, y0 + r * s + yy, c, 1.0) }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// A text with a light field round it, so that it can be read on a line.
+fn Pic.tag(mut p: Pic, x: f64, y: f64, s: u64, c: [f64; 3], t: str) {
+    let d = s.to_f64()
+    p.rect([x - d, y - d, x + (t.len() * 6).to_f64() * d, y + 8.0 * d], WHITE)
+    p.text(x, y, s, c, t)
+}
+
+/// Looks straight along `fwd`, without perspective: `mid` is at the place `c`, and a unit is `s` pixels.
+@derive(Copy)
+struct Eye { right: bleedner.math.V3, up: bleedner.math.V3, mid: bleedner.math.V3, s: f64, c: (f64, f64) }
+
+/// From the side (0 its right, 3 its left), from the front (1), from above (2), for a body that faces -y.
+fn Eye.new(k: u64) -> Eye {
+    let (right, up) = match k {
+        0 => (bleedner.math.v3(0.0, -1.0, 0.0), bleedner.math.v3(0.0, 0.0, 1.0)),
+        3 => (bleedner.math.v3(0.0, 1.0, 0.0), bleedner.math.v3(0.0, 0.0, 1.0)),
+        1 => (bleedner.math.v3(1.0, 0.0, 0.0), bleedner.math.v3(0.0, 0.0, 1.0)),
+        _ => (bleedner.math.v3(1.0, 0.0, 0.0), bleedner.math.v3(0.0, 1.0, 0.0)),
+    }
+    Eye { right, up, mid: bleedner.math.V3.zero(), s: 1.0, c: (0.0, 0.0) }
+}
+
+fn Eye.to(e: Eye, p: bleedner.math.V3) -> (f64, f64) {
+    let d = p.sub(e.mid)
+    (e.c.0 + d.dot(e.right) * e.s, e.c.1 - d.dot(e.up) * e.s)
+}
+
+/// A box on the picture that grows.
+@derive(Copy)
+struct Room { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+fn Room.none() -> Room { Room { x0: 1e300, y0: 1e300, x1: -1e300, y1: -1e300 } }
+
+fn Room.take(mut r: Room, p: (f64, f64)) {
+    if p.0.is_finite() && p.1.is_finite() {
+        r.x0 = bleedner.math.fmin(r.x0, p.0)
+        r.x1 = bleedner.math.fmax(r.x1, p.0)
+        r.y0 = bleedner.math.fmin(r.y0, p.1)
+        r.y1 = bleedner.math.fmax(r.y1, p.1)
+    }
+}
+
+fn Room.corners(mut r: Room, e: Eye, lo: bleedner.math.V3, hi: bleedner.math.V3) {
+    if lo.x > hi.x { return }
+    r.take(e.to(lo))
+    r.take(e.to(hi))
+}
+
+/// Puts `b` into the picture at twice the size and then brings it down. With `ghost` it is flat and pale.
+fn Pic.body(mut p: Pic, e: Eye, b: Body, ghost: bool) {
+    let x0 = bleedner.math.clamp(p.clip[0], 0.0, p.w.to_f64()).to_u64()
+    let y0 = bleedner.math.clamp(p.clip[1], 0.0, p.h.to_f64()).to_u64()
+    let w = (bleedner.math.clamp(p.clip[2], x0.to_f64(), p.w.to_f64()).to_u64() - x0) * 2
+    let h = (bleedner.math.clamp(p.clip[3], y0.to_f64(), p.h.to_f64()).to_u64() - y0) * 2
+    if w == 0 || h == 0 { return }
+    let deep: Vec<f32> = bleedner.math.filled(w * h, 1e30f32)
+    let hue: Vec<u8> = bleedner.math.filled(w * h, 255u8)
+    let lit: Vec<u8> = bleedner.math.filled(w * h, 0u8)
+    let fwd = e.up.cross(e.right)
+    let sun = e.right.mul(-0.35).add(e.up.mul(0.65)).sub(fwd.mul(0.7)).norm()
+    let q: Vec<[f64; 3]> = bleedner.math.room(b.v.len())
+    for v in b.v {
+        let (x, y) = e.to(v)
+        q.push([(x - x0.to_f64()) * 2.0, (y - y0.to_f64()) * 2.0, v.sub(e.mid).dot(fwd)])
+    }
+    for (t, tint) in b.t {
+        let (i, j, k) = (t[0].to_u64(), t[1].to_u64(), t[2].to_u64())
+        let (a, c, d) = (q[i], q[j], q[k])
+        let area = (c[0] - a[0]) * (d[1] - a[1]) - (c[1] - a[1]) * (d[0] - a[0])
+        if !(area.abs() > 1e-9) { continue }
+        let (xa, xb) = span(bleedner.math.fmin(a[0], bleedner.math.fmin(c[0], d[0])) - 0.5, bleedner.math.fmax(a[0], bleedner.math.fmax(c[0], d[0])) - 0.5, w)
+        let (ya, yb) = span(bleedner.math.fmin(a[1], bleedner.math.fmin(c[1], d[1])) - 0.5, bleedner.math.fmax(a[1], bleedner.math.fmax(c[1], d[1])) - 0.5, h)
+        if xa >= xb || ya >= yb { continue }
+        let n = b.v[j].sub(b.v[i]).cross(b.v[k].sub(b.v[i])).norm()
+        let n = if n.dot(fwd) > 0.0 { n.neg() } else { n }
+        let light = (bleedner.math.clamp(0.62 + 0.42 * n.dot(sun), 0.0, 1.0) * 255.0).to_u8()
+        for y in ya..yb {
+            let fy = y.to_f64() + 0.5
+            for x in xa..xb {
+                let fx = x.to_f64() + 0.5
+                let u = ((fx - a[0]) * (d[1] - a[1]) - (fy - a[1]) * (d[0] - a[0])) / area
+                let v = ((c[0] - a[0]) * (fy - a[1]) - (c[1] - a[1]) * (fx - a[0])) / area
+                if u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9 {
+                    let z = (a[2] + (c[2] - a[2]) * u + (d[2] - a[2]) * v).to_f32()
+                    let at = y * w + x
+                    if z < deep[at] {
+                        deep[at] = z
+                        hue[at] = tint
+                        lit[at] = light
+                    }
+                }
+            }
+        }
+    }
+    // An edge is where something else, or something much farther, begins.
+    let jump = ((b.hi.z - b.lo.z) * 0.035).to_f32()
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            let sum: [f64; 3] = [0.0, 0.0, 0.0]
+            let much: f64 = 0.0
+            for s in 0..4u64 {
+                let (sx, sy) = (x * 2 + s % 2, y * 2 + s / 2)
+                let at = sy * w + sx
+                if hue[at] == 255u8 { continue }
+                let edge = false
+                for near in [if sx > 0 { at - 1 } else { at }, if sx + 1 < w { at + 1 } else { at }, if sy > 0 { at - w } else { at }, if sy + 1 < h { at + w } else { at }] {
+                    if deep[near] > deep[at] + jump || (!ghost && hue[near] != hue[at] && deep[near] >= deep[at]) { edge = true }
+                }
+                let c = if ghost { if edge { GHOST_EDGE } else { GHOST } } else { TINTS[std.num.min(hue[at].to_u64(), 4)] }
+                let k = if ghost { 1.0 } else { lit[at].to_f64() / 255.0 * (if edge { 0.35 } else { 1.0 }) }
+                for i in 0..3u64 { sum[i] += c[i] * k }
+                much += 1.0
+            }
+            if much > 0.0 { p.dot(x + x0, y + y0, [sum[0] / much, sum[1] / much, sum[2] / much], much / 4.0) }
+        }
+    }
+}
+
+/// The stretch of a way from `t0` to `t1`; `dashed` for the version before.
+fn Pic.way(mut p: Pic, e: Eye, f: Film, way: [bleedner.math.V3], t0: f64, t1: f64, wide: f64, c: [f64; 3], dashed: bool) {
+    let n = way.len()
+    if n < 2 || !(t1 > t0) { return }
+    let last = e.to(f.at(way, t0))
+    let k = 0u64
+    for i in 0..n {
+        if f.t[i] > t0 && f.t[i] < t1 {
+            let q = e.to(way[i])
+            if !dashed || k % 2 == 0 { p.line(last, q, wide, c) }
+            last = q
+            k += 1
+        }
+    }
+    p.line(last, e.to(f.at(way, t1)), wide, c)
+}
+
+/// A round number near `x`, for the steps of a scale.
+fn step_near(x: f64) -> f64 {
+    if !(x > 0.0) || !x.is_finite() { return 1.0 }
+    let d: f64 = 1e-6
+    while d * 10.0 <= x && d < 1e12 { d = d * 10.0 }
+    if x >= d * 5.0 { d * 5.0 } else if x >= d * 2.0 { d * 2.0 } else { d }
+}
+
+fn short(x: f64) -> str { bleedner.roblox.short(x, 2) }
+
+/// The time between two dots on a way: an even part of a second that leaves them apart.
+fn beat(secs: f64) -> (f64, str) {
+    if secs <= 1.25 { (1.0 / 30.0, "1/30 s") } else if secs <= 2.5 { (1.0 / 15.0, "1/15 s") } else { let d = step_near(secs / 30.0) ; (d, bleedner.text.cat2(short(d), " s")) }
+}
+
+/// The whole picture, as RGB. `old` is the version before.
+@inline(never)
+pub fn draw(title: str, tracks: Vec<Track>, when: Vec<Moment>, new: Film, old: Option<Film>) -> (u64, u64, Vec<u8>) {
+    let cols = std.num.max(when.len(), 1)
+    let cell = (WIDE / cols).to_f64()
+    let left = tracks.len() > 0 && tracks[0].name.ends_with("_l")
+    let sides: [u64; 2] = [if left { 3 } else { 0 }, 1]
+    // How large the body is, and whether it goes places: then the cells go along, and the ground shows how far.
+    let (lo, hi) = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
+    for b in new.bodies {
+        lo = lo.min(b.lo)
+        hi = hi.max(b.hi)
+    }
+    let size = bleedner.math.fmax(if new.bodies.is_empty() { 1.0 } else { new.bodies[0].hi.z - new.bodies[0].lo.z }, 1e-6)
+    let far = 0.0
+    let roots: Vec<bleedner.math.V3> = Vec.new()
+    for m in when {
+        let h = root_at(new, m.t)
+        roots.push(h)
+        far = bleedner.math.fmax(far, h.sub(roots[0]).len())
+    }
+    let along = far > size * 0.5
+    let rooms: [Room; 2] = [Room.none(), Room.none()]
+    for s in 0..2u64 {
+        let e = Eye.new(sides[s])
+        for i in 0..when.len() {
+            if along { e.mid = roots[i] }
+            rooms[s].corners(e, new.bodies[i].lo, new.bodies[i].hi)
+            if old is .Some(o) && i < o.bodies.len() {
+                let b: view Body = o.bodies[i]
+                let near = b.lo.sub(new.bodies[i].lo).len() < size
+                if near { rooms[s].corners(e, b.lo, b.hi) }
+            }
+        }
+        // The ground is always in it.
+        rooms[s].take((rooms[s].x0, 0.0))
+    }
+    let wide = bleedner.math.fmax(bleedner.math.fmax(rooms[0].x1 - rooms[0].x0, rooms[1].x1 - rooms[1].x0), size * 0.3)
+    let tall = bleedner.math.fmax(bleedner.math.fmax(rooms[0].y1 - rooms[0].y0, rooms[1].y1 - rooms[1].y0), size * 0.3)
+    let scale = bleedner.math.fmin((cell - 10.0) / wide, 250.0 / tall)
+    let high = (tall * scale + 14.0).ceil()
+    let paths = 290.0
+    let (top, label, band) = (26.0f64, 38.0f64, 20.0f64)
+    let h = (top + label + (band + high) * 2.0 + band + paths + 8.0).ceil().to_u64()
+    let p = Pic { w: WIDE, h, px: bleedner.math.filled(WIDE * h * 3, 255u8), clip: [0.0, 0.0, WIDE.to_f64(), h.to_f64()] }
+    let all = p.clip
+    let full = WIDE.to_f64()
+    p.text(6.0, 6.0, 2, INK, title)
+    let x = 6.0 + (title.len() * 12 + 24).to_f64()
+    let keys: Vec<([f64; 3], str)> = [(TINTS[2], "its right"), (TINTS[1], "its left")]
+    if old.is_some() { keys.push((GHOST_EDGE, "before")) }
+    for (c, name) in keys {
+        p.rect([x, 6.0, x + 14.0, 20.0], c)
+        p.text(x + 20.0, 6.0, 2, SOFT, name)
+        x += (name.len() * 12 + 40).to_f64()
+    }
+    let grid = step_near(size * 0.35)
+    for i in 0..when.len() {
+        let x0 = (i * (WIDE / cols)).to_f64()
+        p.text(x0 + 6.0, top + 2.0, 2, INK, bleedner.text.cat4(i + 1, ": ", short(when[i].t), " s"))
+        p.text(x0 + 6.0, top + 20.0, 2, SOFT, when[i].why)
+        for s in 0..2u64 {
+            let y0 = top + label + (band + high) * s.to_f64() + band
+            p.clip = [x0, y0, x0 + cell, y0 + high]
+            let e = Eye.new(sides[s])
+            e.s = scale
+            if along { e.mid = roots[i] }
+            e.c = (x0 + cell * 0.5 - (rooms[s].x0 + rooms[s].x1) * 0.5 * scale, y0 + high * 0.5 - (rooms[s].y0 + rooms[s].y1) * 0.5 * scale)
+            // The ground, with a mark at each step of the scale.
+            let g = e.to(bleedner.math.V3.zero())
+            p.line((x0, g.1), (x0 + cell, g.1), 1.0, RULE)
+            let k = ((x0 - g.0) / (grid * scale)).ceil()
+            for j in 0..64u64 {
+                let gx = g.0 + (k + j.to_f64()) * grid * scale
+                if gx < x0 + cell { p.line((gx, g.1), (gx, g.1 + (if k + j.to_f64() == 0.0 { 9.0 } else { 5.0 })), 1.0, SOFT) }
+            }
+            if old is .Some(o) && i < o.bodies.len() { p.body(e, o.bodies[i], true) }
+            p.body(e, new.bodies[i], false)
+            if i > 0 {
+                for t in 0..std.num.min(tracks.len(), MOST_TRACES) { p.way(e, new, new.ways[t], when[i - 1].t, when[i].t, 2.0, TRACES[t], false) }
+            }
+            for t in 0..std.num.min(tracks.len(), MOST_TRACES) { p.disc(e.to(new.at(new.ways[t], when[i].t)), 3.5, TRACES[t]) }
+            p.clip = all
+            if i > 0 { p.line((x0, y0), (x0, y0 + high), 1.0, RULE) }
+        }
+    }
+    let unit = if new.units.is_empty() { "m" } else { new.units.clone() }
+    for s in 0..2u64 {
+        let y0 = top + label + (band + high) * s.to_f64()
+        p.rect([0.0, y0, full, y0 + 1.0], RULE)
+        let name = if s == 1 { "from the front (its left is on the right)" } else if left { "from its left, it faces left" } else { "from its right, it faces right" }
+        p.text(6.0, y0 + 4.0, 2, SOFT, bleedner.text.cat6(name, if along { ", view goes along" } else { "" }, ". ground marks every ", short(grid), " ", unit.clone()))
+    }
+    // The ways, from three sides.
+    let y0 = top + label + (band + high) * 2.0
+    p.rect([0.0, y0, full, y0 + 1.0], RULE)
+    let (each, every) = beat(new.secs)
+    let panel = 262.0
+    let mid = 0u64
+    for i in 0..when.len() {
+        if when[i].why.contains("fastest") { mid = i }
+    }
+    for s in 0..3u64 {
+        let x0 = panel * s.to_f64()
+        let e = Eye.new(if s == 2 { 2 } else { sides[s] })
+        let room = Room.none()
+        for t in 0..std.num.min(tracks.len(), MOST_TRACES) {
+            for q in new.ways[t] { room.take(e.to(q)) }
+            if old is .Some(o) && t < o.ways.len() {
+                for q in o.ways[t] { room.take(e.to(q)) }
+            }
+        }
+        if !new.bodies.is_empty() { room.corners(e, new.bodies[mid].lo, new.bodies[mid].hi) }
+        let wide = bleedner.math.fmax(room.x1 - room.x0, size * 0.2)
+        let tall = bleedner.math.fmax(room.y1 - room.y0, size * 0.2)
+        e.s = bleedner.math.fmin((panel - 30.0) / wide, (paths - 30.0) / tall)
+        e.c = (x0 + panel * 0.5 - (room.x0 + room.x1) * 0.5 * e.s, y0 + band + paths * 0.5 - (room.y0 + room.y1) * 0.5 * e.s)
+        p.clip = [x0, y0 + band, x0 + panel - 4.0, y0 + band + paths]
+        if !new.bodies.is_empty() { p.pale(e, new.bodies[mid]) }
+        p.grid(e, s == 2, grid, [x0, y0 + band, x0 + panel - 4.0, y0 + band + paths])
+        for t in 0..std.num.min(tracks.len(), MOST_TRACES) {
+            if old is .Some(o) && t < o.ways.len() { p.way(e, o, o.ways[t], 0.0, o.secs, 2.0, WAS[t], true) }
+        }
+        for j in 0..std.num.min(tracks.len(), MOST_TRACES) {
+            let t = std.num.min(tracks.len(), MOST_TRACES) - 1 - j
+            p.way(e, new, new.ways[t], 0.0, new.secs, 1.5, TRACES[t], false)
+            let k = 0u64
+            while k.to_f64() * each <= new.secs + 1e-9 && k < 200 {
+                p.disc(e.to(new.at(new.ways[t], k.to_f64() * each)), 2.5, TRACES[t])
+                k += 1
+            }
+        }
+        // The numbers of the moments, on the first way, each where no other one is.
+        let taken: Vec<(f64, f64)> = Vec.new()
+        for i in 0..when.len() {
+            if tracks.is_empty() { break }
+            let q = e.to(new.at(new.ways[0], when[i].t))
+            p.disc(q, 4.5, TRACES[0])
+            p.disc(q, 2.5, WHITE)
+            for (dx, dy) in SPOTS {
+                let at = (q.0 + dx, q.1 + dy)
+                let free = at.0 > x0 + 2.0 && at.0 < x0 + panel - 16.0 && at.1 > y0 + band && at.1 < y0 + band + paths - 14.0
+                for o in taken {
+                    if (o.0 - at.0).abs() < 13.0 && (o.1 - at.1).abs() < 16.0 { free = false }
+                }
+                if free {
+                    taken.push(at)
+                    p.tag(at.0, at.1, 2, INK, bleedner.text.cat1(i + 1))
+                    break
+                }
+            }
+        }
+        p.clip = all
+        p.text(x0 + 6.0, y0 + 4.0, 2, SOFT, if s == 2 { "from above" } else if s == 1 { "front" } else { bleedner.text.cat2("side, dot: ", every.clone()) })
+    }
+    p.chart([panel * 3.0 + 50.0, y0, full - 10.0, y0 + band + paths], tracks, when, new, old, unit)
+    (p.w, p.h, move p.px)
+}
+
+/// Lines at each step of the scale, with the script's own coordinates at the edges: so a place on a way can be read off and written down.
+fn Pic.grid(mut p: Pic, e: Eye, above: bool, step: f64, r: [f64; 4]) {
+    let back = if e.right.x + e.right.y < 0.0 { -1.0 } else { 1.0 }
+    let o = e.to(bleedner.math.V3.zero())
+    // Where the numbers would touch, every second one is left out.
+    let skip: u64 = if step * e.s < 52.0 { 2 } else { 1 }
+    for k in 0..81u64 {
+        let v = (k.to_f64() - 40.0) * step
+        let named = k % skip == 0
+        let w = short(v)
+        let x = o.0 + v * back * e.s
+        if x > r[0] + 2.0 && x < r[2] - 2.0 {
+            p.line((x, r[1]), (x, r[3] - 18.0), 1.0, RULE)
+            let half = (w.len() * 6).to_f64()
+            if named && x - half > r[0] + 50.0 && x + half < r[2] { p.text(x - half, r[3] - 15.0, 2, SOFT, w) }
+        }
+        let y = o.1 - v * e.s
+        if y > r[1] + 2.0 && y < r[3] - 18.0 {
+            p.line((r[0], y), (r[2], y), 1.0, RULE)
+            if named && y > r[1] + 16.0 { p.text(r[0] + 2.0, y - 15.0, 2, SOFT, w) }
+        }
+    }
+    p.text(r[0] + 2.0, r[3] - 15.0, 2, INK, if above { "y,x" } else if e.right.y != 0.0 { "z,y" } else { "z,x" })
+}
+
+/// A body so faint that lines show on it.
+fn Pic.pale(mut p: Pic, e: Eye, b: Body) {
+    let was = p.px.clone()
+    p.body(e, b, false)
+    for i in 0..p.px.len() {
+        if p.px[i] != was[i] { p.px[i] = (255.0 - (255.0 - p.px[i].to_f64()) * 0.28).to_u8() }
+    }
+}
+
+fn root_at(f: Film, t: f64) -> bleedner.math.V3 {
+    if f.rigs.is_empty() { return bleedner.math.V3.zero() }
+    let n = f.rigs.len()
+    let x = bleedner.math.clamp(t / bleedner.math.fmax(f.secs, 1e-9), 0.0, 1.0) * (n - 1).to_f64()
+    let i = std.num.min(x.floor().to_u64(), n - 1)
+    let p = hips(f.rigs[i]).lerp(hips(f.rigs[std.num.min(i + 1, n - 1)]), x - i.to_f64())
+    bleedner.math.v3(p.x, p.y, 0.0)
+}
+
+/// Speed over time, for each track, with its highest in words.
+fn Pic.chart(mut p: Pic, r: [f64; 4], tracks: Vec<Track>, when: Vec<Moment>, new: Film, old: Option<Film>, unit: str) {
+    let n = std.num.min(tracks.len(), MOST_TRACES)
+    p.text(r[0] - 44.0, r[1] + 4.0, 2, SOFT, bleedner.text.cat3("speed, ", unit.clone(), "/s"))
+    let top = 1e-6
+    let now: Vec<Vec<f64>> = Vec.new()
+    let was: Vec<Vec<f64>> = Vec.new()
+    for t in 0..n {
+        now.push(speeds(new, new.ways[t]))
+        was.push(if old is .Some(o) && t < o.ways.len() { speeds(o, o.ways[t]) } else { Vec.new() })
+        for v in now[t] { top = bleedner.math.fmax(top, v) }
+        for v in was[t] { top = bleedner.math.fmax(top, v) }
+    }
+    let y = r[1] + 24.0
+    for t in 0..n {
+        let k = top_of(now[t])
+        p.line((r[0] - 42.0, y + 7.0), (r[0] - 26.0, y + 7.0), 3.0, TRACES[t])
+        p.text(r[0] - 18.0, y, 2, INK, bleedner.text.cat5(tracks[t].name.clone(), " ", bleedner.roblox.short(now[t][k], 1), " at ", short(new.t[k])))
+        y += 18.0
+        if old is .Some(o) && !was[t].is_empty() {
+            let k = top_of(was[t])
+            p.text(r[0] - 18.0, y, 2, SOFT, bleedner.text.cat4("before ", bleedner.roblox.short(was[t][k], 1), " at ", short(o.t[k])))
+            y += 18.0
+        }
+    }
+    let then: Vec<f64> = Vec.new()
+    if old is .Some(o) { then = o.t.clone() }
+    let secs = bleedner.math.fmax(new.secs, if then.is_empty() { 0.0 } else { then[then.len() - 1] })
+    let (y0, y1) = (y + 8.0, r[3] - 40.0)
+    let wide = r[2] - r[0] - 8.0
+    let step = step_near(top / 2.5)
+    let k = 0.0
+    while k * step <= top {
+        let gy = y1 - (y1 - y0) * k * step / top
+        p.line((r[0], gy), (r[0] + wide, gy), 1.0, RULE)
+        let w = short(k * step)
+        p.text(r[0] - 6.0 - (w.len() * 12).to_f64(), gy - 7.0, 2, SOFT, w)
+        k += 1.0
+    }
+    for i in 0..when.len() {
+        let x = r[0] + wide * when[i].t / secs
+        p.line((x, y0), (x, y1 + 4.0), 1.0, RULE)
+        let close = i > 0 && wide * (when[i].t - when[i - 1].t) / secs < 13.0
+        p.text(x - 5.0, y1 + (if close { 22.0 } else { 7.0 }), 2, INK, bleedner.text.cat1(i + 1))
+    }
+    for pass in 0..2u64 {
+        for j in 0..n {
+            let t = n - 1 - j
+            let v: [f64] = if pass == 0 { was[t][0..was[t].len()] } else { now[t][0..now[t].len()] }
+            for i in 1..v.len() {
+                let (a, b) = if pass == 0 { (then[i - 1], then[i]) } else { (new.t[i - 1], new.t[i]) }
+                p.line((r[0] + wide * a / secs, y1 - (y1 - y0) * v[i - 1] / top), (r[0] + wide * b / secs, y1 - (y1 - y0) * v[i] / top), 2.0, if pass == 0 { WAS[t] } else { TRACES[t] })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- from a script
+
+/// Which side of the body a bone is on, as the number of its tint.
+fn tint_of(name: str) -> u8 {
+    let w = bleedner.text.lower(name)
+    if w.starts_with("shoulder") { return 0u8 }
+    if w.ends_with("_l") || w.starts_with("left") || w.contains(":left") { 1u8 } else if w.ends_with("_r") || w.starts_with("right") || w.contains(":right") { 2u8 } else { 0u8 }
+}
+
+fn tints_of(r: bleedner.rig.Rig) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..r.bones.len() { out.push(tint_of(r.known(i))) }
+    out
+}
+
+/// The one bone that a whole part hangs on.
+fn only_bone(b: bleedner.rig.Bind) -> Option<u64> {
+    if b.rest.is_empty() { return .None }
+    let k = b.rest[0].s.b[0]
+    for q in b.rest {
+        if q.s.b[0] != k || q.s.w[0] < 0.99 { return .None }
+    }
+    .Some(k.to_u64())
+}
+
+/// The tip of a part that hangs on one bone, if the part is held: it reaches well away from a bone that is not of the trunk.
+fn tip_of(b: bleedner.rig.Bind, r: bleedner.rig.Rig, size: f64) -> Option<(u64, u64)> {
+    let .Some(k) = only_bone(b) else { return .None }
+    if k >= r.bones.len() || bleedner.text.among(bleedner.text.lower(r.known(k)), "head neck chest spine hips root body tail jaw") { return .None }
+    let (far, at) = (0.0f64, 0u64)
+    for i in 0..b.rest.len() {
+        let d = b.rest[i].p.sub(r.bones[k].head).len()
+        if d > far * 1.000001 {
+            far = d
+            at = i
+        }
+    }
+    if far > size * 0.2 { .Some((k, at)) } else { .None }
+}
+
+/// The part whose skeleton is that of the body: the one with the most bones.
+fn leader(sc: bleedner.lang.Scene) -> Option<u64> {
+    let (at, most) = (std.u64.MAX, 0u64)
+    for i in 0..sc.parts.len() {
+        if sc.parts[i].1.mat.view().bind() is .Some(b) && b.rig is bleedner.lang.Value.Rig(r) {
+            let n = r.view().bones.len()
+            if n > most {
+                at = i
+                most = n
+            }
+        }
+    }
+    if most > 0 { .Some(at) } else { .None }
+}
+
+fn rig_now(it: bleedner.lang.Interp, part: str) -> Option<bleedner.rig.Rig> {
+    if !part.is_empty() && it.scene.place(part) < it.scene.parts.len() {
+        return bleedner.lang.rig_of(it.scene.parts[it.scene.place(part)].1.mat.view().pose())
+    }
+    bleedner.lang.rig_of(it.pose)
+}
+
+fn size_of(r: bleedner.rig.Rig) -> f64 {
+    let (lo, hi) = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
+    for b in r.bones {
+        lo = lo.min(b.head).min(b.tail)
+        hi = hi.max(b.head).max(b.tail)
+    }
+    if hi.x < lo.x { 1.0 } else { bleedner.math.fmax(hi.sub(lo).max_comp(), 1e-6) }
+}
+
+/// The ends of a body: what it holds, hands, feet and head, or for other skeletons all bones that no other hangs on.
+fn ends_of(sc: bleedner.lang.Scene, r: bleedner.rig.Rig) -> Vec<Track> {
+    let out: Vec<Track> = Vec.new()
+    let size = size_of(r)
+    for p in sc.parts {
+        if !sc.shown(p.0) { continue }
+        if p.1.mat.view().bind() is .Some(b) {
+            if tip_of(b, r, size) is .Some((k, i)) {
+                out.push(Track { name: bleedner.text.cat2(p.0.clone(), " tip"), bone: k, at: b.rest[i].p, part: p.0.clone(), vert: i, held: true })
+            }
+        } else if !p.1.verts.is_empty() && !r.bones.is_empty() {
+            // Of a part without bones the point that is farthest from the body's nearest end. It counts if it moves.
+            let near: (f64, u64) = (1e300, 0u64)
+            for k in 0..r.bones.len() {
+                for v in p.1.verts {
+                    let d = v.sub(r.posed(k, 1.0)).len()
+                    if d < near.0 { near = (d, k) }
+                }
+            }
+            let (from, far, at) = (r.posed(near.1, 1.0), 0.0f64, 0u64)
+            for i in 0..p.1.verts.len() {
+                let d = p.1.verts[i].sub(from).len()
+                if d > far * 1.000001 {
+                    far = d
+                    at = i
+                }
+            }
+            out.push(Track { name: bleedner.text.cat2(p.0.clone(), " tip"), bone: bleedner.rig.ROOT, at: p.1.verts[at], part: p.0.clone(), vert: at, held: true })
+        }
+    }
+    let parent: Vec<bool> = bleedner.math.filled(r.bones.len(), false)
+    for b in r.bones {
+        if b.up < r.bones.len() { parent[b.up] = true }
+    }
+    let human = r.find("hand_l", false).is_some() || r.find("foot_l", false).is_some()
+    for i in 0..r.bones.len() {
+        let name = r.name(i)
+        let end = bleedner.text.among(r.known(i), "hand_l hand_r foot_l foot_r head")
+        // Fingers, toes, eyes and places to hold things go with the hand, foot or head they hang on.
+        let bit = false
+        let up = r.bones[i].up
+        while human && !end && up < r.bones.len() && !bit {
+            bit = bleedner.text.among(r.known(up), "hand_l hand_r foot_l foot_r head")
+            up = r.bones[up].up
+        }
+        if end || (!parent[i] && !bit) {
+            out.push(Track { name, bone: i, at: if bleedner.text.starts(r.known(i), "foot") { r.bones[i].head } else { r.bones[i].tail }, part: "", vert: 0, held: false })
+        }
+    }
+    out
+}
+
+/// The track that `--trace` names: a bone, or a part.
+fn named(all: Vec<Track>, r: bleedner.rig.Rig, w: str) -> Result<Track, str> {
+    for t in all {
+        if t.part == w || t.name == w { return .Ok(t.clone()) }
+    }
+    if r.find(w, false) is .Some(i) {
+        return .Ok(Track { name: w.clone(), bone: i, at: if bleedner.text.starts(w, "foot") || i == 0 { r.bones[i].head } else { r.bones[i].tail }, part: "", vert: 0, held: false })
+    }
+    let some = ""
+    for t in all { bleedner.text.put2(mut some, if some.is_empty() { "" } else { ", " }, if t.part.is_empty() { t.name.clone() } else { t.part.clone() }) }
+    .Err(bleedner.text.cat4("--trace: no bone or part is named '", w.clone(), "'; there are, for example: ", some))
+}
+
+/// Where a track is now.
+fn Track.now(t: Track, sc: bleedner.lang.Scene, r: bleedner.rig.Rig) -> Option<bleedner.math.V3> {
+    if t.bone < r.bones.len() {
+        return .Some(r.turned(t.bone).turn(t.at.sub(r.bones[t.bone].head)).add(r.posed(t.bone, 0.0)))
+    }
+    let i = sc.place(t.part)
+    if i < sc.parts.len() && t.vert < sc.parts[i].1.verts.len() { .Some(sc.parts[i].1.verts[t.vert]) } else { .None }
+}
+
+/// The parts of the scene as triangles, each with the tint of the bone that moves it most.
+fn body_of(sc: bleedner.lang.Scene, r: bleedner.rig.Rig, moving: Vec<str>) -> Body {
+    let b = Body { v: Vec.new(), t: Vec.new(), lo: bleedner.math.V3.splat(1e300), hi: bleedner.math.V3.splat(-1e300) }
+    let tints = tints_of(r)
+    let size = size_of(r)
+    for p in sc.parts {
+        if !sc.shown(p.0) || p.1.faces.is_empty() { continue }
+        let from = b.v.len().to_u32()
+        let bind = p.1.mat.view().bind()
+        let held = match bind { .Some(k) => tip_of(k, r, size).is_some(), .None => moving.contains(p.0) }
+        let (vs, ts) = p.1.tri_mesh()
+        for t in ts {
+            let k = if held { 3u8 } else if bind is .Some(d) {
+                let i = t[0].to_u64()
+                if i < d.rest.len() && d.rest[i].s.b[0].to_u64() % std.num.max(tints.len(), 1) < tints.len() {
+                    let (s, most) = (d.rest[i].s, 0u64)
+                    for j in 1..4u64 {
+                        if s.w[j] > s.w[most] { most = j }
+                    }
+                    tints[s.b[most].to_u64() % tints.len()]
+                } else { 0u8 }
+            } else { 4u8 }
+            b.t.push(([t[0] + from, t[1] + from, t[2] + from], k))
+        }
+        for v in vs {
+            if bind.is_some() || held {
+                b.lo = b.lo.min(v)
+                b.hi = b.hi.max(v)
+            }
+            b.v.push(v)
+        }
+    }
+    if b.lo.x > b.hi.x { sticks(mut b, r, tints, size) }
+    b
+}
+
+/// A skeleton without a body: each bone as a slim double pyramid.
+fn sticks(mut b: Body, r: bleedner.rig.Rig, tints: Vec<u8>, size: f64) {
+    for i in 0..r.bones.len() {
+        let (p, q) = (r.posed(i, 0.0), r.posed(i, 1.0))
+        let way = q.sub(p)
+        let l = way.len()
+        if !(l > 0.0) || !l.is_finite() { continue }
+        let d = way.mul(1.0 / l)
+        let u = d.cross(if d.z.abs() < 0.8 { bleedner.math.v3(0.0, 0.0, 1.0) } else { bleedner.math.v3(1.0, 0.0, 0.0) }).norm()
+        let w = d.cross(u)
+        let fat = bleedner.math.fmin(l * 0.2, size * 0.03)
+        let m = p.lerp(q, 0.25)
+        let at = b.v.len().to_u32()
+        for v in [p, q, m.add(u.mul(fat)), m.add(w.mul(fat)), m.sub(u.mul(fat)), m.sub(w.mul(fat))] {
+            b.v.push(v)
+            b.lo = b.lo.min(v)
+            b.hi = b.hi.max(v)
+        }
+        for k in 0..4u32 {
+            let (a, c) = (at + 2 + k, at + 2 + (k + 1) % 4)
+            b.t.push(([at, a, c], tints[i]))
+            b.t.push(([at + 1, c, a], tints[i]))
+        }
+    }
+}
+
+/// A script that is being looked at.
+struct Take { it: bleedner.lang.Interp, src: str, o: bleedner.cli.Opts, pick: u64, whole: u64, fps: u64, secs: f64, loops: bool, lead: str, all: Vec<Track>, rig: bleedner.rig.Rig }
+
+fn Take.run(mut k: Take, t: f64) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs } {
+    k.it.pick = k.pick
+    if bleedner.cli.eval_loaded(mut k.it, k.src, k.o, t * k.fps.to_f64(), k.whole, k.fps) is .Err(e) {
+        return .Err(bleedner.text.cat4("at ", short(t), " s: ", e))
+    }
+    .Ok(())
+}
+
+/// Runs the script once at the start of the clip, and finds its skeleton and its ends.
+fn begin(src: str, o: bleedner.cli.Opts) -> Result<Take, str> needs { std.tasks.Tasks, std.sys.Fs } {
+    let k = Take { it: bleedner.lang.Interp.new(), src: src.clone(), o: o.clone(), pick: 0, whole: 1, fps: 30, secs: 0.0, loops: false, lead: "", all: Vec.new(), rig: bleedner.rig.Rig.bare() }
+    k.it.watch = true
+    bleedner.cli.eval_loaded(mut k.it, src, o, 0.0, 1, if o.fps > 0 { o.fps } else { 30 })?
+    k.fps = std.num.max(if o.fps > 0 { o.fps } else { k.it.scene.render.fps.to_u64() }, 1)
+    let n = if o.frames > 0 { o.frames } else { k.it.scene.render.frames.to_u64() }
+    k.whole = std.num.max(n, 1)
+    let look = o.look.clone()
+    look.settle_times(k.it.scene, k.whole, k.fps)?
+    k.pick = look.pick
+    if look.pick > 0 {
+        k.secs = k.it.scene.clips[look.pick - 1].secs
+        k.loops = k.it.scene.clips[look.pick - 1].loops
+    } else {
+        k.secs = k.whole.to_f64() / k.fps.to_f64()
+    }
+    k.run(0.0)?
+    if leader(k.it.scene) is .Some(i) { k.lead = k.it.scene.parts[i].0.clone() }
+    let .Some(r) = rig_now(k.it, k.lead) else { return .Err("motion: the script has no skeleton: rig = skeleton(\"biped\", 1.8), p = pose(rig, ...), and part | bind(p)") }
+    k.all = ends_of(k.it.scene, r)
+    k.rig = move r
+    .Ok(move k)
+}
+
+/// The skeleton at even times, with where all ends are.
+fn Take.film(mut k: Take) -> Result<Film, str> needs { std.tasks.Tasks, std.sys.Fs } {
+    let n = bleedner.math.clamp((k.secs * 240.0).ceil(), 48.0, 240.0).to_u64()
+    let f = Film { secs: k.secs, loops: k.loops, t: Vec.new(), rigs: Vec.new(), ways: Vec.new(), bodies: Vec.new(), units: k.it.scene.units.clone() }
+    for _ in k.all { f.ways.push(Vec.new()) }
+    // Bodies need not be bent for this.
+    k.it.steady.clear()
+    k.it.quiet.clear()
+    for p in k.it.scene.parts {
+        if p.1.mat.view().bind() is .Some(b) {
+            let m = p.1.clone()
+            bleedner.coat.unbend(mut m, b)
+            k.it.steady.push(bleedner.rig.mark(m.verts, m.faces.len()))
+        }
+    }
+    k.it.posing = true
+    for i in 0..n + 1 {
+        let t = k.secs * i.to_f64() / n.to_f64()
+        if k.run(t) is .Err(e) {
+            k.it.posing = false
+            return .Err(e)
+        }
+        let r = rig_now(k.it, k.lead) ?? k.rig.clone()
+        for j in 0..k.all.len() {
+            let was = if i > 0 { f.ways[j][i - 1] } else { k.all[j].at }
+            f.ways[j].push(k.all[j].now(k.it.scene, r) ?? was)
+        }
+        f.rigs.push(move r)
+        f.t.push(t)
+    }
+    k.it.posing = false
+    .Ok(move f)
+}
+
+/// The bodies at the moments.
+fn Take.shoot(mut k: Take, mut f: Film, when: Vec<Moment>) -> Result<(), str> needs { std.tasks.Tasks, std.sys.Fs } {
+    let moving: Vec<str> = Vec.new()
+    for j in 0..k.all.len() {
+        if k.all[j].bone == bleedner.rig.ROOT && long(f.ways[j]) > 1e-6 { moving.push(k.all[j].part.clone()) }
+    }
+    for m in when {
+        k.run(bleedner.math.fmin(m.t, k.secs))?
+        let r = rig_now(k.it, k.lead) ?? k.rig.clone()
+        f.bodies.push(body_of(k.it.scene, r, moving))
+    }
+    .Ok(())
+}
+
+fn long(way: [bleedner.math.V3]) -> f64 {
+    let d = 0.0
+    for i in 1..way.len() { d += way[i].sub(way[i - 1]).len() }
+    d
+}
+
+/// The ends worth showing: the fastest one, as seen from the body; with something held, the hand that holds it, else the next
+/// fastest; and the hips if the body goes somewhere.
+fn chosen(k: Take, f: Film) -> Vec<u64> {
+    let most: Vec<(f64, u64)> = Vec.new()
+    for j in 0..k.all.len() {
+        let v = speeds(f, from_hips(f, f.ways[j]))
+        // What does not hang on a bone and stands still is scenery.
+        let still = k.all[j].bone == bleedner.rig.ROOT && long(f.ways[j]) < 1e-6
+        // A head goes along with most motions without being what they are about.
+        let much = if bleedner.text.starts(k.all[j].name, "head") { 0.85 } else { 1.0 }
+        most.push((if v.is_empty() || still { 0.0 } else { v[top_of(v)] * much }, j))
+    }
+    most.sort_by { (a: (f64, u64), b: (f64, u64)) -> std.Ordering => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    let out: Vec<u64> = Vec.new()
+    if most.is_empty() || !(most[0].0 > 1e-6) { return out }
+    let first = most[0].1
+    out.push(first)
+    let a: view Track = k.all[first]
+    for (v, j) in most {
+        if out.len() > 1 || j == first || v < most[0].0 * 0.3 { continue }
+        let b: view Track = k.all[j]
+        // Of what is held by one hand once is enough, and the hand belongs to it.
+        if b.held || (a.held && a.bone < k.rig.bones.len() && !under(k.rig, a.bone, b.bone)) { continue }
+        out.push(j)
+    }
+    out
+}
+
+/// Whether bone `i` is `j`, hangs on it, or the other way round.
+fn under(r: bleedner.rig.Rig, i: u64, j: u64) -> bool {
+    for (a, b) in [(i, j), (j, i)] {
+        let k = a
+        for _ in 0..r.bones.len() {
+            if k == b { return true }
+            if k >= r.bones.len() { break }
+            k = r.bones[k].up
+        }
+    }
+    false
+}
+
+/// What the picture needs besides the script: the script before, the ends to follow.
+pub struct Ask { pub since: Option<str>, pub trace: Vec<str> }
+
+/// The picture of the clip that `o` names, and a line about it.
+@inline(never)
+pub fn sheet(src: str, o: bleedner.cli.Opts, ask: Ask) -> Result<((u64, u64, Vec<u8>), str), str> needs { std.tasks.Tasks, std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let k = begin(src, o)?
+    let f = k.film()?
+    let before: Option<(Take, Film)> = .None
+    let some: Vec<u64> = Vec.new()
+    if ask.since is .Some(s) {
+        let b = begin(s, o)?
+        let g = b.film()?
+        if ask.trace.is_empty() {
+            // The ends of the picture before this one, so that the two can be compared, and after them what is new.
+            for j in chosen(b, g) {
+                for i in 0..k.all.len() {
+                    if k.all[i].name == b.all[j].name && long(f.ways[i]) > 1e-6 { some.push(i) }
+                }
+            }
+        }
+        before = .Some((move b, move g))
+    }
+    if ask.trace.is_empty() {
+        for j in chosen(k, f) {
+            if some.len() < 2 && !some.contains(j) { some.push(j) }
+        }
+        if f.rigs.len() > 1 && hips(f.rigs[0]).sub(hips(f.rigs[f.rigs.len() - 1])).len() > size_of(k.rig) * 0.4 {
+            let t = named(k.all, k.rig, k.rig.name(if k.rig.bones.len() > 1 && k.rig.base() == 0 { 1 } else { 0 }))?
+            some.push(k.follow(mut f, t))
+        }
+    }
+    for w in ask.trace {
+        if some.len() >= MOST_TRACES { return .Err(bleedner.text.cat2("--trace takes at most ", MOST_TRACES)) }
+        let t = named(k.all, k.rig, w)?
+        some.push(k.follow(mut f, t))
+    }
+    let tracks: Vec<Track> = Vec.new()
+    let ways: Vec<Vec<bleedner.math.V3>> = Vec.new()
+    for j in some {
+        tracks.push(k.all[j].clone())
+        ways.push(f.ways[j].clone())
+    }
+    let t1 = std.perf.now_ns()
+    let when: Vec<Moment> = Vec.new()
+    if o.look.times.is_empty() {
+        let g = Film { secs: f.secs, loops: f.loops, t: f.t.clone(), rigs: f.rigs.clone(), ways: ways.clone(), bodies: Vec.new(), units: "" }
+        when = moments(g, USUAL)
+    } else {
+        if o.look.times.len() > MOST { return .Err(bleedner.text.cat2("motion: a picture has room for --times of at most ", MOST)) }
+        for t in o.look.times { when.push(Moment { t, why: "" }) }
+        in_order(mut when)
+    }
+    k.shoot(mut f, when)?
+    f.ways = move ways
+    let old: Option<Film> = .None
+    if move before is .Some(both) {
+        let (b, g) = move both
+        let ways: Vec<Vec<bleedner.math.V3>> = Vec.new()
+        for t in tracks {
+            // An end that was not there has no way to show.
+            match named(b.all, b.rig, if t.part.is_empty() { t.name.clone() } else { t.part.clone() }) {
+                .Ok(u) => {
+                    let j = b.follow(mut g, u)
+                    ways.push(g.ways[j].clone())
+                },
+                .Err(_) => ways.push(Vec.new()),
+            }
+        }
+        b.shoot(mut g, when)?
+        g.ways = move ways
+        old = .Some(move g)
+    }
+    let t2 = std.perf.now_ns()
+    let title = bleedner.text.cat4(if o.look.clip.is_empty() { "motion" } else { o.look.clip.clone() }, " ", short(f.secs), if f.loops { " s, repeats" } else { " s" })
+    let pic = draw(title, tracks, when, f, old)
+    let said = bleedner.text.cat7("poses ", ms(t0, t1), " ms, bodies ", ms(t1, t2), " ms, drawing ", ms(t2, std.perf.now_ns()), " ms")
+    .Ok((pic, said))
+}
+
+fn ms(a: u64, b: u64) -> str { bleedner.roblox.short((b - a).to_f64() / 1e6, 1) }
+
+/// The number of a track among those of `k`, which gets it if it has it not yet.
+fn Take.follow(mut k: Take, mut f: Film, t: Track) -> u64 {
+    for j in 0..k.all.len() {
+        if k.all[j].name == t.name { return j }
+    }
+    let way: Vec<bleedner.math.V3> = Vec.new()
+    for r in f.rigs { way.push(t.now(k.it.scene, r) ?? t.at) }
+    f.ways.push(move way)
+    k.all.push(t.clone())
+    k.all.len() - 1
+}
+
+/// `bleedner motion FILE --clip NAME --out sheet.png [--since OLDFILE] [--trace hand_r,...] [--times ...]`
+@inline(never)
+pub fn command(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let rest: Vec<str> = Vec.new()
+    let ask = Ask { since: .None, trace: Vec.new() }
+    let old = ""
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--since" || args[i] == "--trace" {
+            if i + 1 >= args.len() { return .Err(bleedner.text.cat2(args[i].clone(), if args[i] == "--since" { " needs the script as it was before" } else { " needs the names of bones or parts, as in --trace hand_r,sword" })) }
+            if args[i] == "--since" {
+                old = args[i + 1].clone()
+            } else {
+                for w in args[i + 1].split(",") {
+                    if !w.trim().is_empty() { ask.trace.push(w.trim().clone()) }
+                }
+            }
+            i += 2
+        } else {
+            rest.push(args[i].clone())
+            i += 1
+        }
+    }
+    let o = bleedner.cli.parse_opts(rest, 2)?
+    o.fonts = bleedner.font.folders()
+    if o.renders.len() != 1 || !o.outs.is_empty() || !bleedner.text.ends(bleedner.text.lower(o.renders[0]), ".png") { return .Err("motion needs --out sheet.png") }
+    if o.scripts.len() > 0 { o.script = o.scripts[0].clone() }
+    let src = bleedner.cli.read_script(o.script, o.units)?
+    if !old.is_empty() { ask.since = .Some(bleedner.cli.read_script(old, o.units)?) }
+    let out = o.renders[0].clone()
+    let (pic, said) = sheet(src, o, ask)?
+    bleedner.cli.write_file(out, [bleedner.export.png(pic.0, pic.1, 3, pic.2)])?
+    bleedner.cli.say_line(bleedner.text.cat4("wrote ", out, "  ", said))
+    .Ok(())
+}

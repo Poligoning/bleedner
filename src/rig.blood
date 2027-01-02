@@ -202,6 +202,16 @@ pub fn Rig.get(r: Rig, i: u64) -> Bone {
 }
 
 /// Rattle's `get_mut` returned a mutable borrow; Blood has none, so callers write `r.bones[i]`.
+/// Whether `o` has the same bones in the same pose, to the number.
+pub fn Rig.same_pose(r: Rig, o: Rig) -> bool {
+    if r.bones.len() != o.bones.len() || r.names != o.names { return false }
+    for i in 0..r.bones.len() {
+        let (a, b) = (r.bones[i], o.bones[i])
+        if a.q != b.q || a.mv != b.mv || a.head != b.head { return false }
+    }
+    true
+}
+
 /// Adds a bone, or changes bone `i`.
 pub fn Rig.set(mut r: Rig, i: u64, head: bleedner.math.V3, tail: bleedner.math.V3, up: u64) {
     let b = Bone { head, tail, up, q: Quat.one(), mv: bleedner.math.V3.zero(), on: true, motion: MOTION_NONE }
@@ -298,8 +308,8 @@ pub fn Rig.settle(mut r: Rig, i: u64) -> Option<u64> {
     let at = i
     while at < r.bones.len() {
         let b = r.settled(at)
-        let l = b.tail.sub(b.head).len()
-        if !(l > 1e-12 && l.is_finite()) && bad.is_none() {
+        let l2 = b.tail.sub(b.head).len2()
+        if !(l2 > 1e-24 && l2.is_finite()) && bad.is_none() {
             bad = .Some(at)
         }
         r.bones[at] = b
@@ -505,23 +515,25 @@ pub fn key(rig: bleedner.lang.Value, h: u64, posed: bool) -> u64 {
         bleedner.lang.Value.Rig(r) => {
             let rr = r.view()
             let bi: u64 = 0
-            while bi < rr.bones.len() {
-                let b = rr.bones[bi]
-                let count: u64 = if posed { 6 } else { 3 }
-                let ps = [
-                    b.head,
-                    b.tail,
-                    bleedner.math.V3.splat(std.num.min(b.up, 255).to_f64() + (if b.on && !posed { 0.5 } else { 0.0 })),
-                    b.q.v,
-                    bleedner.math.V3.splat(b.q.w),
-                    b.mv,
-                ]
-                let k: u64 = 0
-                while k < count {
-                    h = mix(h, ps[k])
-                    k += 1
+            if posed {
+                while bi < rr.bones.len() {
+                    let b = rr.bones[bi]
+                    h = mix(h, b.head)
+                    h = mix(h, b.tail)
+                    h = mix(h, bleedner.math.V3.splat(std.num.min(b.up, 255).to_f64()))
+                    h = mix(h, b.q.v)
+                    h = mix(h, bleedner.math.V3.splat(b.q.w))
+                    h = mix(h, b.mv)
+                    bi += 1
                 }
-                bi += 1
+            } else {
+                while bi < rr.bones.len() {
+                    let b = rr.bones[bi]
+                    h = mix(h, b.head)
+                    h = mix(h, b.tail)
+                    h = mix(h, bleedner.math.V3.splat(std.num.min(b.up, 255).to_f64() + (if b.on { 0.5 } else { 0.0 })))
+                    bi += 1
+                }
             }
         }
         _ => {}

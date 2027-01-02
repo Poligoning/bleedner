@@ -32,6 +32,11 @@ class Small(unittest.TestCase):
         s.assertTrue(p["watertight"]); s.assertAlmostEqual(lo[1], -1.02, delta=0.005); s.assertAlmostEqual(lo[0], -hi[0], delta=0.01); s.assertAlmostEqual(hi[2] - lo[2], 0.5, delta=0.01); s.assertAlmostEqual(hi[2], -lo[2], delta=0.01)
         code, out, err = run('a = text3d("A LONG TEXT", wrap=0.1)\n'); s.assertEqual(code, 1); s.assertIn("more than once round", err)
 
+    def test_a_parameter_goes_by_its_own_name(s):
+        """r= stands for a width elsewhere, but a function that has an r of its own means that one."""
+        p = s.part("def bb(w, r=0.05) = box(w) | bevel(all, r)\na = bb(1, r=0.1)\nb = bb(1, 0.1)"); s.assertEqual(p["a"], p["b"])
+        code, out, err = run("def f(h, w=2, r=3, d=4) = h*1000 + w*100 + r*10 + d\ndef g(w) = w\nprint(f(1, r=5), f(1, r=5, w=6), f(r=1, h=2), g(r=3))\na = box(1)\n"); s.assertIn("1254 1654 2214 3", out + err)
+
 
 if __name__ == "__main__":
     unittest.main()

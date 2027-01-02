@@ -398,10 +398,11 @@ pub fn own(cast: Cast, which: u64, k: f64, title: str, mut out: str) -> (str, Ve
         let all: Vec<Vec<Stand>> = Vec.new()
         let f = 0u64
         while f < c.n {
-            let rig = posed(cast.takes[which], c.at + f)
             let some: Vec<Stand> = Vec.new()
-            for b in rig.bones {
-                some.push(Stand { q: bleedner.rig.Quat { w: b.q.w, v: bleedner.export.yup(b.q.v) }, v: bleedner.export.yup(b.mv.mul(k)) })
+            if cast.takes[which].poses[c.at + f] is bleedner.lang.Value.Rig(r) {
+                for b in r.view().bones {
+                    some.push(Stand { q: bleedner.rig.Quat { w: b.q.w, v: bleedner.export.yup(b.q.v) }, v: bleedner.export.yup(b.mv.mul(k)) })
+                }
             }
             all.push(some)
             f += 1
@@ -514,8 +515,10 @@ pub fn r15(cast: Cast, which: u64, title: str) -> Result<(str, str, Vec<str>), s
         let away = 0.0
         let f = 0u64
         while f < c.n {
-            let rig = posed(cast.takes[which], c.at + f)
-            let w = stands(rig)
+            let w = match cast.takes[which].poses[c.at + f] {
+                bleedner.lang.Value.Rig(r) => stands(r.view()),
+                _ => Vec.new(),
+            }
             // The turn of each part from R15's rest, in our axes.
             let g: Vec<bleedner.rig.Quat> = Vec.new()
             i = 0

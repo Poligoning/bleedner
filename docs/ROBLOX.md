@@ -271,11 +271,12 @@ Copies cost some 15 characters each in `prop.luau`: a shape with its collision b
 | is not closed | `\| repair()`; if that fails, overlap the solids that only touch, and let cutters pass right through |
 | N boxes leave P% of it without collision | raise `--collide`, or split it into parts, if players walk there. `--gaps`, a picture with `--collision` and the export of the agent server say whether a player gets through, and where; where that takes too long, in very large scenes, they leave it out |
 | is only T studs thick | make it 0.05 or more, or `add` it to a larger part |
-| is N studs long, over Roblox's 2048 | check `units()` and `--studs` first; else make several parts |
+| is N studs long, over Roblox's 2048 | an error, and nothing is written: check `units()` and `--studs` first; else make several parts. `--no-strict` writes it all the same |
+| FILE is in studs and the script in m | `units("stud")` at the top |
 | has more than one material | make a part for each material |
 | has UVs outside 0 to 1 | `\| unwrap()` after the cuts and bevels, or put the repeats in the picture |
 | has a photo without UVs | `\| unwrap()` after the cuts and bevels |
-| still has N triangles | `--roblox-decimate`, or lower `segs=` and bevel `segs=` |
+| still has N triangles | an error as well: `--roblox-decimate`, or lower `segs=` and bevel `segs=` |
 | N triangles are left, over --budget | build the part that it names simpler, leave parts out, or raise `--budget` |
 | lost its shape when simplified | leave out `--roblox-decimate` |
 | the name of X clashes | rename one of the parts |

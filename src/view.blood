@@ -517,6 +517,8 @@ struct Model {
     lit: bleedner.lang.Held,
     /// Whether the loader has got those two ready: before that nothing is traced.
     ready: bool,
+    /// Whether the loader has been asked for them.
+    late_sent: bool,
     /// The files that it is made of, and when they were changed.
     files: Vec<str>,
     when: Vec<i64>,
@@ -533,6 +535,7 @@ struct Order {
     h: u64,
     parts: Vec<bleedner.mesh.Mesh>,
     stud: f64,
+    late: Option<Copy>,
 }
 struct Done {
     id: u64,
@@ -833,7 +836,7 @@ fn run_text(path: str, text: str, o: bleedner.cli.Opts, mut files: Vec<bleedner.
     let c = it.scene.camera
     let script = Orbit.from(c.pos, c.target, c.fov, c.ortho)
     let ground = it.scene.render.ground
-    .Ok(Model { id: 0, it: move it, src: src.clone(), names: Vec.new(), from: Vec.new(), parts: Vec.new(), own: 0, boxes: 0, script, framed: script, ground, sum: bleedner.render.Past.new(), traced: bleedner.render.Past.new(), lit: bleedner.lang.Held.new(), ready: false, files: Vec.new(), when: Vec.new() })
+    .Ok(Model { id: 0, it: move it, src: src.clone(), names: Vec.new(), from: Vec.new(), parts: Vec.new(), own: 0, boxes: 0, script, framed: script, ground, sum: bleedner.render.Past.new(), traced: bleedner.render.Past.new(), lit: bleedner.lang.Held.new(), ready: false, late_sent: false, files: Vec.new(), when: Vec.new() })
 }
 
 /// The files that a model is made of.
@@ -902,8 +905,14 @@ fn work(path: str, o: bleedner.cli.Opts, orders: std.sync.Channel<Order>, done: 
         let .Some(q) = move got else { return }
         let q = move q
         let t = ms()
+        if std.mem.replace(mut q.late, .None) is .Some(c) {
+            let l = Done { id: q.id, proposed: false, model: .None, wrong: "", src: "", files: Vec.new(), read: Vec.new(), boxes: .None, late: .Some(c.late()), took: 0.0 }
+            if done.send(move l).is_err() {
+                return
+            }
+            continue
+        }
         let d = Done { id: q.id, proposed: q.text.is_some(), model: .None, wrong: "", src: "", files: Vec.new(), read: Vec.new(), boxes: .None, late: .None, took: 0.0 }
-        let copy: Option<Copy> = .None
         if q.load {
             let files = std.mem.take(mut q.files)
             let text: Result<str, str> = match q.text { .Some(t) => .Ok(t.clone()), .None => bleedner.cli.read_script(path, ["", ""]) }
@@ -921,7 +930,6 @@ fn work(path: str, o: bleedner.cli.Opts, orders: std.sync.Channel<Order>, done: 
                     busy.store(1, .Release)
                     m.look_round(q.w, q.h)
                     busy.store(0, .Release)
-                    copy = .Some(m.for_later(q.w, q.h))
                     d.model = .Some(move m)
                 },
                 .Err(e) => {
@@ -936,18 +944,29 @@ fn work(path: str, o: bleedner.cli.Opts, orders: std.sync.Channel<Order>, done: 
         if done.send(move d).is_err() {
             return
         }
-        if copy is .Some(c) {
-            let l = Done { id: q.id, proposed: false, model: .None, wrong: "", src: "", files: Vec.new(), read: Vec.new(), boxes: .None, late: .Some(c.late()), took: 0.0 }
-            if done.send(move l).is_err() {
-                return
-            }
-        }
     }
 }
 
 /// Gives the loader the next of what waits, if it is free.
 fn View.order(mut v: View, orders: std.sync.Channel<Order>) needs { std.sys.Fs } {
-    if v.since != 0.0 || v.want == 0 {
+    if v.since != 0.0 {
+        return
+    }
+    if v.want == 0 {
+        if v.trace && !v.dirty && v.full && v.drag.is_none() && v.sent.is_none() {
+            if std.mem.replace(mut v.model, .None) is .Some(m) {
+                let m = move m
+                let send_late: Option<Order> = .None
+                if !m.ready && !m.late_sent {
+                    m.late_sent = true
+                    send_late = .Some(Order { id: m.id, text: .None, load: false, files: Vec.new(), w: v.w, h: v.h, parts: Vec.new(), stud: 1.0, late: .Some(m.for_later(v.w, v.h)) })
+                }
+                v.model = .Some(move m)
+                if send_late is .Some(q) {
+                    let _ = orders.send(move q)
+                }
+            }
+        }
         return
     }
     let proposed: Option<str> = .None
@@ -959,7 +978,7 @@ fn View.order(mut v: View, orders: std.sync.Channel<Order>) needs { std.sys.Fs }
             return
         }
     }
-    let q = Order { id: v.id + 1, text: proposed, load: v.want & 5 != 0, files: Vec.new(), w: v.w, h: v.h, parts: Vec.new(), stud: 1.0 }
+    let q = Order { id: v.id + 1, text: proposed, load: v.want & 5 != 0, files: Vec.new(), w: v.w, h: v.h, parts: Vec.new(), stud: 1.0, late: .None }
     if q.load {
         // What of its files has changed has to be read again.
         let now = stamps(v.files)
@@ -1095,7 +1114,12 @@ fn View.loaded(mut v: View, move d: Done) needs { std.sys.Fs, std.sys.Stdio } {
         }
         let names = v.chosen.clone()
         v.look_at(names)
-        v.dressed()
+        if v.boxes || v.figure {
+            v.dressed()
+        } else {
+            v.placed.clear()
+            v.changed()
+        }
         v.tempo = Pace.new(v.tempo.feigned)
         v.scale = 0
     } else {
@@ -2987,6 +3011,7 @@ fn watch_on(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.
             std.sys.Stdio.eprintln("view: the last change was not tried out yet, so it was not written")
         }
         orders.close()
+        done.close()
         win.close()
         if v.since != 0.0 {
             // A script may run for long, and nobody waits for it any more.

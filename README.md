@@ -18,6 +18,7 @@ crate = box(1, 1, 1) | bevel(all, 0.04, segs=3) | mat("wood")
 - **Sculpting and paint:** pull and smooth a soft area of a part, and put colours or pictures on one place.
 - **Comparing with a picture:** your model next to concept art, with what does not match yet.
 - **Characters:** people, animals and anything with a skeleton, with ready motions or your own from BVH and GLB files.
+- **Animations that AI agents can check:** `bleedner motion` says in words, or in one picture, what a clip does, what your last change did, and what looks wrong.
 - **Materials:** bricks, rust, bark, marble, tiles, floorboards, brushed metal and more, which need no pictures, and one over another.
 - **Building pieces:** walls, floors, stairs, roofs, windows and fences that snap together.
 - **For AI agents:** a built-in [MCP server](docs/MCP.md), by which an agent reads the language, writes and mends its scripts, looks
@@ -107,7 +108,7 @@ python3 gpu/build.py    # only for --gpu: bleedner-gpu.kernels; on a Mac it need
 | [docs/SYNC.md](docs/SYNC.md) | a model in Roblox Studio that follows the script |
 | [docs/MCP.md](docs/MCP.md) | for AI agents: how to add the server, and what it can do |
 | [docs/LOOKS.md](docs/LOOKS.md) | materials, and painted pictures |
-| [docs/MOTION.md](docs/MOTION.md) | moving characters, and rigs from other programs |
+| [docs/MOTION.md](docs/MOTION.md) | moving characters, checking a motion, and rigs from other programs |
 | [docs/GPU.md](docs/GPU.md) | graphics cards: which ones, how to test yours |
 | [docs/SAMPLING.md](docs/SAMPLING.md) | `--better` and `--adaptive`: cleaner pictures in the same time |
 | [docs/DENOISER.md](docs/DENOISER.md) | `--denoiser`: Intel Open Image Denoise, for walls without patches |

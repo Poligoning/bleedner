@@ -14,30 +14,32 @@ no ROCm, no CUDA, no card.
     python3 gpu/build.py --unpack FILE SET KIND OUT   one code from it, as the driver gets it
 
 --kernels DIR takes the kernels from another folder with gpu/, draw/ and metal/, --jobs N compiles with N at once.
---format 1 is the older format, without ray instructions, queues and the kernels for --fast. --no-rays leaves only the
-ray instructions out, for tests.
+--no-rays leaves the ray instructions out, for tests.
 Before the file is written, every code in it is compared with one compiled for that kind by its own name. --quick leaves
 this out, for trials only; it saves half of the time.
 CLANG names another clang than clang++. CLANG_RAYS names one for the kinds with ray instructions only. It is not needed:
-that of ROCm 10.2 makes fur 5 % faster there and water 7 % slower. The same sources and the same clang and zlib give
-the same bytes, whatever the folder.
+that of ROCm 10.2 makes fur 5 % faster there and water 7 % slower. The same sources and the same clang and liblzma give
+the same bytes, whatever the folder. liblzma is what xz comes with; without it the file gets about twice as large.
 
 The format of the file:
 
     head, 32 bytes      "BLEEDNR\\0", then six numbers: format, ABI, entries, length of the file,
                         CRC-32 of the first 24 bytes and the entries, 0
     entry, 52 bytes     set and kind, 8 bytes each, filled up with 0; then nine numbers: EF_AMDGPU_MACH, place, packed
-                        size, size, CRC-32 of the packed bytes, CRC-32 of the code, entry of the near kind, unpacked
-                        size, children of a node in the tree that it reads (2, or 4 for AMD's ray instruction)
-    zlib data           of each entry; kinds with the same code share it
+                        size, size, CRC-32 of the packed bytes, CRC-32 of the code, entry of the near code, size
+                        again, children of a node in the tree that it reads (2, or 4 for AMD's ray instruction)
+    data                of each entry; kinds with the same code share it. First how many parts, then how long each is packed, then they: each
+                        LZMA without a head (lc, lp and pb 2). All parts unpack to the same number of bytes, a multiple of 64, but the last
 
-Numbers have 32 bits, little end first. If the entry names a near kind (it is 0xffffffff otherwise), the data is not
-the code but the runs of `difference`. The kind apple has the text of the kernels, which macOS
+Numbers have 32 bits, little end first. If the entry names a near code (it is 0xffffffff otherwise), each part was packed as if that
+stood before it, so that one has to be unpacked first. The kind apple has the text of the kernels, which macOS
 compiles, and a 0 behind it. In AMD code byte 48 is then set to the number of the kind and the kind's name
-put after "amdgcn-amd-amdhsa--". PTX ends with the 0 that CUDA wants. Format 1 has entries of 48 bytes without the
-last number, and all its trees have 2.
+put after "amdgcn-amd-amdhsa--". PTX ends with the 0 that CUDA wants.
 """
 import argparse
+import ctypes
+import ctypes.util
+import lzma
 import os
 import re
 import struct
@@ -53,7 +55,8 @@ MAGIC = b"BLEEDNR\0"
 # Which kernels belong to which program: the same number as ABI in src/gpu.blood, which takes no file with another. Raise it in both
 # with every change of what they agree on (`Job`, the blobs, the names of the kernels), and also whenever the kernels' pictures
 # change, so that card and CPU never differ without a message because of an old file.
-ABI = 13
+ABI = 17
+FORMAT = 3
 MOST = 512  # entries that the program takes: LIST_MOST in src/gpu.blood
 JOB = 496
 NONE = 0xffffffff
@@ -79,9 +82,12 @@ RAYFLAGS = ["-DBLEEDNER_RAYS", "-funroll-loops"]
 RAYAIR = ["-DBLEEDNER_INLINE"]
 # The sets with strands also have kernels that keep the paths in queues (kernels/stream). Without strands those are slower.
 STREAM = ["-DBLEEDNER_STREAM"]
-# Kinds with much of the code of another one, and which. Of their code only the difference is in the file.
-NEAR = dict(gfx900="gfx906", gfx904="gfx906", gfx908="gfx906", gfx1010="gfx1030", gfx1101="gfx1100", gfx1102="gfx1100", gfx1103="gfx1100",
-            gfx1151="gfx1150")
+# Beside which code another is packed: that of the same set for a near kind, or that of a near set for the same kind. So for one code at most
+# three are unpacked. Measured with every pair: the best choice for each alone would save another 4 %.
+NEAR = dict(gfx900="gfx906", gfx904="gfx906", gfx908="gfx906", gfx1010="gfx1030", gfx1101="gfx1100", gfx1103="gfx1102", gfx1151="gfx1150", gfx1200="gfx1150")
+NEARSET = dict(better="kernels", frost="kernels", looks="kernels", fur="air", frostair="air", looksair="air", drawlook="draw", inline="kernels", split="kernels",
+               last="kernels", around="split")
+PARTS = 4  # of each code, which are unpacked side by side
 
 FLAGS = ["-std=c++17", "-I../gpu/include", "-O3", "-Wall", "-Wno-unknown-attributes", "-Wno-unused-function",
          "-fno-strict-aliasing", "-fno-math-errno",
@@ -155,28 +161,23 @@ def programs(which):
             *(["__raygen__flakes"] if which == "air" else [])}
 
 
-def rays(which, kind, form):
-    return form > 1 and kind in RAYS and which not in DRAW
+def rays(which, kind):
+    return kind in RAYS and which not in DRAW
 
 
-def queues(which, kind, form):
-    return form > 1 and which in STRANDS and kind != "optix"
+def queues(which, kind):
+    return which in STRANDS and kind != "optix"
 
 
-def near_of(which, kind, form):
-    """The set and kind that this code is packed as the difference from, or None. That one is packed whole."""
-    if kind in ("ptx", "optix", APPLE):
-        return None
-    near = dict(NEAR)
-    if form > 1:  # there gfx1100 has other kernels than these two
-        del near["gfx1102"]
-        near["gfx1103"] = "gfx1102"
-    if which in (*BETTER, *FROST, *LOOKS):  # nearer to the plain set than to its own of the near kind, which would have to be whole for that
-        return "kernels", near.get(kind, kind)
-    if kind in near:
-        return which, near[kind]
-    # The sets of a kind have much in common too, but others may need this one whole.
-    return ("kernels", kind) if which in ("fur", "air") and kind not in near.values() else None
+def near_of(which, kind, codes):
+    """The set and kind of `codes` beside which this code is packed, or None."""
+    if kind == APPLE:  # they differ in a line or two
+        return ("kernels", kind) if which != "kernels" and ("kernels", kind) in codes else None
+    sets = NEARSET | (dict(fur="kernels", air="kernels") if kind == "optix" else {})
+    for near in ((which, NEAR.get(kind)), (sets.get(which), kind)):
+        if near in codes:
+            return near
+    return None
 
 
 def joined(path):
@@ -189,7 +190,7 @@ def joined(path):
     return "".join(lines)
 
 
-def compiled(folder, which, kind, out, form, extra=()):
+def compiled(folder, which, kind, out, extra=()):
     """The code of a set for a kind of card. PTX for sm_52 (2014) runs on every later card: the driver compiles it."""
     if kind == APPLE:
         text = "".join(f"#define {d[2:]}\n" for d in [*MAC[which], *extra]) + joined(folder / "metal/kernels.metal")
@@ -203,9 +204,9 @@ def compiled(folder, which, kind, out, form, extra=()):
         # Code object version 4 is read by ROCm 4.5 and everything after it.
         how = ["-x", "hip", *FLAGS, *CARD, f"--offload-arch={kind}", "-mcode-object-version=4",
                "-fno-hip-fp32-correctly-rounded-divide-sqrt", "--no-gpu-bundle-output"]
-    clang = rays(which, kind, form) and os.environ.get("CLANG_RAYS") or os.environ.get("CLANG") or "clang++"
-    r = subprocess.run([clang, *how, *{**SETS, **INLINE, **DRAW, **BETTER, **FROST, **LOOKS, **LAST, **SPLIT, **AROUND}[which], *(RAYFLAGS if rays(which, kind, form) else []), *(RAYAIR if rays(which, kind, form) and which in ("air", "frostair", "looksair") else []),
-           *(STREAM if queues(which, kind, form) else []), *extra, "draw.cpp" if which in DRAW else "kernels.cpp", "-o", out],
+    clang = rays(which, kind) and os.environ.get("CLANG_RAYS") or os.environ.get("CLANG") or "clang++"
+    r = subprocess.run([clang, *how, *{**SETS, **INLINE, **DRAW, **BETTER, **FROST, **LOOKS, **LAST, **SPLIT, **AROUND}[which], *(RAYFLAGS if rays(which, kind) else []), *(RAYAIR if rays(which, kind) and which in ("air", "frostair", "looksair") else []),
+           *(STREAM if queues(which, kind) else []), *extra, "draw.cpp" if which in DRAW else "kernels.cpp", "-o", out],
                        cwd=folder / ("draw" if which in DRAW else "gpu"), capture_output=True, text=True)
     if r.stderr:
         print(f"{which} {kind}:\n{r.stderr}", file=sys.stderr)
@@ -359,42 +360,63 @@ def sound(which, kind, code):
         need(not struct.unpack_from("<H", d, 56)[0] >> 11 & 1, f"{name} has a stack of unknown size")
 
 
-def difference(code, near):
-    """What makes `code` from `near`: runs that each start with a number of new bytes, then say where in `near` to go on
-    and for how many bytes, and then have the new bytes. An instruction has 4 or 8 bytes."""
-    places = {}
-    for i in range(0, len(near) - 7, 4):
-        places.setdefault(near[i:i + 8], []).append(i)
-    runs, at, new, shift = [], 0, 0, 0
-    while at < len(code):
-        most, best = 0, 0
-        # Where the last run would go on, then the nearest places with the same 8 bytes.
-        for i in [at + shift, *sorted(places.get(code[at:at + 8], []), key=lambda i: abs(i - at - shift))[:8]]:
-            n = 0
-            while i >= 0 and code[at + n:at + n + 4] == near[i + n:i + n + 4] and at + n < len(code):
-                n += min(4, len(code) - at - n)
-            if n > most:
-                most, best = n, i
-        if most >= 16:
-            runs += [struct.pack("<III", at - new, best, most) + code[new:at]]
-            shift = best - at
-            at = new = at + most
+class Lzma:
+    """LZMA with a text that both sides have, which Python's own module cannot do. None of it is there if the system has no liblzma."""
+    class Options(ctypes.Structure):  # lzma_options_lzma in lzma/lzma12.h
+        _fields_ = [("dict_size", ctypes.c_uint32), ("preset", ctypes.c_char_p), ("preset_size", ctypes.c_uint32), ("lc", ctypes.c_uint32),
+                    ("lp", ctypes.c_uint32), ("pb", ctypes.c_uint32), ("more", ctypes.c_uint32 * 12), ("enums", ctypes.c_int * 4), ("pointers", ctypes.c_void_p * 2)]
+
+    class Filter(ctypes.Structure):
+        _fields_ = [("id", ctypes.c_uint64), ("options", ctypes.c_void_p)]
+
+    def __init__(self):
+        name = ctypes.util.find_library("lzma")
+        self.lib = ctypes.CDLL(name) if name else None
+
+    def run(self, way, data, near, room):
+        o = self.Options()
+        if self.lib.lzma_lzma_preset(ctypes.byref(o), ctypes.c_uint32(9 | 1 << 31)):
+            raise ValueError("liblzma does not know the preset")
+        o.dict_size, o.lc, o.lp, o.pb, o.preset, o.preset_size = 1 << 24, 2, 2, 2, near or None, len(near)
+        chain = (self.Filter * 2)(self.Filter(0x4000000000000001, ctypes.cast(ctypes.pointer(o), ctypes.c_void_p)), self.Filter(2 ** 64 - 1, None))
+        out, at, used, size = ctypes.create_string_buffer(room + 1), ctypes.c_size_t(0), ctypes.c_size_t(0), ctypes.c_size_t
+        if way == "pack":
+            code = self.lib.lzma_raw_buffer_encode(chain, None, data, size(len(data)), out, ctypes.byref(at), size(room))
         else:
-            at += 4
-    return b"".join(runs) + struct.pack("<III", len(code) - new, 0, 0) + code[new:]
+            # It may say that there is more: the mark at the end, for which there is no room.
+            code = self.lib.lzma_raw_buffer_decode(chain, None, data, ctypes.byref(used), size(len(data)), out, ctypes.byref(at), size(room))
+        if way == "pack" and code:
+            raise ValueError(f"liblzma cannot pack: {code}")
+        return out.raw[:at.value]
 
 
-def differing(runs, near):
-    """The code that `difference` was made from."""
-    code, at = b"", 0
-    while at < len(runs):
-        if at + 12 > len(runs):
-            raise ValueError("a run is cut off")
-        new, start, n = struct.unpack_from("<III", runs, at)
-        if at + 12 + new > len(runs) or start + n > len(near):
-            raise ValueError("a run goes out of its data")
-        code += runs[at + 12:at + 12 + new] + near[start:start + n]
-        at += 12 + new
+LZMA = Lzma()
+ALONE = [dict(id=lzma.FILTER_LZMA1, preset=9 | lzma.PRESET_EXTREME, dict_size=1 << 24, lc=2, lp=2, pb=2)]
+
+
+def each_part(size):
+    """How long the parts of a code are."""
+    return (size // PARTS + 63) // 64 * 64
+
+
+def packed(code, near=b""):
+    step = each_part(len(code))
+    parts = [code[i:i + step] for i in range(0, len(code), step)]
+    small = [LZMA.run("pack", p, near, 2 * len(p) + 4096) if near else lzma.compress(p, format=lzma.FORMAT_RAW, filters=ALONE) for p in parts]
+    return struct.pack(f"<{1 + len(small)}I", len(small), *map(len, small)) + b"".join(small)
+
+
+def unpacked(data, size, near=b""):
+    many, = struct.unpack_from("<I", data)
+    if not 1 <= many <= 16 or 4 + 4 * many > len(data):
+        raise ValueError("the packed code is damaged")
+    step, at, code = (size // many + 63) // 64 * 64, 4 + 4 * many, b""
+    for n in struct.unpack_from(f"<{many}I", data, 4):
+        room = min(step, size - len(code))
+        code += LZMA.run("unpack", data[at:at + n], near, room) if near else lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=ALONE).decompress(data[at:at + n], room)
+        at += n
+    if len(code) != size or at != len(data):
+        raise ValueError("the packed code is damaged")
     return code
 
 
@@ -409,28 +431,26 @@ def renamed(code, kind, number):
     return bytes(code)
 
 
-def bundle(codes, form):
+def bundle(codes, jobs=8):
     """The file. `codes` has for every set and first kind its code."""
     lines = {next(iter(k)): k for k in AMD} | {"ptx": dict(ptx=0), "optix": dict(optix=0), APPLE: {APPLE: 0}}
     numbers = {k: n for line in AMD for k, n in line.items()}
     lines = {(s, k): {k: numbers[k]} if (s, k) in APART else {n: v for n, v in lines[k].items() if (s, n) not in APART} for s, k in codes}
     index, body = [], b""
-    each = 48 if form == 1 else 52
     names = [(which, name) for which, kind in codes for name in lines[which, kind]]
-    start = 32 + each * len(names)
+    start = 32 + 52 * len(names)
+    near = {key: near_of(*key, codes) if LZMA.lib else None for key in codes}
+    with ThreadPoolExecutor(jobs) as pool:
+        ready = dict(zip(codes, pool.map(lambda key: packed(codes[key], codes[near[key]] if near[key] else b""), codes)))
     for (which, kind), code in codes.items():
-        base = near_of(which, kind, form)
-        base = base if base in codes else None  # with --arch it may not be there
-        near = names.index(base) if base else NONE
-        raw = difference(code, codes[base]) if base else code
-        small = zlib.compress(raw, 9)
+        base, small = near[which, kind], ready[which, kind]
         for name, number in lines[which, kind].items():
-            index += [struct.pack("<8s8s8I", which.encode(), name.encode(), number, start + len(body), len(small), len(code),
-                                  zlib.crc32(small), zlib.crc32(renamed(code, name, number)), near, len(raw)) + (b"" if form == 1 else struct.pack("<I", 4 if rays(which, kind, form) else 2))]
+            index += [struct.pack("<8s8s9I", which.encode(), name.encode(), number, start + len(body), len(small), len(code), zlib.crc32(small),
+                                  zlib.crc32(renamed(code, name, number)), names.index(base) if base else NONE, len(code), 4 if rays(which, kind) else 2)]
         body += small
     if len(index) > MOST:
         raise ValueError(f"{len(index)} entries, and the program takes {MOST}: raise MOST here and LIST_MOST in src/gpu.blood")
-    head, index = MAGIC + struct.pack("<4I", form, ABI, len(index), start + len(body)), b"".join(index)
+    head, index = MAGIC + struct.pack("<4I", FORMAT, ABI, len(index), start + len(body)), b"".join(index)
     return head + struct.pack("<2I", zlib.crc32(head + index), 0) + index + body
 
 
@@ -439,44 +459,46 @@ def codes(file):
     if len(file) < 32 or file[:8] != MAGIC:
         raise ValueError("not a file of kernels")
     form, abi, n, length, crc, spare = struct.unpack_from("<6I", file, 8)
-    if form not in (1, 2) or abi != ABI:
-        raise ValueError(f"format {form}, ABI {abi}; this is for 1 or 2, and {ABI}")
-    each = 48 if form == 1 else 52
-    if spare or length != len(file) or 32 + each * n > length or crc != zlib.crc32(file[:24] + file[32:32 + each * n]):
+    if form != FORMAT or abi != ABI:
+        raise ValueError(f"format {form}, ABI {abi}; this is for {FORMAT} and {ABI}")
+    if spare or length != len(file) or 32 + 52 * n > length or crc != zlib.crc32(file[:24] + file[32:32 + 52 * n]):
         raise ValueError("the file is damaged")
-    entries = [struct.unpack_from("<8s8s8I", file, 32 + each * i) for i in range(n)]
-    raws = []
-    for e in entries:
-        small = file[e[3]:e[3] + e[4]]
-        if len(small) != e[4] or zlib.crc32(small) != e[6]:
-            raise ValueError("the packed code is damaged")
-        raws += [zlib.decompress(small)]
-        if len(raws[-1]) != e[9]:
-            raise ValueError("the unpacked size is wrong")
+    entries = [struct.unpack_from("<8s8s9I", file, 32 + 52 * i) for i in range(n)]
+    raws = {}
+
+    def raw(e, deep=0):
+        if e[3] not in raws:
+            small = file[e[3]:e[3] + e[4]]
+            if len(small) != e[4] or zlib.crc32(small) != e[6] or e[8] != NONE and (e[8] >= n or deep > 2):
+                raise ValueError("the packed code is damaged")
+            if e[8] != NONE and not LZMA.lib:
+                raise ValueError("to unpack this file takes liblzma, which comes with xz")
+            raws[e[3]] = unpacked(small, e[5], raw(entries[e[8]], deep + 1) if e[8] != NONE else b"")
+        return raws[e[3]]
     made = {}
-    for e, raw in zip(entries, raws):
+    for e in entries:
         which, kind = (w.rstrip(b"\0").decode() for w in e[:2])
-        code = renamed(raw if e[8] == NONE else differing(raw, raws[e[8]]), kind, e[2])
-        if len(code) != e[5] or zlib.crc32(code) != e[7]:
+        code = renamed(raw(e), kind, e[2])
+        if len(code) != e[5] or e[9] != e[5] or zlib.crc32(code) != e[7]:
             raise ValueError(f"{which} for {kind} is damaged")
         made[which, kind] = code
     return made
 
 
-def wanted(kinds, form):
+def wanted(kinds):
     """Every set and kind that a file for these kinds has to have."""
-    sets = [*SETS, *({**DRAW, **BETTER, **FROST, **LOOKS} if form > 1 else [])]
-    more = [*INLINE, *([*LAST, *SPLIT] if form > 1 else [])]
-    return [(s, k) for k in kinds for s in (MAC if k == APPLE else [*sets, *more] if k == "ptx" else sets)] + [(s, "optix") for s in OPTIXSETS if form > 1 and "ptx" in kinds]
+    sets = [*SETS, *DRAW, *BETTER, *FROST, *LOOKS]
+    more = [*INLINE, *LAST, *SPLIT]
+    return [(s, k) for k in kinds for s in (MAC if k == APPLE else [*sets, *more] if k == "ptx" else sets)] + [(s, "optix") for s in OPTIXSETS if "ptx" in kinds]
 
 
-def build(folder, todo, jobs, form, extra=()):
+def build(folder, todo, jobs, extra=()):
     with tempfile.TemporaryDirectory(prefix="bleedner-kernels-") as tmp, ThreadPoolExecutor(jobs) as pool:
-        waits = {(s, k): pool.submit(compiled, folder, s, k, f"{tmp}/{s}.{k}", form, extra) for s, k in dict.fromkeys(todo)}
+        waits = {(s, k): pool.submit(compiled, folder, s, k, f"{tmp}/{s}.{k}", extra) for s, k in dict.fromkeys(todo)}
         return {key: w.result() for key, w in waits.items()}
 
 
-def compare(file, todo, folder, jobs, form, extra=(), known={}):
+def compare(file, todo, folder, jobs, extra=(), known={}):
     """Unpacks every code of the finished file as the program does, and raises an error unless the file has just those of
     `todo`, each with all its kernels and the number of its kind, and each to the byte what clang makes for that kind by
     its own name. `known` has codes that were compiled so already."""
@@ -485,7 +507,7 @@ def compare(file, todo, folder, jobs, form, extra=(), known={}):
         raise ValueError(f"the file has not what it should: {sorted(set(made) ^ set(todo))}")
     for (which, kind), code in made.items():
         sound(which, kind, code)
-    fresh = {**build(folder, [key for key in todo if key not in known], jobs, form, extra), **known}
+    fresh = {**build(folder, [key for key in todo if key not in known], jobs, extra), **known}
     wrong = [f"{which} for {kind}" for which, kind in todo if made[which, kind] != fresh[which, kind]]
     if wrong:
         raise ValueError(f"not what clang makes for that kind by its own name: {', '.join(wrong)}")
@@ -500,7 +522,6 @@ def main():
     a.add_argument("-o", dest="out", type=Path)
     a.add_argument("--kernels", type=Path, default=HERE / "kernels")
     a.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 8))
-    a.add_argument("--format", type=int, choices=(1, 2), default=2)
     a.add_argument("--testers", action="store_true")
     a.add_argument("--quick", action="store_true")
     a.add_argument("--no-rays", action="store_true")
@@ -516,21 +537,19 @@ def main():
     if o.check or o.verify:
         path = o.check or o.verify
         file = path.read_bytes()
-        made, form = codes(file), file[8]
-        if form > 1:  # what this file has with ray instructions
-            entries = [struct.unpack_from("<8s8s9I", file, 32 + 52 * i) for i in range(struct.unpack_from("<I", file, 16)[0])]
-            RAYS.clear()
-            RAYS.update(e[1].rstrip(b"\0").decode() for e in entries if e[10] == 4)
+        made = codes(file)
+        # What this file has with ray instructions.
+        entries = [struct.unpack_from("<8s8s9I", file, 32 + 52 * i) for i in range(struct.unpack_from("<I", file, 16)[0])]
+        RAYS.clear()
+        RAYS.update(e[1].rstrip(b"\0").decode() for e in entries if e[10] == 4)
         for (which, kind), code in made.items():
             sound(which, kind, code)
         print(f"{path}: {len(made)} codes for {len({k for _, k in made})} kinds are whole")
         if o.verify:
-            compare(file, list(made), o.kernels, o.jobs, form, o.flags.split())
+            compare(file, list(made), o.kernels, o.jobs, o.flags.split())
         return
     firsts = [next(iter(k)) for k in AMD] + ["ptx"]
     if o.testers:
-        if o.format == 1:
-            sys.exit("--testers needs format 2")
         RAYS.clear()
         RAYS.update(TESTERS)
         firsts = [k for k in firsts if k in TESTERS]
@@ -541,17 +560,15 @@ def main():
     firsts = [*firsts, *([] if o.testers else [APPLE])]
     if not kinds or not set(kinds) <= set(firsts):
         sys.exit(f"--arch takes some of: {' '.join(firsts)}")
-    if APPLE in kinds and o.format == 1:
-        sys.exit("apple needs format 2")
     firsts, extra = [k for k in firsts if k in kinds], o.flags.split()
-    made = build(o.kernels, wanted(firsts, o.format) + [key for key, first in APART.items() if o.format > 1 and first in firsts], o.jobs, o.format, extra)
-    file = bundle(made, o.format)
+    made = build(o.kernels, wanted(firsts) + [key for key, first in APART.items() if first in firsts], o.jobs, extra)
+    file = bundle(made, o.jobs)
     if o.quick:
         codes(file)
         print("NOT compared with the code of each kind: not for a release")
     else:
         lines = {next(iter(k)): k for k in AMD} | {"ptx": ["ptx"], APPLE: [APPLE]}
-        compare(file, wanted([k for first in firsts for k in lines[first]], o.format), o.kernels, o.jobs, o.format, extra, made)
+        compare(file, wanted([k for first in firsts for k in lines[first]]), o.kernels, o.jobs, extra, made)
     # In one step, so that a program that starts now finds the old file or the new one, and only when all is right.
     fresh = o.out.with_name(o.out.name + ".new")
     fresh.write_bytes(file)

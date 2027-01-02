@@ -207,6 +207,12 @@ pub const OVERS: str = "patches edges gaps up top bottom"
 /// So many lie on a part at most.
 pub const OVER_MOST: u64 = 3
 
+/// Its size on a part `size` across, if the script leaves it open: by that, and below 0 no more than so many metres.
+pub fn Over.reach(o: Over, size: f64, unit: f64) -> f64 {
+    let fit = size * if o.kind == OVER_EDGES { 0.012 } else { 0.14 }
+    if o.size > 0.0 { o.size } else if o.size < 0.0 { bleedner.math.fmin(fit, -o.size / unit) } else { fit }
+}
+
 /// How a part lies, on its own axes, from the middle of the box around it: in a box `a` and `b` are half its width and depth. What is
 /// turned has the radius `a` and for each bit of height `b` as much of its side; a ball has its middle at `b` up the axis, which is z, x or y. `low` is half the
 /// height along that.
@@ -219,6 +225,8 @@ pub struct Lay {
     pub low: f64,
     /// From the middle that its patterns count from to that of this piece: what is brushed round goes round that.
     pub mid: bleedner.math.V3,
+    /// It has no flat sides, as a rock: rows would break from face to face.
+    pub free: bool,
 }
 
 pub const LAY_BOX: u8 = 0
@@ -232,11 +240,16 @@ pub fn Material.view_look(m: Material) -> Vec<bleedner.math.V3> {
         bleedner.math.v3(m.depth, m.clearcoat, m.sheen), bleedner.math.v3(m.shader_scale, m.bump, m.snow), bleedner.math.v3(m.lit, m.aniso, m.rough_var), bleedner.math.v3(m.fin_k, m.vary, m.sss), bleedner.math.v3(m.grooves, 0.0, 0.0), bleedner.math.v3(m.sk.to_f64(), m.fin.to_f64(), m.brush.to_f64())].to_vec()
 }
 
-pub fn Lay.none() -> Lay { Lay { kind: LAY_BOX, axis: 0u8, a: 1.0, b: 1.0, low: 1.0, mid: bleedner.math.V3.zero() } }
+pub fn Lay.none() -> Lay { Lay { kind: LAY_BOX, axis: 0u8, a: 1.0, b: 1.0, low: 1.0, mid: bleedner.math.V3.zero(), free: false } }
 
 /// Whether the look needs `rich_material`.
 pub fn Material.is_rich(m: Material) -> bool {
     m.sk > SH_OTHER || m.has_over()
+}
+
+/// Whether its pattern has a deep relief.
+pub fn Material.is_deep(m: Material) -> bool {
+    m.sk == SH_COBBLES || m.sk == SH_TILES || m.sk == SH_SHINGLES || m.sk == SH_BARK || m.sk == SH_CRACKS
 }
 
 pub fn Material.has_over(m: Material) -> bool {
@@ -314,9 +327,7 @@ pub fn Material.lay_as(mut m: Material, l: Lay, size: f64, unit: f64) {
                 o.mat.fin = FN_NONE
                 o.mat.grooves = if o.mat.grooves < 0.0 { 1.0 } else { bleedner.math.fmin(o.mat.grooves, 1.0) }
             }
-            if o.size <= 0.0 {
-                o.size = size * if o.kind == OVER_EDGES { 0.012 } else { 0.14 }
-            }
+            o.size = o.reach(size, unit)
         }
         m.more = .Some(move x)
     }
@@ -470,8 +481,17 @@ pub const SH_COBBLES: u8 = 19;
 pub const SH_TILES: u8 = 20;
 pub const SH_SHINGLES: u8 = 21;
 pub const SH_BARK: u8 = 22;
+// These are in built.blood.
+pub const SH_FLOORTILES: u8 = 23;
+pub const SH_WALLTILES: u8 = 24;
+pub const SH_CONCRETE: u8 = 25;
+pub const SH_PANELS: u8 = 26;
+pub const SH_PAPER: u8 = 27;
+pub const SH_AWNING: u8 = 28;
+pub const SH_PLASTER: u8 = 29;
+pub const SH_FLOORBOARDS: u8 = 30;
 /// Their names, in the order of the constants.
-pub const RICH: str = "cracks rust timber veins bricks cobbles tiles shingles bark";
+pub const RICH: str = "cracks rust timber veins bricks cobbles tiles shingles bark floortiles walltiles concrete panels paper awning plaster floorboards";
 
 /// The SH_ kind of shader name `s`: 0 for "", SH_OTHER for a name without a pattern.
 @inline(never)
@@ -480,7 +500,7 @@ pub fn shader_kind(s: str) -> u8 {
         return 0u8
     }
     let more = bleedner.text.which(s, RICH)
-    if more < 9 {
+    if more < 17 {
         return SH_CRACKS + more.to_u8()
     }
     // In the order of the constants.
@@ -698,7 +718,7 @@ pub fn Material.fit(mut m: Material, size: f64, unit: f64) {
     let s = bleedner.math.fmax(size * unit, 1e-9)
     if m.shader_scale < 0.0 {
         let k = m.sk
-        let real = k == SH_NOISE || k == SH_BRICK || k == SH_ALPINE || k == SH_WINDOWS || k == SH_RIPPLE || k == SH_BRICKS || k == SH_TILES || k == SH_SHINGLES
+        let real = k == SH_NOISE || k == SH_BRICK || k == SH_ALPINE || k == SH_WINDOWS || k == SH_RIPPLE || k == SH_BRICKS || k == SH_TILES || k == SH_SHINGLES || k >= SH_FLOORTILES
         let f = unit * bleedner.math.fmax(0.6 / s, 1.0) * if real { 1.0 } else { bleedner.math.fmin(4.0 / s, 1.0) }
         m.shader_scale = -m.shader_scale * f
         // The slopes stay as they were. In the patterns of rich.blood they do by themselves.

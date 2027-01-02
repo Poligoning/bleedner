@@ -340,11 +340,11 @@ fn cells(ps: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, lo: bleedner.math.V3, hi:
       }
     }
   }
+  let least = bleedner.math.clamp(long / 400.0, 0.02 * stud, 0.04 * stud)
   let k: u64 = 0
   while k < 3 {
     on[k].sort_by { (a: f64, b: f64) -> std.Ordering => a.cmp(b) }
     let end = hi.axis(k)
-    let least = bleedner.math.fmax(long / 400.0, 0.02 * stud)
     let line: Vec<f64> = [lo.axis(k)]
     for x in on[k] {
       if x - line[line.len() - 1] > least && end - x > least {
@@ -352,16 +352,30 @@ fn cells(ps: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, lo: bleedner.math.V3, hi:
       }
     }
     line.push(end)
-    if line.len() > 90 {
-      let few: Vec<f64> = [line[0]]
-      for x in line {
-        if x - few[few.len() - 1] > d.axis(k) / 60.0 && end - x > d.axis(k) / 120.0 {
-          few.push(x)
-        }
-      }
-      few.push(end)
-      line = few
+    cut.push(line)
+    k += 1
+  }
+  let apart: [f64; 3] = [least, least, least]
+  loop {
+    let (a, b, c) = (cut[0].len(), cut[1].len(), cut[2].len())
+    let most = if a >= b && a >= c { 0u64 } else if b >= c { 1u64 } else { 2u64 }
+    if cut[most].len() <= 90 || (cut[most].len() <= 240 && a * b * c <= 200000) {
+      break
     }
+    apart[most] *= 1.5
+    let end = hi.axis(most)
+    let few: Vec<f64> = [lo.axis(most)]
+    for x in cut[most] {
+      if x - few[few.len() - 1] > apart[most] && end - x > apart[most] / 2.0 {
+        few.push(x)
+      }
+    }
+    few.push(end)
+    cut[most] = few
+  }
+  k = 0
+  while k < 3 {
+    let line = cut[k].clone()
     if round {
       let most = bleedner.math.fmax(long / 48.0, 0.1 * stud)
       let fine: Vec<f64> = [line[0]]
@@ -379,7 +393,7 @@ fn cells(ps: Vec<bleedner.math.V3>, ts: Vec<[u32; 3]>, lo: bleedner.math.V3, hi:
       }
       line = fine
     }
-    cut.push(line)
+    cut[k] = line
     k += 1
   }
   let g = Cells { cut, solid: [], volume: 0.0 }

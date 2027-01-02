@@ -12,6 +12,8 @@ camera stays where you left it. When the camera rests, the picture is path trace
 | Mouse or key | What it does |
 |---|---|
 | left button | turns around the target |
+| a click with the left button | picks the part under the mouse, or none |
+| left button on an arrow of the picked part | moves the part along that axis; with Ctrl in steps |
 | middle or right button, or Shift and the left one | moves |
 | wheel | goes nearer or farther, to what is under the mouse |
 | C | the script's own camera |
@@ -21,13 +23,57 @@ camera stays where you left it. When the camera rests, the picture is path trace
 | P | path tracing off, or on again |
 | R | loads the script again |
 | H | these keys, in the window |
-| Q or Esc | ends |
+| Ctrl+Z | undoes the last change that this window made to the script |
+| Ctrl+Y or Ctrl+Shift+Z | does it again |
+| Ctrl+D | writes the picked part once more, under a free name |
+| Delete, or Backspace | takes the picked part out of the script |
+| Esc | stops a move, then lets go of the picked part, then ends |
+| Q | ends |
+
+On a Mac, Cmd does the same as Ctrl.
 
 If the script has an error, the last model that worked stays. The error is written over it, in the title and on the terminal,
 and goes with the next good save. A script that takes long runs beside the window, which says `loading ...` meanwhile.
 
 For Roblox, `--studs`, `--collide N` and `--collide-ramps` count for the boxes as they do in `bleedner eval --roblox`. Without
 `units("stud")` or `--studs` a stud is 0.28 m.
+
+## Moving parts
+
+Click a part. Its name and its line in the script stand at the bottom and in the title, and it gets a box and three arrows: x red,
+y green, z blue. Drag an arrow and let go. The window tries out the script with the move, and if it runs, writes it once, with the
+move in the line that makes the part:
+
+```
+seat = box(0.5, 0.5, 0.05) | mat("walnut")                     # before
+seat = box(0.5, 0.5, 0.05) | mat("walnut") | move(0,0,0.42)    # after
+```
+
+If the line already ends with `move(...)` of three plain numbers, those change instead. They do so too if only the look of the
+part comes after them: `mat`, `color`, `shader`, `over`, `fur`, `hair`, `smooth`, `flat`, or `pivot` with `center`, `base` or
+`origin`. After anything else, such as `rot`, `cut`, `bevel` or a `mat` with `uv` or `normal_tex`, the move goes to the end of the
+line. If the name is given in several lines, the last of them counts. Nothing else in the file changes. The numbers are in the
+units of the script, as fine as a pixel on the screen. With Ctrl held a move goes in steps of 0.1, or of a whole stud after
+`units("stud")`. Parts made from the moved one later in the script move with it.
+
+Some parts cannot be moved here, and the window says why:
+
+- Those without a line of their own (`name = ...`): copies from `inst()`, and what `load(..., parts=true)`, `person()` and the
+  functions of a `use("kit.pipe")` make. The file that `use()` names is never written.
+- A part made by a loop, `[... for ...]`, and one that `bind()` ties to a skeleton.
+- One that falls with `drop()` can be moved sideways where it lands the same way. If it does not end where it was dragged to, or is
+  not there any more, the script stays as it was.
+
+If the script fails with a change, the change is not written. Nor is one that is still being tried out when the window closes. A file
+that may only be read, or that has a second name (a hard link), is left alone.
+
+If the file was changed by something else since the window read it, nothing is written and the window loads it again. On Linux and
+macOS that also holds for a save at the very moment of the write: the two files change places in one step, and what was there is
+compared and put back if it is not what the window had read. On Windows, and on disks that cannot do this, the script is put aside for
+a moment first. If both versions cannot be sorted out, the message names the file that has the other one.
+
+Undo works as long as the file is as this window left it. A part that other
+lines use is not taken out, and one that is made in several lines is not copied.
 
 ## What it needs
 

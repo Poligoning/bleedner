@@ -6,6 +6,7 @@
 
 BLEEDNER_KERNELS names bleedner-gpu.kernels if it is not beside bleedner; STANDIN a stand-in that is built already."""
 import json
+import lzma
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -30,7 +31,7 @@ WORK = Path(ROOM.name)
 LIB = Path(os.environ["STANDIN"]).resolve() if "STANDIN" in os.environ else build.build(WORK / "standin.so")
 BLEEDNER = Path(os.environ["BLEEDNER"]).resolve() if "BLEEDNER" in os.environ else None
 KERNELS = Path(os.environ.get("BLEEDNER_KERNELS") or (BLEEDNER or HERE).parent / "bleedner-gpu.kernels").resolve()
-ENTRY = {1: 48, 2: 52}  # the bytes of an entry in each format of the file of kernels
+ENTRY = 52  # the bytes of an entry in the file of kernels
 MAKERS = {"cuda": "NVIDIA", "hip": "AMD"}
 SCENES = {
     "plain": 'b = box(1) | mat("clay")\n',
@@ -378,9 +379,9 @@ class Faults(unittest.TestCase):
 
     def test_a_broken_file_of_kernels(self):
         whole = KERNELS.read_bytes()
-        magic, form, abi, n, length, crc, _ = struct.unpack_from("<8s6I", whole)
+        magic, _, abi, n, length, crc, _ = struct.unpack_from("<8s6I", whole)
         self.assertEqual((magic, length), (b"BLEEDNR\0", len(whole)))
-        size = ENTRY[form]
+        size = ENTRY
         at = {tuple(w.rstrip(b"\0").decode() for w in struct.unpack_from("<8s8s", whole, 32 + size * i)): 32 + size * i for i in range(n)}
         plain = [at[k] for k in (("kernels", "gfx1100"), ("kernels", "ptx"), ("inline", "ptx")) if k in at]
 
@@ -401,14 +402,18 @@ class Faults(unittest.TestCase):
             struct.pack_into("<I", b, place, value)
             return signed(b) if sign and place != 16 else b
 
-        def packed(data, long=None):
-            """The code replaced by `data`, all sums right."""
-            small = zlib.compress(data, 9)
+        def raw(data):
+            return lzma.compress(data, format=lzma.FORMAT_RAW, filters=[dict(id=lzma.FILTER_LZMA1, lc=2, lp=2, pb=2, dict_size=1 << 24)])
+
+        def packed(data, says=None, small=None):
+            """The code replaced by `data`, all sums right. `says`: how long it claims to be; `small`: how it is packed."""
+            small = small if small is not None else struct.pack("<2I", 1, len(raw(data))) + raw(data)
             b = bytearray(whole) + small
             struct.pack_into("<I", b, 20, len(b))
+            says = len(data) if says is None else says
             for e in plain:
-                struct.pack_into("<8I", b, e + 16, *struct.unpack_from("<I", b, e + 16), len(whole), len(small), len(data), zlib.crc32(small),
-                                 zlib.crc32(data), 0xffffffff, len(data) if long is None else long)
+                struct.pack_into("<8I", b, e + 16, *struct.unpack_from("<I", b, e + 16), len(whole), len(small), says, zlib.crc32(small),
+                                 zlib.crc32(data), 0xffffffff, says)
             return signed(b)
 
         flipped = bytearray(whole)
@@ -421,10 +426,13 @@ class Faults(unittest.TestCase):
                  "place outside": entry(1, 0xfffffff0), "size outside": entry(2, 0xffffffff), "size 0": entry(2, 0),
                  "unpacked 4 GB": entry(7, 0xffffffff), "unpacked 0": entry(7, 0), "code 4 GB": entry(3, 0xffffffff),
                  "near outside": entry(6, 0xfffffffe), "near itself": entry(6, (plain[0] - 32) // size),
-                 "not the code": packed(b"hello"), "nothing": packed(b""), "zeros": packed(bytes(100000)), "text without an end": packed(b".version 7.0\n" + b"x" * 100000), "more than it says": packed(bytes(1 << 26), 64)}
-        if form == 2:
-            cases |= {f"a tree of {k}": entry(8, k) for k in (0, 1, 3, 5, 8, 0xffffffff)}
-            cases |= {"a format 2 file that says 1": head(8, 1)}
+                 "not the code": packed(b"hello"), "nothing": packed(b""), "zeros": packed(bytes(100000)), "text without an end": packed(b".version 7.0\n" + b"x" * 100000), "more than it says": packed(bytes(1 << 26), 64),
+                 "less than it says": packed(bytes(100000), 1 << 24), "no parts": packed(bytes(4096), small=struct.pack("<2I", 0, 0)),
+                 "4 billion parts": packed(bytes(4096), small=struct.pack("<2I", 0xffffffff, 8)), "a part outside": packed(bytes(4096), small=struct.pack("<2I", 1, 0xfffffff0)),
+                 "more parts than it has bytes for": packed(bytes(64), small=struct.pack("<9I", 8, *[0] * 8)), "empty parts": packed(bytes(4096), small=struct.pack("<5I", 4, 0, 0, 0, 0)),
+                 "parts of noise": packed(bytes(1 << 20), small=struct.pack("<2I", 1, 5000) + bytes(i * i * 7 >> 3 & 255 for i in range(5000)))}
+        cases |= {f"a tree of {k}": entry(8, k) for k in (0, 1, 3, 5, 8, 0xffffffff)}
+        cases |= {f"format {k}": head(8, k) for k in (0, 1, 2)}
         path = WORK / "broken.kernels"
         for name, data in cases.items():
             path.write_bytes(data)
@@ -1061,13 +1069,13 @@ class Faults(unittest.TestCase):
     def test_drawing_without_its_kernels(self):
         self.drawn()
         whole = KERNELS.read_bytes()
-        form, _, n = struct.unpack_from("<3I", whole, 8)
+        n, = struct.unpack_from("<I", whole, 16)
         b = bytearray(whole)
         for i in range(n):  # its entries get another name
-            at = 32 + ENTRY[form] * i
+            at = 32 + ENTRY * i
             if b[at:at + 8].rstrip(b"\0") == b"draw":
                 b[at:at + 8] = b"dram".ljust(8, b"\0")
-        struct.pack_into("<I", b, 24, zlib.crc32(b[:24] + b[32:32 + ENTRY[form] * n]))
+        struct.pack_into("<I", b, 24, zlib.crc32(b[:24] + b[32:32 + ENTRY * n]))
         path = WORK / "undrawn.kernels"
         path.write_bytes(b)
         self.drawing_refused(self.render(self.maker, "--gpu", "--fast", BLEEDNER_GPU_KERNELS=path), "kernels")
@@ -1401,13 +1409,13 @@ class Faults(unittest.TestCase):
     def test_better_without_its_kernels(self):
         self.taught("hip")
         whole = KERNELS.read_bytes()
-        form, _, n = struct.unpack_from("<3I", whole, 8)
+        n, = struct.unpack_from("<I", whole, 16)
         b = bytearray(whole)
         for i in range(n):
-            at = 32 + ENTRY[form] * i
+            at = 32 + ENTRY * i
             if b[at:at + 8].rstrip(b"\0") == b"better":
                 b[at:at + 8] = b"bitter".ljust(8, b"\0")
-        struct.pack_into("<I", b, 24, zlib.crc32(b[:24] + b[32:32 + ENTRY[form] * n]))
+        struct.pack_into("<I", b, 24, zlib.crc32(b[:24] + b[32:32 + ENTRY * n]))
         path = WORK / "worse.kernels"
         path.write_bytes(b)
         for api in MAKERS:

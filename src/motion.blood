@@ -137,7 +137,12 @@ pub fn Film.match(f: Film, r: bleedner.rig.Rig) -> Vec<u64> {
     }
     for i in 0..r.bones.len() {
         out[i] = bleedner.rig.ROOT
-        let n = r.name(i)
+        if i < r.own.len() && r.kin[i].is_empty() {
+            let (stem, side) = plain(r.own[i])
+            out[i] = find(names, stem, side)
+            continue
+        }
+        let n = r.known(i)
         let side = if bleedner.text.ends(n, "_l") { "l" } else if bleedner.text.ends(n, "_r") { "r" } else { "" }
         let stem: str = if side.is_empty() { n.clone() } else { n[0..n.len() - 2].clone() }
         let k = bleedner.text.which(stem, BONES)
@@ -202,6 +207,370 @@ fn find(names: Vec<(str, str)>, words: str, side: str) -> u64 {
         }
     }
     bleedner.rig.ROOT
+}
+
+pub struct Node {
+    pub name: str,
+    pub up: u64,
+    pub stray: bool,
+    pub rest: Stance,
+}
+
+@derive(Copy)
+pub struct Stance {
+    pub own: bleedner.math.Mat,
+    pub moved: bool,
+    pub t: bleedner.math.V3,
+    pub q: bleedner.rig.Quat,
+    pub s: bleedner.math.V3,
+}
+
+fn Stance.matrix(a: Stance) -> bleedner.math.Mat {
+    if a.moved { bleedner.read.local(a.t, a.q, a.s) } else { a.own }
+}
+
+pub struct Curve {
+    pub node: u64,
+    pub what: u64,
+    pub how: u64,
+    pub t: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
+pub struct Reel {
+    pub secs: f64,
+    pub curves: Vec<Curve>,
+}
+
+pub struct Hide {
+    pub p: Vec<bleedner.math.V3>,
+    pub off: Vec<bleedner.math.V3>,
+    pub s: Vec<bleedner.rig.Share>,
+    pub t: Vec<[u32; 3]>,
+    pub loose: u64,
+    pub grid: Vec<bleedner.csg.Grid>,
+}
+
+pub struct Puppet {
+    pub rig: bleedner.rig.Rig,
+    pub nodes: Vec<Node>,
+    pub of: Vec<u64>,
+    pub undo: Vec<bleedner.math.Mat>,
+    pub reels: Vec<Reel>,
+    pub hide: Hide,
+    pub bad: str,
+    pub lost: Vec<str>,
+}
+
+pub fn keyed(v: Vec<f64>, i: u64, e: u64, h: f64, x: f64, wide: u64, how: u64) -> [f64; 4] {
+    let per = if how == 1 { wide * 3 } else { wide }
+    let r: [f64; 4] = [0.0; 4]
+    let sign: f64 = 1.0
+    if wide == 4 && how != 1 {
+        let d: f64 = 0.0
+        for k in 0..4 {
+            d += v[i * 4 + k] * v[e * 4 + k]
+        }
+        sign = if d < 0.0 { -1.0 } else { 1.0 }
+    }
+    for k in 0..wide {
+        r[k] = if how == 0 {
+            v[i * per + k]
+        } else if how == 1 {
+            let (p0, p1) = (v[i * per + wide + k], v[e * per + wide + k])
+            let (m0, m1) = (v[i * per + wide * 2 + k] * h, v[e * per + k] * h)
+            let y = 1.0 - x
+            p0 + x * x * (3.0 - x * 2.0) * (p1 - p0) + x * y * (y * m0 - x * m1)
+        } else {
+            v[i * per + k] * (1.0 - x) + v[e * per + k] * sign * x
+        }
+    }
+    r
+}
+
+fn turn_in(r: [f64; 4], or: bleedner.rig.Quat) -> bleedner.rig.Quat {
+    let l = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]
+    if l > 1e-12 { bleedner.rig.Quat { w: r[3], v: bleedner.math.v3(r[0], r[1], r[2]) }.unit() } else { or }
+}
+
+fn Curve.put(c: Curve, now: f64, mut n: Stance) {
+    n.moved = true
+    let (lo, hi) = (0u64, c.t.len() - 1)
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if c.t[mid] <= now + 1e-5 { lo = mid } else { hi = mid - 1 }
+    }
+    let e = std.num.min(lo + 1, c.t.len() - 1)
+    let h = c.t[e] - c.t[lo]
+    let x = if h > 0.0 { bleedner.math.clamp((now - c.t[lo]) / h, 0.0, 1.0) } else { 0.0 }
+    if c.what == 1 {
+        n.q = if c.how > 1 {
+            let (a, b) = (keyed(c.v, lo, lo, 0.0, 0.0, 4, 0), keyed(c.v, e, e, 0.0, 0.0, 4, 0))
+            turn_in(a, n.q).arc(turn_in(b, n.q), x)
+        } else {
+            turn_in(keyed(c.v, lo, e, h, x, 4, c.how), n.q)
+        }
+        return
+    }
+    let r = keyed(c.v, lo, e, h, x, 3, c.how)
+    if c.what == 0 { n.t = bleedner.math.v3(r[0], r[1], r[2]) } else { n.s = bleedner.math.v3(r[0], r[1], r[2]) }
+}
+
+fn zup(p: bleedner.math.V3) -> bleedner.math.V3 {
+    bleedner.math.v3(p.x, -p.z, p.y)
+}
+
+fn Puppet.first(p: Puppet, r: bleedner.rig.Rig) -> u64 {
+    if r.own.len() > p.of.len() { 1 } else { 0 }
+}
+
+@inline(never)
+pub fn Puppet.pose(p: Puppet, k: u64, t: f64, mut r: bleedner.rig.Rig) {
+    let now: Vec<Stance> = bleedner.math.room(p.nodes.len())
+    for n in p.nodes {
+        now.push(n.rest)
+    }
+    for c in p.reels[k].curves {
+        c.put(t, mut now[c.node])
+    }
+    let world: Vec<bleedner.math.Mat> = bleedner.math.room(now.len())
+    for i in 0..now.len() {
+        let own = now[i].matrix()
+        world.push(if p.nodes[i].up < i { world[p.nodes[i].up].mul(own) } else { own })
+    }
+    let from = p.first(r)
+    for i in 0..p.of.len() {
+        let d = world[p.of[i]].mul(p.undo[i])
+        let (q, _) = bleedner.read.turn_of(d)
+        let q = bleedner.rig.Quat { w: q.w, v: zup(q.v) }
+        let b = r.bones[i + from]
+        let to = zup(d.point(bleedner.export.yup(b.head)))
+        let (uq, back) = if b.up == bleedner.rig.ROOT { (bleedner.rig.Quat.one(), to) } else { (r.turned(b.up), r.bones[b.up].unmoved(to)) }
+        r.bones[i + from].q = uq.inv().mul(q).unit()
+        r.bones[i + from].mv = back.sub(b.head)
+        r.settle_one(i + from)
+    }
+    let _ = r.settle(0)
+}
+
+@inline(never)
+pub fn Puppet.play(p: Puppet, k: u64, t: f64, still: bool, close: bool, mut r: bleedner.rig.Rig) {
+    let secs = p.reels[k].secs
+    let (a, b) = (r.clone(), r.clone())
+    p.pose(k, t, mut r)
+    if !still && !close {
+        return
+    }
+    p.pose(k, 0.0, mut a)
+    p.pose(k, secs, mut b)
+    let way = b.posed(p.first(r), 0.0).sub(a.posed(p.first(r), 0.0))
+    way.z = 0.0
+    if still {
+        r.shift(way.mul(-bleedner.math.clamp(t / bleedner.math.fmax(secs, 1e-9), 0.0, 1.0)))
+    }
+    let w = bleedner.math.fmin(0.3, secs * 0.3)
+    let x = if w > 0.0 { (t - secs + w) / w } else { 0.0 }
+    if close && x > 0.0 {
+        if !still {
+            a.shift(way)
+        }
+        r.toward(a, bleedner.math.clamp(x * x * (3.0 - x * 2.0), 0.0, 1.0))
+    }
+    let _ = r.settle(0)
+}
+
+pub fn Puppet.closes(p: Puppet, k: u64) -> bool {
+    let (a, b) = (p.rig.clone(), p.rig.clone())
+    p.pose(k, 0.0, mut a)
+    p.pose(k, p.reels[k].secs, mut b)
+    for i in 0..a.bones.len() {
+        if a.bones[i].q.apart(b.bones[i].q) > 1.0 {
+            return false
+        }
+    }
+    true
+}
+
+fn corner(p: bleedner.math.V3, a: bleedner.math.V3, b: bleedner.math.V3, c: bleedner.math.V3) -> bleedner.math.V3 {
+    let (ab, ac, ap) = (b.sub(a), c.sub(a), p.sub(a))
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap))
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return bleedner.math.v3(1.0, 0.0, 0.0)
+    }
+    let bp = p.sub(b)
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp))
+    if d3 >= 0.0 && d4 <= d3 {
+        return bleedner.math.v3(0.0, 1.0, 0.0)
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return bleedner.math.v3(1.0 - v, v, 0.0)
+    }
+    let cp = p.sub(c)
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp))
+    if d6 >= 0.0 && d5 <= d6 {
+        return bleedner.math.v3(0.0, 0.0, 1.0)
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return bleedner.math.v3(1.0 - w, 0.0, w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 >= d3 && d5 >= d6 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return bleedner.math.v3(0.0, 1.0 - w, w)
+    }
+    let all = va + vb + vc
+    bleedner.math.v3(va / all, vb / all, vc / all)
+}
+
+fn Hide.gap(h: Hide, i: u64, p: bleedner.math.V3) -> f64 {
+    let t = h.t[i]
+    let (a, b, c) = (h.p[t[0].to_u64()], h.p[t[1].to_u64()], h.p[t[2].to_u64()])
+    let w = corner(p, a, b, c)
+    p.sub(a.mul(w.x).add(b.mul(w.y)).add(c.mul(w.z))).len()
+}
+
+fn Hide.near(mut h: Hide, q: bleedner.math.V3, n: bleedner.math.V3, far: f64, mut some: Vec<u32>) -> (u64, f64) {
+    let size = h.grid[0].size.len()
+    let eps = bleedner.math.fmax(size * 2e-6, 1e-300)
+    let pad = eps
+    loop {
+        let best = (bleedner.rig.ROOT, std.f64.INFINITY)
+        h.grid[0].candidates(q, q, pad, mut some)
+        for i in some {
+            let t = h.t[i.to_u64()]
+            let (a, b, c) = (h.p[t[0].to_u64()], h.p[t[1].to_u64()], h.p[t[2].to_u64()])
+            let d = h.gap(i.to_u64(), q)
+            if b.sub(a).cross(c.sub(a)).dot(n) < 0.0 {
+                d += eps
+            }
+            if d < best.1 || d == best.1 && i.to_u64() < best.0 {
+                best = (i.to_u64(), d)
+            }
+        }
+        if best.1 <= pad || pad >= far {
+            return if best.1 <= bleedner.math.fmax(pad, far) { best } else { (bleedner.rig.ROOT, best.1) }
+        }
+        pad = bleedner.math.fmin(pad * 8.0, far)
+    }
+}
+
+fn Hide.at(h: Hide, i: u64, p: bleedner.math.V3) -> bleedner.rig.Rest {
+    let t = h.t[i]
+    let w = corner(p, h.p[t[0].to_u64()], h.p[t[1].to_u64()], h.p[t[2].to_u64()])
+    let some: Vec<(u64, f64)> = Vec.new()
+    let off = bleedner.math.V3.zero()
+    for k in 0..3 {
+        let part = w.axis(k)
+        if part > 1e-9 {
+            let v = t[k].to_u64()
+            let s = h.s[v]
+            for j in 0..4 {
+                if s.w[j] > 0.0 { some.push((s.b[j].to_u64(), s.w[j] * part)) }
+            }
+            if !h.off.is_empty() {
+                off = off.add(h.off[v].mul(part))
+            }
+        }
+    }
+    bleedner.rig.Rest { p: p.add(off), s: bleedner.rig.gathered(some) }
+}
+
+const CLOSE: f64 = 0.02
+const SAME: f64 = 0.001
+
+@inline(never)
+pub fn Hide.wear(mut h: Hide, mut m: bleedner.mesh.Mesh) -> (Vec<bleedner.rig.Rest>, u64) {
+    let none = bleedner.rig.ROOT.to_u32()
+    let out: Vec<bleedner.rig.Rest> = Vec.new()
+    if h.t.is_empty() || m.faces.is_empty() {
+        return (out, 0)
+    }
+    if h.grid.is_empty() {
+        let boxes: Vec<(bleedner.math.V3, bleedner.math.V3)> = bleedner.math.room(h.t.len())
+        for t in h.t {
+            boxes.push(bleedner.csg.tri_box(h.p[t[0].to_u64()], h.p[t[1].to_u64()], h.p[t[2].to_u64()]))
+        }
+        h.grid.push(bleedner.csg.Grid.new(boxes))
+    }
+    let size = h.grid[0].size.len()
+    let some: Vec<u32> = Vec.new()
+    let zero = bleedner.math.V3.zero()
+    let (looked, hit) = (0u64, 0u64)
+    let step = m.faces.len() / 200 + 1
+    let f = 0u64
+    while f < m.faces.len() {
+        let mid = zero
+        for i in m.faces[f] {
+            mid = mid.add(m.verts[i.to_u64()])
+        }
+        looked += 1
+        if h.near(mid.mul(1.0 / m.faces[f].len().to_f64()), zero, size * CLOSE, mut some).0 < h.t.len() {
+            hit += 1
+        }
+        f += step
+    }
+    if hit * 2 < looked {
+        return (out, 0)
+    }
+    let count = m.verts.len()
+    let set: Vec<bool> = bleedner.math.filled(count, false)
+    let next: Vec<u32> = bleedner.math.filled32(count, none)
+    for p in m.verts {
+        out.push(bleedner.rig.Rest { p, s: h.s[h.t[0][0].to_u64()] })
+    }
+    let loose = 0u64
+    for f in 0..m.faces.len() {
+        let n = m.faces[f].len()
+        let mid = zero
+        for i in m.faces[f] {
+            mid = mid.add(m.verts[i.to_u64()])
+        }
+        mid = mid.mul(1.0 / n.to_f64())
+        let way = zero
+        for k in 0..n {
+            way = way.add(m.verts[m.faces[f][k].to_u64()].sub(mid).cross(m.verts[m.faces[f][(k + 1) % n].to_u64()].sub(mid)))
+        }
+        for k in 0..n {
+            let v = m.faces[f][k].to_u64()
+            let p = m.verts[v]
+            let found = h.near(p.lerp(mid, 0.05), way, size * 1e-6, mut some)
+            let on = found.0 < h.t.len() && h.gap(found.0, p) <= size * 1e-6
+            if !on {
+                found = h.near(p, way, size * 2.0, mut some)
+            }
+            if k == 0 && found.0 >= h.loose { loose += 1 }
+            if set[v] && !on { continue }
+            let r = if found.0 < h.t.len() { h.at(found.0, p) } else { out[v] }
+            if !set[v] {
+                set[v] = true
+                out[v] = r
+                continue
+            }
+            let at = v
+            while out[at].s.apart(r.s) > SAME && next[at] != none {
+                at = next[at].to_u64()
+            }
+            if out[at].s.apart(r.s) > SAME {
+                next[at] = out.len().to_u32()
+                at = out.len()
+                out.push(r)
+                next.push(none)
+                m.verts.push(p)
+            }
+            m.faces[f][k] = at.to_u32()
+        }
+    }
+    for v in 0..count {
+        if !set[v] {
+            let found = h.near(m.verts[v], zero, size * 2.0, mut some)
+            if found.0 < h.t.len() { out[v] = h.at(found.0, m.verts[v]) }
+        }
+    }
+    (out, loose)
 }
 
 /// How a file stands: the turn that puts its left at +x, its front at -y and its head up, and what was found of it.
@@ -354,7 +723,7 @@ pub fn Film.pose(f: Film, k: u64, t: f64, travel: bool, close: bool, mut r: blee
 /// before it. The back, the head and the feet, which are flat on the ground, stay as they are.
 @inline(never)
 fn Film.along(f: Film, r: bleedner.rig.Rig, by: Vec<u64>, i: u64, stand: bleedner.rig.Quat) -> bleedner.rig.Quat {
-    let n = r.name(i)
+    let n = r.known(i)
     let stem: str = if bleedner.text.ends(n, "_l") || bleedner.text.ends(n, "_r") { n[0..n.len() - 2].clone() } else { return bleedner.rig.Quat.one() }
     let b = r.bones[i]
     let next = bleedner.rig.ROOT

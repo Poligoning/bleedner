@@ -111,8 +111,8 @@ pub const BUSY: str = "the card is full of other pictures"
 pub const LOST: str = "the card no longer has the scene"
 
 /// The kernels of the drawing.
-priv fn Driver.load_draws(d: Driver, id: i32, set: str, e: Settings) -> Result<[u64; 19], str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
-    let (module, _) = d.module(id, set, e)?
+priv fn Driver.load_draws(d: Driver, id: i32, set: str, e: Settings, have: Vec<Raw>) -> Result<[u64; 19], str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    let (module, _) = d.module(id, set, e, have)?
     let found: [u64; 19] = [0u64; 19]
     for i in 0..DRAWS.len() {
         let f = 0u64
@@ -199,6 +199,7 @@ fn plan(mut s: State, move p: Plan, lane: u64) -> Result<Drawn, str> needs { C, 
         let why: Vec<str> = Vec.new()
         for card in pick(s.number, e)? {
             let g = Loaded.new(card, e)
+            g.have = s.have.clone()
             let r: Result<(), str> = if s.refused is .Some(w) && w.0 == card.number { .Err(w.1.clone()) } else { g.set_up(e) }
             match r {
                 .Ok(_) => {
@@ -214,11 +215,13 @@ fn plan(mut s: State, move p: Plan, lane: u64) -> Result<Drawn, str> needs { C, 
     }
     let .Some(g) = std.mem.replace(mut s.gpu, .None) else { return .Err("no usable GPU") }
     let gpu = move g
+    gpu.have = std.mem.take(mut s.have)
     let r = if gpu.dead { .Err("the card does not answer") } else { gpu.draw(move p, lane, e) }
     if r.is_err() && lane < gpu.easel.sheets.len() {
         gpu.wipe(lane)
         gpu.easel.open[lane] = false
     }
+    gpu.have.clear()
     s.gpu = .Some(move gpu)
     r
 }
@@ -235,7 +238,7 @@ fn Loaded.set_up(mut g: Loaded, e: Settings) -> Result<(), str> needs { C, Card,
         }
     }
     if g.easel.kernels[0] == 0 {
-        g.easel.kernels = d.load_draws(g.card.id, "draw", e)?
+        g.easel.kernels = d.load_draws(g.card.id, "draw", e, g.have)?
         if e.told {
             tell("kernels draw ready", start)
         }
@@ -267,7 +270,7 @@ priv fn Loaded.draw(mut g: Loaded, move p: Plan, lane: u64, e: Settings) -> Resu
     let start = std.perf.now_ns()
     let d = g.card.driver
     if p.looks && g.easel.looks[0] == 0 {
-        g.easel.looks = d.load_draws(g.card.id, "drawlook", e)?
+        g.easel.looks = d.load_draws(g.card.id, "drawlook", e, g.have)?
     }
     while g.easel.sheets.len() <= lane {
         g.easel.sheets.push(Vec.new())
@@ -699,6 +702,9 @@ fn gpu_sketch_once(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h
     let bare = number != 0 && kept.sent == number
     let packed = gpu_pack(c, cam, rs, w, h, 8, 1.0, 0.0, bare)?
     let looks = packed.looks
+    if bleedner.gpu.Gpu.lacks_pens(looks) is .Some(w) {
+        bleedner.gpu.Gpu.hand(bleedner.gpu.unpacked(w, threads))
+    }
     let ntris = c.bvh.tris.len()
     kept.setups = std.num.max(kept.setups, ntris * 2)
     kept.nodes = std.num.max(kept.nodes, ntris * 8)

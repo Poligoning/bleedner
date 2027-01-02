@@ -1,0 +1,10 @@
+# A dome of light: a thin clear shell that glows a little, and bright bands where it should glow more
+_ball = sphere(2, segs=96, rings=48) * box(5, 5, 2.2, at=(0, 0, 1.1))
+dome = _ball | mat("dome", color="#1e7dff", alpha=0.16, emission=0.5)
+bands = join(torus(2, 0.022, segs=96, at=(0, 0, 0.02)), [torus(2, 0.012, segs=96) | rot(90, 0, a) for a in (20, 80, 140)]) * box(5, 5, 2.2, at=(0, 0, 1.1)) | mat("bands", color="#7fc4ff", emission=7)
+floor = cyl(2.6, 0.2, segs=96, z0=-0.2) | mat("floor", shader="floortiles", color="#8d97a8")
+stone = box(0.7, 0.7, 1.1, at=(0, 0, 0.55)) | rot(0, 0, 25) | mat("stone", shader="veins")
+world(color=(0.03, 0.05, 0.12), strength=0.6)
+light("area", at=(-4, -4, 5), look=(0, 0, 0.5), power=90, size=2)
+camera((1, -7.5, 2.6), (0, 0, 0.85), fov=36)
+render(size=(900, 600), spp=64, ground=false)

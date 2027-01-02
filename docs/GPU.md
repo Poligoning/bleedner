@@ -79,6 +79,19 @@ Ryzen 9950X:
 
 From the finished scene to its pixels a frame takes 14 to 17.5 ms in the first three, and 28.5 in the valley.
 
+Since 1.3.0 the ray hardware of the RX 7700 to 7900 tests triangles too, and the trees are better on every card. Tracing at 1920x1080 on an RX 7900 GRE,
+ms for each sample (from pictures of 64 and 256), in turns:
+
+| Scene | Triangles | 1.2.0 | 1.3.0 |
+|---|---|---|---|
+| `examples/roblox/house` | 1,332 | 3.73 | 3.24 |
+| `examples/roblox/crate` | 1,000 | 4.73 | 3.87 |
+| `examples/roblox/stair_tower` | 1,124 | 4.85 | 4.09 |
+| 900 clay balls and one of glass | 864,012 | 9.62 | 8.26 |
+| 3,600 of them | 3,456,012 | 11.06 | 9.80 |
+
+29 other scenes took 0 to 17 % less. An empty closed box seen from inside takes 1 to 3 % longer, and 6 if it is turned.
+
 **Of AMD's cards these kernels have only run on that one** (gfx1100). For the other kinds they are only compiled. What is not known there:
 
 - gfx1101, gfx1151, gfx1200 and gfx1201 have the path tracer as it is on gfx1100, with 192 of a card's registers for each path. Nobody has timed it.
@@ -97,7 +110,7 @@ A known gap: on gfx1100 the queues became 1.7 times as slow when a kernel used a
 
 ## NVIDIA's cards
 
-Scenes of 200,000 triangles and more are traced with the card's ray hardware, through OptiX, and in pieces: OptiX walks all rays of a round, CUDA
+Scenes of 120,000 triangles and more are traced with the card's ray hardware, through OptiX, and in pieces: OptiX walks all rays of a round, CUDA
 shades what they met, and between the two the paths lie in the card's memory, up to 1 GB at 1920x1080 as with fur. Pictures of fewer than 900,000
 pixels are traced by OptiX in one go, from 400,000 triangles on. In smaller scenes, and with fur or weather, the kernels for CUDA were quicker, so
 they are used there (`gpu/kernels/README.md` has the times). The pictures are the same within the noise. `BLEEDNER_GPU_RAYS=0` or `1` decides about
@@ -110,7 +123,7 @@ If OptiX fails in the middle of a picture, for example because its trees do not 
 - **If no screen and no other program uses the card, every start takes about 1.5 s longer**, as the driver wakes the card each time. On such a machine let
   `nvidia-persistenced` run, or `sudo nvidia-smi -pm 1` until the next restart: a small picture then took 0.26 in place of 1.73 s.
 
-These times are from before 1.2.0, by a contributor; 1.2.0 works on the same card, but nobody has timed it there yet. Measured on an RTX 4070 Ti at 1920x1080 and 256 samples, without the denoiser, against Blender 5.3.1 (Cycles with OptiX) on the same card. Blender got
+These times are from before 1.2.0, by a contributor; for 1.3.0 see `gpu/kernels/README.md`. Measured on an RTX 4070 Ti at 1920x1080 and 256 samples, without the denoiser, against Blender 5.3.1 (Cycles with OptiX) on the same card. Blender got
 the same triangles with the same camera, sun and number of bounces, but its own sky, and plain colours where Bleedner draws wood and brick. In
 seconds, from the finished scene to the picture, the middle of three runs; Blender's has the writing of the file in it, one run each:
 
@@ -308,6 +321,7 @@ to turn it on for everybody, but it is what is missing.
 | `src/gpu_metal.blood` | the same for Macs: Metal's objects and messages. Only these three files have addresses in them |
 | `src/windows.blood` | what these need of Windows: loading libraries, memory, short waits |
 | `src/gpu_check.blood` | `bleedner devices --check` |
+| `src/gpu_codes.blood`, `src/lzma.blood` | find a code in `bleedner-gpu.kernels` and unpack it |
 | `src/gpu_pack.blood` | the scene as the lists that the kernels read |
 | `src/gpu_tree.blood` | the trees over triangles and strands |
 | `src/gpu_film.blood` | films and batches: several scenes are made while the card works |

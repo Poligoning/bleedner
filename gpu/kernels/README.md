@@ -57,6 +57,31 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
   faster, for up to 12 times the nodes); more samples a launch (slower); lanes that take new rays and pixels as soon
   as theirs are done (fur 6 % faster, the others 20 to 60 % slower, as they shade in small numbers).
 
+- **The same instruction for triangles** (1.3.0; `triangle_walk` in `gpu/include/metal_raytracing`, `WideTriangle`, 64 bytes each, in the layout of HIPRT). Boxes and
+  triangles are one step now, so the lanes need not vote. The card only says which triangles a ray misses; what it meets is worked out as before. Its
+  arithmetic is coarse: between two triangles of a plain of 20 km there was a gap as wide as the coin that lay there, and the picture was 33 dB from the right
+  one. So triangles that are a thousand times as long as the small ones of the scene are tested as before (`long_side` in `src/gpu_tree.blood`, bit 30 of a
+  leaf). Nothing leaks: in closed rooms and balls under a sky of 20000 no pixel of 2 million has any light after 256 samples.
+
+  And the trees are better, for the plain walk and CUDA too: a node of up to 8192 triangles is cut along whichever axis is best, in 8 bins each, in
+  place of the longest in 16; a leaf has one or two triangles, not up to four; a cut counts leaves; and of the four children of a wide node those are taken
+  that cost least, in trees of more than 64 nodes. Strands keep leaves of four.
+
+  RX 7900 GRE, 1920x1080, ROCm's clang 24, ms a sample, in turns: see docs/GPU.md. With the plain walk on the same card, by the trees alone: `house` 16 % less, `crate`
+  18, `stair_tower` 18, 900 balls 4.
+
+  In 900 balls the walks took 65 % of a wave's time before, in the house 37: a ray there has 14 boxes and 6.5 triangles to pass in place of 5 and 2.6.
+  A step took about as long in both, so it is the steps and the lanes (8 of 32 at work), not the memory.
+
+  Tried and left out, all at 1920x1080 (house; 900 balls): the first 8 to 32 entries of the stack in the memory of the group (9 to 12 % longer; 14 to 20 %); a lane that
+  begins the next sample as soon as its path has ended (8 %; 3 %); the way to a light and the next ray in one loop (14 to 19 %; 13 %), as both rays
+  do not fit in the registers; the queues of `stream/` without strands (3 times as long; twice): even with full waves the walks were no quicker, and shading
+  took three times as long; children sorted by size or not at all for shadow rays (2 to 4 % longer); both triangles of a leaf in one turn (4 to 5 %); leaves of one
+  triangle (3 to 4 %) or three; 16 or 32 bins (the same); the top of the stack in a register (the same); 168 registers (900 balls 2 % quicker, `wide` 3 % slower
+  than before). To go on with the distance that the card gives and work it out only for the last one: no quicker, and wrong where surfaces touch (`room` 30 dB).
+
+  What is slower: an empty closed box of 24 triangles, seen from inside, by 1 to 3 %, and by 6 if it is turned. Clang 23 makes a slower walk of it than ROCm's 24: 10 % in 900 balls.
+
 - **Which cards have the ray instruction.** What LLVM's compiler takes, and what AMD's HIPRT and Mesa do with it:
 
   | Kind | Instruction | Nodes and descriptor | `BLEEDNER_RAYS` |
@@ -133,7 +158,10 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
   | grid of 60 by 60 | 3,456,972 | 1320 | 971 | 663 |
   | large scene, with the denoiser | 2,228,167 | 4012 | 3125 | 1395 |
 
-  So it is used from 200,000 triangles on, if the picture has 900,000 pixels. With walks by CUDA the pieces were 18 to 39 % slower than one piece in
+  With the better trees of 1.3.0 for CUDA, at 256 samples on the same card, in ms (one piece by CUDA, in pieces by OptiX, one piece by OptiX): house 1117, 1860, 2184; crate 1259, 1969, 2660;
+  stair tower 1440, 2110, 2734; a grid of 10 by 10 balls (97,000 triangles) 3838, 3726, 5460; one of 14 by 14 (189,000) 3794, 3015, 4230.
+
+  So it is used from 120,000 triangles on, if the picture has 900,000 pixels. With walks by CUDA the pieces were 18 to 39 % slower than one piece in
   small scenes and the same in the grids, so there they have to be asked for with `BLEEDNER_GPU_QUEUES=1`.
 
 - **NVIDIA's instructions for curves** (`gpu/include/metal_stdlib`): 2^x, log2, sin and cos are instructions there, and the series that the other
@@ -290,6 +318,7 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
 - **Frosted glass** (`-DBLEEDNER_FROST`, sets `frost` and `frostair`). It spreads light: each light is asked twice, the second time by `bent_way` and
   `veil` (`metal/shaders/Intersect.metal`). As a branch in the usual sets this made every scene 6 to 12 % slower, so scenes with such glass have sets
   of their own; `frostair` also knows fur and weather. `Config::options.z` says if there is some and how rough it is. In the queues `Way::o.w` has the lamp's direction.
+- **Materials for built places** (`metal/shaders/Built.metal`, in the same sets as the next): `src/built.blood` on the CPU. One function with a table: a new one of the kind is a row in both tables.
 - **Patterns with a relief and layers** (`-DBLEEDNER_LOOKS`, sets `looks`, `looksair` and, for `--fast`, `drawlook`; `metal/shaders/Rich.metal`). What `src/rich.blood` does on
   the CPU. In sets of their own, as the plain path tracer has no registers left: the other sets have no word of it. `looksair` also knows fur, weather and frosted glass.
   `RawMat` has 272 bytes there in place of 224, and word 3 of `images` also says how many layers lie over a material (bits 8 to 11) and how far behind it they begin (from bit 12 on).
@@ -314,6 +343,25 @@ the hardware was so far off that the plain shaded itself (`tests/gpu/scenes/wide
   `bleedner_trace` and room.w 2. Read the counters. If `hidden` is above 2.4, write the floats (`learnt`) and go on with room.w 3, else with 1.
   Else all samples with 1. Reading, working out and writing took 3 to 5 ms. The queues can begin at a sample: `batch.z`, 0 without
   the flag.
+
+- **The file is half as large** (1.3.0, `gpu/build.py`). A code is packed by LZMA beside a near one, of the same set for a near kind of card or of a near set for
+  the same kind, and in four parts that are unpacked side by side. 39.3 MB became 19.2. Of all codes together, in MB:
+
+  | How they are packed | |
+  |---|---|
+  | as before: runs of differences for some kinds, then zlib | 39.3 |
+  | the same with the best near code for each, up to two before it | 29.6 |
+  | zstd 19 beside the best near code | 20.0 |
+  | LZMA, each code alone | 31.4 |
+  | LZMA beside the best near code, in one part, in four | 16.9, 18.5 |
+  | LZMA by the plain rule in `NEAR` and `NEARSET`, in four parts: what is used | 19.2 |
+
+  Unpacking takes three to six times as long as by zlib, 5 ms for the plain set on one thread. So the picture does it on all threads while the driver makes its
+  queue, and the start takes as long as before or up to 9 ms less.
+
+  Tried and left out: one set for frosted glass and patterns (frosted scenes 35 to 37 % longer, patterns 16 %, fur behind frosted glass 8 %); `drawlook` for all of `--fast` (0 to 10 %
+  more time on the card, for 2.4 MB); stripping symbols (0.03 MB); other settings of LZMA for PTX (0.06 MB). LLVM's generic kinds, as gfx11-generic, need code objects of
+  version 6 and a ROCm of 6.4 or so, where these codes of version 4 load from ROCm 4.5 on, and would save little: gfx1101 costs 2 KB a set beside gfx1100.
 
 - **No calls in the plain path tracer, and fewer registers** (`gpu/kernels.cpp`, AMD's cards, sets `kernels` and `better`). At a call
   all that is live has to be in memory, on every way through the kernel. `eval_material`, `mat_fbm` and the step of a path are now

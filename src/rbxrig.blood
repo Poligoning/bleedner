@@ -18,7 +18,7 @@ pub struct Cast {
 fn posed(t: bleedner.export.Take, f: u64) -> bleedner.rig.Rig {
     match t.poses[f] {
         bleedner.lang.Value.Rig(r) => r.view().to_owned(),
-        _ => bleedner.rig.Rig { names: "", who: bleedner.people.NOBODY, like: 0, bones: Vec.new() },
+        _ => bleedner.rig.Rig.bare(),
     }
 }
 
@@ -87,6 +87,7 @@ pub fn bones(t: bleedner.export.Take, all: Vec<Vec<bleedner.rig.Share>>, k: f64)
             }
         }
     }
+    let bends = !rig.own.is_empty() && (used[0] || used[n])
     let half: Vec<bool> = bleedner.math.filled(n, false)
     // A socket, and any other end that moves nothing: a place to hold things by.
     let place: Vec<bool> = bleedner.math.filled(n, true)
@@ -109,7 +110,7 @@ pub fn bones(t: bleedner.export.Take, all: Vec<Vec<bleedner.rig.Share>>, k: f64)
     }
     let out = Bones { joints: Vec.new(), slot: bleedner.math.filled(n * 2, NONE), lines: "" }
     // Roblox wants a root at the origin that moves no vertex.
-    let own = rig.base() == 0
+    let own = rig.base() == 0 && !bends
     out.joints.push(Joint { name: if own { rig.alias(0) } else { free("root", rig) }, at: bleedner.math.V3.zero(), up: NONE })
     i = 0
     while i < n * 2 {

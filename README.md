@@ -14,15 +14,16 @@ crate = box(1, 1, 1) | bevel(all, 0.04, segs=3) | mat("wood")
 - **Real modeling:** cuts, bevels, shells, sketches, lofts, gears, threads, text, terrain, skeletons and falling bodies.
 - **Real rendering:** path traced on the processor or the graphics card, or drawn in a few hundredths of a second.
 - **Gaussian splats:** `splats("room.ply")` shows a place rebuilt from photographs, with your parts in it.
-- **Live preview:** a window that follows your script each time you save it.
+- **Live preview:** a window that follows your script each time you save it. Click a part and drag it, and the script changes too.
 - **Characters:** people, animals and anything with a skeleton, with ready motions or your own from BVH and GLB files.
-- **Materials:** bricks, rust, bark, marble, brushed metal and more, which need no pictures, and one over another.
+- **Materials:** bricks, rust, bark, marble, tiles, floorboards, brushed metal and more, which need no pictures, and one over another.
 - **Building pieces:** walls, floors, stairs, roofs, windows and fences that snap together.
-- **For AI agents:** a built-in [MCP server](docs/MCP.md), by which an agent reads the language, checks its scripts, looks at
-  pictures of them and writes files.
+- **For AI agents:** a built-in [MCP server](docs/MCP.md), by which an agent reads the language, writes and mends its scripts, looks
+  at pictures of them and exports files.
 - **Formats:** GLB, STL, OBJ, 3MF, STEP, USDZ, PLY, SVG and more, both ways for most of them.
 - **Game engines:** GLB goes into most of them as it is. For Roblox there is a mode of its own, with textures, collision
-  boxes and animated characters ([docs/ROBLOX.md](docs/ROBLOX.md)).
+  boxes and animated characters ([docs/ROBLOX.md](docs/ROBLOX.md)), and a plugin that shows the model in Studio after each
+  save ([docs/SYNC.md](docs/SYNC.md)).
 
 | | | |
 |---|---|---|
@@ -41,7 +42,8 @@ bleedner render --fast --out crate.png crate.pipe   # a quick picture
 bleedner render --out crate.png crate.pipe          # a traced one
 bleedner render --gpu --out crate.png crate.pipe    # on the graphics card
 bleedner eval --out crate.glb crate.pipe            # a model
-bleedner view crate.pipe                            # look around in it
+bleedner view crate.pipe                            # look around in it, click a part and drag it
+bleedner sync crate.pipe                            # show it in Roblox Studio after each save
 bleedner spec                                       # the language
 ```
 
@@ -51,7 +53,7 @@ Every part comes back with checks (closed, pieces, holes, volume, size), so the 
 ## Side by side
 
 Bleedner grew out of [Bob](https://github.com/Bndrwe/bob) 1.4. Scripts for it still run, and most of them look better now. The same scenes in Bob 1.4,
-Blender 5.3.1 and Bleedner 1.2, with the same light and the same number of samples:
+Blender 5.3.1 and Bleedner 1.3, with the same light and the same number of samples:
 
 ![A room with a window, and glowing balls](docs/images/compare/light.jpg)
 ![Metal and bevels up close](docs/images/compare/edges.jpg)
@@ -64,11 +66,11 @@ What was wrong and why is in [docs/DIFFERENCES.md](docs/DIFFERENCES.md).
 
 Whole runs on a graphics card, start to picture, at 1280x720 with 128 samples a pixel and no denoiser:
 
-| Scene | Bleedner 1.2 | Bob 1.4 | Blender 5.3.1, Cycles |
+| Scene | Bleedner 1.3 | Bob 1.4 | Blender 5.3.1, Cycles |
 |---|---|---|---|
-| still life | **0.9 s** | 1.7 s | 2.5 s |
-| cup | **1.1 s** | 2.1 s | 3.1 s |
-| interior | **1.4 s** | 2.8 s | 4.7 s |
+| still life | **0.8 s** | 1.7 s | 2.5 s |
+| cup | **0.8 s** | 2.1 s | 3.1 s |
+| interior | **1.2 s** | 2.8 s | 4.7 s |
 
 On the processor Bleedner 1.1 takes 6 to 10 s for the same scenes, and Bob 12 to 14 % longer. Blender took about twice as long as Bleedner 1.0.
 Models of large scenes are written in about 70 % of Bob's time: a street of houses in 28 ms instead of 37.
@@ -100,7 +102,10 @@ python3 gpu/build.py    # only for --gpu: bleedner-gpu.kernels; on a Mac it need
 |---|---|
 | [CHANGELOG.md](CHANGELOG.md) | what changed in each version |
 | [docs/VIEW.md](docs/VIEW.md) | the live preview and its keys |
+| [docs/SYNC.md](docs/SYNC.md) | a model in Roblox Studio that follows the script |
 | [docs/MCP.md](docs/MCP.md) | for AI agents: how to add the server, and what it can do |
+| [docs/LOOKS.md](docs/LOOKS.md) | materials, and painted pictures |
+| [docs/MOTION.md](docs/MOTION.md) | moving characters, and rigs from other programs |
 | [docs/GPU.md](docs/GPU.md) | graphics cards: which ones, how to test yours |
 | [docs/SAMPLING.md](docs/SAMPLING.md) | `--better` and `--adaptive`: cleaner pictures in the same time |
 | [docs/DENOISER.md](docs/DENOISER.md) | `--denoiser`: Intel Open Image Denoise, for walls without patches |

@@ -11,16 +11,16 @@ namespace bleedner.gpu_film
 pub struct Kept { corners: Vec<u32>, tree: bleedner.gpu_tree.Tree }
 
 pub fn Kept.new() -> Kept {
-    Kept { corners: Vec.new<u32>(), tree: bleedner.gpu_tree.Tree { nodes: Vec.new<u32>(), order: Vec.new<u32>() } }
+    Kept { corners: Vec.new<u32>(), tree: bleedner.gpu_tree.Tree.none() }
 }
 
 /// What else the card needs of a packed scene. Empty lists if it has no fur, or nothing falls.
 /// `grown`: the card builds its own trees. Then `hair` has boxes in place of a tree, and there is none for the triangles.
 pub struct Extra { grown: bool, hair: bleedner.gpu_tree.Hair, tiles: bleedner.gpu_tree.Tiles }
 
-/// Builds the trees of a packed scene, before its lane waits for the card.
+/// Builds the trees of a packed scene, before its lane waits for the card. `four`: the card's ray hardware walks them.
 @inline(never)
-pub fn ready(p: bleedner.render.Packed, grown: bool, threads: u64, mut kept: Kept) -> Result<Extra, str> needs { std.tasks.Tasks } {
+pub fn ready(p: bleedner.render.Packed, grown: bool, four: bool, threads: u64, mut kept: Kept) -> Result<Extra, str> needs { std.tasks.Tasks } {
     let config = p.blobs[bleedner.render.PACK_CONFIG]
     if config.len() != 68 {
         return .Err(bleedner.text.st("invalid picture configuration"))
@@ -28,7 +28,7 @@ pub fn ready(p: bleedner.render.Packed, grown: bool, threads: u64, mut kept: Kep
     let corners = p.blobs[bleedner.render.PACK_CORNERS]
     // On a Mac the card builds its own, as an NVIDIA card does with its ray hardware.
     if !bleedner.gpu.MAC && !grown && (kept.corners != corners || kept.tree.nodes.is_empty()) {
-        kept.tree = bleedner.gpu_tree.triangle_tree(corners, threads)
+        kept.tree = bleedner.gpu_tree.triangle_tree(corners, four, threads)
         kept.corners = corners.clone()
     }
     let hair = p.blobs[bleedner.render.PACK_HAIR]

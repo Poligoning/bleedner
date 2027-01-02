@@ -10,8 +10,8 @@ patterns, about putting one material over another, and about pictures on round t
 |---|---|---|
 | `"cracks"` | dark rock with cracks | `emission=8` makes them glow like lava |
 | `"rust"` | metal that rust has eaten | `grime=0.2` for little of it, `0.8` for much; `color2=` is the metal |
-| `"timber"` | wood with rings and long grain | `plank=0.15` lays it in boards |
-| `"veins"` | marble with fine veins | `color2=` is the veins |
+| `"timber"` | wood with rings, long grain and some knots | `plank=0.15` lays it in boards |
+| `"veins"` | marble with fine veins | `color2=` is the veins; light ones in dark stone work too |
 | `"bricks"` | a brick wall | `color2=` is the mortar |
 | `"cobbles"` | rough stones | `color2=` is what is between them |
 | `"tiles"` | roof tiles, each row over the one below | follows the slope of the roof |
@@ -28,6 +28,31 @@ Each brings its own colours, gloss and relief. `color=`, `color2=`, `roughness=`
 Bricks, tiles and shingles go round a tower or a ball in whole numbers, so there is no seam, and meet at the corners of a box.
 
 The older patterns (`brick`, `wood`, `marble`, `noise`, `voronoi`, ...) and the words for `mat()` look as they did.
+
+## For rooms, streets and stations
+
+| `shader=` | What | Worth knowing |
+|---|---|---|
+| `"floortiles"` | square tiles, 30 cm | `color2=` is the joints |
+| `"walltiles"` | oblong tiles, 20 x 10 cm, each row moved by half a tile | the same |
+| `"concrete"` | slabs with joints, bolt holes and streaks | `grime=0` is clean, `1` is very stained |
+| `"panels"` | painted metal plates with rivets | `grime=` is how scratched |
+| `"paper"` | paper with light behind it, for screens and lanterns | `grid=0.25` puts wooden bars over it, `emission=3` is brighter, `emission=0` is off |
+| `"floorboards"` | long polished boards, along the longer side of a floor | `plank=0.2` for wider ones |
+| `"plaster"` | a nearly smooth wall | |
+| `"wornpaint"` | paint that is chipped, most at the edges | `on="wood"` or `"concrete"` in place of metal, `grime=` is how much is gone |
+| `"awning"` | woven cloth with stripes | they run down a slope; `color2=` is the second stripe |
+
+```
+floor = box(6, 4, 0.1) | mat("floor", shader="floortiles")
+screen = box(1, 0.04, 2) | mat("screen", shader="paper", grid=0.25)
+locker = box(0.5, 0.5, 1.8) | mat("locker", shader="wornpaint", color="#b5401f")
+```
+
+The sizes are real ones, for a part in metres. `scale=` changes them: tiles are 1 / `scale` wide, so `scale=5` gives 20 cm. Rows fit a whole number of times up a wall, so nothing is cut at the top.
+Parts under 60 cm get a finer pattern.
+
+Plain woven cloth is `mat("fabric")`, with a colour in the name or `color=`. For a wire fence you can see through and a dome of light see [examples/places](../examples/places).
 
 ## Brushed metal
 
@@ -56,3 +81,18 @@ shows if it repeats. `tscale=` is about how wide a tile is. On other parts it's 
 to get the same; without it you get the picture put on from the sides, as always. `unwrap(few=true)` cuts other shapes into fewer, larger pieces.
 
 Near the poles of a ball the picture gets narrower, as in other programs.
+
+## Painted pictures
+
+```
+bleedner render --painted --out lane.png lane.pipe        or in the script: render(painted=0.7)
+```
+
+Makes the finished picture look painted by hand. 0.7 is the usual strength, and what you get without a number. `--painted 0.4` is a light touch, 1 has broad, rough strokes, 0 is off. It works for traced pictures, for `--fast` and for films.
+
+Fine detail melts into flat strokes, edges stay where they are, lights get a glow and dark places keep their colour. Small things get a finer brush, so letters, eyes and little lamps stay readable. Strokes are as large
+as the picture asks for: a small and a large picture look alike. Each stroke sits on the surface of its part and moves and bends with it, so a film doesn't crawl. When the camera comes closer, strokes are swapped for smaller ones one by one.
+
+- It changes pictures only, never models. In a game, paint the strokes into the textures, or run a Kuwahara filter as a post effect if the engine lets you write one.
+- Fur is painted as the body under it, and glass as one surface. With motion blur the strokes are where things are at the end of the blur.
+- The preview window (`bleedner view`) shows the picture without it.

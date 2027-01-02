@@ -773,6 +773,36 @@ pub fn sort_order(keys: Vec<u64>) -> Vec<u64> {
     idx
 }
 
+/// Sorts numbers ascending in place, quickly where there are few.
+@inline(never)
+pub fn sort_floats(mut v: Vec<f64>) {
+    let n = v.len()
+    if n > 32 {
+        let keys: Vec<u64> = room<u64>(n)
+        for x in v {
+            keys.push(fkey(x))
+        }
+        let was = v.clone()
+        let k = 0u64
+        for i in sort_order(keys) {
+            v[k] = was[i]
+            k += 1
+        }
+        return
+    }
+    let i = 1u64
+    while i < n {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+        i += 1
+    }
+}
+
 /// Sorts u64 keys ascending in place: insertion sort for short lists, a radix sort otherwise.
 @inline(never)
 @overflow(wrap)

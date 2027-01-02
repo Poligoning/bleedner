@@ -38,6 +38,7 @@ pub struct Loaded {
     pub cloud: Option<bleedner.splat.Cloud>,
     /// How its joints move, if it was asked for that.
     pub film: Option<bleedner.motion.Film>,
+    pub own: Vec<bleedner.motion.Puppet>,
     /// Its letters, if it is a font.
     pub font: Option<bleedner.font.Font>,
 }
@@ -45,7 +46,7 @@ pub struct Loaded {
 /// A file with nothing in it.
 @inline(never)
 pub fn Loaded.new(path: str) -> Loaded {
-    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false, cloud: .None, film: .None, font: .None }
+    Loaded { path: path.clone(), parts: Vec.new(), shades: Vec.new(), unit: "", bad: false, why: "", left: 0, key: 0, how: 0, im: .None, alpha: .None, pics: Vec.new(), lost: false, cloud: .None, film: .None, own: Vec.new(), font: .None }
 }
 
 /// Nothing: an index that is missing.
@@ -1225,6 +1226,22 @@ pub fn gltf(j: Json, files: Vec<(str, Vec<u8>)>, b: [u8], bin: [u8], mut got: Lo
 /// The numbers of accessor `a0`, `n` to an item, one after the other; none if they are not all there.
 @inline(never)
 fn Gltf.floats(g: Gltf, a0: u64, n: u64) -> Vec<f64> {
+    let out = g.raw(a0, n)
+    for x in mut out {
+        if !x.is_finite() { x = 0.0 }
+    }
+    out
+}
+
+fn finite(v: Vec<f64>) -> bool {
+    for x in v {
+        if !x.is_finite() { return false }
+    }
+    true
+}
+
+@inline(never)
+fn Gltf.raw(g: Gltf, a0: u64, n: u64) -> Vec<f64> {
     let j = g.j
     let out: Vec<f64> = Vec.new()
     let a = g.item(0, a0)
@@ -1247,8 +1264,7 @@ fn Gltf.floats(g: Gltf, a0: u64, n: u64) -> Vec<f64> {
     out.reserve(count * n)
     for i in 0..count {
         for c in 0..n {
-            let x = number(b, from + i * step + c * size, t, false) / top
-            out.push(if x.is_finite() { x } else { 0.0 })
+            out.push(number(b, from + i * step + c * size, t, false) / top)
         }
     }
     out
@@ -1293,6 +1309,466 @@ fn undone(a: bleedner.math.Mat) -> bleedner.math.Mat {
         o.m[i * 4 + 3] = -rows[i].dot(t)
     }
     o
+}
+
+struct Skin {
+    joints: Vec<u64>,
+    binds: Vec<bleedner.math.Mat>,
+    mesh: bool,
+}
+
+struct Skins {
+    of: Vec<(u32, f64)>,
+    from: Vec<u32>,
+    off: Vec<bleedner.math.V3>,
+    hide: bleedner.motion.Hide,
+}
+
+fn alike(a: bleedner.math.Mat, b: bleedner.math.Mat, far: f64) -> bool {
+    let (most, size): (f64, f64) = (0.0, 0.0)
+    for i in 0..12 {
+        let k = if i % 4 == 3 { 1.0 } else { far }
+        most = bleedner.math.fmax(most, (a.m[i] - b.m[i]).abs() * k)
+        size = bleedner.math.fmax(size, if i % 4 == 3 { 0.0 } else { a.m[i].abs() * k })
+    }
+    most <= size * 1e-4
+}
+
+fn sound(a: bleedner.math.Mat) -> bool {
+    for x in a.m {
+        if !(x.abs() < 1e12) { return false }
+    }
+    a.det().abs() > 1e-30
+}
+
+@inline(never)
+fn Gltf.skin(g: Gltf, s: u64, place: Vec<u64>, mut bad: str) -> Skin {
+    let j = g.j
+    let out = Skin { joints: Vec.new(), binds: Vec.new(), mesh: false }
+    let given = j.get(s, "inverseBindMatrices") != NO
+    let ms = if given { g.raw(j.int(s, "inverseBindMatrices"), 16) } else { Vec.new() }
+    for x in j.list(s, "joints") {
+        let x = j.num(x, -1.0)
+        if !(x >= 0.0 && x < place.len().to_f64()) || place[x.to_u64()] == NO {
+            bad = ": a joint of its skin is missing"
+            return out
+        }
+        let k = out.joints.len()
+        let a = bleedner.math.Mat.ident()
+        if given {
+            if (k + 1) * 16 > ms.len() {
+                bad = ": its skin has fewer bind matrices than joints"
+                return out
+            }
+            for i in 0..12 {
+                a.m[i] = ms[k * 16 + (i & 3) * 4 + i / 4]
+            }
+        }
+        if !sound(a) {
+            bad = ": a bind matrix of its skin is broken"
+            return out
+        }
+        out.joints.push(place[x.to_u64()])
+        out.binds.push(a)
+    }
+    if out.joints.is_empty() {
+        bad = ": its skin has no joints"
+    }
+    out
+}
+
+@inline(never)
+fn Gltf.shares(g: Gltf, p: u64, count: u64, skin: Skin, mut out: Skins, mut lost: Vec<str>, mut bad: str) {
+    let j = g.j
+    let of = j.get(p, "attributes")
+    let sets: Vec<(Vec<f64>, Vec<f64>)> = Vec.new()
+    while sets.len() < 8 {
+        let (a, b) = (bleedner.text.cat2("JOINTS_", sets.len()), bleedner.text.cat2("WEIGHTS_", sets.len()))
+        if j.get(of, a) == NO && j.get(of, b) == NO { break }
+        let (js, ws) = (g.raw(j.int(of, a), 4), g.raw(j.int(of, b), 4))
+        if js.len() != count * 4 || ws.len() != count * 4 {
+            bad = ": its weights do not fit its points"
+            return
+        }
+        sets.push((js, ws))
+    }
+    if sets.is_empty() {
+        bad = ": a mesh with a skin has no weights"
+        return
+    }
+    let (many, none) = (0u64, 0u64)
+    for v in 0..count {
+        let (n, sum): (u64, f64) = (0, 0.0)
+        for set in sets {
+            for k in v * 4..v * 4 + 4 {
+                let (b, w) = (set.0[k], set.1[k])
+                if !w.is_finite() || !b.is_finite() || w < 0.0 || w > 0.0 && !(b < skin.joints.len().to_f64()) {
+                    bad = if w.is_finite() && w >= 0.0 { ": its weights name a joint that is missing" } else { ": its weights are no numbers from 0 to 1" }
+                    return
+                }
+                if w > 0.0 {
+                    out.of.push((skin.joints[b.to_u64()].to_u32(), w))
+                    n += 1
+                    sum += w
+                }
+            }
+        }
+        if n == 0 {
+            none += 1
+            out.of.push((skin.joints[0].to_u32(), 1.0))
+            n = 1
+            sum = 1.0
+        }
+        if n > 4 { many += 1 }
+        for k in out.of.len() - n..out.of.len() {
+            out.of[k].1 = out.of[k].1 / sum
+        }
+        out.from.push(out.of.len().to_u32())
+    }
+    if many > 0 { lost.push("points keep the 4 bones that move them most") }
+    if none > 0 { lost.push("points without weights go with the first bone") }
+}
+
+@inline(never)
+fn Gltf.puppet(g: Gltf, place: Vec<u64>, order: Vec<u64>, home: Vec<(bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)>, film: bleedner.motion.Film, left: u64, path: str) -> bleedner.motion.Puppet {
+    let j = g.j
+    let n = order.len()
+    let hide = bleedner.motion.Hide { p: Vec.new(), off: Vec.new(), s: Vec.new(), t: Vec.new(), loose: 0, grid: Vec.new() }
+    let out = bleedner.motion.Puppet { rig: bleedner.rig.Rig.bare(), nodes: Vec.new(), of: Vec.new(), undo: Vec.new(), reels: Vec.new(), hide, bad: "", lost: Vec.new() }
+    let world: Vec<bleedner.math.Mat> = Vec.new()
+    for i in 0..n {
+        let o = g.lists[2][order[i]]
+        let up = film.joints[i].up
+        for k in ["translation", "rotation", "scale", "matrix"] {
+            for x in j.items(j.get(o, k), 16) {
+                if !(j.num(x, std.f64.INFINITY).abs() < 1e12) { out.bad = bleedner.text.cat3(": node '", film.joints[i].name.clone(), "' is nowhere: a number of it is broken") }
+            }
+        }
+        for c in j.list(o, "children") {
+            let c = j.num(c, -1.0)
+            if !(c >= 0.0 && c < g.lists[2].len().to_f64()) {
+                out.bad = ": a node in it is missing"
+            } else if place[c.to_u64()] == NO || film.joints[place[c.to_u64()]].up != i {
+                out.bad = ": a node in it hangs on two others"
+            }
+        }
+        let own = g.place(o)
+        let (t, q, s) = home[i]
+        out.nodes.push(bleedner.motion.Node { name: film.joints[i].name.clone(), up, stray: false, rest: bleedner.motion.Stance { own, moved: false, t, q, s } })
+        world.push(if up < i { world[up].mul(own) } else { own })
+    }
+    if n < g.lists[2].len() {
+        out.bad = ": its nodes go round in a circle"
+    }
+    let skins: Vec<Skin> = Vec.new()
+    for s in j.list(0, "skins") {
+        if out.bad.is_empty() { skins.push(g.skin(s, place, mut out.bad)) }
+    }
+    if !out.bad.is_empty() {
+        return out
+    }
+    let set: Vec<Option<bleedner.math.Mat>> = bleedner.math.filled(n, Option<bleedner.math.Mat>.None)
+    let shown: Vec<u64> = Vec.new()
+    for i in 0..n {
+        let s = j.int(g.lists[2][order[i]], "skin")
+        if g.to(g.lists[2][order[i]], "mesh", 3) == NO || j.get(g.lists[2][order[i]], "skin") == NO { continue }
+        if s >= skins.len() {
+            out.bad = ": a skin in it is missing"
+            return out
+        }
+        skins[s].mesh = true
+        seat(skins[s], world, world[i], mut set)
+    }
+    for s in skins {
+        if !s.mesh { seat(s, world, bleedner.math.Mat.ident(), mut set) }
+    }
+    let got = Loaded.new("")
+    got.left = left
+    let all = Skins { of: Vec.new(), from: [0u32], off: Vec.new(), hide: bleedner.motion.Hide { p: Vec.new(), off: Vec.new(), s: Vec.new(), t: Vec.new(), loose: 0, grid: Vec.new() } }
+    let moved = false
+    let first = NO
+    for i in 0..n {
+        if set[i].is_some() && first == NO { first = i }
+    }
+    for turn in 0..2 {
+        if turn == 1 { all.hide.loose = all.hide.t.len() }
+        for i in 0..n {
+            let o = g.lists[2][order[i]]
+            let m = g.to(o, "mesh", 3)
+            if m == NO { continue }
+            let skinned = j.get(o, "skin") != NO
+            let on = i
+            while !skinned && on < n && set[on].is_none() {
+                out.nodes[on].stray = true
+                on = out.nodes[on].up
+            }
+            if (on >= n) != (turn == 1) { continue }
+            let parts = j.list(m, "primitives")
+            if on >= n { out.lost.push(bleedner.text.cat3("'", out.nodes[i].name.clone(), "' hangs on no bone and stays where it is")) }
+            for p in parts {
+                let from = all.hide.p.len()
+                let mesh = bleedner.mesh.Mesh.new()
+                if !got.go(1 << 10) || !g.primitive(p, world[i], PLAIN, mut mesh) || !got.go((mesh.verts.len() + mesh.faces.len()) * 64) {
+                    out.bad = if got.bad { ": it asks for far more than is in it" } else { ": a mesh of it is broken or cut short" }
+                    return out
+                }
+                for f in mesh.faces {
+                    for v in f {
+                        if v.to_u64() >= mesh.verts.len() {
+                            out.bad = ": a face refers to a missing vertex"
+                            return out
+                        }
+                    }
+                    all.hide.t.push([f[0] + from.to_u32(), f[1] + from.to_u32(), f[2] + from.to_u32()])
+                }
+                for v in mesh.verts {
+                    if !(v.len2() < 1e24) {
+                        out.bad = ": vertex coordinates must be finite numbers"
+                        return out
+                    }
+                }
+                if skinned {
+                    if !j.list(p, "targets").is_empty() { out.lost.push("its shape keys") }
+                    let skin: view Skin = skins[j.int(o, "skin")]
+                    g.shares(p, mesh.verts.len(), skin, mut all, mut out.lost, mut out.bad)
+                    if !out.bad.is_empty() { return out }
+                    let to: Vec<bleedner.math.Mat> = Vec.new()
+                    let slot: Vec<u64> = bleedner.math.filled(n, NO)
+                    let back = undone(world[i])
+                    for k in 0..skin.joints.len() {
+                        slot[skin.joints[k]] = k
+                        to.push(if set[skin.joints[k]] is .Some(r) { r.mul(skin.binds[k]).mul(back) } else { bleedner.math.Mat.ident() })
+                    }
+                    for v in 0..mesh.verts.len() {
+                        let p = mesh.verts[v]
+                        let d = bleedner.math.V3.zero()
+                        for k in all.from[from + v].to_u64()..all.from[from + v + 1].to_u64() {
+                            let y = bleedner.export.yup(p)
+                            d = d.add(to[slot[all.of[k].0.to_u64()]].point(y).sub(y).mul(all.of[k].1))
+                        }
+                        all.off.push(bleedner.motion.zup(d))
+                    }
+                } else {
+                    let to = if on < n && set[on] is .Some(r) { r.mul(undone(world[on])) } else { bleedner.math.Mat.ident() }
+                    for p in mesh.verts {
+                        let y = bleedner.export.yup(p)
+                        all.off.push(bleedner.motion.zup(to.point(y).sub(y)))
+                        all.of.push(((if on < n { on } else { first }).to_u32(), 1.0))
+                        all.from.push(all.of.len().to_u32())
+                    }
+                }
+                all.hide.p.append_move(std.mem.take(mut mesh.verts))
+            }
+        }
+    }
+    let (lo, hi) = (bleedner.math.V3.splat(1e300), bleedner.math.V3.splat(-1e300))
+    for p in all.hide.p {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let size = if all.hide.p.is_empty() { 1.0 } else { hi.sub(lo).len() }
+    for d in all.off {
+        moved = moved || d.len() > size * 1e-5
+    }
+    if moved { std.mem.swap(mut all.hide.off, mut all.off) }
+    out.boned(film, set, mut all, path, size)
+    std.mem.swap(mut out.hide, mut all.hide)
+    for b in 0..out.of.len() {
+        if stretched(world[out.of[b]].mul(out.undo[b])) {
+            out.lost.push(bleedner.text.cat3("the size of bone '", out.rig.own[b].clone(), "' at rest"))
+            break
+        }
+    }
+    out
+}
+
+@inline(never)
+fn seat(skin: Skin, world: Vec<bleedner.math.Mat>, at: bleedner.math.Mat, mut set: Vec<Option<bleedner.math.Mat>>) {
+    let base: Option<bleedner.math.Mat> = .None
+    let (top, far): (u64, f64) = (0, 0.0)
+    for k in 0..skin.joints.len() {
+        if base.is_none() && set[skin.joints[k]] is .Some(r) { base = .Some(r.mul(skin.binds[k])) }
+        if skin.joints[k] < skin.joints[top] { top = k }
+        let b = undone(skin.binds[k])
+        far = bleedner.math.fmax(far, bleedner.math.v3(b.m[3], b.m[7], b.m[11]).len())
+    }
+    far = if far > 0.0 { far } else { 1.0 }
+    if base.is_none() {
+        let now = world[skin.joints[top]].mul(skin.binds[top])
+        let same = true
+        for k in 0..skin.joints.len() {
+            same = same && alike(world[skin.joints[k]].mul(skin.binds[k]), now, far)
+        }
+        let fits = (now.det().abs() / bleedner.math.fmax(at.det().abs(), 1e-300) - 1.0).abs() < 3e-3
+        base = .Some(if alike(now, at, far) || !same && fits { at } else { now })
+    }
+    if base is .Some(m) {
+        for k in 0..skin.joints.len() {
+            if set[skin.joints[k]].is_none() { set[skin.joints[k]] = .Some(m.mul(undone(skin.binds[k]))) }
+        }
+    }
+}
+
+fn origin(a: bleedner.math.Mat) -> bleedner.math.V3 {
+    bleedner.motion.zup(bleedner.math.v3(a.m[3], a.m[7], a.m[11]))
+}
+
+@inline(never)
+fn bleedner.motion.Puppet.boned(mut p: bleedner.motion.Puppet, film: bleedner.motion.Film, set: Vec<Option<bleedner.math.Mat>>, mut all: Skins, path: str, size: f64) {
+    let n = set.len()
+    let weight: Vec<f64> = bleedner.math.filled(n, 0.0)
+    let up: Vec<u64> = bleedner.math.filled(n, NO)
+    let kids: Vec<u64> = bleedner.math.filled(n, 0u64)
+    let into: Vec<u64> = bleedner.math.iota(n)
+    let count = 0u64
+    for (b, w) in all.of {
+        weight[b.to_u64()] += w
+    }
+    for i in 0..n {
+        if set[i].is_none() { continue }
+        count += 1
+        let u = p.nodes[i].up
+        while u < n && set[u].is_none() {
+            u = p.nodes[u].up
+        }
+        up[i] = if u < n { u } else { NO }
+        if u < n { kids[u] += 1 }
+    }
+    let gone = ""
+    let (folded, idle) = (0u64, 0u64)
+    while count > bleedner.rig.MOST {
+        let least = NO
+        for i in 0..n {
+            if set[i].is_some() && into[i] == i && kids[i] == 0 && (least == NO || weight[i] <= weight[least]) { least = i }
+        }
+        let to = up[least]
+        if weight[least] > 0.0 {
+            let near = std.f64.INFINITY
+            for i in 0..n {
+                if up[least] == NO && i != least && into[i] == i && set[i] is .Some(r) && set[least] is .Some(o) {
+                    let d = origin(r).sub(origin(o)).len()
+                    if d < near {
+                        near = d
+                        to = i
+                    }
+                }
+            }
+            folded += 1
+            if folded <= 5 { bleedner.text.put2(mut gone, " ", p.nodes[least].name.clone()) }
+        } else {
+            idle += 1
+        }
+        into[least] = to
+        if up[least] != NO { kids[up[least]] -= 1 }
+        if to != NO { weight[to] += weight[least] }
+        count -= 1
+    }
+    if folded + idle > 0 {
+        let most = bleedner.text.cat3("a skeleton has at most ", (bleedner.rig.MOST).clone(), " bones, so ")
+        let left = if idle > 0 { bleedner.text.cat2(idle, " that move nothing are left out") } else { "" }
+        let small = if folded > 0 { bleedner.text.cat3(folded, " small ones go with those next to them:", gone) } else { "" }
+        p.lost.push(bleedner.text.cat4(most, left, if idle > 0 && folded > 0 { ", and " } else { "" }, small))
+    }
+    let slot: Vec<u64> = bleedner.math.filled(n, NO)
+    for i in 0..n {
+        if set[i] is .Some(r) && into[i] == i {
+            slot[i] = p.of.len()
+            p.of.push(i)
+            p.undo.push(undone(r))
+        }
+    }
+    let heavy: Vec<(bleedner.math.V3, f64)> = bleedner.math.filled(p.of.len(), (bleedner.math.V3.zero(), 0.0))
+    for v in 0..all.hide.p.len() {
+        let some: Vec<(u64, f64)> = Vec.new()
+        for k in all.from[v].to_u64()..all.from[v + 1].to_u64() {
+            let (b, w) = all.of[k]
+            let b = b.to_u64()
+            while into[b] != b {
+                b = into[b]
+            }
+            some.push((slot[b], w))
+        }
+        let s = bleedner.rig.gathered(some)
+        let h = heavy[s.b[0].to_u64()]
+        let at = if all.hide.off.is_empty() { all.hide.p[v] } else { all.hide.p[v].add(all.hide.off[v]) }
+        heavy[s.b[0].to_u64()] = (h.0.add(at.mul(s.w[0])), h.1 + s.w[0])
+        all.hide.s.push(s)
+    }
+    p.rig.file = path.clone()
+    for b in 0..p.of.len() {
+        let i = p.of[b]
+        let name: str = if p.nodes[i].name.is_empty() { bleedner.text.cat2("bone_", b + 1) } else { p.nodes[i].name.clone() }
+        let plain = name.replace(" ", "_").replace("\t", "_").replace("\n", "_").replace("\r", "_")
+        let word = plain.clone()
+        let k = 2u64
+        while bleedner.text.among(word, p.rig.names) {
+            word = bleedner.text.cat3(plain.clone(), "_", k)
+            k += 1
+        }
+        bleedner.text.put2(mut p.rig.names, if b > 0 { " " } else { "" }, word)
+        p.rig.own.push(name)
+        p.rig.kin.push("")
+        let at = if set[i] is .Some(r) { origin(r) } else { bleedner.math.V3.zero() }
+        p.rig.set(bleedner.rig.ROOT, at, at, if up[i] == NO { bleedner.rig.ROOT } else { slot[up[i]] })
+        p.rig.bones[b].on = weight[i] > 0.0
+    }
+    for b in 0..p.of.len() {
+        let (head, u) = (p.rig.bones[b].head, p.rig.bones[b].up)
+        let way = if u < b && head.sub(p.rig.bones[u].head).len() > size * 1e-6 { head.sub(p.rig.bones[u].head) } else { bleedner.math.vf(0.0, 0.0, size * 0.1) }
+        let best = -2.0
+        let tail = head.add(way.mul(0.5))
+        for c in b + 1..p.of.len() {
+            let d = p.rig.bones[c].head.sub(head)
+            if p.rig.bones[c].up == b && d.len() > size * 1e-6 && d.norm().dot(way.norm()) > best {
+                best = d.norm().dot(way.norm())
+                tail = p.rig.bones[c].head
+            }
+        }
+        let (sum, w) = heavy[b]
+        if best < -1.0 && w > 0.0 {
+            let d = sum.mul(2.0 / w).sub(head.mul(2.0))
+            if d.len() > size * 1e-3 { tail = head.add(d) }
+        }
+        p.rig.bones[b].tail = tail
+    }
+    p.known(film, slot)
+    let _ = p.rig.settle(0)
+}
+
+const BODY: str = "hips spine chest neck head jaw shoulder_l arm_l forearm_l hand_l thigh_l shin_l foot_l toes_l eye_l shoulder_r arm_r forearm_r hand_r thigh_r shin_r foot_r toes_r eye_r"
+
+@inline(never)
+fn bleedner.motion.Puppet.known(mut p: bleedner.motion.Puppet, film: bleedner.motion.Film, slot: Vec<u64>) {
+    let body = bleedner.rig.Rig.bare()
+    body.names = BODY
+    while !body.name(body.bones.len()).is_empty() {
+        body.set(bleedner.rig.ROOT, bleedner.math.V3.zero(), bleedner.math.V3.zero(), bleedner.rig.ROOT)
+    }
+    let kin: Vec<str> = p.rig.kin.clone()
+    let by = film.match(body)
+    for i in 0..by.len() {
+        if by[i] < slot.len() && slot[by[i]] < kin.len() && kin[slot[by[i]]].is_empty() {
+            kin[slot[by[i]]] = body.name(i)
+        }
+    }
+    let old = std.mem.replace(mut p.rig.kin, kin)
+    for side in ["_l", "_r"] {
+        for (a, b) in [("arm", "forearm"), ("thigh", "shin"), ("shin", "foot")] {
+            let (i, k) = (p.rig.find(bleedner.text.cat2(a.clone(), side.clone()), false), p.rig.find(bleedner.text.cat2(b.clone(), side.clone()), false))
+            if i.is_none() || k.is_none() || p.rig.bones[k ?? 0].up != (i ?? 0) {
+                p.rig.kin = old
+                return
+            }
+        }
+    }
+    let (.Some(hips), .Some(head), .Some(l), .Some(r)) = (p.rig.find("hips", false), p.rig.find("head", false), p.rig.find("thigh_l", false), p.rig.find("thigh_r", false)) else {
+        p.rig.kin = old
+        return
+    }
+    let b: view Vec<bleedner.rig.Bone> = p.rig.bones
+    if !(b[head].head.z > b[hips].head.z && b[l].head.x - b[r].head.x > (b[l].head.y - b[r].head.y).abs()) {
+        p.rig.kin = old
+    }
 }
 
 /// The frames a second that the clips of a glTF are taken apart into.
@@ -1386,13 +1862,21 @@ pub fn film(j: Json, files: Vec<(str, Vec<u8>)>, bin: [u8], mut got: Loaded) {
         out.joints.push(bleedner.motion.Joint { name: j.name(o, "name"), up: if u == NO { bleedner.rig.ROOT } else { u }, q, p })
     }
     let n = order.len()
+    if !j.list(0, "skins").is_empty() {
+        got.own.push(g.puppet(place, order, home, out, got.left, got.path))
+    }
     let room = bleedner.motion.MOST
     for a in j.items(j.get(0, "animations"), 512) {
         let samplers = j.list(a, "samplers")
         let times: Vec<Vec<f64>> = Vec.new()
         let secs = 0.0
+        let odd = false
         for s in samplers {
-            let t = g.floats(j.int(s, "input"), 1)
+            let t = g.raw(j.int(s, "input"), 1)
+            for i in 0..t.len() {
+                odd = odd || !t[i].is_finite() || t[i] < 0.0 || i > 0 && t[i] < t[i - 1]
+                if !t[i].is_finite() { t[i] = 0.0 }
+            }
             // Many may name the same list of times, and each keeps its own.
             if !got.go(t.len() * 32) {
                 got.why = ": its clips have too many keys"
@@ -1419,17 +1903,25 @@ pub fn film(j: Json, files: Vec<(str, Vec<u8>)>, bin: [u8], mut got: Loaded) {
                 all.push(h)
             }
         }
+        let reel = bleedner.motion.Reel { secs: bleedner.math.fmax(secs, 1e-3), curves: Vec.new() }
         for c in j.list(a, "channels") {
             let to = j.get(c, "target")
             let node = j.int(to, "node")
             let what = bleedner.text.which(j.text(j.get(to, "path")), "translation rotation scale")
             let si = j.int(c, "sampler")
             if node >= place.len() || place[node] == NO || what > 2 || si >= samplers.len() {
+                odd = odd || si >= samplers.len() || j.get(to, "node") != NO && node >= place.len()
                 continue
             }
             let wide = if what == 1 { 4u64 } else { 3u64 }
             let t: view Vec<f64> = times[si]
-            let v = g.floats(j.int(samplers[si], "output"), wide)
+            let v = g.raw(j.int(samplers[si], "output"), wide)
+            if !finite(v) {
+                odd = true
+                for x in mut v {
+                    if !x.is_finite() { x = 0.0 }
+                }
+            }
             // A frame takes about as long as eight numbers.
             if !got.go(frames * 8 + v.len()) {
                 got.why = ": its clips have too many keys"
@@ -1439,7 +1931,11 @@ pub fn film(j: Json, files: Vec<(str, Vec<u8>)>, bin: [u8], mut got: Loaded) {
             // A curve has the speed into and out of each key beside it.
             let per = if how == 1 { wide * 3 } else { wide }
             if t.is_empty() || v.len() < t.len() * per {
+                odd = true
                 continue
+            }
+            if !got.own.is_empty() {
+                reel.curves.push(bleedner.motion.Curve { node: place[node], what, how, t: t.to_owned(), v: v.clone() })
             }
             let i = 0u64
             for f in 0..frames {
@@ -1450,27 +1946,7 @@ pub fn film(j: Json, files: Vec<(str, Vec<u8>)>, bin: [u8], mut got: Loaded) {
                 let e = std.num.min(i + 1, t.len() - 1)
                 let h = t[e] - t[i]
                 let x = if h > 0.0 { bleedner.math.clamp((now - t[i]) / h, 0.0, 1.0) } else { 0.0 }
-                let r: [f64; 4] = [0.0; 4]
-                let sign: f64 = 1.0
-                if wide == 4 && how != 1 {
-                    let d: f64 = 0.0
-                    for k in 0..4 {
-                        d += v[i * 4 + k] * v[e * 4 + k]
-                    }
-                    sign = if d < 0.0 { -1.0 } else { 1.0 }
-                }
-                for k in 0..wide {
-                    r[k] = if how == 0 {
-                        v[i * per + k]
-                    } else if how == 1 {
-                        let (p0, p1) = (v[i * per + wide + k], v[e * per + wide + k])
-                        let (m0, m1) = (v[i * per + wide * 2 + k] * h, v[e * per + k] * h)
-                        let y = 1.0 - x
-                        p0 + x * x * (3.0 - x * 2.0) * (p1 - p0) + x * y * (y * m0 - x * m1)
-                    } else {
-                        v[i * per + k] * (1.0 - x) + v[e * per + k] * sign * x
-                    }
-                }
+                let r = bleedner.motion.keyed(v, i, e, h, x, wide, how)
                 let at = f * n + place[node]
                 match what {
                     0 => { all[at].0 = bleedner.math.v3(r[0], r[1], r[2]) }
@@ -1483,6 +1959,13 @@ pub fn film(j: Json, files: Vec<(str, Vec<u8>)>, bin: [u8], mut got: Loaded) {
                     _ => { all[at].2 = bleedner.math.v3(r[0], r[1], r[2]) }
                 }
             }
+        }
+        if !got.own.is_empty() {
+            if odd && got.own[0].bad.is_empty() {
+                got.own[0].bad = bleedner.text.cat3(": clip '", j.name(a, "name"), "' is broken: numbers of it are missing, out of order or point nowhere")
+            }
+            got.own[0].stretches(reel, all, n, j.name(a, "name"))
+            got.own[0].reels.push(reel)
         }
         let at: Vec<(bleedner.rig.Quat, bleedner.math.V3)> = bleedner.math.room(frames * n)
         let world: Vec<bleedner.math.Mat> = Vec.new()
@@ -1497,16 +1980,69 @@ pub fn film(j: Json, files: Vec<(str, Vec<u8>)>, bin: [u8], mut got: Loaded) {
                 at.push(turn_of(m))
             }
         }
-        out.clips.push(bleedner.motion.Clip { name: j.name(a, "name"), step, frames, at })
+        out.clips.push(bleedner.motion.Clip { name: if got.own.is_empty() { j.name(a, "name") } else { out.unused(j.name(a, "name")) }, step, frames, at })
         if !out.sane() {
             got.why = ": it has numbers far too large"
             return
         }
     }
-    if out.clips.is_empty() && got.why.is_empty() {
-        got.why = ": the file has no clips"
+    if out.clips.is_empty() && got.why.is_empty() && got.own.is_empty() {
+        got.why = ": the file has no clips and no skeleton"
     }
     got.film = .Some(out)
+}
+
+fn bleedner.motion.Film.unused(f: bleedner.motion.Film, name: str) -> str {
+    let want: str = if name.is_empty() { "clip" } else { name.clone() }
+    let out = want.clone()
+    let k = 2u64
+    while k < 600 {
+        let free = true
+        for c in f.clips {
+            free = free && c.name != out
+        }
+        if free { break }
+        out = bleedner.text.cat3(want.clone(), "_", k)
+        k += 1
+    }
+    out
+}
+
+fn bleedner.motion.Puppet.stretches(mut p: bleedner.motion.Puppet, reel: bleedner.motion.Reel, all: Vec<(bleedner.math.V3, bleedner.rig.Quat, bleedner.math.V3)>, n: u64, name: str) {
+    let (scaled, apart) = (false, "")
+    for c in reel.curves {
+        scaled = scaled || c.what == 2
+        if p.nodes[c.node].stray { apart = p.nodes[c.node].name.clone() }
+    }
+    if !apart.is_empty() {
+        p.lost.push(bleedner.text.cat4("'", apart, "' moves by itself and not with a bone, in clip ", name.clone()))
+    }
+    if !scaled || p.of.is_empty() {
+        return
+    }
+    let world: Vec<bleedner.math.Mat> = Vec.new()
+    for f in 0..all.len() / n {
+        world.clear()
+        for i in 0..n {
+            let (t, q, s) = all[f * n + i]
+            let m = local(t, q, s)
+            world.push(if p.nodes[i].up < i { world[p.nodes[i].up].mul(m) } else { m })
+        }
+        for b in 0..p.of.len() {
+            if stretched(world[p.of[b]].mul(p.undo[b])) {
+                p.lost.push(bleedner.text.cat4("the size of bone '", p.rig.own[b].clone(), "' changes in clip ", name.clone()))
+                return
+            }
+        }
+    }
+}
+
+fn stretched(a: bleedner.math.Mat) -> bool {
+    for c in 0..3 {
+        let l = bleedner.math.v3(a.m[c], a.m[4 + c], a.m[8 + c]).len()
+        if !(l > 0.99 && l < 1.01) { return true }
+    }
+    false
 }
 
 // ------------------------------------------------------------------ zip and XML

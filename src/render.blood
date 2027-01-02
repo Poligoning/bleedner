@@ -4358,14 +4358,14 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
     let made = std.mem.replace(mut sum.made, .None) ?? Made.new()
     let first = made.meet(parts, film, sc, unit)
     // What is only drawn needs no tree, but how far off the parts are for splats is looked up in one.
-    let tree = if rs.fast && sc.splats.is_empty() { 0u64 } else { threads }
+    let tree = if rs.fast && sc.splats.is_empty() && sum.painted <= 0.0 { 0u64 } else { threads }
     let lo = bleedner.math.V3.splat(1e300)
     let hi = bleedner.math.V3.splat(-1e300)
     // Those that stand still, then those that move.
     for pass in first..(if film { 2u64 } else { 1u64 }) {
         made.fill(parts, pass, film, sc, unit, mut lo, mut hi)
         // A card has a tree of its own. This one is then just for measuring the light and for a photo's focus.
-        if !card || !sc.splats.is_empty() || (rs.photo && sc.camera.focus <= 0.0 && rs.frames <= 1.0) || (held.gain <= 0.0 && rs.meter && (rs.tonemap <= 2 || rs.tonemap >= 6)) {
+        if !card || !sc.splats.is_empty() || sum.painted > 0.0 || (rs.photo && sc.camera.focus <= 0.0 && rs.frames <= 1.0) || (held.gain <= 0.0 && rs.meter && (rs.tonemap <= 2 || rs.tonemap >= 6)) {
             made.bvh.build_on(made.still[2], false, tree, solid(made.mats))
         }
         made.settle(pass)
@@ -4407,7 +4407,7 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
         let gi = mats.len() - 1
         mats[gi].fit(1.0 / unit, unit)
         if mats[gi].is_rich() {
-            mats[gi].lay_as(bleedner.mesh.Lay { kind: bleedner.mesh.LAY_BOX, axis: 0u8, a: 0.0, b: 0.0, low: 0.0, mid: bleedner.math.V3.zero() }, 1.0 / unit, unit)
+            mats[gi].lay_as(bleedner.mesh.Lay { kind: bleedner.mesh.LAY_BOX, axis: 0u8, a: 0.0, b: 0.0, low: 0.0, mid: bleedner.math.V3.zero(), free: false }, 1.0 / unit, unit)
         }
         ground = .Some((lo.z, mats.len() - 1))
     }
@@ -4589,6 +4589,11 @@ pub fn render(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>, clock: ()
     if last && !sc.splats.is_empty() {
         sum.far = depths(ctx, cam, w, h, threads)
         sum.eye = .Some(cam.clone())
+    }
+    if last && sum.painted > 0.0 {
+        let t0 = clock()
+        sum.canvas = .Some(canvas(ctx, cam, w, h, sum.painted, threads))
+        sum.took = clock() - t0
     }
     let glow = order(ctx, GLOW)
     for k in glow {
@@ -4859,7 +4864,10 @@ fn on_card(c: Ctx, cam: Cam, rs: bleedner.lang.RenderSettings, w: u64, h: u64, s
         packed.cleaner = .Some((rs.denoiser, threads))
     }
     let grown = bleedner.gpu.Gpu.grows(packed)
-    let extra = bleedner.gpu_film.ready(packed, grown, threads, mut kept)?
+    if bleedner.gpu.Gpu.lacks(packed, grown) is .Some(w) {
+        bleedner.gpu.Gpu.hand(bleedner.gpu.unpacked(w, threads))
+    }
+    let extra = bleedner.gpu_film.ready(packed, grown, !grown && bleedner.gpu.Gpu.fours(), threads, mut kept)?
     match bleedner.gpu.Gpu.picture(move packed, kept.tree, extra, lane, moment, last) {
         .Ok(p) => .Ok(move p),
         // What OptiX does not manage the card may do without it. With the moments before this one lost there is no going on.
@@ -5518,10 +5526,15 @@ pub struct Past {
     /// For a scene with splats: where it was seen from, and how far in front of that the first part is in each pixel.
     pub eye: Option<Cam>,
     pub far: Vec<f32>,
+    /// If more than 0, the last moment leaves what `paint` goes by in `canvas`.
+    pub painted: f64,
+    pub canvas: Option<Canvas>,
+    /// How long finding that took, in ms.
+    pub took: f64,
 }
 
 pub fn Past.new() -> Past {
-    Past { card: false, keep: false, only: false, easel: Easel.new(), shades: Shades.new(), gpu: bleedner.gpu_film.Kept.new(), rows: Vec.new(), made: .None, eye: .None, far: Vec.new() }
+    Past { card: false, keep: false, only: false, easel: Easel.new(), shades: Shades.new(), gpu: bleedner.gpu_film.Kept.new(), rows: Vec.new(), made: .None, eye: .None, far: Vec.new(), painted: 0.0, canvas: .None, took: 0.0 }
 }
 
 /// The parts of a scene ready to render, for the next picture of a film to use what is the same: a number for each part (see
@@ -5640,7 +5653,7 @@ fn Made.add(mut a: Made, m: bleedner.mesh.Mesh, film: bool, sc: bleedner.lang.Sc
         // What lies along the edges goes by how round they shade.
         for o in x.over {
             if o.kind == bleedner.mesh.OVER_EDGES {
-                mt.fx.x = bleedner.math.fmax(mt.fx.x, if o.size > 0.0 { o.size } else { phi.sub(plo).len() * 0.012 })
+                mt.fx.x = bleedner.math.fmax(mt.fx.x, o.reach(phi.sub(plo).len(), unit))
             }
         }
     }

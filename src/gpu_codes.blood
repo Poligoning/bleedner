@@ -1,0 +1,225 @@
+// The file of kernels, bleedner-gpu.kernels (gpu/build.py has its format): finds the code of a set for a kind of card and unpacks it. Only what is
+// needed is read. A code may be packed beside a near one, which has to be unpacked first, and that beside another.
+// To unpack takes some ms, so whoever has the threads does it ahead, all parts of a code at once, before the card is asked for: `unpacked`.
+namespace bleedner.gpu
+
+priv const BROKEN: str = "bleedner-gpu.kernels is broken or of another version of Bleedner: copy it again beside the program"
+/// So many codes at most are unpacked for one.
+priv const CHAIN: u64 = 4
+priv const NO_NEAR: u64 = 0xffff_ffff
+
+/// A code as it is in the file, where its data begins.
+pub struct Raw { place: u64, code: Vec<u8> }
+
+/// A code that is still packed, in parts of `each` bytes but for the last.
+pub struct Link { place: u64, size: u64, each: u64, parts: Vec<Vec<u8>> }
+
+/// What was found of a code: the links from it to the near one at `base`, which is unpacked already, or NO_NEAR if the last stands alone.
+pub struct Entry { links: Vec<Link>, base: u64, name: str, number: u64, size: u64, sum: u64, wide: bool }
+
+/// Codes that a picture will need, read but packed, and what is unpacked already.
+pub struct Want { codes: Vec<Entry>, have: Vec<Raw> }
+
+pub fn Want.none() -> Want { Want { codes: [], have: [] } }
+
+/// `n` bytes of a file from `from` on; fewer if it ends before.
+priv fn piece(fd: std.os.Fd, from: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < n && std.sys.Fs.read_at(fd, from + b.len(), n - b.len(), mut b)? > 0 {}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The packed data of the entry at `at`. Only this is read, as all kinds of cards together are many MB.
+priv fn link(fd: std.os.Fd, file: [u8], long: u64, at: u64) -> Option<Link> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = le(file, at + 20)
+    let n = le(file, at + 24)
+    let size = le(file, at + 28)
+    if from + n > long || n < 8 || size < 64 || size > CODE_MOST || le(file, at + 44) != size {
+        return .None
+    }
+    let packed = piece(fd, from, n)?
+    if packed.len() != n || std.hash.crc32(packed).to_u64() != le(file, at + 32) {
+        return .None
+    }
+    // How many parts, how long each is packed, and they.
+    let many = le(packed, 0)
+    if many < 1 || many > 16 || 4 + many * 4 > n {
+        return .None
+    }
+    let each = (size / many + 63) / 64 * 64
+    if (many - 1) * each >= size {
+        return .None
+    }
+    let parts: Vec<Vec<u8>> = []
+    let i = 4 + many * 4
+    for k in 0..many {
+        let some = le(packed, 4 + k * 4)
+        if some > n - i {
+            return .None
+        }
+        parts.push(packed[i..i + some].to_vec())
+        i += some
+    }
+    .Some(Link { place: from, size, each, parts: move parts })
+}
+
+/// What is wrong with the file is found again by `code_of`, which says so.
+fn entry_of(path: str, set: str, kind: str, have: Vec<Raw>) -> Result<Entry, str> needs { std.sys.Fs } {
+    try { entry_in(path, set, kind, have)? } catch { std.sys.IoError { .. } => .Err("cannot read the kernels for the card, $FILE") }
+}
+
+priv fn entry_in(path: str, set: str, kind: str, have: Vec<Raw>) -> Result<Entry, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    // The head and the most entries that there may be.
+    let top = piece(fd, 0, std.num.min(size, 32 + LIST_MOST * 52))?
+    let file = top[0..top.len()]
+    if file.len() < 32 || size > FILE_MOST || !file.starts_with(b"BLEEDNR\x00") || le(file, 8) != 3 || le(file, 12) != ABI || le(file, 20) != size || le(file, 28) != 0 {
+        return .Err(BROKEN)
+    }
+    let n = le(file, 16)
+    if n > LIST_MOST || 32 + n * 52 > file.len() {
+        return .Err(BROKEN)
+    }
+    let head: Vec<u8> = Vec.new()
+    head.push_bytes(file[0..24])
+    head.push_bytes(file[32..32 + n * 52])
+    if std.hash.crc32(head).to_u64() != le(file, 24) {
+        return .Err(BROKEN)
+    }
+    let name = "${kind[0..bleedner.text.find(kind, ":", 0) ?? kind.len()]}"
+    for i in 0..n {
+        let at = 32 + i * 52
+        if text(file[at..at + 8]) != set || text(file[at + 8..at + 16]) != name {
+            continue
+        }
+        let tree = le(file, at + 48)
+        if tree != 2 && tree != 4 {
+            return .Err(BROKEN)
+        }
+        let links: Vec<Link> = []
+        let base = NO_NEAR
+        let next = i
+        while next != NO_NEAR {
+            if next >= n || links.len() == CHAIN {
+                return .Err(BROKEN)
+            }
+            let there = 32 + next * 52
+            let place = le(file, there + 20)
+            if !near_at(have, place).is_empty() {
+                base = place
+                break
+            }
+            let .Some(l) = link(fd, file, size, there)? else { return .Err(BROKEN) }
+            links.push(move l)
+            next = le(file, there + 40)
+        }
+        return .Ok(Entry { links: move links, base, name: name.clone(), number: le(file, at + 16), size: le(file, at + 28), sum: le(file, at + 36), wide: tree == 4 })
+    }
+    if name.is_empty() {
+        return .Err("the driver does not say what kind of card it is")
+    }
+    .Err(if name == "optix" { "bleedner-gpu.kernels has no programs for OptiX" } else if name == "ptx" { "bleedner-gpu.kernels has no kernels for NVIDIA cards" } else if name == "apple" { "bleedner-gpu.kernels has no kernels for Macs" } else { "this kind of AMD card ($name) has no kernels in bleedner-gpu.kernels" })
+}
+
+/// How long part k of a link is when it is unpacked.
+priv fn Link.long(l: Link, k: u64) -> u64 { if k + 1 < l.parts.len() { l.each } else { l.size - l.each * (l.parts.len() - 1) } }
+
+priv fn near_at(have: Vec<Raw>, place: u64) -> [u8] from { have } {
+    for r in have {
+        if r.place == place {
+            return r.code[0..r.code.len()]
+        }
+    }
+    b""
+}
+
+/// Unpacks what these codes need and is not in `have`, each part of a code on a thread, and adds it there.
+pub fn unpacked(w: Want, threads: u64) -> Vec<Raw> needs { std.tasks.Tasks } {
+    let have = w.have.clone()
+    for e in w.codes {
+        let near = e.base
+        let k = e.links.len()
+        while k > 0 {
+            k -= 1
+            let l: view Link = e.links[k]
+            if !near_at(have, l.place).is_empty() {
+                near = l.place
+                continue
+            }
+            let before = near_at(have, near)
+            let next = std.sync.Atomic.new<u64>(0u64)
+            let done = std.tasks.run_workers(std.num.min(std.num.max(threads, 1u64), l.parts.len())) { r: u64 =>
+                let made: Vec<(u64, Vec<u8>)> = []
+                loop {
+                    let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    if j >= l.parts.len() {
+                        break
+                    }
+                    made.push((j, bleedner.lzma.unpack(l.parts[j], before, l.long(j))))
+                }
+                made
+            }
+            let code: Vec<u8> = Vec.with_capacity_u8(l.size)
+            for j in 0..l.parts.len() {
+                for some in done {
+                    for m in some {
+                        if m.0 == j { code.push_bytes(m.1) }
+                    }
+                }
+            }
+            near = l.place
+            have.push(Raw { place: near, code: move code })
+        }
+    }
+    move have
+}
+
+/// The code of a set for one kind of card, as gfx1036 or gfx90a:sramecc+:xnack-, or ptx: see gpu/build.py for the file.
+/// With it, whether it walks trees with four children a node. What `have` does not have is unpacked here, on this thread.
+fn code_of(path: str, set: str, kind: str, have: Vec<Raw>) -> Result<(Vec<u8>, bool), str> needs { std.sys.Fs } {
+    let e = entry_of(path, set, kind, have)?
+    let code = near_at(have, e.base).to_vec()
+    let k = e.links.len()
+    while k > 0 {
+        k -= 1
+        let l: view Link = e.links[k]
+        let whole: Vec<u8> = Vec.with_capacity_u8(l.size)
+        for j in 0..l.parts.len() {
+            whole.push_bytes(bleedner.lzma.unpack(l.parts[j], code, l.long(j)))
+        }
+        code = move whole
+    }
+    let full = e.size
+    let name = e.name
+    if code.len() != full || full < 64 {
+        return .Err(BROKEN)
+    }
+    let text_only = name == "ptx" || name == "optix" || name == "apple"
+    if !text_only {
+        // In the head of the code, and in its note about the target.
+        code[48] = (e.number & 255).to_u8()
+        let key = b"amdgcn-amd-amdhsa--"
+        let k = 0u64
+        while k + key.len() + name.len() < code.len() {
+            if code[k] == 97u8 && code[k..k + key.len()].starts_with(key) {
+                for j in 0..name.len() {
+                    code[k + key.len() + j] = name.byte(j)
+                }
+                break
+            }
+            k += 1
+        }
+    }
+    if std.hash.crc32(code).to_u64() != e.sum {
+        return .Err(BROKEN)
+    }
+    // Neither driver is told how long the code is.
+    let whole = if text_only {
+        code[full - 1] == 0u8
+    } else {
+        code[0..4].starts_with(b"\x7fELF") && std.bytes.load_u64_le(code, 40) <= full && std.bytes.load_u64_le(code, 40) + std.bytes.load_u16_le(code, 58).to_u64() * std.bytes.load_u16_le(code, 60).to_u64() <= full
+    }
+    if whole { .Ok((move code, e.wide)) } else { .Err(BROKEN) }
+}

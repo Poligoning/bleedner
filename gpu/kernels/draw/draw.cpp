@@ -712,9 +712,9 @@ FN float3 shade(const Job &j, const thread Point &s, const thread Mat &m, float3
     return l + direct(j, s, m, n, wo, a, dull);
 }
 
-// The grooves of brushed metal fade by themselves before they are too fine.
+// The grooves of brushed metal fade by themselves before they are too fine, and so do the slabs of built.blood.
 #ifdef BLEEDNER_LOOKS
-#define WIDER(raw) ((raw).finish.z > 0.0f ? 1.2f : 2.5f)
+#define WIDER(raw) ((raw).pattern.x >= float(SH_FLOORTILES) ? 1.0f : (raw).finish.z > 0.0f ? 1.2f : 2.5f)
 #else
 #define WIDER(raw) 2.5f
 #endif
@@ -780,7 +780,16 @@ FN float3 look(const Job &j, const View &v, bool net, float x, float y, uint id,
         float3 n;
         Mat m = stuff(j, s, n);
         float a[64];
-        if (!near_of(j, net, x, y, s, n, a, m.rough < 0.6f || m.clearcoat + m.transmission > 0.0f)) {
+#ifdef BLEEDNER_LOOKS
+        // leaning() in draw.blood: for a deep relief a way nearer to that of the surface.
+        const uint sk = uint(j.materials[s.mat].pattern.x);
+        const float lean = dot(n, s.n);
+        const bool deep = sk == SH_CRACKS || (sk >= SH_COBBLES && sk <= SH_BARK);
+        const float3 way = deep && lean <= 0.94f ? unit(s.n + n*(0.4f*max(lean, 0.0f))) : n;
+#else
+        const float3 way = n;
+#endif
+        if (!near_of(j, net, x, y, s, way, a, m.rough < 0.6f || m.clearcoat + m.transmission > 0.0f)) {
             missed = true;
             return 0.0f;
         }

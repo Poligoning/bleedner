@@ -1,0 +1,537 @@
+// A finished picture as if painted by hand: render(painted=). Fine detail melts into flat strokes, edges stay.
+// After Kuwahara: of eight places round a pixel, the calmest give it its colour, so no edge is mixed up with what is
+// beside it. They lie on an ellipse along what the picture shows there (Kyprianidis, Kang and Doellner 2009), and each is
+// one look at a blurred copy, so a larger brush costs no more. On top, each surface is covered with strokes that stay where
+// they are on it, also as it moves or bends, and a pixel looks for its colour towards the middle of its stroke.
+
+namespace bleedner.render
+
+/// What the strokes go by, for the middle of every `step`th pixel each way.
+pub struct Canvas {
+    w: u64,
+    h: u64,
+    step: u64,
+    cells: Vec<Touch>,
+}
+
+/// The way the surface faces, and how large the brush is there, up to 1; how many pixels right and down the middle of the stroke is, how light the
+/// stroke is, -1 to 1; and which piece it is, 0 for the sky, with GLOWING if it is a light.
+@derive(Copy)
+struct Touch {
+    n: simd<f32, 4>,
+    x: f32,
+    y: f32,
+    tone: f32,
+    id: u32,
+}
+
+const GLOWING: u32 = 1 << 31
+
+/// How large a pixel of 1920x1080 is in this picture: sizes go by that, so that small and large pictures look alike.
+fn grade_of(w: u64, h: u64) -> f64 {
+    (w.to_f64() * h.to_f64() / (1920.0 * 1080.0)).sqrt()
+}
+
+/// How many rows of `h` a thread takes at a time: whole bands.
+fn bands_of(h: u64, threads: u64) -> u64 {
+    (some_of(h, threads) + BAND - 1) / BAND * BAND
+}
+
+/// How far the brush reaches, in pixels.
+fn brush(w: u64, h: u64, much: f64) -> f64 {
+    bleedner.math.fmax(grade_of(w, h) * (3.0 + 5.0 * much), 1.0)
+}
+
+/// Finds the surfaces and the strokes on them.
+@inline(never)
+fn canvas(c: Ctx, cam: Cam, w: u64, h: u64, much: f64, threads: u64) -> Canvas needs { std.tasks.Tasks } {
+    let step = std.num.max((grade_of(w, h) * 2.0).round().to_u64(), 1u64)
+    let gw = (w + step - 1) / step
+    let gh = (h + step - 1) / step
+    let none = Touch { n: std.simd.f32x4.splat(0.0f32), x: 0.0f32, y: 0.0f32, tone: 0.0f32, id: 0u32 }
+    let cells: Vec<Touch> = bleedner.math.filled(gw * gh, none)
+    // A stroke is so wide.
+    let wide = brush(w, h, much) * 2.4
+    let each = some_of(gh, threads) * gw
+    std.tasks.par_for_chunks_mut(mut cells, each) { (i: u64, mut some: [Touch]) -> () =>
+        let st: [(u32, f32); 512] = [(0u32, 0.0f32); 512]
+        let surf = Surf.none()
+        for k in 0..some.len() {
+            let at = i * each + k
+            let px = ((at % gw * step).to_f64() + step.to_f64() * 0.5) / w.to_f64() * 2.0 - 1.0
+            let py = 1.0 - ((at / gw * step).to_f64() + step.to_f64() * 0.5) / h.to_f64() * 2.0
+            let rd = cam.ray(px, py, w.to_f64() / h.to_f64())
+            let t = intersect_scene(c, rd.0, rd.1, 1e30, false, mut st, mut surf)
+            some[k] = find_touch(c, cam, h, rd, t, surf, wide)
+        }
+    }
+    // Small pieces get a finer brush: letters, eyes, what is far off.
+    let many: Vec<u32> = bleedner.math.filled(c.mats.len() + 1, 0u32)
+    for t in cells {
+        many[(t.id & ~GLOWING).to_u64()] += 1
+    }
+    let size: Vec<f32> = bleedner.math.room<f32>(many.len())
+    for n in many {
+        size.push((n.to_f64().sqrt() * step.to_f64() / (brush(w, h, much) * 28.0)).to_f32().max(0.3f32).min(1.0f32))
+    }
+    size[0] = 1.0f32
+    std.tasks.par_for_chunks_mut(mut cells, each) { (i: u64, mut some: [Touch]) -> () =>
+        for t in mut some {
+            t.n = t.n * std.simd.f32x4.from_array([1.0f32, 1.0f32, 1.0f32, size[(t.id & ~GLOWING).to_u64()]])
+        }
+    }
+    Canvas { w: gw, h: gh, step, cells }
+}
+
+/// What a ray `rd` finds that met `surf` after `t`, or the sky if that is not above 0.
+fn find_touch(c: Ctx, cam: Cam, h: u64, rd: (bleedner.math.V3, bleedner.math.V3), t: f64, surf: Surf, wide: f64) -> Touch {
+    let sky = !(t > 0.0)
+    // The sky is a ball of one metre that goes along.
+    let p = if sky { rd.1 } else { surf.p }
+    let n = if sky { rd.1.neg() } else { surf.n }
+    let ahead = if sky { rd.1.dot(cam.fwd) } else { p.sub(cam.pos).dot(cam.fwd) }
+    // How large a pixel is there.
+    let pix = (if cam.ortho { cam.ortho_h } else { cam.tan_half * bleedner.math.fmax(ahead, 1e-9) }) * 2.0 / h.to_f64()
+    let id = if sky { 0u64 } else { surf.mat + 1 }
+    // Where that is on the part, as it was before anything moved or bent it.
+    let q = p
+    let qn = n
+    let bent = false
+    let was: [bleedner.math.V3; 3] = [p, p, p]
+    if !sky {
+        let m: view bleedner.mesh.Material = c.mats[surf.mat]
+        if m.rest > 0u32 {
+            was = c.rest(m, surf.on)
+            bent = true
+            q = was[0]
+            qn = was[1].cross(was[2]).norm_in()
+        }
+        q = q.sub(c.tex[surf.mat].0)
+    }
+    let s = stroke_at(q, qn, pix * wide, id)
+    let to = s.0
+    if bent {
+        // The same way in the triangle as it is now.
+        let (a, b) = (was[1], was[2])
+        let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b))
+        let det = aa * bb - ab * ab
+        let (ta, tb) = (to.dot(a), to.dot(b))
+        let tri = c.bvh.tris[surf.on.0]
+        to = if det > 1e-300 { tri.e1.mul((ta * bb - tb * ab) / det).add(tri.e2.mul((tb * aa - ta * ab) / det)) } else { bleedner.math.V3.zero() }
+    }
+    // Where its middle is in the picture.
+    let rel = p.add(to).sub(if sky { bleedner.math.V3.zero() } else { cam.pos })
+    let size = if cam.ortho { pix } else { cam.tan_half * bleedner.math.fmax(rel.dot(cam.fwd), ahead * 0.3) * 2.0 / h.to_f64() }
+    let here = p.sub(if sky { bleedner.math.V3.zero() } else { cam.pos })
+    let x = rel.dot(cam.right) / size - here.dot(cam.right) / pix
+    let y = here.dot(cam.up) / pix - rel.dot(cam.up) / size
+    let far = bleedner.math.fmax((x * x + y * y).sqrt() / (wide * 1.5), 1.0)
+    // Skin has a face in it.
+    let fine = bent && c.mats[surf.mat].sss > 0.0
+    let glows = !sky && c.mats[surf.mat].emissive.max_comp() * c.mats[surf.mat].emission_strength > 0.0
+    Touch {
+        n: std.simd.f32x4.from_array([n.x.to_f32(), n.y.to_f32(), n.z.to_f32(), (if fine { 0.6f32 } else { 1.0f32 })]),
+        x: (x / far).to_f32(),
+        y: (y / far).to_f32(),
+        tone: s.1.to_f32(),
+        id: id.to_u32() | (if glows { GLOWING } else { 0u32 }),
+    }
+}
+
+/// The stroke that covers `q` of a surface that faces `n`, where strokes are to be `wide`: the way to its middle, and how light it is.
+@overflow(wrap)
+fn stroke_at(q: bleedner.math.V3, n: bleedner.math.V3, wide: f64, id: u64) -> (bleedner.math.V3, f64) {
+    // They lie in the plane of two axes that the surface faces most.
+    let a = bleedner.math.v3(n.x.abs(), n.y.abs(), n.z.abs())
+    let k = if a.z >= a.x && a.z >= a.y { 2u64 } else if a.x >= a.y { 0u64 } else { 1u64 }
+    let (u, v, nu, nv, nk) = if k == 2 { (q.x, q.y, n.x, n.y, n.z) } else if k == 0 { (q.y, q.z, n.y, n.z, n.x) } else { (q.x, q.z, n.x, n.z, n.y) }
+    // Each size is for all that is half to once as far off. Of the strokes some change before the others.
+    let b = bleedner.math.fmax(wide, 1e-12).to_bits()
+    let level = (b >> 52).to_i64()
+    let part = std.f64.from_bits((b & 0xf_ffff_ffff_ffff) | (1023u64 << 52)) - 1.0
+    let low = std.f64.from_bits(level.to_u64() << 52)
+    let seed = (id * 4 + k).to_i64()
+    // By hand nothing is quite level.
+    let turn = (hash3(seed, 11, 5) - 0.5) * 0.9
+    let (x, y) = (u + v * turn, v - u * turn)
+    let found = stroke_on(x, y, low * 2.0, seed, level + 1)
+    if found.3 >= part {
+        found = stroke_on(x, y, low, seed, level)
+    }
+    let back = 1.0 / (1.0 + turn * turn)
+    let du = (found.0 - found.1 * turn) * back
+    let dv = (found.1 + found.0 * turn) * back
+    let dk = -(nu * du + nv * dv) / (if nk.abs() < 0.3 { 0.3 } else { nk })
+    (if k == 2 { bleedner.math.v3(du, dv, dk) } else if k == 0 { bleedner.math.v3(dk, du, dv) } else { bleedner.math.v3(du, dk, dv) }, found.2)
+}
+
+/// Among strokes `wide` across and LONGER times as long, the one on top at (x, y): the way to its middle, its tone, and a number 0..1 of its own.
+@overflow(wrap)
+fn stroke_on(x: f64, y: f64, wide: f64, seed: i64, level: i64) -> (f64, f64, f64, f64) {
+    let fx = x / (wide * LONGER)
+    let fy = y / wide
+    let cx = bleedner.math.clamp(fx.floor(), -1e9, 1e9)
+    let cy = bleedner.math.clamp(fy.floor(), -1e9, 1e9)
+    let best: (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    let top: f64 = -1e9
+    for j in 0..9u64 {
+        let ix = cx + (j % 3).to_f64() - 1.0
+        let iy = cy + (j / 3).to_f64() - 1.0
+        let s = spread(ix.to_i64(), iy.to_i64(), seed * 64 + level)
+        let r = mix(s[0] ^ s[1] ^ s[2])
+        // More digits of the one number.
+        let r1 = (r * 64.0) % 1.0
+        let r2 = (r * 4096.0) % 1.0
+        let dx = ix + 0.2 + 0.6 * r1 - fx
+        let dy = iy + 0.2 + 0.6 * r2 - fy
+        let d = dx * dx + dy * dy
+        // Those that cover it lie on each other by chance; if none does, it is the nearest.
+        let over = if d < 0.64 { r } else { -d }
+        if over > top {
+            top = over
+            best = (dx * wide * LONGER, dy * wide, r1 * 2.0 - 1.0, r)
+        }
+    }
+    best
+}
+
+const LONGER: f64 = 2.2
+
+/// Each pixel of `v`, which is a picture as four lanes, becomes the mean of those up to `r` from it along the rows and the columns,
+/// twice. `r` need not be whole. `spare` is another list as long.
+@inline(never)
+fn evened(mut v: Vec<simd<f32, 4>>, mut spare: Vec<simd<f32, 4>>, w: u64, h: u64, r: f64, threads: u64) needs { std.tasks.Tasks } {
+    for k in 0..2u64 {
+        along(v, mut spare, w, h, r, threads)
+        down_by(spare, mut v, w, h, r, threads)
+    }
+}
+
+/// The means along the rows of `from`.
+@inline(never)
+fn along(from: Vec<simd<f32, 4>>, mut to: Vec<simd<f32, 4>>, w: u64, h: u64, r: f64, threads: u64) needs { std.tasks.Tasks } {
+    let n = r.to_u64()
+    let rest = std.simd.f32x4.splat((r - n.to_f64()).to_f32())
+    let by = std.simd.f32x4.splat((1.0 / (2.0 * r + 1.0)).to_f32())
+    let each = bands_of(h, threads)
+    std.tasks.par_for_chunks_mut(mut to, w * each) { (i: u64, mut some: [simd<f32, 4>]) -> () =>
+        for k in 0..some.len() / w {
+            let y = i * each + k
+            let line = from[y * w..(y + 1) * w]
+            let sum = line[0] * std.simd.f32x4.splat(n.to_f32())
+            for x in 0..n + 1 {
+                sum += line[std.num.min(x, w - 1)]
+            }
+            for x in 0..w {
+                let a = line[if x > n { x - n - 1 } else { 0 }]
+                let b = line[std.num.min(x + n + 1, w - 1)]
+                some[k * w + x] = (sum + (a + b) * rest) * by
+                sum += b - line[if x > n { x - n } else { 0 }]
+            }
+        }
+    }
+}
+
+/// The means down its columns. Sums begin anew every so many rows, whatever the number of threads, as their last digits go by where
+/// they begin.
+@inline(never)
+fn down_by(from: Vec<simd<f32, 4>>, mut to: Vec<simd<f32, 4>>, w: u64, h: u64, r: f64, threads: u64) needs { std.tasks.Tasks } {
+    let n = r.to_u64()
+    let rest = std.simd.f32x4.splat((r - n.to_f64()).to_f32())
+    let by = std.simd.f32x4.splat((1.0 / (2.0 * r + 1.0)).to_f32())
+    let each = bands_of(h, threads)
+    std.tasks.par_for_chunks_mut(mut to, w * each) { (i: u64, mut some: [simd<f32, 4>]) -> () =>
+        let band = 0u64
+        while band * w < some.len() {
+            let y0 = i * each + band
+            let sum: Vec<simd<f32, 4>> = bleedner.math.filled(w, std.simd.f32x4.splat(0.0f32))
+            for j in 0..2 * n + 1 {
+                let line = from[line_at(y0 + j, n, h) * w..(line_at(y0 + j, n, h) + 1) * w]
+                for x in 0..w {
+                    sum[x] += line[x]
+                }
+            }
+            for k in band..std.num.min(band + BAND, some.len() / w) {
+                let y = i * each + k
+                let a = from[line_at(y, n + 1, h) * w..(line_at(y, n + 1, h) + 1) * w]
+                let c = from[line_at(y, n, h) * w..(line_at(y, n, h) + 1) * w]
+                let yb = std.num.min(y + n + 1, h - 1)
+                let b = from[yb * w..(yb + 1) * w]
+                for x in 0..w {
+                    some[k * w + x] = (sum[x] + (a[x] + b[x]) * rest) * by
+                    sum[x] += b[x] - c[x]
+                }
+            }
+            band += BAND
+        }
+    }
+}
+
+/// y - n, in the picture.
+fn line_at(y: u64, n: u64, h: u64) -> u64 {
+    if y > n { std.num.min(y - n, h - 1) } else { 0u64 }
+}
+
+/// The three colours of `v` squared and added up.
+@inline(always)
+fn power(v: simd<f32, 4>) -> f32 {
+    let a = (v * v).to_array()
+    a[0] + a[1] + a[2]
+}
+
+/// 1 where two places of the blurred picture have about the same colour, 0 if an edge lies between them. In the dark less is an edge.
+@inline(always)
+fn alike(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
+    let x = a * std.simd.f32x4.splat(1.0f32 / a.to_array()[3].max(1e-30f32))
+    let y = b * std.simd.f32x4.splat(1.0f32 / b.to_array()[3].max(1e-30f32))
+    let q = power(x - y) * 70.0f32 / (power(x) + power(y) + 0.02f32)
+    1.0f32 / (1.0f32 + q * q)
+}
+
+/// The place of (x, y) in a picture.
+@inline(always)
+fn pixel_at(x: f32, y: f32, w: u64, h: u64) -> u64 {
+    let xi = x.max(0.0f32).to_u64()
+    let yi = y.max(0.0f32).to_u64()
+    std.num.min(yi, h - 1) * w + std.num.min(xi, w - 1)
+}
+
+/// For each touch which way the picture's lines go there, and how clearly, 0 to 1. `soft` is the picture, blurred.
+@inline(never)
+fn flow_of(soft: Vec<simd<f32, 4>>, w: u64, h: u64, cv: Canvas, r: f64, threads: u64) -> Vec<simd<f32, 4>> needs { std.tasks.Tasks } {
+    let raw: Vec<simd<f32, 4>> = bleedner.math.filled(cv.w * cv.h, std.simd.f32x4.splat(0.0f32))
+    let each = bands_of(cv.h, threads)
+    std.tasks.par_for_chunks_mut(mut raw, cv.w * each) { (i0: u64, mut some: [simd<f32, 4>]) -> () =>
+        for n in 0..some.len() / cv.w {
+            let gy = i0 * each + n
+            let y = std.num.min(gy * cv.step + cv.step / 2, h - 1)
+            let up = (if y > 0 { y - 1 } else { 0 }) * w
+            let down = std.num.min(y + 1, h - 1) * w
+            for gx in 0..cv.w {
+                let x = std.num.min(gx * cv.step + cv.step / 2, w - 1)
+                let dx = soft[y * w + std.num.min(x + 1, w - 1)] - soft[y * w + (if x > 0 { x - 1 } else { 0 })]
+                let dy = soft[down + x] - soft[up + x]
+                let xy = (dx * dy).to_array()
+                some[n * cv.w + gx] = std.simd.f32x4.from_array([power(dx), xy[0] + xy[1] + xy[2], power(dy), 0.0f32])
+            }
+        }
+    }
+    let spare: Vec<simd<f32, 4>> = bleedner.math.filled(raw.len(), std.simd.f32x4.splat(0.0f32))
+    evened(mut raw, mut spare, cv.w, cv.h, r, threads)
+    std.tasks.par_for_chunks_mut(mut raw, cv.w * each) { (i: u64, mut some: [simd<f32, 4>]) -> () =>
+        for t in mut some {
+            let a = t.to_array()
+            let d = a[0] - a[2]
+            let root = (d * d + 4.0f32 * a[1] * a[1]).sqrt()
+            // Along the lines: across the way in which the picture changes most.
+            let vx = if d >= 0.0f32 { -2.0f32 * a[1] } else { root - d }
+            let vy = if d >= 0.0f32 { root + d } else { -2.0f32 * a[1] }
+            let l = (vx * vx + vy * vy).sqrt()
+            let sure = root / (a[0] + a[2] + 2e-5f32)
+            t = if l > 1e-12f32 { std.simd.f32x4.from_array([vx / l, vy / l, sure, 0.0f32]) } else { std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32]) }
+        }
+    }
+    raw
+}
+
+/// How much what is at touch `b` has to do with what is at `a`.
+@inline(always)
+fn akin(a: Touch, b: Touch) -> f32 {
+    let n = (a.n * b.n).to_array()
+    let k = (n[0] + n[1] + n[2]).max(0.1f32)
+    // Less than what is uneven on the same surface, or edges would fray.
+    if a.id == b.id { k * k * k * k } else { 1e-4f32 }
+}
+
+/// Paints a finished picture `rgb`, with `alpha` if it has one, as strongly as `much`, 0 to 1.
+@inline(never)
+pub fn paint(mut rgb: Vec<u8>, alpha: Vec<u8>, w: u64, h: u64, cv: Canvas, much: f64, threads: u64) needs { std.tasks.Tasks } {
+    if rgb.len() != w * h * 3 || rgb.is_empty() {
+        return
+    }
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let reach = brush(w, h, much)
+    let from: Vec<simd<f32, 4>> = bleedner.math.filled(w * h, zero)
+    let clear = alpha.len() == w * h
+    let flat: Vec<simd<f32, 4>> = bleedner.math.filled(w * h, zero)
+    let each = bands_of(h, threads)
+    std.tasks.par_for_chunks_mut(mut from, w * each) { (i0: u64, mut some: [simd<f32, 4>]) -> () =>
+        for k in 0..some.len() {
+            let i = i0 * w * each + k
+            let a = (if clear { alpha[i].to_f32() / 255.0f32 } else { 1.0f32 }) / 255.0f32
+            let (x, y, z) = (rgb[i * 3].to_f32() * a, rgb[i * 3 + 1].to_f32() * a, rgb[i * 3 + 2].to_f32() * a)
+            // The fourth is for how uneven a place is, or first for how much is there.
+            some[k] = std.simd.f32x4.from_array([x, y, z, if clear { a * 255.0f32 } else { x * x + y * y + z * z }])
+        }
+    }
+    if clear {
+        // What is not there takes on the colours beside it.
+        let near: Vec<simd<f32, 4>> = from.clone()
+        evened(mut near, mut flat, w, h, reach, threads)
+        std.tasks.par_for_chunks_mut(mut from, w * each) { (i0: u64, mut some: [simd<f32, 4>]) -> () =>
+            for k in 0..some.len() {
+                let b = near[i0 * w * each + k]
+                let a = (some[k] + b * std.simd.f32x4.splat((1.0f32 - some[k].to_array()[3]) / b.to_array()[3].max(1e-6f32))).to_array()
+                some[k] = std.simd.f32x4.from_array([a[0], a[1], a[2], a[0] * a[0] + a[1] * a[1] + a[2] * a[2]])
+            }
+        }
+    }
+    // Two means of so many pixels are as wide as a bell of 0.4 of the brush.
+    let r = ((6.0 * 0.16 * reach * reach + 1.0).sqrt() - 1.0) * 0.5
+    let soft: Vec<simd<f32, 4>> = bleedner.math.filled(w * h, zero)
+    along(from, mut flat, w, h, r, threads)
+    down_by(flat, mut soft, w, h, r, threads)
+    along(soft, mut flat, w, h, r, threads)
+    down_by(flat, mut soft, w, h, r, threads)
+    let way = flow_of(soft, w, h, cv, bleedner.math.fmax(reach * 0.7 / cv.step.to_f64(), 1.0), threads)
+    // From here on each place counts as much as it is even: the fourth number, which the colours are times.
+    std.tasks.par_for_chunks_mut(mut soft, w * each) { (i: u64, mut some: [simd<f32, 4>]) -> () =>
+        for v in mut some {
+            let a = v.to_array()
+            let q = ((a[3] - a[0] * a[0] - a[1] * a[1] - a[2] * a[2]) * 900.0f32).max(0.0f32)
+            let weight = 1.0f32 / (1.0f32 + q * q * q * q)
+            v = std.simd.f32x4.from_array([a[0], a[1], a[2], 1.0f32]) * std.simd.f32x4.splat(weight)
+        }
+    }
+    let step = cv.step
+    let pull = (0.95 * much).to_f32()
+    let marks = (0.6 * much).to_f32()
+    std.tasks.par_for_chunks_mut(mut flat, w * each) { (i0: u64, mut some: [simd<f32, 4>]) -> () =>
+        for n in 0..some.len() / w {
+            let y = i0 * each + n
+            let yy = y.to_f32() + 0.5f32
+            for x in 0..w {
+                let g = y / step * cv.w + x / step
+                let me = cv.cells[g]
+                // To the middle of the stroke, if that is on the same surface and about as light: edges stay where they are.
+                let fine = me.n.to_array()[3]
+                let (xx, yy) = (x.to_f32() + 0.5f32, yy)
+                let mid = pixel_at(xx + me.x, yy + me.y, w, h)
+                let like = alike(soft[y * w + x], soft[mid])
+                if akin(me, cv.cells[mid / w / step * cv.w + mid % w / step]) < 0.5f32 {
+                    like = 0.0f32
+                }
+                // One more, one less, so that they do not look all the same.
+                let pull = pull * (0.65f32 + 0.35f32 * me.tone) * (if me.id == 0u32 { 0.6f32 } else { 1.0f32 }) * fine * like
+                let sx = xx + me.x * pull
+                let sy = yy + me.y * pull
+                let there = pixel_at(sx, sy, w, h)
+                let t = way[there / w / step * cv.w + there % w / step].to_array()
+                let long = reach.to_f32() * fine * 0.9f32 * (1.0f32 + t[2])
+                let thin = reach.to_f32() * fine * 0.9f32 / (1.0f32 + t[2])
+                let sum = zero
+                for k in 0..8u64 {
+                    let (c, s) = ROUND[k]
+                    let ox = t[0] * c * long - t[1] * s * thin
+                    let oy = t[1] * c * long + t[0] * s * thin
+                    let i = pixel_at(sx + ox, sy + oy, w, h)
+                    sum += soft[i] * std.simd.f32x4.splat(akin(me, cv.cells[i / w / step * cv.w + i % w / step]))
+                }
+                let v = sum * std.simd.f32x4.splat(1.0f32 / sum.to_array()[3].max(1e-30f32))
+                // What is too fine for the brush, as shingles far off, becomes one mark a stroke: with the colour that is at its middle.
+                let (mx, my) = (mid % w, mid / w)
+                let spot = from[mid] + from[my * w + std.num.min(mx + 1, w - 1)] + from[my * w + (if mx > 0 { mx - 1 } else { 0 })] + from[std.num.min(my + 1, h - 1) * w + mx] + from[(if my > 0 { my - 1 } else { 0 }) * w + mx]
+                let mark = spot * std.simd.f32x4.splat(0.2f32) - soft[mid] * std.simd.f32x4.splat(1.0f32 / soft[mid].to_array()[3].max(1e-30f32))
+                // Much of a difference is an edge that the middle lies on.
+                let odd = power(mark) * 60.0f32
+                some[n * w + x] = v + mark * std.simd.f32x4.splat(marks * like * fine / (1.0f32 + odd * odd))
+            }
+        }
+    }
+    let glow = shine(from, w, h, cv, reach, threads)
+    let near = (step + 1) / 2
+    let (four, two, sixteenth) = (std.simd.f32x4.splat(4.0f32), std.simd.f32x4.splat(2.0f32), std.simd.f32x4.splat(0.0625f32))
+    let k_tone = (0.04 * much).to_f32()
+    let k_keep = (1.0 - 0.6 * much).to_f32()
+    let k_glow = (0.9 * much).to_f32()
+    let k_dark = (0.35 * much).to_f32()
+    std.tasks.par_for_chunks_mut(mut rgb, w * 3 * each) { (i0: u64, mut line: [u8]) -> () =>
+        for n in 0..line.len() / (w * 3) {
+            let y = i0 * each + n
+            let yy = y.to_f32() + 0.5f32
+            let up = (if y >= near { y - near } else { 0 }) * w
+            let low = std.num.min(y + near, h - 1) * w
+            for x in 0..w {
+                let g = y / step * cv.w + x / step
+                let me = cv.cells[g]
+                let t = way[g].to_array()
+                // Along the lines, which makes them one sweep of the brush.
+                let d = reach.to_f32() * 0.3f32 * t[2]
+                let xx = x.to_f32() + 0.5f32
+                // The strokes are found for every `step`th pixel: without this their edges were stairs.
+                let (x0, x1) = (if x >= near { x - near } else { 0 }, std.num.min(x + near, w - 1))
+                let sum = (flat[y * w + x] * four + (flat[up + x] + flat[low + x] + flat[y * w + x0] + flat[y * w + x1]) * two + flat[up + x0] + flat[up + x1] + flat[low + x0] + flat[low + x1]) * sixteenth
+                let own = sum
+                let all = 1.0f32
+                for k in 0..4u64 {
+                    let q = d * SWEEP[k]
+                    let o = flat[pixel_at(xx + t[0] * q, yy + t[1] * q, w, h)]
+                    let weight = 1.0f32 / (1.0f32 + power(o - own) * 150.0f32)
+                    sum += o * std.simd.f32x4.splat(weight)
+                    all += weight
+                }
+                let v = sum * std.simd.f32x4.splat(1.0f32 / all)
+                // What stands out clearly is more than a grain of something: letters, eyes, a wire.
+                let off = (from[y * w + x] - v).to_array()
+                let much_off = off[0].abs().max(off[1].abs()).max(off[2].abs())
+                let fine = me.n.to_array()[3]
+                let keep = ((much_off - 0.1f32 * fine) * 4.0f32).max(0.0f32).min(1.0f32) * (1.0f32 - (1.0f32 - k_keep) * fine)
+                v += (from[y * w + x] - v) * std.simd.f32x4.splat(keep)
+                let a = v.to_array()
+                let light = 0.3f32 * a[0] + 0.59f32 * a[1] + 0.11f32 * a[2]
+                let dark = (1.0f32 - light).max(0.0f32)
+                let colour = 1.0f32 + k_dark * dark * dark
+                let tone = 1.0f32 + k_tone * me.tone * (if me.id == 0u32 { 0.35f32 } else { fine })
+                let gl = if glow.is_empty() { [0.0f32; 4] } else { glow[g].to_array() }
+                for c in 0..3u64 {
+                    let b = ((light + (a[c] - light) * colour) * tone).max(0.0f32).min(1.0f32)
+                    b = 1.0f32 - (1.0f32 - b) * (1.0f32 - (gl[c] * k_glow).min(1.0f32))
+                    line[(n * w + x) * 3 + c] = (b * 255.0f32 + 0.5f32).to_u64().to_u8()
+                }
+            }
+        }
+    }
+}
+
+const SWEEP: [f32; 4] = [-2.0f32, -1.0f32, 1.0f32, 2.0f32]
+
+const ROUND: [(f32, f32); 8] = [(1.0f32, 0.0f32), (0.7071f32, 0.7071f32), (0.0f32, 1.0f32), (-0.7071f32, 0.7071f32), (-1.0f32, 0.0f32), (-0.7071f32, -0.7071f32), (0.0f32, -1.0f32), (0.7071f32, -0.7071f32)]
+
+/// The light round what glows, for each touch; empty if nothing does.
+@inline(never)
+fn shine(from: Vec<simd<f32, 4>>, w: u64, h: u64, cv: Canvas, reach: f64, threads: u64) -> Vec<simd<f32, 4>> needs { std.tasks.Tasks } {
+    let any = false
+    for c in cv.cells {
+        if c.id >= GLOWING {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return Vec.new()
+    }
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let lit: Vec<simd<f32, 4>> = bleedner.math.filled(cv.w * cv.h, zero)
+    let each = bands_of(cv.h, threads)
+    std.tasks.par_for_chunks_mut(mut lit, cv.w * each) { (i0: u64, mut some: [simd<f32, 4>]) -> () =>
+        for n in 0..some.len() / cv.w {
+            let gy = i0 * each + n
+            for gx in 0..cv.w {
+                if cv.cells[gy * cv.w + gx].id >= GLOWING {
+                    let v = from[std.num.min(gy * cv.step + cv.step / 2, h - 1) * w + std.num.min(gx * cv.step + cv.step / 2, w - 1)]
+                    some[n * cv.w + gx] = v * v
+                }
+            }
+        }
+    }
+    let r = reach / cv.step.to_f64()
+    let spare: Vec<simd<f32, 4>> = bleedner.math.filled(lit.len(), zero)
+    evened(mut lit, mut spare, cv.w, cv.h, r, threads)
+    let far = lit.clone()
+    evened(mut far, mut spare, cv.w, cv.h, r * 5.0, threads)
+    let (kn, kf) = (std.simd.f32x4.splat(0.35f32), std.simd.f32x4.splat(1.0f32))
+    for i in 0..far.len() {
+        far[i] = lit[i] * kn + far[i] * kf
+    }
+    far
+}

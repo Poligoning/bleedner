@@ -8,7 +8,10 @@
 namespace bleedner.gpu_tree
 
 /// A tree over triangles: its nodes, and the triangles in the order of its leaves, 12 words each, the fourth its number.
-pub struct Tree { nodes: Vec<u32>, order: Vec<u32> }
+/// `long` is what `long_side` gave. For ray hardware `four` has the tree with up to four children a node (`wide_tree`), and `order` 16 words for each (`wide_triangles`).
+pub struct Tree { nodes: Vec<u32>, order: Vec<u32>, four: Vec<u32>, long: f32 }
+
+pub fn Tree.none() -> Tree { Tree { nodes: Vec.new<u32>(), order: Vec.new<u32>(), four: Vec.new<u32>(), long: std.f32.INFINITY } }
 
 /// A tree over pieces of fur, and in the order of its leaves the pieces, 8 words each, and their looks, 4 words each.
 pub struct Hair { nodes: Vec<u32>, pieces: Vec<u32>, looks: Vec<u32> }
@@ -17,8 +20,12 @@ pub struct Hair { nodes: Vec<u32>, pieces: Vec<u32>, looks: Vec<u32> }
 /// the numbers of the flakes that may be seen there. No `first` at all if the list would be too long for a card.
 pub struct Tiles { first: Vec<u32>, list: Vec<u32> }
 
+/// Triangles in a leaf at most, and strands. Fewer triangles were quicker with ray hardware and without, fewer strands slower.
+const PAIR: u64 = 2
 const LEAF: u64 = 4
-const BINS: u64 = 16
+/// In the tree for ray hardware a leaf whose triangles the kernel has to test by itself: see `long_side`.
+const EXACT: u32 = 1 << 30
+const BINS: u64 = 8
 /// The levels of a tree at most, which is what the stack of the walk holds.
 const DEEP: u64 = 32
 /// The bit of a reference to a leaf.
@@ -130,31 +137,34 @@ fn Grid.bin(g: Grid, b: simd<f32, 8>) -> u64 {
     let t = (q[axis] - q[axis + 4] - g.low) * g.scale
     let above = if t > 0.0f32 { t } else { 0.0f32 }
     let last = (BINS - 1).to_f32()
-    (if above < last { above } else { last }).to_i32().to_u64() & 15
+    (if above < last { above } else { last }).to_i32().to_u64() & 7
 }
 
 @derive(Copy)
-struct Bins { box: [simd<f32, 8>; 16], num: [u64; 16] }
+struct Bins { box: [simd<f32, 8>; 8], num: [u64; 8] }
 
-fn Bins.none() -> Bins { Bins { box: [nothing(); 16], num: [0u64; 16] } }
+fn Bins.none() -> Bins { Bins { box: [nothing(); 8], num: [0u64; 8] } }
 
 /// The bins below the best cut, 0 if none will do: both sides must still fit under the levels that are left.
-fn Bins.cut(b: Bins, deep: u64) -> u64 {
-    let right: [f32; 16] = [0.0f32; 16]
-    let behind: [u64; 16] = [0u64; 16]
+fn Bins.cut(b: Bins, deep: u64, most: u64) -> u64 { b.best(deep, most).0 }
+
+/// The same, and what it costs: the area of each side for every leaf that it fills.
+fn Bins.best(b: Bins, deep: u64, most: u64) -> (u64, f32) {
+    let right: [f32; 8] = [0.0f32; 8]
+    let behind: [u64; 8] = [0u64; 8]
     let all = nothing()
     let n = 0u64
     let k = BINS
     while k > 1 {
         k -= 1
-        if b.num[k & 15] > 0 {
-            all = both(all, b.box[k & 15])
-            n += b.num[k & 15]
+        if b.num[k & 7] > 0 {
+            all = both(all, b.box[k & 7])
+            n += b.num[k & 7]
         }
-        right[k & 15] = area(all) * n.to_f32()
-        behind[k & 15] = n
+        right[k & 7] = area(all) * ((n + most - 1) / most).to_f32()
+        behind[k & 7] = n
     }
-    let room = LEAF << std.num.min(deep - 1, 40u64)
+    let room = most << std.num.min(deep - 1, 40u64)
     let cut = 0u64
     let best = std.f32.INFINITY
     all = nothing()
@@ -165,7 +175,7 @@ fn Bins.cut(b: Bins, deep: u64) -> u64 {
         if b.num[k - 1] > 0 {
             all = both(all, b.box[k - 1])
             n += b.num[k - 1]
-            let cost = area(all) * n.to_f32() + right[k]
+            let cost = area(all) * ((n + most - 1) / most).to_f32() + right[k]
             if behind[k] > 0 && n <= room && behind[k] <= room && cost < best {
                 best = cost
                 cut = k
@@ -173,7 +183,7 @@ fn Bins.cut(b: Bins, deep: u64) -> u64 {
         }
         k += 1
     }
-    cut
+    (cut, best)
 }
 
 // ---- Halving where no cut will do. Rust's select_nth_unstable_by (library/core/src/slice/sort of Rust, by Lukas Bergdoll
@@ -365,17 +375,56 @@ fn halve(mut v: Vec<simd<f32, 8>>, s: u64, e: u64, axis: u64) -> u64 {
 
 /// Puts the boxes from s to e in the order of the two sides of their node: where the second begins, and what is around each.
 @inline(always)
-fn split(mut v: Vec<simd<f32, 8>>, s: u64, e: u64, deep: u64, mids: simd<f32, 8>) -> (u64, Around, Around) {
+fn split(mut v: Vec<simd<f32, 8>>, s: u64, e: u64, deep: u64, most: u64, mids: simd<f32, 8>) -> (u64, Around, Around) {
     let g = Grid.new(mids)
     let cut = 0u64
-    if g.any {
+    // Large nodes are cut across their longest side, as `split_large` does it: what size that is may not depend on the threads.
+    if g.any && e - s > FEW {
         let bins = Bins.none()
         for b in v[s..e] {
             let k = g.bin(b)
             bins.box[k] = both(bins.box[k], b)
             bins.num[k] += 1
         }
-        cut = bins.cut(deep)
+        cut = bins.cut(deep, most)
+    } else if g.any {
+        // The others where it is best along any.
+        let m = mids.to_array()
+        let grids = [g; 3]
+        let low: [f32; 8] = [0.0f32; 8]
+        let scale: [f32; 8] = [0.0f32; 8]
+        for a in 0u64..3 {
+            let size = -m[a + 4] - m[a]
+            let by = BINS.to_f32() / size
+            grids[a] = Grid { axis: a, low: m[a], scale: by, any: size > 0.0f32 && by < std.f32.INFINITY }
+            low[a] = m[a]
+            scale[a] = if grids[a].any { by } else { 0.0f32 }
+        }
+        let from = std.simd.f32x8.from_array(low)
+        let by = std.simd.f32x8.from_array(scale)
+        let zero = splat(0.0f32)
+        let last = splat((BINS - 1).to_f32())
+        let bins = [Bins.none(); 3]
+        for b in v[s..e] {
+            let at = (middle(b) - from) * by
+            at = std.simd.f32x8.select(at > zero, at, zero)
+            let k = std.simd.f32x8.select(at < last, at, last).to_array()
+            for a in 0u64..3 {
+                let i = k[a].to_i32().to_u64() & 7
+                bins[a].box[i] = both(bins[a].box[i], b)
+                bins[a].num[i] += 1
+            }
+        }
+        let least = std.f32.INFINITY
+        for a in 0u64..3 {
+            if !grids[a].any { continue }
+            let (c, cost) = bins[a].best(deep, most)
+            if c > 0 && cost < least {
+                least = cost
+                cut = c
+                g = grids[a]
+            }
+        }
     }
     if cut == 0 {
         let mid = halve(mut v, s, e, g.axis)
@@ -414,9 +463,9 @@ struct Work { s: u64, e: u64, deep: u64, up: u64, mids: simd<f32, 8> }
 /// The nodes over some boxes, which end up in the order of the leaves, `first` being the number of the first one
 /// in the whole order. The nodes count from 0. None if the boxes are only a leaf.
 @inline(never)
-fn grow(mut v: Vec<simd<f32, 8>>, first: u64, deep: u64, mids: simd<f32, 8>) -> Vec<Node> {
+fn grow(mut v: Vec<simd<f32, 8>>, first: u64, deep: u64, most: u64, mids: simd<f32, 8>) -> Vec<Node> {
     let nodes: Vec<Node> = Vec.with_capacity<Node>(v.len() / 2 + 1)
-    if v.len() <= LEAF {
+    if v.len() <= most {
         return nodes
     }
     let todo: Vec<Work> = Vec.with_capacity<Work>(DEEP + 2)
@@ -426,14 +475,14 @@ fn grow(mut v: Vec<simd<f32, 8>>, first: u64, deep: u64, mids: simd<f32, 8>) -> 
         if t.up != std.u64.MAX {
             nodes[t.up / 2].w[(t.up & 1) * 4 + 3] = at.to_u32()
         }
-        let (mid, l, r) = split(mut v, t.s, t.e, t.deep, t.mids)
+        let (mid, l, r) = split(mut v, t.s, t.e, t.deep, most, t.mids)
         let node = pair(l.all, r.all)
-        if t.e - mid <= LEAF {
+        if t.e - mid <= most {
             node.w[7] = leaf(first + mid, t.e - mid)
         } else {
             todo.push(Work { s: mid, e: t.e, deep: t.deep - 1, up: at * 2 + 1, mids: r.mids })
         }
-        if mid - t.s <= LEAF {
+        if mid - t.s <= most {
             node.w[3] = leaf(first + t.s, mid - t.s)
         } else {
             todo.push(Work { s: t.s, e: mid, deep: t.deep - 1, up: at * 2, mids: l.mids })
@@ -540,7 +589,7 @@ fn right_piece(t: Top, s: Sides, piece: u64, job: u64) -> Moved {
 }
 
 /// Splits these nodes: their sides come after all others in `tops`.
-fn split_large(mut tops: Vec<Top>, some: Vec<u64>, threads: u64) needs { std.tasks.Tasks } {
+fn split_large(mut tops: Vec<Top>, some: Vec<u64>, most: u64, threads: u64) needs { std.tasks.Tasks } {
     let grids: Vec<Grid> = []
     let jobs: Vec<Job> = []
     for of in 0..some.len() {
@@ -585,7 +634,7 @@ fn split_large(mut tops: Vec<Top>, some: Vec<u64>, threads: u64) needs { std.tas
             }
             j += 1
         }
-        let cut = if grids[of].any { bins.cut(tops[some[of]].deep) } else { 0u64 }
+        let cut = if grids[of].any { bins.cut(tops[some[of]].deep, most) } else { 0u64 }
         let n = tops[some[of]].n
         let k = some[of]
         if cut == 0 {
@@ -708,7 +757,7 @@ fn mark_left(place: Vec<u8>, cut: u8, mut s: Sides) {
 struct Part { nodes: Vec<Node>, base: u64, ids: Vec<u32>, first: u64 }
 
 /// The tree over boxes, in full pieces but for the last. The parts are in the order of the nodes, and of the things.
-fn tree(move data: Vec<Vec<simd<f32, 8>>>, n: u64, at: Around, threads: u64) -> Vec<Part> needs { std.tasks.Tasks } {
+fn tree(move data: Vec<Vec<simd<f32, 8>>>, n: u64, at: Around, most: u64, threads: u64) -> Vec<Part> needs { std.tasks.Tasks } {
     let tops: Vec<Top> = []
     tops.push(Top { data: move data, n, first: 0, deep: DEEP, at, kids: [0u64; 2] })
     let large = std.num.max(n / (threads * 4), FEW)
@@ -722,7 +771,7 @@ fn tree(move data: Vec<Vec<simd<f32, 8>>>, n: u64, at: Around, threads: u64) -> 
         }
         from = tops.len()
         if some.len() > 0 {
-            split_large(mut tops, some, threads)
+            split_large(mut tops, some, most, threads)
         }
     }
     // The largest first, so that no thread is left with one at the end.
@@ -743,7 +792,7 @@ fn tree(move data: Vec<Vec<simd<f32, 8>>>, n: u64, at: Around, threads: u64) -> 
             }
             let k = rest[j].1
             let v = flat(tops[k].data, tops[k].n)
-            let nodes = grow(mut v, tops[k].first, tops[k].deep, tops[k].at.mids)
+            let nodes = grow(mut v, tops[k].first, tops[k].deep, most, tops[k].at.mids)
             let ids: Vec<u32> = Vec.with_capacity<u32>(v.len())
             for b in v {
                 ids.push(b.to_array()[3].to_bits() & 0x3fff_ffff)
@@ -788,7 +837,7 @@ fn tree(move data: Vec<Vec<simd<f32, 8>>>, n: u64, at: Around, threads: u64) -> 
             for c in 0..2 {
                 let kid = kids[c]
                 // From the first node of this part, as those of the others are.
-                node.w[c * 4 + 3] = if tops[kid].n <= LEAF { leaf(tops[kid].first, tops[kid].n) } else { (own[kid].base - part.base).to_u32() }
+                node.w[c * 4 + 3] = if tops[kid].n <= most { leaf(tops[kid].first, tops[kid].n) } else { (own[kid].base - part.base).to_u32() }
             }
             part.nodes.push(node)
         }
@@ -876,7 +925,7 @@ fn numbered(b: simd<f32, 8>, i: u64) -> simd<f32, 8> {
 }
 
 /// The tree over things of 12 words.
-fn tree_over(w: [u32], hair: bool, threads: u64) -> Vec<Part> needs { std.tasks.Tasks } {
+fn tree_over(w: [u32], hair: bool, most: u64, threads: u64) -> Vec<Part> needs { std.tasks.Tasks } {
     let n = w.len() / 12
     let count = pieces(n)
     let next = std.sync.Atomic.new<u64>(0u64)
@@ -916,7 +965,7 @@ fn tree_over(w: [u32], hair: bool, threads: u64) -> Vec<Part> needs { std.tasks.
         at = at.join(m.at)
         data.push(m.data)
     }
-    tree(move data, n, at, threads)
+    tree(move data, n, at, most, threads)
 }
 
 /// Words `skip` to `skip + size` of each thing, in the order of the leaves; with `number`, the fourth is its number.
@@ -950,18 +999,78 @@ fn ordered(w: [u32], parts: Vec<Part>, skip: u64, size: u64, number: bool, threa
 }
 
 /// The tree over triangles, 12 words each: three corners, each with a word that is not used. There have to be less than
-/// 1 << 29 of them. Words after the last whole one are left out.
-pub fn triangle_tree(corners: [u32], threads: u64) -> Tree needs { std.tasks.Tasks } {
+/// 1 << 29 of them. Words after the last whole one are left out. `four`: as ray hardware takes it.
+pub fn triangle_tree(corners: [u32], four: bool, threads: u64) -> Tree needs { std.tasks.Tasks } {
     let some = std.num.max(threads, 1u64)
-    let parts = tree_over(corners, false, some)
-    Tree { nodes: nodes_of(parts, some), order: ordered(corners, parts, 0, 12, true, some) }
+    let parts = tree_over(corners, false, PAIR, some)
+    let nodes = nodes_of(parts, some)
+    let long = long_side(corners)
+    if four {
+        let wide = wide_tree(nodes, long, some)
+        if !wide.is_empty() {
+            return Tree { nodes: move nodes, order: ordered_wide(corners, parts, some), four: move wide, long }
+        }
+    }
+    Tree { nodes: move nodes, order: ordered(corners, parts, 0, 12, true, some), four: [], long }
+}
+
+/// From what size on a triangle is too long for the ray hardware. That counts coarsely: between two triangles that share an edge there is a gap
+/// of some millionths of their length. Beside a coin of 24 mm a plain of 200 m was right (71 dB), one of 2 km nearly (57 dB) and one of 20 km
+/// not (33 dB). So the limit is a thousand times the length of the small ones, than which a twentieth of 4096 picked evenly is shorter.
+fn long_side(corners: [u32]) -> f32 {
+    let n = corners.len() / 12
+    let many = std.num.min(n, 4096u64)
+    if many == 0 {
+        return std.f32.INFINITY
+    }
+    // How many there are for each exponent.
+    let found: [u64; 256] = [0u64; 256]
+    for i in 0..many {
+        let b = triangle_box(corners, i * n / many * 12).to_array()
+        let most = larger(larger(-b[4] - b[0], -b[5] - b[1]), -b[6] - b[2])
+        found[(most.to_bits() >> 23).to_u64() & 255] += 1
+    }
+    let below = 0u64
+    let k = 0u64
+    // Those without any size do not count.
+    below = found[0]
+    let want = found[0] + (many - found[0]) / 20
+    while k < 245 && below <= want {
+        k += 1
+        below += found[k]
+    }
+    std.f32.from_bits((k + 10).to_u32() << 23)
+}
+
+/// The triangles in the order of the leaves as the ray hardware takes them: see `wide_triangles`.
+fn ordered_wide(w: [u32], parts: Vec<Part>, threads: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = w.len() / 12
+    let out: Vec<u32> = std.Vec.filled<u32>(n * 16, 0u32)
+    let each = share(n, threads)
+    std.tasks.par_for_chunks_mut(mut out, each * 16) { (c: u64, mut to: [u32]) -> () =>
+        let from = c * each
+        let end = from + to.len() / 16
+        for p in parts {
+            let i = std.num.max(p.first, from)
+            let hi = std.num.min(p.first + p.ids.len(), end)
+            while i < hi {
+                let id = p.ids[i - p.first]
+                let q = w[id.to_u64() * 12..id.to_u64() * 12 + 12]
+                let at = (i - from) * 16
+                std.simd.u32x8.store_slice(std.simd.u32x8.from_array([q[0], q[1], q[2], q[4], q[5], q[6], q[8], q[9]]), mut to, at)
+                std.simd.u32x8.store_slice(std.simd.u32x8.from_array([q[10], 0, 0, 0, id, 0, 0, 9]), mut to, at + 8)
+                i += 1
+            }
+        }
+    }
+    out
 }
 
 /// The tree over pieces of fur, 12 words each: start and radius, way to the end and change of the radius, look. There have to
 /// be less than 1 << 29 of them.
 pub fn hair_tree(hair: [u32], threads: u64) -> Hair needs { std.tasks.Tasks } {
     let some = std.num.max(threads, 1u64)
-    let parts = tree_over(hair, true, some)
+    let parts = tree_over(hair, true, LEAF, some)
     Hair { nodes: nodes_of(parts, some), pieces: ordered(hair, parts, 0, 8, false, some), looks: ordered(hair, parts, 8, 4, false, some) }
 }
 
@@ -1069,6 +1178,8 @@ struct Wide { w: [u32; 32] }
 const NONE: u32 = 0xffff_ffff
 /// The most entries that the stack of a walk may need.
 const ENTRIES: u64 = 61
+/// Trees of no more nodes than this are made by area alone: what a box costs is reckoned for rays from outside, and a bare room was 5 % slower by it.
+const SMALL: u64 = 64
 /// Nodes with more below them than this are made first, the others in parts, for any number of threads.
 const LOT: u64 = 1 << 12
 
@@ -1087,7 +1198,146 @@ fn Kid.area(k: Kid) -> f32 {
     if x < 0.0f32 { -1.0f32 } else { x * y + y * z + z * x }
 }
 
-/// The children of the wide node for node `at`, and how many there are. The inner ones of largest area make place for their own
+/// What the things below a node cost as one, two or three children, in box tests by area. A leaf costs the area for each thing in it.
+fn costs(nodes: [u32]) -> Vec<[f32; 4]> {
+    let n = nodes.len() / 16
+    let c: Vec<[f32; 4]> = std.Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+    let i = n
+    while i > 0 {
+        i -= 1
+        c[i] = cost(nodes, c, i, 0)
+    }
+    c
+}
+
+/// Of node i, whose children are known: `c` begins with node `from`.
+@inline(always)
+fn cost(nodes: [u32], c: [[f32; 4]], i: u64, from: u64) -> [f32; 4] {
+    let a = side_cost(nodes, c, i, false, from)
+    let b = side_cost(nodes, c, i, true, from)
+    let two = a[1] + b[1]
+    let three = std.num.min(std.num.min(a[1] + b[2], a[2] + b[1]), two)
+    let four = std.num.min(std.num.min(a[1] + b[3], a[3] + b[1]), std.num.min(a[2] + b[2], three))
+    [four, 0.0f32, two, three]
+}
+
+/// The same numbers by all threads: first what lies below the nodes near the root, then those.
+fn costs_by(nodes: [u32], threads: u64) -> Vec<[f32; 4]> needs { std.tasks.Tasks } {
+    let n = nodes.len() / 16
+    if n <= LOT || threads < 2 {
+        return costs(nodes)
+    }
+    let top: Vec<u64> = []
+    let jobs: Vec<(u64, u64)> = []
+    let todo: Vec<(u64, u64)> = [(0u64, n)]
+    while todo.try_pop() is .Some(t) {
+        let (at, end) = t
+        if end - at <= LOT {
+            jobs.push(t)
+            continue
+        }
+        top.push(at)
+        for second in [false, true] {
+            let k = Kid.new(nodes, at, second, end)
+            if k.c < LEAVES { todo.push((k.c.to_u64(), k.end)) }
+        }
+    }
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let done = std.tasks.run_workers(std.num.min(threads, jobs.len())) { r: u64 =>
+        let made: Vec<(u64, Vec<[f32; 4]>)> = []
+        loop {
+            let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= jobs.len() {
+                break
+            }
+            let (at, end) = jobs[j]
+            let own: Vec<[f32; 4]> = std.Vec.filled<[f32; 4]>(end - at, [0.0f32; 4])
+            let i = end
+            while i > at {
+                i -= 1
+                own[i - at] = cost(nodes, own, i, at)
+            }
+            made.push((at, move own))
+        }
+        made
+    }
+    let c: Vec<[f32; 4]> = std.Vec.filled<[f32; 4]>(n, [0.0f32; 4])
+    for some in done {
+        for (at, own) in some {
+            for i in 0..own.len() {
+                c[at + i] = own[i]
+            }
+        }
+    }
+    // Children have larger numbers than the node above them.
+    top.sort_by { a, b => b.cmp(a) }
+    for i in top {
+        c[i] = cost(nodes, c, i, 0)
+    }
+    c
+}
+
+/// The same for one side of a node. Only here is its area known: [0] is not used.
+@inline(always)
+fn side_cost(nodes: [u32], c: [[f32; 4]], at: u64, second: bool, from: u64) -> [f32; 4] {
+    let k = Kid.new(nodes, at, second, 0)
+    let area = larger(k.area(), 0.0f32)
+    if k.c >= LEAVES {
+        let one = area * (((k.c >> 29) & 3) + 1).to_f32()
+        return [one, one, one, one]
+    }
+    let d = c[k.c.to_u64() - from]
+    let one = area + d[0]
+    let two = std.num.min(one, d[2])
+    [0.0f32, one, two, std.num.min(two, d[3])]
+}
+
+/// Puts what stands for one side of node `at` with up to `many` children into k.
+fn put_side(nodes: [u32], c: Vec<[f32; 4]>, at: u64, second: bool, end: u64, many: u64, mut k: [Kid; 4], mut n: u64) {
+    let kid = Kid.new(nodes, at, second, end)
+    if kid.c < LEAVES && many > 1 {
+        let all = side_cost(nodes, c, at, second, 0)
+        if all[many & 3] < all[1] {
+            let to = kid.c.to_u64()
+            let a = side_cost(nodes, c, to, false, 0)
+            let b = side_cost(nodes, c, to, true, 0)
+            let left = if many == 3 && a[2] + b[1] < a[1] + b[2] { 2u64 } else { 1u64 }
+            put_side(nodes, c, to, false, kid.end, left, mut k, mut n)
+            put_side(nodes, c, to, true, kid.end, many - left, mut k, mut n)
+            return
+        }
+    }
+    k[n & 3] = kid
+    n += 1
+}
+
+/// The children of the wide node for node `at` that cost least, and how many there are.
+fn best_kids(nodes: [u32], c: Vec<[f32; 4]>, at: u64, end: u64) -> ([Kid; 4], u64) {
+    let a = side_cost(nodes, c, at, false, 0)
+    let b = side_cost(nodes, c, at, true, 0)
+    let left = 2u64
+    let least = a[2] + b[2]
+    if a[1] + b[3] < least {
+        left = 1
+        least = a[1] + b[3]
+    }
+    if a[3] + b[1] < least { left = 3 }
+    let k = [Kid.new(nodes, at, false, end); 4]
+    let n = 0u64
+    put_side(nodes, c, at, false, end, left, mut k, mut n)
+    put_side(nodes, c, at, true, end, 4 - left, mut k, mut n)
+    let some = 0u64
+    for i in 0..n {
+        let b = k[i].b
+        if b[0] <= b[3] && b[1] <= b[4] && b[2] <= b[5] {
+            k[some] = k[i]
+            some += 1
+        }
+    }
+    (k, some)
+}
+
+/// The children of the wide node for node `at` in a small or a deep tree, and how many there are. The inner ones of largest area make place for their own
 /// two; if `plain`, all inner ones do.
 fn kids_of(nodes: [u32], at: u64, end: u64, plain: bool) -> ([Kid; 4], u64) {
     let k = [Kid.new(nodes, at, false, end); 4]
@@ -1142,15 +1392,15 @@ fn Wide.new(k: [Kid; 4], n: u64) -> Wide {
 }
 
 /// Adds the wide nodes from node `at` down: how many entries a walk there may need.
-fn widen_from(nodes: [u32], at: u64, end: u64, plain: bool, mut out: Vec<Wide>) -> u64 {
-    let (k, n) = kids_of(nodes, at, end, plain)
+fn widen_from(nodes: [u32], c: Vec<[f32; 4]>, at: u64, end: u64, plain: bool, mut out: Vec<Wide>) -> u64 {
+    let (k, n) = if plain || nodes.len() <= SMALL * 16 { kids_of(nodes, at, end, plain) } else { best_kids(nodes, c, at, end) }
     let me = out.len()
     out.push(Wide.new(k, n))
     let deep = 0u64
     for i in 0..n {
         if k[i].c < LEAVES {
             out[me].w[i] = (out.len() * 16 + 5).to_u32()
-            deep = std.num.max(deep, widen_from(nodes, k[i].c.to_u64(), k[i].end, plain, mut out))
+            deep = std.num.max(deep, widen_from(nodes, c, k[i].c.to_u64(), k[i].end, plain, mut out))
         }
     }
     deep + std.num.max(n, 1u64) - 1
@@ -1163,7 +1413,8 @@ struct Widened { job: u64, nodes: Vec<Wide>, need: u64 }
 struct Below { up: u64, i: u64, at: u64, end: u64 }
 
 /// The wide tree, or what it needs if that is too much.
-fn widen_all(nodes: [u32], plain: bool, threads: u64) -> Result<Vec<u32>, u64> needs { std.tasks.Tasks } {
+fn widen_all(nodes: [u32], long: f32, plain: bool, threads: u64) -> Result<Vec<u32>, u64> needs { std.tasks.Tasks } {
+    let c = costs_by(nodes, threads)
     // The nodes near the root, each before its children.
     let top: Vec<Wide> = []
     let ups: Vec<u64> = []
@@ -1199,7 +1450,7 @@ fn widen_all(nodes: [u32], plain: bool, threads: u64) -> Result<Vec<u32>, u64> n
                 break
             }
             let own: Vec<Wide> = Vec.with_capacity<Wide>((jobs[j].end - jobs[j].at) * 5 / 8 + 1)
-            let need = widen_from(nodes, jobs[j].at, jobs[j].end, plain, mut own)
+            let need = widen_from(nodes, c, jobs[j].at, jobs[j].end, plain, mut own)
             made.push(Widened { job: j, nodes: move own, need })
         }
         made
@@ -1253,7 +1504,7 @@ fn widen_all(nodes: [u32], plain: bool, threads: u64) -> Result<Vec<u32>, u64> n
         let end = from + to.len() / 32
         let i = from
         while i < std.num.min(end, top.len()) {
-            put_wide(top[i], 0, mut to, (i - from) * 32)
+            put_wide(top[i], 0, long, mut to, (i - from) * 32)
             i += 1
         }
         for j in 0..jobs.len() {
@@ -1261,7 +1512,7 @@ fn widen_all(nodes: [u32], plain: bool, threads: u64) -> Result<Vec<u32>, u64> n
             let i = std.num.max(base[j], from)
             let hi = std.num.min(base[j + 1], end)
             while i < hi {
-                put_wide(done[a][b].nodes[i - base[j]], (base[j] * 16).to_u32(), mut to, (i - from) * 32)
+                put_wide(done[a][b].nodes[i - base[j]], (base[j] * 16).to_u32(), long, mut to, (i - from) * 32)
                 i += 1
             }
         }
@@ -1269,34 +1520,38 @@ fn widen_all(nodes: [u32], plain: bool, threads: u64) -> Result<Vec<u32>, u64> n
     .Ok(move out)
 }
 
-/// Writes a node whose children among the nodes are `more` further on.
+/// Writes a node whose children among the nodes are `more` further on, and marks leaves that are longer than `long`.
 @inline(always)
-fn put_wide(n: Wide, more: u32, mut to: [u32], at: u64) {
+fn put_wide(n: Wide, more: u32, long: f32, mut to: [u32], at: u64) {
     for q in 0..4 {
         std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(n.w, q * 8), mut to, at + q * 8)
     }
     for i in 0..4 {
         if n.w[i] < LEAVES {
             to[at + i] = n.w[i] + more
+        } else if n.w[i] != NONE {
+            let b = 4 + i * 6
+            let most = larger(larger(word(n.w, b + 3) - word(n.w, b), word(n.w, b + 4) - word(n.w, b + 1)), word(n.w, b + 5) - word(n.w, b + 2))
+            if most > long { to[at + i] = n.w[i] | EXACT }
         }
     }
 }
 
 /// The tree with up to four children a node that has the leaves of this one, 32 words a node, the root first: four references
-/// (16 times the number of a node, plus 5; a leaf as it was; or all bits for no child), the low and high corner of each
+/// (16 times the number of a node, plus 5; a leaf as it was, with bit 30 if it is longer than `long`; or all bits for no child), the low and high corner of each
 /// child's box, NaN if there is none, and four words of 0. A walk needs no more than 61 entries.
 /// None at all for no nodes, or if they would be too many for a reference (1 << 27).
-pub fn wide_tree(nodes: [u32], threads: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+pub fn wide_tree(nodes: [u32], long: f32, threads: u64) -> Vec<u32> needs { std.tasks.Tasks } {
     if nodes.len() < 16 {
         return []
     }
     let some = std.num.max(threads, 1u64)
-    let first = widen_all(nodes, false, some)
+    let first = widen_all(nodes, long, false, some)
     if first is .Ok(out) {
         return move out
     }
     // Two levels at a time: of at most 32, so 48 entries.
-    let second = widen_all(nodes, true, some)
+    let second = widen_all(nodes, long, true, some)
     if second is .Ok(out) {
         return move out
     }
@@ -1304,22 +1559,59 @@ pub fn wide_tree(nodes: [u32], threads: u64) -> Vec<u32> needs { std.tasks.Tasks
 }
 
 /// `wide_tree` on this thread alone, where there are no others to ask. The nodes are the same but in another order.
-pub fn widen(nodes: [u32]) -> Vec<u32> {
+pub fn widen(nodes: [u32], long: f32) -> Vec<u32> {
     let n = nodes.len() / 16
     if n == 0 {
         return []
     }
+    let c = costs(nodes)
     let all: Vec<Wide> = Vec.with_capacity<Wide>(n * 5 / 8 + 1)
-    if widen_from(nodes, 0, n, false, mut all) > ENTRIES {
+    if widen_from(nodes, c, 0, n, false, mut all) > ENTRIES {
         all.clear()
-        widen_from(nodes, 0, n, true, mut all)
+        widen_from(nodes, c, 0, n, true, mut all)
     }
     if all.len() >= 1 << 27 {
         return []
     }
     let out: Vec<u32> = std.Vec.filled<u32>(all.len() * 32, 0u32)
     for i in 0..all.len() {
-        put_wide(all[i], 0, mut out, i * 32)
+        put_wide(all[i], 0, long, mut out, i * 32)
     }
+    out
+}
+
+/// Triangles from number `from` on as the ray hardware takes them.
+fn put_triangles(order: [u32], from: u64, mut to: [u32]) {
+    for i in 0..to.len() / 16 {
+        let (a, b) = (i * 16, (from + i) * 12)
+        for c in 0..3 {
+            for k in 0..3 {
+                to[a + c * 3 + k] = order[b + c * 4 + k]
+            }
+        }
+        to[a + 12] = order[b + 3]
+        to[a + 15] = 9
+    }
+}
+
+/// The same triangles as they are without it, 12 words each.
+pub fn plain_triangles(wide: [u32]) -> Vec<u32> {
+    let n = wide.len() / 16
+    let out: Vec<u32> = std.Vec.filled<u32>(n * 12, 0u32)
+    for i in 0..n {
+        for c in 0..3 {
+            for k in 0..3 {
+                out[i * 12 + c * 4 + k] = wide[i * 16 + c * 3 + k]
+            }
+        }
+        out[i * 12 + 3] = wide[i * 16 + 12]
+    }
+    out
+}
+
+/// The triangles of a tree as the ray hardware takes them, 16 words each: three corners, three words of 0, the number, two words of 0, and 9.
+pub fn wide_triangles(order: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = std.Vec.filled<u32>(order.len() / 12 * 16, 0u32)
+    put_triangles(order, 0, mut out)
     out
 }

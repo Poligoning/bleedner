@@ -1,79 +1,72 @@
-The biggest one yet. Pictures look a lot better: smooth walls, clean edges, soft light and real materials. You can make animated characters now, also for Roblox. And animated
-exports are about twice as fast.
+Rooms and streets look a lot better now, you can drag parts around with the mouse, and there's a plugin that shows your model in Roblox Studio after each save. AI agents need far
+fewer words to get something done. A big part of this is by riel ([@rielreal](https://github.com/rielreal)), who sent it all in one go. Thanks riel!
 
 ### New
 
-- **Soft light.** `--soft` (or `render(soft=0.5)`) spreads the light of the sun and of lamps, like on a hazy day. 0 is off, 1 is the softest. Quick renders
-  (`--fast`) skip it.
-- **Intel's denoiser, if you want it.** Put [Intel Open Image Denoise](https://github.com/RenderKit/oidn/releases) in a folder called `oidn` next to Bleedner and it gets
-  used by itself. It's a bit smoother than ours and a bit slower. `--denoiser own` goes back to ours. More in [docs/DENOISER.md](https://github.com/Poligoning/Bleedner/blob/main/docs/DENOISER.md).
-
-### Characters, animation and modeling
-
-- **Ten more motions**: crouch, climb, swim, sit down, sit, fall, dance, get hit, pick something up and die. Walking, running, jumping and the rest move more softly.
-- **Motion from files.** `motion(rig, "run.bvh")` puts a BVH recording or a clip from a `.glb` on your character, whatever its size.
-- **Faces.** `morph()` gives a part named shapes like a smile or a blink, and the `.glb` has them as morph targets. Flags and other parts that bend move in the `.glb` now too.
-- `layer()` waves with one arm while the legs walk, `look()` turns the head to a point.
-- **People.** `skeleton("person")` and `person()` make a dressed, rigged person in three lines: a closed body with a face and hands, eight hairstyles, beards, and clothes that bend with it. `body()` makes one part alone. See docs/PEOPLE.md.
-  `person()` without `wear=` wears a shirt, trousers and shoes. `wear=[]` is the bare body.
-- **Characters for Roblox.** `--roblox` now takes the skeleton and its clips along: you get a skinned character that stands, walks and attacks, with a small script
-  that plays them. And `--r15` turns clips into emotes and attacks for the players' own avatars. Checked against a stand-in so far, not in Studio itself. If you
-  try it, tell me how it goes! ([docs/ROBLOX.md](https://github.com/Poligoning/Bleedner/blob/main/docs/ROBLOX.md#characters))
-- **Smooth letters.** `text3d("Bakery", font="my.ttf")` writes with a TrueType font of yours, with kerning, any characters the font has, lines (`\n`) and
-  slanted edges (`bevel=`). Without `font=` you still get the block letters. Bleedner comes with no font, and .otf files with PostScript outlines don't work.
-- **`detail()`** gives a plain part the look of a finer one. Make a rock with 80,000 triangles, cut a copy down to 300, and the small one gets a normal map of the
-  big one. Works in pictures, in GLB files and with `--roblox`.
-- **`drape()`** drops a cloth on a part: tablecloths, tarps, banners. It lies still, it isn't an animation.
+- **Click and drag in `bleedner view`**, by riel. Click a part, drag an arrow, and the `move()` in your script changes. Ctrl snaps, Ctrl+Z undoes, Ctrl+D copies a part and Delete takes
+  it out. More in [docs/VIEW.md](https://github.com/Poligoning/Bleedner/blob/main/docs/VIEW.md#moving-parts).
+- **Your model in Roblox Studio after each save**, by riel. Run `bleedner sync chair.pipe`, press Connect in the plugin, and keep working. This has been tried in Studio. Bricks, wood and
+  other patterns show their colours there too, which is newer than that try. It's a preview: to keep a model, export it as before. More in [docs/SYNC.md](https://github.com/Poligoning/Bleedner/blob/main/docs/SYNC.md).
+- **Painted pictures.** `--painted` (or `render(painted=0.7)`) makes a picture look painted by hand: fine detail melts into strokes, edges stay clear, lights glow. The strokes stick to
+  the things in the picture, so films don't flicker. More in [docs/LOOKS.md](https://github.com/Poligoning/Bleedner/blob/main/docs/LOOKS.md#painted-pictures).
+- **Rigged characters from other programs**, by riel. `skeleton("hero.glb")`, `clips("hero.glb")` and `load("hero.glb", parts=true) | bind(p)` keep the bones, weights and clips of a file,
+  and you can add clips of your own. More in [docs/MOTION.md](https://github.com/Poligoning/Bleedner/blob/main/docs/MOTION.md#a-rigged-character-from-another-program).
 
 ### Materials
 
-- **Nine new patterns**: `mat("wall", shader="bricks")`, and the same with `cracks` (add `emission=8` for lava), `rust`, `timber`, `veins`, `cobbles`, `tiles`, `shingles` and `bark`. Each has
-  its own colours, gloss and relief. Bricks and tiles go round towers and balls without a seam and meet at corners.
-- **`over()`** puts one material over another: `mat("green_paint") | over("rust", shader="rust", where="edges")`. Also in patches, in the gaps between stones, at the top or bottom, or on
-  what faces up, like snow.
-- **Pictures on round things** look right now. A stone texture with a normal map goes round a ball, a pipe or a vase without a seam, with no `unwrap()` needed.
-- `unwrap(few=true)` cuts a part into fewer, larger pieces.
-- **Brushed metal looks brushed.** You see fine lines along the grooves, and it gets calmer towards the middle, like on a real pan. `grooves=0.5` shows less of them, `grooves=0` none. The hard line around the middle
-  of a ball with `brush="spun"` is gone, and the grooves run around cylinders and boxes now too. Pictures with brushed metal change, models don't.
-- More in [docs/LOOKS.md](https://github.com/Poligoning/Bleedner/blob/main/docs/LOOKS.md). Old scripts keep their look and their models.
+- **Nine new ones for rooms, streets and stations**: `mat("floor", shader="floortiles")`, and the same with `walltiles`, `concrete`, `panels`, `paper`, `floorboards`, `plaster`, `wornpaint`
+  and `awning`. They come in real sizes, and rows fit a wall without a cut tile at the top. `paper` glows from within, for screens and lanterns. `wornpaint` is chipped at the edges.
+- **Marble, roof tiles, cobbles, bark, cracks, shingles and timber** are made anew. Marble has veins that branch and fade, roof tiles are round and lie over each other, cobbles have
+  even joints, timber has real rings and some knots. Dark marble works too: `mat("x", shader="veins", color="#16181c", color2="#d8d4c8")`.
+- **Moss**, and whatever else you put in the gaps with `over(where="gaps")`, grows in tufts.
+- **Gold** was a bit too green. It has the colour of measured gold now, in pictures and in files.
+- A see-through wire fence and a dome of light are in `examples/places`. More in [docs/LOOKS.md](https://github.com/Poligoning/Bleedner/blob/main/docs/LOOKS.md#for-rooms-streets-and-stations).
+
+### Writing scripts, by riel
+
+- **More of Python works**: `xs[::-1]`, `x in (1,2)`, `f(*xs)`, `1 < x < 3`, `for n, (a, b) in enumerate(xs)`. `a & b` is what two parts have in common.
+- **Functions with steps**: `def post(h) = { w = h/8; box(w,w,h) }`.
+- **One look for many parts**: `_skin = mat("clay", color="#cc9988")`, then `part | _skin`.
+- **Scripts that use scripts.** `use("kit.pipe")` brings in the functions, variables and parts of another file, so a team can share one kit.
+- **One face or one edge.** `faces(near=(0,-1,2))` and `edges(near=(0,-1,2))` pick what you mean by where it is, in `bevel`, `fillet` and `inset`. The new `extrude()` pulls a face out or
+  pushes it in.
+- **Less goes wrong in silence.** You get a warning for a value that nothing uses and for a part that is inside out, and errors say what to write if you come from Python.
+
+### For AI agents, by riel
+
+- **`edit` in `bleedner mcp`**: write a script once, then change a few lines. Each edit answers with the check and, if you like, a picture. In riel's six test jobs an agent cost about
+  half of what it did with 1.2. That was one run each, so yours may differ.
+- `render` looks at one part up close, from inside a room, without the roof, at a clip at several moments and at the collision boxes. Answers only tell what changed. More in
+  [docs/MCP.md](https://github.com/Poligoning/Bleedner/blob/main/docs/MCP.md).
+
+### Roblox
+
+- **`--budget N`** keeps an export to about N triangles, by riel. Parts get simpler where it shows least. More in [docs/ROBLOX.md](https://github.com/Poligoning/Bleedner/blob/main/docs/ROBLOX.md#fewer-triangles).
+- **Thin parts far apart**, like two window panes in one part, get a collision box each. They used to share one that filled the space between them. Found and fixed by riel.
+- A picture with holes (`texture=` with alpha) keeps them in the `.glb`. Before, the file didn't say that it had any.
 
 ### Faster
 
-- **Animated characters export about twice as fast** as in 1.1. A game character with six clips took 0.54 s of processor time on a small server, now 0.29.
+- **Pictures on a graphics card.** On an RX 7900 GRE most scenes need 5 to 17 % less time for each sample, because the card's ray hardware tests the triangles now too, and the trees are better.
+  Cards without it have the better trees as well. On an RTX 4070 Ti a house, a crate and a stair tower took 13 to 14 % less.
+- **RTX cards** use their ray hardware from 120,000 triangles on, not only from 200,000. A scene of 189,000 took a fifth less time that way. Measured by Jack.
+- `--fast` draws cobbles, tiles and bark about a fifth faster.
 
-### Fewer tries
+### Fixed
 
-- **All errors at once.** A script with five mistakes tells you all five, each with its line and what to write instead. It used to stop at the first. Lines that
-  only fail because of an earlier mistake stay quiet.
-- **Several views in one picture.** `--views front,right,back,iso` puts them next to each other, each with its name. AI programs get it in `bleedner mcp` too.
-- `text3d("MOON TEA", wrap=4)` writes round a cup or a tin, `revolve(..., angle=120)` turns only part of the way, and `scale(2, origin=(x,y,z))` keeps that point in place.
-- `bleedner spec characters` is a new short page on people and creatures that walk, with two examples to copy.
-
-### Faster on NVIDIA cards, by Jack
-
-- **RTX cards use their ray hardware now.** Jack ([@postdever](https://github.com/postdever)) wrote it. On an RTX 4070 Ti big scenes took about half the time of 1.1, one
-  with 2 million triangles a third, and small ones 9 to 14 % less. It needs nothing but NVIDIA's driver, from version 535 on, and for now Linux. The first
-  big picture takes a few seconds longer, while the driver gets ready.
-- Without ray hardware, or if something goes wrong with it, pictures are made as before. More in [docs/GPU.md](https://github.com/Poligoning/Bleedner/blob/main/docs/GPU.md#nvidias-cards).
-
-### Better pictures
-
-- **No more blotchy walls.** Plain walls came out patchy, with a dotted line at the ceiling and sometimes a black speck. All gone, and shadows and textures stay sharp.
-- **Clean edges on bright things.** Windows, lamps and glints had little stairs along their edges, no matter how many samples you took.
-- **Frosted glass** really scatters light now. Sunlight used to come through as sharp as through clear glass.
-- **Porcelain** looked too grey. It's lighter and warmer now.
-- **Skin, wax and the like** went dark where two parts touch, because the light inside them got lost there. Fixed, for everything with `subsurface=`.
-- Materials with strong bump or normal maps had black patches. Fixed.
+- `bleedner view` did not follow the script any more after the first save if it used `detail()`.
+- `--gpu` crashed on AMD and NVIDIA cards when a scene had one of the patterns (bricks, tiles...) together with frosted glass or fur. Found and fixed by Jack
+  ([@postdever](https://github.com/postdever)).
+- Bricks on the side of a wall had other colours on a Mac's graphics chip than on the processor.
 
 ### Good to know
 
-- Exports of things that don't move and quick renders take as long as in 1.1. On my Radeon most scenes are within 4 % of 1.1, some faster, some slower. My coffee
-  cup (porcelain) takes about 20 % longer and a room behind frosted glass half again as long. Rooms on the processor take about 5 % longer.
-- `bleedner-gpu.kernels` changed, so update it together with the program.
-- Broken .obj files with faces that point at missing corners say so now, they used to load as nothing. Errors about `frames=`, `fps=` and `drop()` name their line.
-- Models and exports of old scripts are the same as in 1.1, except animations that use `cycle()`, which move better now.
-- The new graphics card code has run on a Radeon RX 7900 GRE, an Apple M4 and Jack's RTX 4070 Ti. On that one `bleedner devices --check` passes, with its ray hardware too. It
-  tests your card in a few seconds.
+- `bleedner-gpu.kernels` changed, so update it together with the program. It's half as large now, 19 MB instead of 39.
+- That file is packed in a new way. It runs on my RX 7900 GRE and on an Apple M4. An RTX 4070 Ti ran a test version of 1.3, but not the new file yet, so if you have an NVIDIA card, please run
+  `bleedner devices --check` and tell me what it says.
+- Pictures and Roblox textures with the materials that were made anew look different from 1.2.
+- Scripts from 1.2 still run. A few get a new warning. One thing reads differently: a line that starts with `+`, `*`, `/` or `&` goes on from the line above, and a `+ 2` down there used to be
+  ignored.
 
 ### Downloads
 

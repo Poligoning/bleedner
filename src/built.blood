@@ -1,0 +1,127 @@
+// Materials for built places: tiles, concrete, metal panels, paper with light behind it, striped cloth,
+// plaster and floorboards. In the namespace of render.blood, beside
+// rich.blood, whose rows they use. All are the same rows of slabs with other numbers.
+//
+// Lengths are in units of the pattern, and its scale says how many of these go to a metre. gpu/kernels/metal/shaders/Built.metal is the same in
+// single precision: change both.
+
+namespace bleedner.render
+
+/// For each, from SH_FLOORTILES on: how wide a slab is, how high on what lies flat and on what stands, how far each row is moved; half of a joint, how
+/// wide and high its edges are round; how much slabs differ, lumps to a unit, how much these show in colour, relief and gloss, how much slabs
+/// lean; where the first rivet is, across and up, how far on the next, how large, whether it stands out (1) or is a hole (-1); and
+/// streaks: how many to a unit across and down, and from which noise on they begin and are full.
+const SLABS: [[f64; 22]; 8] = [
+    [1.0, 1.0, 1.0, 0.0, 0.0075, 0.022, 0.006, 0.13, 2.2, 0.16, 0.006, 0.3, 0.012, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 0.5, 0.5, 0.5, 0.01, 0.022, 0.006, 0.13, 2.2, 0.16, 0.006, 0.3, 0.012, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.8, 1.8, 0.9, 0.0, 0.004, 0.012, 0.005, 0.2, 1.7, 0.9, 0.01, 0.3, 0.014, 0.45, 0.225, 0.8, 0.014, -1.0, 7.0, 0.3, 0.5, 0.8],
+    [1.0, 1.0, 0.6, 0.0, 0.0025, 0.008, 0.004, 0.14, 1.7, 0.28, 0.008, 0.28, 0.012, 0.032, 0.032, 0.13, 0.0075, 1.0, 80.0, 6.0, 0.85, 0.9],
+    [1.0, 1.0, 1.0, 0.0, 0.1, 0.06, -0.025, 0.0, 0.9, 0.12, 0.02, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.0, 1e4, 1e4, 0.0, 0.0, 0.01, 0.0, 0.0, 0.5, 0.24, 0.02, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1e4, 1e4, 1e4, 0.0, 0.0, 0.03, 0.0, 0.0, 2.3, 0.3, 0.022, 0.14, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [1.82, 0.13, 0.13, 0.37, 0.0011, 0.004, 0.0012, 0.5, 35.0, 0.12, 0.0002, 0.25, 0.01, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+]
+
+/// How much of a spot `r` to each side of e lies on a line that reaches `half` to each side of 0. From afar a line gets faint, not wide.
+fn band(e: f64, half: f64, r: f64) -> f64 {
+    bleedner.math.clamp((bleedner.math.fmin(e + r, half) - bleedner.math.fmax(e - r, -half)) / (2.0 * r), 0.0, 1.0)
+}
+
+/// How far x is from the nearest of a row of rivets along a side `w` long.
+fn rivet_at(x: f64, w: f64, first: f64, each: f64) -> f64 {
+    let n = ((w - 2.0 * first) / each).round()
+    let step = (w - 2.0 * first) / bleedner.math.fmax(n, 1.0)
+    x - first - bleedner.math.clamp(((x - first) / step).round(), 0.0, n) * step
+}
+
+/// The pattern `m.sk` at p, from the middle of the part, on a face with the normal n. `o` is the material without one.
+@inline(never)
+fn built_at(m: bleedner.mesh.Material, l0: bleedner.mesh.Lay, p0: bleedner.math.V3, n: bleedner.math.V3, fp: f64, mut o: Rich) {
+    let t: [f64; 22] = SLABS[(m.sk - bleedner.mesh.SH_FLOORTILES).to_u64()]
+    let (l, p) = (l0, p0.mul(m.shader_scale))
+    let up = upright(n, l.axis, false).z.abs()
+    let (w, h, half) = (t[0], if up > 0.7 { t[1] } else { t[2] }, t[4])
+    let paper = m.sk == bleedner.mesh.SH_PAPER
+    let cloth = m.sk == bleedner.mesh.SH_AWNING
+    let wood = m.sk == bleedner.mesh.SH_FLOORBOARDS
+    if wood && m.snow > 0.0 {
+        // `plank=` is how wide a board is.
+        h = m.snow * m.shader_scale
+        w = h * 14.0
+    }
+    if paper {
+        // `grid=` is how far its bars are apart.
+        w = if m.snow > 0.0 { m.snow * m.shader_scale } else { 1e4 }
+        h = w
+        half = if m.snow > 0.0 { bleedner.math.fmin(half, w * 0.08) } else { 0.0 }
+    }
+    // On what lies flat stripes run the short way, as cloth hangs down from a wall, and boards the long way.
+    let turned = (cloth || wood) && l.kind == bleedner.mesh.LAY_BOX && up > 0.954 && l.b > l.a
+    if turned {
+        l.a = l0.b
+        l.b = l0.a
+        p = bleedner.math.v3(p.y, p.x, p.z)
+    }
+    // A whole number of rows up a wall and across a floor.
+    let box_ = l.kind == bleedner.mesh.LAY_BOX
+    let high = m.shader_scale * 2.0 * if up > 0.7 { if box_ { l.b } else { 0.0 } } else if box_ { l.low } else if l.kind == bleedner.mesh.LAY_TURNED { l.low * l.b } else { 0.0 }
+    if high > h * 0.7 || cloth && high > 0.0 {
+        h = high / bleedner.math.fmax((high / h).round(), 1.0)
+    }
+    let s = slab_at(l, p, n, m.shader_scale, w, h, t[3])
+    let luck = s.luck()
+    let kept = Fresh {}
+    // Of wood the lumps are fibres, each board from another place of a tree.
+    let c = fbm_d(mut kept, 0, if wood { bleedner.math.v3(s.x * 1.5 + luck[0] * 90.0, s.y * t[8], luck[1] * 70.0) } else { p0.mul(m.shader_scale * t[8]).add(grey(luck[0] * 20.0)) }, if t[17] < 0.0 { 7 } else { 5 }, fp * t[8])
+    let near = rise_to(t[5] * 3.0, t[5] * 0.6, fp)
+    let e = s.side(0.0)
+    let joint: f64 = 0.0
+    if half > 0.0 {
+        let least = bleedner.math.fmin(s.w, s.h)
+        joint = mixed_by(band(e.0, half, bleedner.math.fmax(fp * 0.6, half * 0.25)), bleedner.math.fmin(2.0 * half * (1.0 / s.w + 1.0 / s.h), 1.0), rise_to(0.25, 0.7, fp / least))
+    }
+    let tone = bleedner.math.v3(1.0, 1.0, 1.0 - 0.3 * t[7] * (luck[1] - 0.5)).mul(1.0 + t[7] * (luck[0] - 0.5) + t[9] * (c.0 - 0.5))
+    // A slab of cloth is half of one stripe, the other, and the rest of the first.
+    let stripe = if wood {
+        // Rings are lines of one height in long hills.
+        let f = fract(noise_v(bleedner.math.v3(s.x * 0.45 + luck[2] * 50.0, s.y * 9.0, luck[0] * 60.0)) * 9.0)
+        bleedner.math.clamp(0.2 + 0.5 * mixed_by(f * f * rise_to(1.0, 0.85, f), 0.3, rise_to(0.005, 0.02, fp)) + 1.1 * (c.0 - 0.5), 0.0, 1.0)
+    } else if cloth { mixed_by(band((s.x / s.w - 0.5).abs() - 0.5, 0.25, bleedner.math.fmax(fp * 0.6, 0.004)), 0.5, rise_to(0.4, 0.9, fp)) } else { 0.0 }
+    o.base = m.color.lerp(m.color2, stripe).hadamard(tone).lerp(m.color2.mul(0.5 + c.0), joint)
+    o.rough = o.rough + t[11] * (c.0 - 0.5) + 0.3 * t[11] * (luck[2] - 0.5)
+    o.rough = mixed_by(o.rough, 0.85, joint)
+    if t[18] > 0.0 && m.snow > 0.0 && up < 0.7 {
+        // Dirt that ran down from the joints, or where something scraped along the paint.
+        let q = p0.mul(m.shader_scale)
+        let v = noise_v(bleedner.math.v3(q.x * t[18], q.y * t[18], q.z * t[19] + s.row * 5.0))
+        let there = rise_to(t[20], t[21], v) * m.snow * if t[17] < 0.0 { 0.3 + bleedner.elementary.exp((s.y - s.h) * 2.6) } else { rise_to(0.06, 0.01, fp) * (1.0 - joint) }
+        if t[17] < 0.0 {
+            o.base = o.base.mul(1.0 - 0.6 * bleedner.math.fmin(there, 1.0))
+        } else {
+            o.base = o.base.lerp(grey(0.45), there)
+            o.metal = mixed_by(o.metal, 1.0, there)
+        }
+    }
+    o.slope = e.1.mul(shoulder(e.0 - half * 0.5, t[5], t[6])).add(s.u.mul(luck[1] - 0.5).add(s.v.mul(luck[2] - 0.5)).mul(t[12])).add(if wood { s.v.mul(c.1.y) } else { c.1 }.mul(t[8] * t[10]))
+    if half <= 0.0 {
+        o.slope = c.1.mul(t[8] * t[10])
+    }
+    if t[16] > 0.0 && (up < 0.7 || t[17] > 0.0) {
+        // Rivets along the sides: those across are nearer, or those up.
+        let (hx, hy) = (rivet_at(s.x, s.w, t[13], t[15]), rivet_at(s.y, s.h, t[14], t[15]))
+        let (vx, vy) = (rivet_at(s.x, s.w, t[13], 1e4), rivet_at(s.y, s.h, t[14], 1e4))
+        let flat = hx * hx + vy * vy < vx * vx + hy * hy
+        let (x, y) = (if flat { hx } else { vx }, if flat { vy } else { hy })
+        let r = (x * x + y * y).sqrt() / t[16]
+        let there = band(r, 1.0, bleedner.math.fmax(fp * 0.6 / t[16], 0.08)) * rise_to(6.0, 2.0, fp / t[16])
+        o.base = o.base.mul(1.0 - there * if t[17] < 0.0 { 0.7 } else { 0.0 } - 0.4 * (1.0 - rise_to(1.0, 1.8, r)) * (1.0 - there) * near)
+        o.slope = o.slope.sub(s.u.mul(x).add(s.v.mul(y)).mul(1.1 * t[17] * there * r / t[16]))
+    }
+    o.slope = o.slope.mul(near)
+    o.low = joint
+    if paper {
+        // Most light comes through in the middle of the height, and least by the bars.
+        let z = upright(p0, l.axis, false).z / bleedner.math.fmax(l.low, 1e-9)
+        o.glow = grey((0.8 + 0.4 * c.0) * (1.0 - 0.38 * bleedner.math.fmin(z * z, 1.0)) * (1.0 - joint) * if half > 0.0 { 0.5 + 0.5 * rise_to(half, half + w * 0.22, e.0) } else { 1.0 })
+    }
+}

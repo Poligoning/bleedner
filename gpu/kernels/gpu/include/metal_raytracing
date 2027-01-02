@@ -93,12 +93,12 @@ FN float tree_inverse(float d) { return abs(d) < 1e-20f ? copysign(1e20f, d) : 1
 // may shrink on the way; `again` widens it a little. A test that gives true ends the walk.
 #ifdef BLEEDNER_RAYS
 // AMD's ray hardware (RDNA 2 to 3.5) tests a ray against four boxes with one instruction, which gives the children
-// that it meets, the nearest first. What lies in the leaves is still tested here, so the hits stay the same. Layout,
+// that it meets, the nearest first, or against one triangle. How far off a triangle is and where it is met is still worked out here. Layout,
 // pointers and descriptor are those of HIPRT (Copyright (c) 2024 Advanced Micro Devices, Inc., MIT License,
 // https://github.com/GPUOpen-LibrariesAndSDKs/HIPRT: BoxNode in BvhNode.h, packDescriptor in hiprt_device_impl.h).
 // These kernels need their trees in this form: Job::geometry.nodes and .strands point to WideNodes, the root first.
 struct WideNode {
-    uint child[4];     // 16 times the number of a node, plus 5; a leaf as in TreeNode; or TREE_NONE
+    uint child[4];     // 16 times the number of a node, plus 5; a leaf as in TreeNode, of triangles with bit 30 for large ones and no more than two; or TREE_NONE
     float box[4][6];   // low corner, high corner; NaN where there is no child
     uint rest[4];
 };
@@ -193,6 +193,56 @@ FN void tree_walk(const thread ray &r, const device TreeNode *nodes, const threa
         }
     }
 }
+// A triangle as the card's ray hardware takes it, in place of three `corners`: its three corners, and its number.
+struct WideTriangle {
+    float at[12];      // three corners, then a fourth that no triangle here has
+    uint number, rest[2];
+    uint order;        // which two shares of the corners the card gives: 9 for those of the second and the third
+};
+static_assert(sizeof(WideTriangle) == 64);
+
+// Has `test` asked about the triangles that the ray may meet before `best`, as tree_walk() does. One instruction tests four boxes or
+// one triangle, so all lanes of a wave go on together, whatever they are at.
+template <class Test>
+FN void triangle_walk(const thread ray &r, const device TreeNode *nodes, const device WideTriangle *triangles, const thread float &best, float again, Test test) {
+    const wide_float4 o = {r.o.x, r.o.y, r.o.z, 0.0f}, d = {r.d.x, r.d.y, r.d.z, 0.0f};
+    const wide_float4 inv = {tree_inverse(r.d.x), tree_inverse(r.d.y), tree_inverse(r.d.z), 0.0f};
+    const ulong base = (ulong)nodes >> 3, first = (ulong)triangles >> 3;
+    uint stack[WIDE_STACK];
+    uint n = 0, at = WIDE_ROOT, steps = 0;
+    while (at != TREE_NONE) {
+        if (++steps > WALK_LIMIT || n > WIDE_STACK - 3u) {
+            walk_stopped();
+            return;
+        }
+        const bool leaf = at & TREE_LEAF;
+        const uint i = at & 0x1fffffffu;
+#ifdef BLEEDNER_CARD
+        wide_uint4 k = wide_boxes(leaf ? first + i * 8ul : base + at, best * again, o, d, inv);
+#else
+        wide_uint4 k = {0u, 0u, 0u, 0u};
+        if (!leaf) k = wide_boxes(base + at, best * again, o, d, inv);
+#endif
+        if (!leaf) {
+            if (k[3] != TREE_NONE) stack[n++] = k[3];
+            if (k[2] != TREE_NONE) stack[n++] = k[2];
+            if (k[1] != TREE_NONE) stack[n++] = k[1];
+            at = k[0];
+        } else {
+            // One or two triangles, one after the other. The card says which the ray misses, but it counts coarsely: of large ones (EXACT in
+            // src/gpu_tree.blood) it is not taken on trust.
+            const bool exact = at & 0x40000000u;
+            at = at & 0x20000000u ? (at ^ 0x20000000u) + 1u : uint(TREE_NONE);
+#ifdef BLEEDNER_CARD
+            const float over = as_type<float>(k[0]), under = as_type<float>(k[1]);
+            const float reach = exact ? __builtin_huge_valf() : best * 1.0001f * abs(under);
+            if (uint(exact | (over * under >= 0.0f)) & uint(!(abs(over) > reach)))
+#endif
+                if (test(i)) return;
+        }
+        if (at == TREE_NONE && n != 0u) at = stack[--n];
+    }
+}
 #else
 template <class Test>
 FN void tree_walk(const thread ray &r, const device TreeNode *nodes, const thread float &best, float again, Test test) {
@@ -229,6 +279,19 @@ FN void tree_walk(const thread ray &r, const device TreeNode *nodes, const threa
 }
 #endif
 
+#ifdef BLEEDNER_RAYS
+#define WALK(r, g, ...) triangle_walk(r, g.nodes, (const device WideTriangle *)g.corners, __VA_ARGS__)
+#define CORNERS(g, i) ((const device WideTriangle *)g.corners)[i]
+typedef WideTriangle Corners;
+FN float3 corner_at(const device Corners &v, uint k) { return float3(v.at[3u * k], v.at[3u * k + 1u], v.at[3u * k + 2u]); }
+FN uint corner_number(const device Corners &v) { return v.number; }
+#else
+#define WALK(r, g, ...) tree_walk(r, g.nodes, __VA_ARGS__)
+#define CORNERS(g, i) ((const device Corners *)g.corners)[i]
+struct Corners { float4 at[3]; };
+FN float3 corner_at(const device Corners &v, uint k) { return v.at[k].xyz; }
+FN uint corner_number(const device Corners &v) { return as_type<uint>(v.at[0].w); }
+#endif
 template <class> struct intersector {
     struct result {
         intersection_type type;
@@ -248,8 +311,7 @@ template <class> struct intersector {
 
     FN result intersect(ray r, primitive_acceleration_structure g) const {
         result best = {intersection_type::none, 0u, float2(0.0f), r.hi, false};
-        tree_walk(r, g.nodes, best.distance, enter ? 1.000004f : 1.0f,
-                  [&](uint i) { return corner(r, g.corners + 3u * i, best) && any; });
+        WALK(r, g, best.distance, enter ? 1.000004f : 1.0f, [&](uint i) { return corner(r, CORNERS(g, i), best) && any; });
         return best;
     }
 
@@ -257,9 +319,9 @@ template <class> struct intersector {
     template <class Each>
     FN void all(ray r, primitive_acceleration_structure g, Each each) const {
         const float far = r.hi;
-        tree_walk(r, g.nodes, far, 1.0f, [&](uint i) {
+        WALK(r, g, far, 1.0f, [&](uint i) {
             result h = {intersection_type::none, 0u, float2(0.0f), far, false};
-            return corner(r, g.corners + 3u * i, h) && each(h.primitive_id, h.distance);
+            return corner(r, CORNERS(g, i), h) && each(h.primitive_id, h.distance);
         });
     }
 
@@ -268,7 +330,7 @@ template <class> struct intersector {
     template <class Stop>
     FN result intersect(ray r, primitive_acceleration_structure g, Stop stop) const {
         result best = {intersection_type::none, 0u, float2(0.0f), r.hi, false};
-        tree_walk(r, g.nodes, best.distance, 1.0f, [&](uint i) { return corner(r, g.corners + 3u * i, best) && stop(best.primitive_id); });
+        WALK(r, g, best.distance, 1.0f, [&](uint i) { return corner(r, CORNERS(g, i), best) && stop(best.primitive_id); });
         return best;
     }
 #endif
@@ -276,8 +338,8 @@ template <class> struct intersector {
 private:
     // The side of each edge the ray passes on. Neighbours compute the same value for the edge they
     // share, but for its sign, so no ray slips between them.
-    FN bool corner(const thread ray &r, const device float4 *v, thread result &best) const {
-        float3 a = v[0].xyz - r.o, b = v[1].xyz - r.o, c = v[2].xyz - r.o;
+    FN bool corner(const thread ray &r, const device Corners &v, thread result &best) const {
+        float3 a = corner_at(v, 0u) - r.o, b = corner_at(v, 1u) - r.o, c = corner_at(v, 2u) - r.o;
         float3 ca = c - a, ab = a - b, bc = b - c;
         float u = dot(cross(ca, c + a), r.d), w = dot(cross(ab, a + b), r.d), s = dot(cross(bc, b + c), r.d);
         if ((u < 0.0f || w < 0.0f || s < 0.0f) && (u > 0.0f || w > 0.0f || s > 0.0f)) return false;
@@ -289,7 +351,7 @@ private:
         float to = best.distance;
         if (enter && best.type != intersection_type::none && in != best.in) to = in ? min(to * 1.000002f, r.hi) : to * 0.999998f;
         if (!(t > r.lo && t < to) || sum == 0.0f) return false;
-        best = {intersection_type::triangle, as_type<uint>(v[0].w), float2(u, w) / sum, t, in};
+        best = {intersection_type::triangle, corner_number(v), float2(u, w) / sum, t, in};
         return true;
     }
 };

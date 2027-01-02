@@ -20,10 +20,17 @@ const QUICK: u64 = 60
 const LONG: u64 = 300
 /// The most pixels a side of a picture, which goes into the message whole.
 const WIDEST: u64 = 1600
+const EACH: u64 = 800
 
-const ABOUT: str = "Bleedner makes 3D models from short scripts: props, buildings, maps and animated characters for Roblox and other games, and pictures of them. Call guide first, guide with topic kit for walls, roofs, stairs and the like, and with topic characters for people, creatures and anything that walks. Then write a script, use check until there are no errors or warnings (it tells all errors at once), look at it with render, views for several sides at once, and use export at the end. For Roblox set roblox: the numbers of the script are metres unless it says units(\"stud\")."
+const ABOUT: str = r#"Bleedner makes 3D models from short scripts: props, buildings, maps and animated characters for Roblox and other games. The loop:
+1. guide, once, with all topics of the job: "language, roblox, materials" for a prop, and kit for buildings, characters and rig for what walks, people for humans.
+2. edit with script: writes NAME.pipe and checks it. Give views ["front","right","back","iso"] to see it in the same answer.
+3. Mend with edit and edits, never by sending the whole script again. focus shows small parts close up.
+4. Before the end look from several sides and up close, at clips with render and clip, and with collision at what players walk on or through; hide takes a roof off.
+5. export the file, with roblox, budget and views.
+For Roblox begin the script with units("stud"); otherwise numbers are metres. A warning is to be mended unless it says fine if meant."#
 
-const TOOLS: str = r#"[{"name":"guide","title":"How to write scripts","description":"The language of Bleedner's scripts, in short. Without a topic: shapes, operations, looks, lights and an example. Read it before the first script. Topics: kit (walls, floors, roofs, stairs, windows, fences that fit together), characters (rigged and animated ones for games, with clips such as walk), people (ready-made, with faces, hair and clothes), roblox (exports for Roblox Studio, characters too), materials, scene (lights, soft light, camera, render), anim (things that move or fall), rig (skeletons, motions, motion files), cli, or the name of an operation such as bevel or loft.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","description":"kit, characters, people, roblox, materials, scene, anim, rig, cli, or the name of an operation"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"check","title":"Check a script","description":"Runs a script and reports all of its errors at once, or each part: faces, whether it is closed (WT=ok), volume and box, with warnings by line. Writes nothing. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"render","title":"Look at a script's model","description":"A picture of what a script makes, to look at. Drawn at once by default; good: true traces light, which takes seconds. Look from several sides before you call a model done: views shows them in one picture. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"},"view":{"type":"string","enum":["iso","front","back","left","right","top"],"description":"The side to look from, with the whole model in the picture. Without it: the script's own camera, or iso"},"views":{"type":"array","items":{"type":"string","enum":["iso","front","back","left","right","top"]},"description":"Several sides in one picture, each with its name, in place of view: [\"front\",\"right\",\"back\",\"iso\"]"},"width":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, 768 if not given. With views: of each, 512 if not given, 800 at most"},"height":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels, 576 if not given. With views: of each, 384 if not given, 800 at most"},"good":{"type":"boolean","description":"Trace light and shadows properly instead of drawing"},"gpu":{"type":"boolean","description":"Use the graphics card. An error if there is none that will do"},"save":{"type":"string","description":"Also keep the picture, as this PNG file in the folder"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}},{"name":"export","title":"Write a model file","description":"Writes what a script makes to a file in the folder: glb, obj, stl, 3mf, step, usdz, ply and others, by the ending. An older file of that name is replaced. With roblox: true a GLB in studs for Roblox Studio, with its patterns as pictures, and a .luau beside it that sets colours, anchors and collision boxes once it is run in Studio's command bar after the import. Give script, or file for one in the folder.","inputSchema":{"type":"object","properties":{"script":{"type":"string","description":"The text of the script"},"file":{"type":"string","description":"A script in the folder, in place of script"},"out":{"type":"string","description":"The file to write, such as props/crate.glb. Its folder has to be there"},"roblox":{"type":"boolean","description":"For Roblox Studio (.glb or .obj)"},"texture":{"type":"integer","minimum":16,"maximum":4096,"description":"With roblox: pixels a side of each picture. 256 is quick to try; leave it out for the final file"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With roblox: the most collision boxes for one part, 16 if not given, 0 for none"},"save_script":{"type":"string","description":"Also keep script, as this file in the folder, such as props/crate.pipe"}},"required":["out"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true,"openWorldHint":false}},{"name":"inspect","title":"Measure a model file","description":"Reports the parts of a model file in the folder (glb, gltf, obj, stl, 3mf, ply, off, step): faces, whether they are closed, volume and box.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The model file"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
+const TOOLS: str = r#"[{"name":"guide","description":"How to write scripts. Read it before the first one, with all topics that the job needs in one call.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","description":"One or more, as in \"language, roblox, materials\". language (shapes, operations, looks; also without a topic), roblox, materials, kit (walls, roofs, stairs), characters (skeleton and clips), people, rig, anim, scene (lights, camera), files (use), or an operation such as bevel"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"edit","description":"Writes a script into the folder and checks it, in one call; with views or focus the answer also has a picture. Give script for a new file, and edits for every change after that. All edits are made or none. A script with errors is saved too, to be mended by the next edit.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The script, such as crate.pipe"},"edits":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":false},"description":"One after the other. old has to be in the file exactly once"},"script":{"type":"string","description":"The whole text, for a new file"},"views":{"type":"array","items":{"type":"string"},"description":"A picture from these sides: iso, front, back, left, right, top"},"focus":{"type":"array","items":{"type":"string"},"description":"Names of parts to show close up"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"The most triangles you want: tells how far over or under"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"check","description":"Runs a script: all errors at once, or each part with triangles, whether it is closed (WT=ok), volume and box. Writes nothing.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"script":{"type":"string","description":"In place of file: a text to try, which is not kept"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"As in edit"}},"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}},{"name":"render","description":"A picture of a script's model.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"script":{"type":"string","description":"In place of file: a text to try"},"views":{"type":"array","items":{"type":"string"},"description":"From these sides, side by side: iso, front, back, left, right, top. Without it the script's own camera, or iso"},"camera":{"type":"array","items":{"type":"number"},"description":"To look from a point at a point, such as inside a room: [x,y,z, x,y,z]"},"focus":{"type":"array","items":{"type":"string"},"description":"Names of parts to show close up, with the rest round them"},"only":{"type":"array","items":{"type":"string"},"description":"Names of parts to show alone"},"hide":{"type":"array","items":{"type":"string"},"description":"Names of parts to leave out, such as a roof, to see inside"},"clip":{"type":"string","description":"A clip of a character, at several times side by side"},"times":{"type":"array","items":{"type":"number"},"description":"With clip: the seconds to show. 6 even steps if not given"},"collision":{"type":"boolean","description":"Draw the collision boxes of a Roblox export over it"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With collision: as in export"},"width":{"type":"integer","minimum":64,"maximum":1600,"description":"Pixels. Of each view if there are several, which are made smaller if over 800"},"height":{"type":"integer","minimum":64,"maximum":1600,"description":"As width"},"good":{"type":"boolean","description":"Trace light and shadows, which takes seconds"},"gpu":{"type":"boolean","description":"Use the graphics card"},"save":{"type":"string","description":"Keep the picture as this PNG in the folder"}},"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"export","description":"Writes the model of a script to a file, in place of an older one, all of it or nothing.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"A script in the folder"},"out":{"type":"string","description":"Such as crate.glb: glb, obj, stl, 3mf, step, usdz, ply and others, by the ending"},"roblox":{"type":"boolean","description":"For Roblox Studio: glb or obj in studs, patterns as pictures, and a .luau beside it for colours, anchors and collision boxes"},"budget":{"type":"integer","minimum":1,"maximum":100000000,"description":"With roblox: the most triangles of the whole file. Parts are simplified where it shows least"},"collide":{"type":"integer","minimum":0,"maximum":256,"description":"With roblox: the most collision boxes of a part, 16 if not given, 0 for none"},"texture":{"type":"integer","minimum":16,"maximum":4096,"description":"With roblox: pixels a side of each picture. 256 is quick to try; leave it out at the end"},"views":{"type":"array","items":{"type":"string"},"description":"A picture of the written file from these sides"}},"required":["file","out"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}},{"name":"inspect","description":"Measures a model file in the folder, or gives the text of a .pipe script.","inputSchema":{"type":"object","properties":{"file":{"type":"string","description":"The file"}},"required":["file"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"openWorldHint":false}}]"#
 
 struct Server {
     /// The folder, without links in its path, and this program.
@@ -32,7 +39,18 @@ struct Server {
     version: str,
     /// Whether the client began with `initialize`.
     older: bool,
+    files: Vec<Known>,
 }
+
+struct Known {
+    path: str,
+    text: str,
+    parts: Vec<str>,
+    apart: str,
+    budget: u64,
+}
+
+const KNOWN: u64 = 32
 
 /// What a tool gives back: a text, whether it is an error, and a PNG.
 struct Answer {
@@ -166,9 +184,10 @@ fn Server.answer(mut s: Server, line: str) -> Option<str> needs { std.sys.Env, s
     }
     let known: [str] = match name {
         "guide" => ["topic"],
-        "check" => ["script", "file"],
-        "render" => ["script", "file", "view", "views", "width", "height", "good", "gpu", "save"],
-        "export" => ["script", "file", "out", "roblox", "texture", "collide", "save_script"],
+        "edit" => ["file", "edits", "script", "views", "focus", "budget"],
+        "check" => ["file", "script", "budget"],
+        "render" => ["file", "script", "view", "views", "camera", "focus", "only", "hide", "clip", "times", "collision", "collide", "width", "height", "good", "gpu", "save"],
+        "export" => ["file", "script", "out", "roblox", "budget", "collide", "texture", "views", "save_script"],
         "inspect" => ["file"],
         _ => return .Some(failure(id, -32602, bleedner.text.cat2("Unknown tool: ", name), "")),
     }
@@ -225,6 +244,70 @@ fn Given.whole(g: Given, key: str, lo: u64, hi: u64) -> Result<Option<u64>, str>
         return .Ok(.Some(x.to_u64()))
     }
     .Err(bleedner.text.cat6(key.clone(), " has to be a whole number from ", lo, " to ", hi, ""))
+}
+
+fn items_of(v: str) -> Option<Vec<str>> {
+    let whole = if v.starts_with("\"") { as_text(v) ?? "" } else { v.clone() }
+    if !whole.trim().starts_with("[") || !sound(whole) {
+        return .None
+    }
+    let r: Result<Vec<str>, std.json.Bad> = try {
+        let out: Vec<str> = Vec.new()
+        let c = std.json.Cursor.new(whole)
+        while c.next_elem()? is .Some(e) {
+            out.push((std.text.from_utf8_slice(e.raw()?) ?? "").trim().clone())
+        }
+        out
+    }
+    r.ok()
+}
+
+fn Given.names(g: Given, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new()
+    let .Some(v) = field(g.s, key) else { return .Ok(out) }
+    if v == "null" {
+        return .Ok(out)
+    }
+    let bad = "$key must be a list of names, as in [\"blade\", \"grip\"]"
+    if items_of(v) is .Some(all) {
+        for x in all {
+            let .Some(name) = as_text(x) else { return .Err(bad) }
+            out.push(name.trim().clone())
+        }
+    } else {
+        let .Some(all) = as_text(v) else { return .Err(bad) }
+        for x in all.split(",") {
+            out.push(x.trim().clone())
+        }
+    }
+    for x in out {
+        if x.is_empty() || x.starts_with("-") || x.contains("\0") || x.contains(",") || x.contains("\"") || x.contains("\\") || x.contains("\n") || x.contains("\r") {
+            return .Err(bad)
+        }
+    }
+    if out.is_empty() { .Err(bad) } else { .Ok(out) }
+}
+
+fn Given.camera(g: Given) -> Result<Option<str>, str> {
+    let .Some(v) = field(g.s, "camera") else { return .Ok(.None) }
+    if v == "null" {
+        return .Ok(.None)
+    }
+    for k in ["view", "views", "focus"] {
+        if field(g.s, k) is .Some(o) && o != "null" {
+            return .Err("give camera or $k, not both")
+        }
+    }
+    let n: Vec<f64> = Vec.new()
+    for x in items_of(v) ?? Vec.new() {
+        if bleedner.num.parse_f64(x) is .Some(f) && f.abs() <= 1000000.0 {
+            n.push(f)
+        }
+    }
+    if n.len() != 6 || (items_of(v) ?? Vec.new()).len() != 6 || (n[0] == n[3] && n[1] == n[4] && n[2] == n[5]) {
+        return .Err("camera must be six numbers, the point to look from and the point to look at, as in [0,-8,5, 0,10,4]")
+    }
+    .Ok(.Some("camera((${n[0]},${n[1]},${n[2]}),(${n[3]},${n[4]},${n[5]}),fov=65)"))
 }
 
 /// An argument that the tool does not know.
@@ -314,22 +397,24 @@ test "names that Windows takes for something else" {
     }
 }
 
+fn Server.place(s: Server, p: str) -> Result<str, str> needs { std.sys.Fs } { place_in(s.dir, p) }
+
 /// The whole path of `p`, which has to lie in the folder, also by the links on the way; the file itself need not be there.
-fn Server.place(s: Server, p: str) -> Result<str, str> needs { std.sys.Fs } {
+fn place_in(dir: str, p: str) -> Result<str, str> needs { std.sys.Fs } {
     let os = std.path.host_flavor()
-    let whole = std.path.normalize_in(os, std.path.join_in(os, s.dir, p))
-    let out = bleedner.text.cat5("'", p.clone(), "' is not in the folder of this server, ", s.dir.clone(), "")
-    if p.is_empty() || p.contains("\0") || !within(whole, s.dir) || whole == s.dir {
+    let whole = std.path.normalize_in(os, std.path.join_in(os, dir, p))
+    let out = bleedner.text.cat5("'", p.clone(), "' is not in the folder of this server, ", dir.clone(), "")
+    if p.is_empty() || p.contains("\0") || !within(whole, dir) || whole == dir {
         return .Err(out)
     }
     let leaf = std.path.file_name_in(os, whole) catch { std.NotFound => return .Err(out) }
     let above = std.path.parent_in(os, whole) catch { std.NotFound => return .Err(out) }
-    if os is .Windows && odd(whole[std.num.min(s.dir.len(), whole.len())..whole.len()]) {
+    if os is .Windows && odd(whole[std.num.min(dir.len(), whole.len())..whole.len()]) {
         return .Err(bleedner.text.cat3("'", p.clone(), "' has a name that Windows takes for something else"))
     }
     let real: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(above)? }
     let .Ok(real) = real else { return .Err(bleedner.text.cat3("the folder of '", p.clone(), "' is not there")) }
-    if !within(real, s.dir) {
+    if !within(real, dir) {
         return .Err(out)
     }
     let path = std.path.join_in(os, real, leaf)
@@ -339,7 +424,7 @@ fn Server.place(s: Server, p: str) -> Result<str, str> needs { std.sys.Fs } {
         let to: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(path)? }
         match to {
             .Ok(t) => {
-                if !within(t, s.dir) {
+                if !within(t, dir) {
                     return .Err(out)
                 }
             }
@@ -359,34 +444,335 @@ fn ends(p: str, with: [str]) -> bool {
     false
 }
 
-/// The script of a call, from `script` or from the file `file`.
-fn Server.script(s: Server, g: Given) -> Result<str, str> needs { std.sys.Fs } {
+fn text_at(path: str, f: str) -> Result<str, str> needs { std.sys.Fs } {
+    let r: Result<std.bytes.Bytes, std.sys.IoError> = try { std.sys.Fs.read_regular_bounded(path, MESSAGE)? }
+    let .Ok(b) = r else { return .Err("'$f' cannot be read") }
+    let t: Result<str, std.Malformed> = try { b.to_str()? }
+    let .Ok(t) = t else { return .Err("'$f' is no text") }
+    .Ok(t)
+}
+
+fn Server.script(s: Server, g: Given) -> Result<(str, str), str> needs { std.sys.Fs } {
     let text = g.text("script")?
     let file = g.text("file")?
     if text is .Some(t) {
         if file.is_some() {
             return .Err("give script or file, not both")
         }
-        return .Ok(t)
+        return .Ok((t, ""))
     }
     let .Some(f) = file else { return .Err("give script, the text of a script, or file, one in the folder") }
-    let path = s.place(f)?
-    let r: Result<std.bytes.Bytes, std.sys.IoError> = try { std.sys.Fs.read_regular_bounded(path, MESSAGE)? }
-    let .Ok(b) = r else { return .Err(bleedner.text.cat3("'", f, "' cannot be read")) }
-    let t: Result<str, std.Malformed> = try { b.to_str()? }
-    let .Ok(t) = t else { return .Err(bleedner.text.cat3("'", f, "' is no text")) }
-    .Ok(t)
+    let path = s.home(f)?
+    .Ok((text_at(path, f)?, path))
+}
+
+fn Server.home(s: Server, p: str) -> Result<str, str> needs { std.sys.Fs } { script_in(s.dir, p) }
+
+/// The whole path of the script `p` in the folder. Only scripts that are not hidden: what is wrong in a text is quoted in the errors,
+/// and a file such as .env is nobody's business here.
+pub fn script_in(dir: str, p: str) -> Result<str, str> needs { std.sys.Fs } {
+    for i in 0..p.len() {
+        if p.byte(i) < 32u8 {
+            return .Err("file has to be a name on one line")
+        }
+    }
+    let path = place_in(dir, p)?
+    let real: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(path)? }
+    let to = real.ok() ?? path
+    for way in [path.clone(), to.clone()] {
+        if !ends(way, [".pipe"]) {
+            return .Err("'$p' is no script: the file has to end in .pipe")
+        }
+        let inner = way[dir.len()..way.len()].clone().replace("\\", "/")
+        for part in inner.split("/") {
+            if part.starts_with(".") {
+                return .Err("'$p' is hidden, or in a hidden folder: take a name without a dot at its start")
+            }
+        }
+    }
+    .Ok(to)
+}
+
+fn Server.known(mut s: Server, path: str) -> u64 {
+    for i in 0..s.files.len() {
+        if s.files[i].path == path {
+            return i
+        }
+    }
+    if s.files.len() >= KNOWN {
+        let _ = s.files.remove(0) catch { std.NotFound => return 0 }
+    }
+    s.files.push(Known { path: path.clone(), text: "", parts: Vec.new(), apart: "", budget: 0 })
+    s.files.len() - 1
+}
+
+fn changes(before: str, now: str) -> (str, bool) {
+    let a = before.lines()
+    let b = now.lines()
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && a[head] == b[head] {
+        head += 1
+    }
+    let tail: u64 = 0
+    while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] {
+        tail += 1
+    }
+    let last = b.len() - tail
+    if last == head {
+        let n = a.len() - tail - head
+        return (if n == 1 { "a line after line $head is gone" } else { "$n lines after line $head are gone" }, true)
+    }
+    let size: u64 = 0
+    for i in head..last {
+        size += b[i].len()
+    }
+    let where = if last == head + 1 { "line $last is" } else { "lines ${head + 1} to $last are" }
+    if last - head > 12 || size > 2000 {
+        return ("$where different: read the file with inspect", false)
+    }
+    let out = "$where now:"
+    for i in head..last {
+        out.push("\n  ${b[i]}")
+    }
+    (out, true)
+}
+
+test "what another one changed in a script" {
+    assert changes("a\nb\nc\n", "a\nx\nc\n") == ("line 2 is now:\n  x", true)
+    assert changes("a\nb\nc\n", "a\nc\n") == ("a line after line 1 is gone", true)
+    assert changes("a\na\n", "a\na\na\n") == ("line 3 is now:\n  a", true)
+    assert changes("", "a\nb") == ("lines 1 to 2 are now:\n  a\n  b", true)
+}
+
+fn Server.noticed(mut s: Server, f: str, path: str, now: str) -> str {
+    let i = s.known(path)
+    if s.files[i].text.is_empty() || s.files[i].text == now {
+        return ""
+    }
+    let (what, all) = changes(s.files[i].text, now)
+    if all {
+        s.files[i].text = now.clone()
+    }
+    "note: $f was changed by somebody else since you last saw it: $what\n"
+}
+
+fn places(text: str, old: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let at: u64 = 0
+    let line: u64 = 1
+    let from: u64 = 0
+    while bleedner.text.find(text, old, from) is .Some(k) {
+        while at < k {
+            if text.byte(at) == 10u8 {
+                line += 1
+            }
+            at += 1
+        }
+        out.push(line)
+        from = k + 1
+        while from < text.len() && !text.is_char_boundary(from) {
+            from += 1
+        }
+    }
+    out
+}
+
+fn squeezed(l: str) -> str { l.replace(" ", "").replace("\t", "").replace("\r", "") }
+
+fn shown(l: str) -> str { if l.len() > 160 { "${l[0..l.floor_char_boundary(160)]}..." } else { l.clone() } }
+
+fn close_to(text: str, old: str) -> str {
+    let first = ""
+    for l in old.lines() {
+        if first.is_empty() {
+            first = l.trim().clone()
+        }
+    }
+    let want = squeezed(first)
+    let name = first[0..bleedner.text.find(first, "=", 0) ?? 0].trim().clone()
+    let same = ""
+    let named = ""
+    let n: u64 = 0
+    let few: u64 = 0
+    for l in text.lines() {
+        n += 1
+        let here = squeezed(l)
+        if !want.is_empty() && here.contains(want) && few < 4 {
+            same.push("\n  line $n: ${shown(l)}")
+            few += 1
+        } else if !name.is_empty() && bleedner.text.find(l, "=", 0) is .Some(k) && l[0..k].trim() == name && few < 4 {
+            named.push("\n  line $n: ${shown(l)}")
+            few += 1
+        }
+    }
+    if !same.is_empty() {
+        "; its first line is there, so look at the spaces and what follows:$same"
+    } else if !named.is_empty() {
+        "; there is:$named"
+    } else {
+        ": take it letter by letter from the script"
+    }
+}
+
+fn edited(text: str, v: str) -> Result<str, str> {
+    let form = "edits must be a list, as in [{\"old\": \"box(1,1,1)\", \"new\": \"box(1,1,2)\"}]"
+    let .Some(all) = items_of(v) else { return .Err(form) }
+    if all.is_empty() {
+        return .Err(form)
+    }
+    let windows = text.contains("\r\n")
+    let out = text.clone()
+    for i in 0..all.len() {
+        let one = Given { s: all[i].clone() }
+        if !is_object(one.s) || one.stranger(["old", "new"]).is_some() {
+            return .Err(form)
+        }
+        let (.Some(old), .Some(new)) = (one.text("old")?, one.text("new")?) else { return .Err(form) }
+        if windows && !old.contains("\r") {
+            old = old.replace("\n", "\r\n")
+            new = new.replace("\r\n", "\n").replace("\n", "\r\n")
+        }
+        let which = if all.len() == 1 { "nothing was changed" } else { "nothing was changed, for edit ${i + 1} of ${all.len()} does not fit" }
+        if old.is_empty() {
+            return .Err("$which: old is empty")
+        }
+        let at = places(out, old)
+        if at.is_empty() {
+            return .Err("$which: old is not in the script${close_to(out, old)}")
+        }
+        if at.len() > 1 {
+            let lines = out.lines()
+            let list = ""
+            let told: u64 = 0
+            for k in 0..at.len() {
+                if told < 6 && (k == 0 || at[k] != at[k - 1]) {
+                    list.push("\n  line ${at[k]}: ${shown(lines[at[k] - 1])}")
+                    told += 1
+                }
+            }
+            return .Err("$which: old is there ${at.len()} times, so take more of what stands round it:$list")
+        }
+        let k = bleedner.text.find(out, old, 0) ?? 0
+        out = "${out[0..k]}$new${out[k + old.len()..out.len()]}"
+    }
+    .Ok(out)
+}
+
+fn tried(v: str) -> str {
+    match edited("a = box(1)\nb = box(1)\nc = a\n", v) { .Ok(x) => x, .Err(e) => "! $e" }
+}
+
+test "edits are all made or none" {
+    assert tried("[{\"old\":\"a = box(1)\",\"new\":\"a = box(2)\"},{\"old\":\"box(2)\",\"new\":\"box(3)\"}]") == "a = box(3)\nb = box(1)\nc = a\n"
+    assert tried("[{\"old\":\"box(1)\",\"new\":\"x\"}]").contains("2 times") && tried("[{\"old\":\"box(1)\",\"new\":\"x\"}]").contains("line 2: b = box(1)")
+    assert tried("[{\"old\":\"b=box( 1 )\",\"new\":\"x\"}]").contains("line 2: b = box(1)")
+    assert tried("[{\"old\":\"c = b\",\"new\":\"x\"}]").contains("there is:\n  line 3: c = a")
+    for v in ["[]", "3", "[1]", "[{\"old\":\"a\"}]", "[{\"old\":\"a\",\"new\":\"b\",\"all\":true}]", "{\"old\":\"a\",\"new\":\"b\"}"] {
+        assert tried(v).starts_with("! edits must be a list")
+    }
+    assert (edited("a = 1\r\nb = 2\r\n", "[{\"old\":\"1\\nb\",\"new\":\"3\\n\\nb\"}]").ok() ?? "") == "a = 3\r\n\r\nb = 2\r\n"
+}
+
+fn create(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 438u32)
+    let fd = match move opened { .Ok(fd) => fd, .Err(_) => return false }
+    let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))? }
+    std.sys.Fs.close_quiet(move fd)
+    if r.is_err() {
+        let gone: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(path)? }
+        let _ = gone.is_ok()
+    }
+    r.is_ok()
+}
+
+fn Server.change(mut s: Server, g: Given) -> Result<(str, str, str), str> needs { std.sys.Fs } {
+    let .Some(f) = g.text("file")? else { return .Err("edit needs file, the script to write, such as crate.pipe") }
+    let path = s.home(f)?
+    let edits = field(g.s, "edits") ?? "null"
+    let script = g.text("script")?
+    if (edits == "null") == script.is_none() {
+        return .Err("give edits, or script for a new file, one of them")
+    }
+    let there: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(path)? }
+    if there.is_err() {
+        let .Some(text) = script else { return .Err("'$f' is not there yet: give script, its whole text") }
+        if !create(path, text) {
+            return .Err("'$f' could not be written")
+        }
+        let i = s.known(path)
+        s.files[i].text = text.clone()
+        return .Ok((text, path, "saved $f\n"))
+    }
+    let before = text_at(path, f)?
+    let i = s.known(path)
+    let first = s.files[i].text.is_empty()
+    let note = s.noticed(f, path, before)
+    let after = match script {
+        .Some(text) => {
+            if first && !before.trim().is_empty() {
+                return .Err("'$f' is there already and you have not seen it: read it with inspect and change it with edits, or take another name")
+            }
+            if !note.is_empty() {
+                return .Err("nothing was written\n$note")
+            }
+            text
+        },
+        .None => match edited(before, edits) { .Ok(x) => x, .Err(e) => return .Err("$e${if note.is_empty() { "" } else { "\n$note" }}") },
+    }
+    if after.len() > MESSAGE {
+        return .Err("nothing was written: the script would be too long")
+    }
+    if after != before {
+        match bleedner.edit.replace(path, before, after) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e.replace(path, f)),
+        }
+    }
+    if note.is_empty() || s.files[i].text == before {
+        s.files[i].text = after.clone()
+    }
+    let what = if after == before { "$f is as it was" } else { "saved $f" }
+    .Ok((after, path, "$note$what\n"))
+}
+
+/// Keeps `text` as the script `f`, whole or not at all, and not over lines that the client has not seen.
+fn Server.keep(mut s: Server, f: str, path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let there: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(path)? }
+    if there.is_err() {
+        if !create(path, text) {
+            return .Err("'$f' could not be written")
+        }
+    } else {
+        let before = text_at(path, f)?
+        if before != text && !before.trim().is_empty() && s.files[s.known(path)].text != before {
+            return .Err("'$f' is there already, with lines you have not seen, so nothing was written: read it with inspect, or take another name")
+        }
+        if before != text && bleedner.edit.replace(path, before, text) is .Err(e) {
+            return .Err(e.replace(path, f))
+        }
+    }
+    let i = s.known(path)
+    s.files[i].text = text.clone()
+    .Ok(())
 }
 
 /// A line of this program for one who has the tools and not the command line.
 fn told(l: str) -> str {
     if l.contains("bleedner spec") {
-        return l.replace("rig|sculta|cli|all", "rig|sculta").replace("`bleedner spec materials`", "guide with topic materials").replace("`bleedner spec`", "guide").replace("bleedner spec ", "guide with topic ")
+        return l.replace("rig|sculta|cli|all", "rig|sculta").replace("files|sculta|cli|all", "files|sculta").replace("`bleedner spec materials`", "guide with topic materials").replace("`bleedner spec`", "guide").replace("bleedner spec ", "guide with topic ")
     }
-    if l.contains("roblox: ") && l.contains(" --") {
-        return l.replace(" and --studs", "").replace("add --roblox-decimate or ", "").replace(", or try --share-meshes", "").replace(" --collide", " collide").replace(" --texture", " texture")
+    if l.contains("See spec ") {
+        return l.replace("See spec ", "See topic ")
     }
-    l.clone()
+    if !l.contains("--") || !(l.starts_with("warning: ") || l.starts_with("error: ") || l.starts_with("roblox: ") || l.starts_with("--")) {
+        return l.clone()
+    }
+    let out = l.replace(" and --studs", "").replace("add --roblox-decimate or ", "").replace(": leave out --roblox-decimate to split it instead", "").replace(", or try --share-meshes", "").replace(" (built: --no-strict)", "").replace(" from --roblox; with --no-rig it stays still and gets them", " in the export")
+    out = out.replace("--fast draws", "without good: true there is").replace("changes nothing with --fast:", "changes nothing without good: true:").replace("Use --cpu to render without one.", "Leave gpu out to do without one.")
+    for w in ["focus", "only", "clip", "times", "collision", "collide", "texture", "budget", "views", "view"] {
+        out = out.replace("--$w", w)
+    }
+    out
 }
 
 /// The guide without what is about the command line.
@@ -394,7 +780,7 @@ fn guide(text: str) -> str {
     let out = ""
     for l in text.lines() {
         if l.starts_with("Check: bleedner eval") {
-            out.push("check tells of each part: F faces, WT=ok closed, pieces if not 1, g genus if not 0, vol, bbox\n")
+            out.push("check tells of each part: F faces, tris triangles (these count for a budget), WT=ok closed, pieces if not 1, g genus if not 0, vol, bbox\n")
         } else if !l.starts_with(" --") && !l.starts_with(" Look: -q") && !l.starts_with(" User wants it fast") && !l.starts_with("bleedner eval --roblox") && !l.starts_with(" Any of these but") {
             out.push(l)
             out.push("\n")
@@ -403,8 +789,13 @@ fn guide(text: str) -> str {
     out
 }
 
-/// Runs this program with `args` in the folder: what it said, and whether all went well.
-fn Server.run(s: Server, args: Vec<str>, seconds: u64, room: str) -> (str, bool) needs { std.sys.Process } {
+struct Said {
+    lines: Vec<str>,
+    well: bool,
+    late: bool,
+}
+
+fn Server.run(s: Server, args: Vec<str>, seconds: u64) -> Said needs { std.sys.Process } {
     let cmd = std.sys.command(s.program)
     for a in args {
         std.sys.arg(mut cmd, a)
@@ -412,145 +803,521 @@ fn Server.run(s: Server, args: Vec<str>, seconds: u64, room: str) -> (str, bool)
     std.sys.in_dir(mut cmd, s.dir)
     std.sys.timeout(mut cmd, seconds * 1000000000)
     let r: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
-    let .Ok(o) = r else { return ("the program could not be started again", false) }
-    let text = o.stderr.clone()
-    if !text.is_empty() && !text.ends_with("\n") {
-        text.push("\n")
+    let o = match move r {
+        .Ok(o) => o,
+        .Err(e) => {
+            let late = e.kind is .TimedOut
+            return Said { lines: [if late { "error: stopped after $seconds s" } else { "error: the program could not be started again" }], well: false, late }
+        },
     }
-    text.push(o.stdout)
-    // The names of files that are gone by now tell nobody anything.
+    let lines: Vec<str> = Vec.new()
+    for l in o.stderr.lines() {
+        lines.push(l.clone())
+    }
+    for l in o.stdout.lines() {
+        lines.push(l.clone())
+    }
+    if o.status is .Signal { number: n } {
+        lines.push("error: the program broke off")
+    }
+    Said { lines, well: o.status is .Code { code: 0 }, late: false }
+}
+
+fn text_of(lines: Vec<str>) -> str {
     let out = ""
-    for l in text.lines() {
-        if l.is_empty() || l.starts_with("wrote ") && !room.is_empty() && l.contains(room) {
-            continue
-        }
-        let l = told(l)
+    for l in lines {
         if out.len() + l.len() > REPORT {
             out.push("... and more\n")
             break
         }
-        out.push(if room.is_empty() { l } else { l.replace(bleedner.text.cat2(room.clone(), "/script.pipe"), "the script") })
+        out.push(l)
         out.push("\n")
     }
-    let well = o.status is .Code { code: 0 } && !o.timed_out
-    if o.timed_out {
-        out.push(bleedner.text.cat3("error: stopped after ", seconds, " s: make the model simpler, or the picture smaller\n"))
-    } else if o.status is .Signal { number: n } {
-        out.push("error: the program broke off\n")
-    }
-    (out, well)
+    out
 }
 
-fn Server.call(s: Server, name: str, given: str, known: [str]) -> Result<Answer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn whole_number(s: str) -> Option<u64> { bleedner.text.parse_usize(s) }
+
+fn between(l: str, a: str, b: str) -> Option<str> {
+    let .Some(i) = bleedner.text.find(l, a, 0) else { return .None }
+    let from = i + a.len()
+    let .Some(j) = bleedner.text.find(l, b, from) else { return .None }
+    .Some(l[from..j].clone())
+}
+
+struct Piece {
+    name: str,
+    tris: u64,
+    boxes: u64,
+    size: [f64; 3],
+}
+
+fn piece_of(l: str) -> Option<Piece> {
+    let .Some(k) = bleedner.text.find(l, " studs, ", 8) else { return .None }
+    let .Some(tris) = whole_number(between(l, " studs, ", " triangles") ?? "") else { return .None }
+    let words = l[8..k].clone().split(" ")
+    if words.len() < 6 || words[words.len() - 2] != "x" || words[words.len() - 4] != "x" {
+        return .None
+    }
+    let at = words.len() - 5
+    let size = [0.0f64, 0.0, 0.0]
+    for i in 0..3u64 {
+        let .Some(x) = bleedner.num.parse_f64(words[at + 2 * i]) else { return .None }
+        size[i] = x
+    }
+    let boxes = whole_number(between(l, " triangles, ", " collision box") ?? "") ?? 0
+    .Some(Piece { name: std.text.join(words[0..at].to_vec(), " "), tris, boxes, size })
+}
+
+fn corners(l: str) -> Option<([f64; 3], [f64; 3])> {
+    let .Some(k) = bleedner.text.find(l, "bbox=[", 0) else { return .None }
+    let all = l[k + 6..l.len()].clone().replace("]..[", ",").replace("]", ",").split(",")
+    if all.len() < 6 {
+        return .None
+    }
+    let v = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..6u64 {
+        let .Some(x) = bleedner.num.parse_f64(all[i]) else { return .None }
+        v[i] = x
+    }
+    .Some(([v[0], v[1], v[2]], [v[3], v[4], v[5]]))
+}
+
+fn in_studs(parts: Vec<str>, pieces: Vec<Piece>) -> str {
+    let lo = [1e300f64, 1e300, 1e300]
+    let hi = [-1e300f64, -1e300, -1e300]
+    let best = 0.0
+    let scale = 0.0
+    for l in parts {
+        let .Some((a, b)) = corners(l) else { continue }
+        for i in 0..3u64 {
+            lo[i] = lo[i].min(a[i])
+            hi[i] = hi[i].max(b[i])
+        }
+        for p in pieces {
+            if b[0] - a[0] > best && l.starts_with("- ${p.name}: ") {
+                best = b[0] - a[0]
+                scale = p.size[0] / best
+            }
+        }
+    }
+    if scale <= 0.0 {
+        return ""
+    }
+    let long: Vec<str> = Vec.new()
+    for i in 0..3u64 {
+        long.push(bleedner.text.cat1(bleedner.text.fixed((hi[i] - lo[i]) * scale, 1)))
+    }
+    "${std.text.join(long, " x ")} studs (x, y, z)"
+}
+
+fn against(tris: u64, budget: u64) -> str {
+    if budget == 0 {
+        ""
+    } else if tris > budget {
+        ", ${tris - budget} OVER the budget of $budget"
+    } else {
+        ", ${budget - tris} under the budget of $budget"
+    }
+}
+
+fn largest(given: Vec<(u64, str)>, most: u64) -> str {
+    let all = given.clone()
+    all.sort_by(|a, b| b.0.cmp(a.0))
+    let out = ""
+    for i in 0..std.num.min(all.len(), most) {
+        out.push("${if i == 0 { "" } else { ", " }}${all[i].1} ${all[i].0}")
+    }
+    out
+}
+
+struct Report {
+    errors: Vec<str>,
+    apart: Vec<(str, str)>,
+    open: Vec<(u64, str, str)>,
+    parts: Vec<str>,
+    count: u64,
+    tris: u64,
+    tally: Vec<(u64, str)>,
+    pieces: Vec<Piece>,
+    fewer: Vec<(str, str)>,
+    /// Parts that have another name in the file, with that one.
+    renamed: Vec<str>,
+    rest: Vec<str>,
+}
+
+fn read_report(lines: Vec<str>, room: str, gpu: bool) -> Report {
+    let r = Report { errors: Vec.new(), apart: Vec.new(), open: Vec.new(), parts: Vec.new(), count: 0, tris: 0, tally: Vec.new(), pieces: Vec.new(), fewer: Vec.new(), renamed: Vec.new(), rest: Vec.new() }
+    for raw in lines {
+        let l = told(raw.replace("$room/script.pipe", "the script"))
+        if l.is_empty() || l.starts_with("wrote ") && l.contains(room) {
+            continue
+        }
+        if l.starts_with("warning: line ") && between(l, " is ", " separate pieces: ") is .Some(n) {
+            let line = between(l, "warning: line ", ": ") ?? ""
+            let name = between(l, "warning: line $line: ", " is $n separate") ?? ""
+            r.apart.push((l, "$name $n (line $line)"))
+        } else if l.starts_with("warning: roblox: ") && between(l, " boxes leave ", "% of it without collision") is .Some(n) {
+            let name = between(l, "warning: roblox: ", ": ") ?? ""
+            r.open.push((whole_number(n) ?? 0, l, "$name $n%"))
+        } else if l.starts_with("warning: ") || l.starts_with("error: ") {
+            r.errors.push(l)
+        } else if l.starts_with("OK [") && bleedner.text.find(l, "ms] parts=", 0) is .Some(k) {
+            r.count = whole_number(l[k + 10..l.len()]) ?? 0
+        } else if l.starts_with("- ") && l.contains(" WT=") && l.contains(": F=") {
+            r.parts.push(l)
+        } else if l.starts_with("tris: ") && whole_number(l[6..bleedner.text.find(l, " (", 6) ?? l.len()]) is .Some(n) {
+            r.tris = n
+            let open = bleedner.text.find(l, " (", 6) ?? l.len()
+            if open + 3 <= l.len() && l.ends_with(")") {
+                for x in l[open + 2..l.len() - 1].clone().split(", ") {
+                    let k = x.len()
+                    while k > 0 && x.byte(k - 1) != 32u8 {
+                        k -= 1
+                    }
+                    if k > 0 && whole_number(x[k..x.len()]) is .Some(n) {
+                        r.tally.push((n, x[0..k - 1].clone()))
+                    }
+                }
+            }
+        } else if l.starts_with("roblox: ") && piece_of(l) is .Some(p) {
+            r.pieces.push(p)
+        } else if l.starts_with("roblox: ") && between(l, "roblox: ", " simplified from ") is .Some(name) {
+            r.fewer.push((l, l.replace("roblox: $name simplified from ", "$name ")))
+        } else if l.starts_with("roblox: ") && between(l, "roblox: ", " is named ") is .Some(name) {
+            r.renamed.push("$name ${l[name.len() + 18..l.len()]}")
+        } else if l.starts_with("roblox: ") && l.contains(" MeshParts, ") {
+            continue
+        } else if !gpu && l.contains("render ") && l.contains(" spp=") && l.contains(" bounces=") {
+            continue
+        } else {
+            r.rest.push(l)
+        }
+    }
+    r
+}
+
+fn with_tris(l: str, tally: Vec<(u64, str)>) -> str {
+    let name = l[2..bleedner.text.find(l, ": F=", 0) ?? 2].clone()
+    for t in tally {
+        if t.1 == name {
+            let faces = between(l, ": F=", " ") ?? ""
+            return l.replace(": F=$faces ", ": F=$faces tris=${t.0}${if name.contains("..") { " in all" } else { "" }} ")
+        }
+    }
+    l.clone()
+}
+
+fn news(before: Vec<str>, now: Vec<str>, all: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let same: u64 = 0
+    for l in now {
+        if !all && before.contains(l) {
+            same += 1
+        } else {
+            out.push(l.clone())
+        }
+    }
+    if same > 0 {
+        out.push(if out.is_empty() { "parts as before" } else { "$same other parts as before" })
+    }
+    if !all {
+        let gone: Vec<str> = Vec.new()
+        for l in before {
+            let name = l[0..(bleedner.text.find(l, ": ", 0) ?? 0) + 2].clone()
+            if !now.any(|x| x.starts_with(name)) {
+                gone.push(name[2..name.len() - 2].clone())
+            }
+        }
+        if !gone.is_empty() {
+            out.push("gone: ${std.text.join(gone, ", ")}")
+        }
+    }
+    out
+}
+
+fn Report.in_pieces(r: Report) -> str {
+    if r.apart.is_empty() {
+        return ""
+    }
+    if r.apart.len() == 1 {
+        return "${r.apart[0].0} (fine if meant)"
+    }
+    let all: Vec<str> = Vec.new()
+    for a in r.apart {
+        all.push(a.1.clone())
+    }
+    "warning: in separate pieces that do not touch, fine if meant: ${std.text.join(all, ", ")}"
+}
+
+fn many(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+fn Report.heading(r: Report, apart: str) -> Vec<str> {
+    let out = r.errors.clone()
+    let now = r.in_pieces()
+    if !now.is_empty() {
+        out.push(if now == apart { "warning: in separate pieces: the same parts as before" } else { now })
+    }
+    if r.open.len() == 1 {
+        out.push(r.open[0].1.clone())
+    } else if r.open.len() > 1 {
+        let open = r.open.clone()
+        open.sort_by(|a, b| b.0.cmp(a.0))
+        let all: Vec<str> = Vec.new()
+        for a in open {
+            all.push(a.2.clone())
+        }
+        out.push("warning: this much of them has no collision: ${std.text.join(all, ", ")}. Fine for trim; raise collide, or split a part that players stand on or bump into")
+    }
+    out
+}
+
+fn Server.call(mut s: Server, name: str, given: str, known: [str]) -> Result<Answer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let g = Given { s: given.clone() }
     if g.stranger(known) is .Some(k) {
         return .Err(bleedner.text.cat5(name.clone(), " has no '", k, "'; it takes: ", std.text.join(known.to_vec(), ", ")))
     }
     if name == "guide" {
-        let topic = g.text("topic")? ?? ""
-        let args: Vec<str> = ["spec"]
-        if topic.starts_with("-") {
-            return .Err("topic is a word, such as kit")
-        }
-        if !topic.is_empty() {
-            args.push(topic.clone())
-        }
-        let (text, well) = s.run(args, QUICK, "")
-        return .Ok(Answer { text: if topic == "cli" || topic == "all" { text } else { guide(text) }, bad: !well, image: Vec.new() })
+        return s.explain(g)
     }
     if name == "inspect" {
         let .Some(f) = g.text("file")? else { return .Err("inspect needs file") }
-        let (text, well) = s.run(["inspect", s.place(f)?], QUICK, "")
-        return .Ok(Answer { text, bad: !well, image: Vec.new() })
+        let path = if ends(f, [".pipe"]) { s.home(f)? } else { s.place(f)? }
+        if ends(f, [".pipe"]) {
+            let text = text_at(path, f)?
+            let i = s.known(path)
+            s.files[i].text = text.clone()
+            return .Ok(Answer { text: text_of(text.lines()), bad: false, image: Vec.new() })
+        }
+        let said = s.run(["inspect", path], QUICK)
+        return .Ok(Answer { text: text_of(said.lines), bad: !said.well, image: Vec.new() })
     }
-    let script = s.script(g)?
+    if name == "edit" {
+        let unused: Vec<str> = Vec.new()
+        let _ = g.picture(mut unused)?
+        let _ = g.whole("budget", 1, 100000000)?
+    }
+    let (script, path, note) = if name == "edit" { s.change(g)? } else {
+        let (text, path) = s.script(g)?
+        let note = if path.is_empty() { "" } else { s.noticed(g.text("file")? ?? "", path, text) }
+        (text, path, note)
+    }
     let room = Room.new()?
-    let r = s.work(name, g, script, room.path)
+    let r = s.work(name, g, script, path, note, room.path)
     room.leave()
+    if name == "edit" && r is .Err(e) {
+        return .Err("$note$e")
+    }
     r
 }
 
-/// The tools that run a script, with their files in `room`.
-fn Server.work(s: Server, name: str, g: Given, script: str, room: str) -> Result<Answer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let text = script.clone()
-    let from = std.path.join(room, "script.pipe")
-    let args: Vec<str> = Vec.new()
-    let picture = std.path.join(room, "picture.png")
-    let notes = ""
-    let seconds = QUICK
-    if name == "check" {
-        args.push("eval")
-    } else if name == "render" {
-        args.push("render")
-        if g.text("view")? is .Some(v) {
-            if v != "iso" && v != "front" && v != "back" && v != "left" && v != "right" && v != "top" {
-                return .Err("view must be iso, front, back, left, right, or top")
-            }
-            args.push("--view")
-            args.push(v)
+fn Server.explain(s: Server, g: Given) -> Result<Answer, str> needs { std.sys.Process } {
+    let topics: Vec<str> = Vec.new()
+    let asked = (field(g.s, "topic") ?? "").starts_with("[")
+    for t in (if asked { std.text.join(g.names("topic")?, ",") } else { g.text("topic")? ?? "" }).replace(",", " ").split(" ") {
+        let t = t.trim()
+        if t.starts_with("-") {
+            return .Err("topic is a word, such as kit, or several: language, roblox, kit")
         }
-        let many = false
-        if field(g.s, "views") is .Some(v) && v != "null" {
-            if g.text("view")?.is_some() {
-                return .Err("give view or views, not both")
-            }
-            let all = views_of(v)?
-            many = all.len() > 1
-            args.push("--views")
-            args.push(std.text.join(all, ","))
-        }
-        args.push("--frames")
-        args.push("1")
-        let most: u64 = if many { 800 } else { WIDEST }
-        let w = g.whole("width", 64, most)? ?? (if many { 512 } else { 768 })
-        let h = g.whole("height", 64, most)? ?? (if many { 384 } else { 576 })
-        args.push("--size")
-        args.push(bleedner.text.cat3(w, "x", h))
-        if !g.flag("good")? {
-            args.push("--fast")
-        } else {
-            seconds = LONG
-        }
-        if g.flag("gpu")? {
-            args.push("--gpu")
-        }
-        args.push("--out")
-        args.push(picture.clone())
-    } else {
-        let .Some(o) = g.text("out")? else { return .Err("export needs out, the file to write") }
-        if !ends(o, [".glb", ".stl", ".obj", ".3mf", ".step", ".usdz", ".usda", ".ply", ".off", ".amf", ".dae", ".x3d", ".wrl", ".svg"]) {
-            return .Err("out has to end in .glb, .obj, .stl, .3mf, .step, .usdz, .usda, .ply, .off, .amf, .dae, .x3d, .wrl or .svg")
-        }
-        let to = s.place(o)?
-        args.push("eval")
-        args.push("--scene")
-        seconds = LONG
-        if g.flag("roblox")? {
-            if !ends(o, [".glb", ".obj"]) {
-                return .Err("for Roblox out has to end in .glb or .obj")
-            }
-            // The script for Studio goes beside it, so that has to be a place to write to as well.
-            s.place(bleedner.text.cat2(o[0..o.len() - 4].clone(), ".luau"))?
-            args = ["eval", "--roblox"]
-            for k in [("texture", "--texture", 16u64, 4096u64), ("collide", "--collide", 0u64, 256u64)] {
-                if g.whole(k.0, k.2, k.3)? is .Some(n) {
-                    args.push(k.1.clone())
-                    args.push(bleedner.text.cat1(n))
-                }
-            }
-        } else if g.whole("texture", 16, 4096)?.is_some() || g.whole("collide", 0, 256)?.is_some() {
-            return .Err("texture and collide are for exports with roblox: true")
-        }
-        args.push("--out")
-        args.push(to)
-        if g.text("save_script")? is .Some(p) {
-            if !ends(p, [".pipe"]) {
-                return .Err("save_script has to end in .pipe")
-            }
-            put(s.place(p)?, script)?
-            notes = bleedner.text.cat3("kept the script as ", p, "\n")
+        if !t.is_empty() && !topics.contains(t) {
+            topics.push(t.clone())
         }
     }
+    if topics.is_empty() {
+        topics.push("language")
+    }
+    if topics.len() > 10 {
+        return .Err("at most 10 topics at once")
+    }
+    let text = ""
+    let fine: u64 = 0
+    for t in topics {
+        let args: Vec<str> = ["spec"]
+        if t != "language" {
+            args.push(t.clone())
+        }
+        let said = s.run(args, QUICK)
+        let lines: Vec<str> = Vec.new()
+        for l in said.lines {
+            lines.push(told(l))
+        }
+        let one = if t == "cli" || t == "all" { text_of(lines) } else { guide(text_of(lines)) }
+        if said.well {
+            fine += 1
+            if topics.len() > 1 {
+                text.push("== $t\n")
+            }
+        }
+        text.push(one)
+    }
+    .Ok(Answer { text, bad: fine == 0, image: Vec.new() })
+}
+
+fn slower(name: str, good: bool) -> str {
+    if name == "export" {
+        "the export was too slow: lower texture, leave parts out, or make them simpler"
+    } else if good {
+        "tracing light was too slow: a smaller width and height, or leave good out"
+    } else {
+        "the script is too slow: fewer copies and segs, a coarser remesh(), fewer cuts of large parts. Try the parts one by one with check and script"
+    }
+}
+
+fn Given.picture(g: Given, mut args: Vec<str>) -> Result<bool, str> {
+    let views: Vec<str> = if field(g.s, "views") is .Some(v) && v != "null" { views_of(v)? } else { Vec.new() }
+    let view = g.text("view")?
+    if view is .Some(v) {
+        if !bleedner.text.among(v, "iso front back left right top") || v.contains(" ") {
+            return .Err("view must be iso, front, back, left, right, or top")
+        }
+        if !views.is_empty() {
+            return .Err("give view or views, not both")
+        }
+        args.push("--view")
+        args.push(v.clone())
+    }
+    let clip = g.text("clip")?
+    if clip is .Some(c) {
+        if c.is_empty() || c.starts_with("-") || c.contains("\0") {
+            return .Err("clip has to be the name of a clip, such as walk")
+        }
+        if views.len() > 1 {
+            return .Err("clip shows one side at several times: give one side in views")
+        }
+        args.push("--clip")
+        args.push(c.clone())
+    }
+    if !views.is_empty() {
+        args.push(if views.len() == 1 { "--view" } else { "--views" })
+        args.push(std.text.join(views, ","))
+    }
+    if field(g.s, "times") is .Some(v) && v != "null" {
+        if clip.is_none() {
+            return .Err("times goes with clip, the name of a clip")
+        }
+        let all: Vec<str> = Vec.new()
+        for x in items_of(v) ?? Vec.new() {
+            let .Some(n) = bleedner.num.parse_f64(x) else {
+                all.clear()
+                break
+            }
+            if !(n >= 0.0 && n <= 3600.0) {
+                all.clear()
+                break
+            }
+            all.push(x.clone())
+        }
+        if all.is_empty() || all.len() > 12 {
+            return .Err("times must be a list of 1 to 12 numbers of seconds, as in [0, 0.3, 0.6]")
+        }
+        args.push("--times")
+        args.push(std.text.join(all, ","))
+    }
+    let focus = g.names("focus")?
+    for k in [("--focus", focus.clone()), ("--only", g.names("only")?)] {
+        if !k.1.is_empty() {
+            args.push(k.0.clone())
+            args.push(std.text.join(k.1, ","))
+        }
+    }
+    let collide = g.whole("collide", 0, 256)?
+    if g.flag("collision")? {
+        args.push("--collision")
+        if collide is .Some(n) {
+            args.push("--collide")
+            args.push("$n")
+        }
+    } else if collide.is_some() {
+        return .Err("collide goes with collision: true")
+    }
+    if clip.is_none() {
+        args.push("--frames")
+        args.push("1")
+    }
+    let many = views.len() > 1 || clip.is_some()
+    let w = g.whole("width", 64, WIDEST)? ?? (if many { 512 } else { 768 })
+    let h = g.whole("height", 64, WIDEST)? ?? (if many { 384 } else { 576 })
+    let longest = if w > h { w } else { h }
+    if many && longest > EACH {
+        w = if w * EACH / longest > 64 { w * EACH / longest } else { 64 }
+        h = if h * EACH / longest > 64 { h * EACH / longest } else { 64 }
+    }
+    args.push("--size")
+    args.push("${w}x$h")
+    .Ok(!views.is_empty() || view.is_some() || !focus.is_empty())
+}
+
+fn among_parts(parts: Vec<str>, name: str) -> bool {
+    if parts.is_empty() {
+        return true
+    }
+    for l in parts {
+        if l.starts_with("- $name: ") {
+            return true
+        }
+        let end = bleedner.text.find(l, ": ", 0) ?? 0
+        if end > 2 && bleedner.text.find(l, "..", 0) is .Some(k) && k < end {
+            let stem = k
+            while stem > 2 && std.text.is_ascii_digit(l.byte(stem - 1)) {
+                stem -= 1
+            }
+            if name.starts_with(l[2..stem]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn filled(parts: Vec<str>, pieces: Vec<Piece>) -> str {
+    let out: Vec<str> = Vec.new()
+    for p in pieces {
+        if p.boxes != 1 || p.size[0].min(p.size[1]).min(p.size[2]) < 2.0 {
+            continue
+        }
+        for l in parts {
+            if !l.starts_with("- ${p.name}: ") || !l.contains(" pieces=") {
+                continue
+            }
+            let .Some((a, b)) = corners(l) else { continue }
+            let volume = bleedner.num.parse_f64(between(l, " vol=", " ") ?? "") ?? 0.0
+            if volume < 0.3 * (b[0] - a[0]) * (b[1] - a[1]) * (b[2] - a[2]) {
+                out.push(p.name.clone())
+            }
+        }
+    }
+    if out.is_empty() {
+        ""
+    } else {
+        "warning: one collision box fills all of ${std.text.join(out, ", ")}, also the room between the pieces, where players would be stopped: make a part of each side"
+    }
+}
+
+fn Server.work(mut s: Server, name: str, g: Given, script: str, path: str, note: str, room: str) -> Result<Answer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let from = std.path.join(room, "script.pipe")
+    let picture = std.path.join(room, "picture.png")
+    let args: Vec<str> = ["eval", "--tally"]
+    let good = name == "render" && g.flag("good")?
+    let gpu = name == "render" && g.flag("gpu")?
+    let drawn = false
+    if name == "render" || name == "edit" {
+        let look: Vec<str> = Vec.new()
+        drawn = g.picture(mut look)? || name == "render"
+        if drawn {
+            for a in move look {
+                args.push(a)
+            }
+            if !good {
+                args.push("--fast")
+            }
+            if gpu {
+                args.push("--gpu")
+            }
+            args.push("--render")
+            args.push(picture.clone())
+        }
+    }
+    let wanted: Option<u64> = if name == "render" { .None } else { g.whole("budget", 1, 100000000)? }
     let keep: Option<str> = if name == "render" { g.text("save")? } else { .None }
     let keep_at = ""
     if keep is .Some(p) {
@@ -559,44 +1326,269 @@ fn Server.work(s: Server, name: str, g: Given, script: str, room: str) -> Result
         }
         keep_at = s.place(p)?
     }
+    let notes = note.clone()
+    let out = ""
+    let roblox = name == "export" && g.flag("roblox")?
+    let sides: Vec<str> = Vec.new()
+    let home = g.text("file")? ?? ""
+    let known = path.clone()
+    if name == "export" {
+        let .Some(o) = g.text("out")? else { return .Err("export needs out, the file to write") }
+        if !ends(o, [".glb", ".stl", ".obj", ".3mf", ".step", ".usdz", ".usda", ".ply", ".off", ".amf", ".dae", ".x3d", ".wrl", ".svg"]) {
+            return .Err("out has to end in .glb, .obj, .stl, .3mf, .step, .usdz, .usda, .ply, .off, .amf, .dae, .x3d, .wrl or .svg")
+        }
+        out = s.place(o)?
+        if field(g.s, "views") is .Some(v) && v != "null" {
+            sides = views_of(v)?
+        }
+        if roblox {
+            if !ends(o, [".glb", ".obj"]) {
+                return .Err("for Roblox out has to end in .glb or .obj")
+            }
+            s.place("${o[0..o.len() - 4]}.luau")?
+            args.push("--roblox")
+            args.push("--gaps")
+            for k in [("texture", "--texture", 16u64, 4096u64), ("collide", "--collide", 0u64, 256u64), ("budget", "--budget", 1u64, 100000000u64)] {
+                if g.whole(k.0, k.2, k.3)? is .Some(n) {
+                    args.push(k.1.clone())
+                    args.push("$n")
+                }
+            }
+        } else if g.whole("texture", 16, 4096)?.is_some() || g.whole("collide", 0, 256)?.is_some() || wanted.is_some() {
+            return .Err("texture, collide and budget are for exports with roblox: true")
+        } else {
+            args.push("--scene")
+        }
+        if g.text("save_script")? is .Some(p) {
+            if !ends(p, [".pipe"]) {
+                return .Err("save_script has to end in .pipe")
+            }
+            let at = s.home(p)?
+            s.keep(p, at, script)?
+            notes.push("kept the script as $p\n")
+            if home.is_empty() {
+                home = p
+                known = at
+            }
+        }
+        let made = std.path.join(room, "out")
+        let r: Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir_mode(made, 448u32)? }
+        if r.is_err() {
+            return .Err("no folder could be made in $room")
+        }
+        args.push("--out")
+        args.push(std.path.join(made, bleedner.text.leaf(out)))
+    }
+    let hide: Vec<str> = if name == "render" { g.names("hide")? } else { Vec.new() }
+    let text = script.clone()
+    for x in hide {
+        if !known.is_empty() && !among_parts(s.files[s.known(known)].parts, x) {
+            return .Err("hide: no part is named '$x'")
+        }
+        text.push("\ndel(\"$x\")")
+    }
+    if name == "render" && g.camera()? is .Some(c) {
+        text.push("\n$c")
+    }
     put(from, text)?
-    args.push(from)
-    let (said, well) = s.run(args, seconds, room)
-    said.push(notes)
-    let a = Answer { text: said, bad: !well, image: Vec.new() }
-    if name == "render" && well {
+    for a in ["--place", home, "--within", s.dir.clone(), from.clone()] {
+        args.push(a.clone())
+    }
+    let said = s.run(args, if good || name == "export" { LONG } else { QUICK })
+    if said.late {
+        said.lines.push("error: ${slower(name, good)}")
+    }
+    let r = read_report(said.lines, room, gpu)
+    let budget = wanted ?? 0
+    let before: Vec<str> = Vec.new()
+    let apart = ""
+    if !known.is_empty() {
+        let i = s.known(known)
+        if budget > 0 {
+            s.files[i].budget = budget
+        } else {
+            budget = s.files[i].budget
+        }
+        before = s.files[i].parts.clone()
+        apart = s.files[i].apart.clone()
+        if hide.is_empty() {
+            s.files[i].apart = r.in_pieces()
+        }
+    }
+    let lines = r.heading(if name == "check" { "" } else { apart })
+    if !said.well {
+        if name == "edit" {
+            notes.push("it has errors: mend them with edits\n")
+        } else if name == "export" {
+            notes.push("nothing was exported\n")
+        }
+        if name == "render" && script.contains("use(") && r.errors.any(|e| e.contains("nothing to render")) {
+            lines.push("use() brings names and no parts: write a = NAME for each part to show, or render that file itself with focus, only or hide")
+        }
+        for l in r.rest {
+            lines.push(l.clone())
+        }
+        return .Ok(Answer { text: "$notes${text_of(lines)}", bad: true, image: Vec.new() })
+    }
+    let parts: Vec<str> = Vec.new()
+    for l in r.parts {
+        parts.push(with_tris(l, r.tally))
+    }
+    if name == "export" {
+        let files = deliver(s, std.path.join(room, "out"), std.path.parent_in(std.path.host_flavor(), out) catch { std.NotFound => s.dir.clone() })?
+        let tris: u64 = 0
+        let boxes: u64 = 0
+        let each: Vec<(u64, str)> = Vec.new()
+        for p in r.pieces {
+            tris += p.tris
+            boxes += p.boxes
+            each.push((p.tris, p.name.clone()))
+        }
+        if !roblox {
+            tris = r.tris
+            each = r.tally.clone()
+        }
+        let size = in_studs(r.parts, r.pieces)
+        let blocked = filled(r.parts, r.pieces)
+        if !blocked.is_empty() {
+            lines.push(blocked)
+        }
+        lines.push("wrote ${std.text.join(files, " and ")}: ${many(r.count, "part")}, $tris triangles${against(tris, budget)}${if !roblox { "" } else if boxes == 1 { ", 1 collision box" } else { ", $boxes collision boxes" }}${if size.is_empty() { "" } else { ", $size" }}")
+        if each.len() > 1 {
+            lines.push("most triangles: ${largest(each, 6)}")
+        }
+        if roblox && wanted.is_none() && budget > 0 && tris > budget {
+            lines.push("nothing was simplified: give budget to export as well")
+        }
+        if r.fewer.len() == 1 {
+            lines.push(r.fewer[0].0.clone())
+        } else if r.fewer.len() > 1 {
+            let all: Vec<str> = Vec.new()
+            for f in r.fewer {
+                all.push(f.1.clone())
+            }
+            lines.push("simplified for the budget: ${std.text.join(all, ", ")}")
+        }
+    } else {
+        lines.push(if hide.is_empty() { "OK, ${many(r.count, "part")}, ${r.tris} triangles${against(r.tris, budget)}" } else { "OK, without ${std.text.join(hide, ", ")}" })
+        if budget > 0 && r.tris > budget && name != "render" {
+            lines.push("most triangles: ${largest(r.tally, 6)}")
+        }
+    }
+    let told_already = name == "export" && !before.is_empty() || !hide.is_empty()
+    if !told_already {
+        for l in news(before, parts, name == "check" || known.is_empty()) {
+            lines.push(l.clone())
+        }
+    }
+    if !r.renamed.is_empty() {
+        lines.push("other names in the file: ${std.text.join(r.renamed, ", ")}")
+    }
+    for l in r.rest {
+        lines.push(l.clone())
+    }
+    if roblox {
+        let leaf = bleedner.text.leaf(out)
+        lines.push("in Studio: import $leaf, then paste ${leaf[0..leaf.len() - 4]}.luau into the command bar")
+    }
+    if !known.is_empty() && !told_already {
+        let i = s.known(known)
+        s.files[i].parts = parts
+    }
+    if !sides.is_empty() {
+        let made = std.path.join(std.path.join(room, "out"), bleedner.text.leaf(out))
+        let look: Vec<str> = ["render", "--fast", "--frames", "1", "--size", if sides.len() > 1 { "512x384" } else { "768x576" }, if sides.len() > 1 { "--views" } else { "--view" }, std.text.join(sides, ","), "--out", picture.clone(), if ends(out, [".glb", ".obj", ".stl", ".3mf", ".ply", ".off"]) { made } else { from }]
+        drawn = s.run(look, QUICK).well
+        if !drawn {
+            lines.push("the file is written, but there is no picture of it: use render")
+        }
+    }
+    let a = Answer { text: "$notes${text_of(lines)}", bad: false, image: Vec.new() }
+    if drawn {
         let r: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(picture)? }
-        let .Ok(png) = r else { return .Err("there is no picture") }
+        let .Ok(png) = r else { return .Err("${a.text}there is no picture") }
         if !keep_at.is_empty() {
             let w: Result<(), std.sys.IoError> = try { std.sys.Fs.write(keep_at, png.clone())? }
             if w.is_err() {
                 return .Err("the picture could not be kept in the folder")
             }
-            a.text.push(bleedner.text.cat3("kept the picture as ", keep ?? "", "\n"))
+            a.text.push("kept the picture as ${keep ?? ""}\n")
         }
         a.image = png
     }
     .Ok(a)
 }
 
+fn done(r: Result<(), std.sys.IoError>) -> bool { r.is_ok() }
+
+fn deliver(s: Server, made: str, to: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(made)? }
+    let .Ok(all) = listed else { return .Err("the export left no files") }
+    if all.is_empty() {
+        return .Err("the export left no files")
+    }
+    let names: Vec<str> = Vec.new()
+    let ways: Vec<(str, str, str)> = Vec.new()
+    let wrong = ""
+    for e in all {
+        let at = s.place(std.path.join(to, e.name))?
+        let there: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(at)? }
+        if there is .Ok(st) && st.kind is .Dir {
+            return .Err("'${e.name}' is a folder, so nothing was exported")
+        }
+        let (process, number) = std.sys.Fs.temp_seed(e.name)
+        let spare = std.path.join(to, ".${e.name}.$process-$number")
+        ways.push((at, "$spare.new", "$spare.old"))
+        names.push(e.name.clone())
+    }
+    for i in 0..ways.len() {
+        let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write(ways[i].1, std.sys.Fs.read(std.path.join(made, names[i]))?)? }
+        if r.is_err() && wrong.is_empty() {
+            wrong = names[i].clone()
+        }
+    }
+    let set: u64 = 0
+    while wrong.is_empty() && set < ways.len() {
+        let w = ways[set]
+        let had: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(w.0)? }
+        if had.is_ok() && !done(try std.sys.Fs.rename(w.0, w.2)) {
+            wrong = names[set].clone()
+        } else if done(try std.sys.Fs.rename(w.1, w.0)) {
+            set += 1
+        } else {
+            wrong = names[set].clone()
+            let _ = done(try std.sys.Fs.rename(w.2, w.0))
+        }
+    }
+    if !wrong.is_empty() {
+        for i in 0..set {
+            if !done(try std.sys.Fs.rename(ways[i].2, ways[i].0)) {
+                let _ = done(try std.sys.Fs.remove(ways[i].0))
+            }
+        }
+    }
+    for w in ways {
+        let _ = done(try std.sys.Fs.remove(w.1))
+        let _ = done(try std.sys.Fs.remove(w.2))
+    }
+    if wrong.is_empty() { .Ok(names) } else { .Err("'$wrong' could not be written, so the files of an older export are as they were") }
+}
+
 /// The sides in `v`, a list of texts or one text with commas.
 fn views_of(v: str) -> Result<Vec<str>, str> {
     let out: Vec<str> = Vec.new()
-    // No name of a side has a comma or a bracket, so the list needs no more care than this.
     let all: Vec<str> = Vec.new()
-    if v.starts_with("[") && v.ends_with("]") {
-        let inner = v[1..v.len() - 1].clone()
-        for x in inner.split(",") {
-            all.push(as_text(x.trim()) ?? "")
+    if items_of(v) is .Some(list) {
+        for x in list {
+            all.push(as_text(x) ?? "")
         }
     } else {
-        let inner = as_text(v) ?? ""
-        for x in inner.split(",") {
+        for x in (as_text(v) ?? "").split(",") {
             all.push(x.trim().clone())
         }
     }
     for w in all {
-        if out.contains(w) || !bleedner.text.among(w, "iso front back left right top") {
+        if out.contains(w) || w.contains(" ") || !bleedner.text.among(w, "iso front back left right top") {
             return .Err("views must be some of iso, front, back, left, right and top, each once, as in [\"front\", \"right\", \"back\", \"iso\"]")
         }
         out.push(w.clone())
@@ -675,7 +1667,7 @@ pub fn run(args: Vec<str>, version: str) -> u8 needs { std.sys.Env, std.sys.Fs, 
         return 1u8
     }
     std.sys.Process.ignore_sigpipe()
-    let s = Server { dir: real, program: here, version: version.clone(), older: false }
+    let s = Server { dir: real, program: here, version: version.clone(), older: false, files: Vec.new() }
     let lines = Lines { got: std.bytes.Bytes.new(), looked: 0, skip: false }
     loop {
         let reply: Option<str> = .None

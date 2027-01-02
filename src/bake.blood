@@ -612,7 +612,7 @@ fn Job.new(sc: bleedner.lang.Scene, move m: bleedner.mesh.Mesh, n: u64, own: boo
     let mt = m.mat.view()
     let k = mt.sk
     let photo = mt.ti != [0u8; 6]
-    let glows = mt.emissive.max_comp() * mt.emission_strength > 0.0 && (mt.lit > 0.0 || k == bleedner.mesh.SH_WINDOWS || k == bleedner.mesh.SH_CRACKS || photo || mt.has_over())
+    let glows = mt.emissive.max_comp() * mt.emission_strength > 0.0 && (mt.lit > 0.0 || k == bleedner.mesh.SH_WINDOWS || k == bleedner.mesh.SH_CRACKS || k == bleedner.mesh.SH_PAPER || photo || mt.has_over())
     let sharp = photo || !(k == 0u8 || k == bleedner.mesh.SH_NOISE || k == bleedner.mesh.SH_MARBLE || k == bleedner.mesh.SH_GRADIENT || k == bleedner.mesh.SH_WAVE || k == bleedner.mesh.SH_ALPINE || k == bleedner.mesh.SH_RIPPLE)
     let fl = flats(m, skin, n)
     let lists: Vec<Vec<u32>> = Vec.with_capacity(n)
@@ -632,7 +632,7 @@ fn Job.new(sc: bleedner.lang.Scene, move m: bleedner.mesh.Mesh, n: u64, own: boo
         }
         t += 1
     }
-    Job { mesh: m, skin, flats: fl, lists, n, glows, sharp, wide: if k == bleedner.mesh.SH_WOOD { 1.0 } else if mt.aniso > 0.0 && mt.grooves > 0.0 && k == 0u8 { 1.5 } else if k == bleedner.mesh.SH_BRICK { 3.0 } else { 6.0 }, own, still: false }
+    Job { mesh: m, skin, flats: fl, lists, n, glows, sharp, wide: if k == bleedner.mesh.SH_WOOD { 1.0 } else if mt.aniso > 0.0 && mt.grooves > 0.0 && k == 0u8 { 1.5 } else if k == bleedner.mesh.SH_BRICK || k >= bleedner.mesh.SH_FLOORTILES { 3.0 } else { 6.0 }, own, still: false }
 }
 
 /// The part `d` with UVs that suit its picture, and as few pixels as its pattern needs, or if `exact` as many as it says.

@@ -117,12 +117,44 @@ pub fn lay(ps: Vec<bleedner.math.V3>, mid: bleedner.math.V3, half: bleedner.math
     if about(ps, mid) is .Some(t) {
         let low = upright(half, t.axis).z
         return if t.ball {
-            bleedner.mesh.Lay { kind: bleedner.mesh.LAY_BALL, axis: t.axis, a: t.radius, b: t.off, low, mid: bleedner.math.V3.zero() }
+            bleedner.mesh.Lay { kind: bleedner.mesh.LAY_BALL, axis: t.axis, a: t.radius, b: t.off, low, mid: bleedner.math.V3.zero(), free: false }
         } else {
-            bleedner.mesh.Lay { kind: bleedner.mesh.LAY_TURNED, axis: t.axis, a: t.radius, b: t.lean, low, mid: bleedner.math.V3.zero() }
+            bleedner.mesh.Lay { kind: bleedner.mesh.LAY_TURNED, axis: t.axis, a: t.radius, b: t.lean, low, mid: bleedner.math.V3.zero(), free: false }
         }
     }
-    bleedner.mesh.Lay { kind: bleedner.mesh.LAY_BOX, axis: 0u8, a: half.x, b: half.y, low: half.z, mid: bleedner.math.V3.zero() }
+    bleedner.mesh.Lay { kind: bleedner.mesh.LAY_BOX, axis: 0u8, a: half.x, b: half.y, low: half.z, mid: bleedner.math.V3.zero(), free: is_free(ps) }
+}
+
+/// Whether less than half of it lies in the eight largest of the ways that its faces look.
+fn is_free(ps: Vec<bleedner.math.V3>) -> bool {
+    let ways: Vec<(bleedner.math.V3, f64)> = Vec.new()
+    let all: f64 = 0.0
+    let i = 0u64
+    while i + 2 < ps.len() {
+        let x = ps[i + 1].sub(ps[i]).cross(ps[i + 2].sub(ps[i]))
+        i += 3
+        let big = x.len()
+        if big <= 1e-300 {
+            continue
+        }
+        all += big
+        let n = x.mul(1.0 / big)
+        let k = 0u64
+        while k < ways.len() && ways[k].0.dot(n) < 0.998 {
+            k += 1
+        }
+        if k < ways.len() {
+            ways[k].1 += big
+        } else if k < 64 {
+            ways.push((n, big))
+        }
+    }
+    ways.sort_by { a, b => b.1.cmp(a.1) }
+    let some: f64 = 0.0
+    for k in 0..ways.len() {
+        some += if k < 8 { ways[k].1 } else { 0.0 }
+    }
+    some < all * 0.5
 }
 
 /// UVs as `More::uv` has them that take a picture `tile` wide round m, if it is round.

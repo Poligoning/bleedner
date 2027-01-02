@@ -1,0 +1,1118 @@
+namespace bleedner.sync
+
+pub const PORT: u64 = 34873
+
+priv const LONGEST: u64 = 8192
+priv const GUESTS: u64 = 16
+priv const TO_ASK: f64 = 5000.0
+priv const TO_TAKE: f64 = 15000.0
+priv const TO_LEAVE: f64 = 1000.0
+priv const GONE: f64 = 1000.0
+priv const TURN: u64 = 30_000_000
+priv const DOOR: u64 = 9223372036854775808
+
+priv const USE: str = "bleedner sync takes one script, for example: bleedner sync chair.pipe"
+
+enum Phase { Asks, Takes, Leaves }
+
+struct Guest {
+    raw: i32,
+    phase: Phase,
+    asked: std.bytes.Bytes,
+    head: std.bytes.Bytes,
+    body: u64,
+    at: u64,
+    until: f64,
+}
+
+struct Body {
+    id: u64,
+    from: u64,
+    bytes: std.bytes.Bytes,
+}
+
+struct Order { fresh: bool }
+
+struct Done {
+    made: Option<std.bytes.Bytes>,
+    line: str,
+    notes: Vec<str>,
+    wrong: str,
+    files: Vec<str>,
+    when: Vec<i64>,
+    kits: Vec<str>,
+}
+
+struct Served {
+    path: str,
+    name: str,
+    port: u64,
+    session: str,
+    id: str,
+    rev: u64,
+    wrong: str,
+    busy: bool,
+    bodies: Vec<Body>,
+    made: u64,
+    guests: Vec<Guest>,
+    files: Vec<str>,
+    when: Vec<i64>,
+    fresh: Vec<i64>,
+    next: f64,
+    want: bool,
+}
+
+enum Ask {
+    State,
+    Model { rev: Option<u64> },
+    No { code: u64, why: str },
+}
+
+fn close_raw(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+fn number(mut b: std.bytes.Bytes, x: f64, unit: u64) {
+    let n = (x.abs() * unit.to_f64()).round().to_u64()
+    if x < 0.0 && n > 0 {
+        b.push_byte(45u8)
+    }
+    b.push_u64(n / unit)
+    let rest = n % unit
+    if rest > 0 {
+        b.push_byte(46u8)
+        let u = unit
+        while rest > 0 {
+            u = u / 10
+            b.push_byte(48u8 + (rest / u).to_u8())
+            rest = rest % u
+        }
+    }
+}
+
+priv const FINE: u64 = 100000
+priv const PLAIN: u64 = 10000
+
+fn three(mut b: std.bytes.Bytes, p: bleedner.math.V3, unit: u64) {
+    number(mut b, p.x, unit)
+    b.push_byte(44u8)
+    number(mut b, p.y, unit)
+    b.push_byte(44u8)
+    number(mut b, p.z, unit)
+}
+
+fn spot(mut b: std.bytes.Bytes, key: str, p: bleedner.math.V3) {
+    b.push_str(",\"")
+    b.push_str(key)
+    b.push_str("\":[")
+    three(mut b, p, PLAIN)
+    b.push_byte(93u8)
+}
+
+fn text(mut b: std.bytes.Bytes, s: str) {
+    b.push_str(bleedner.text.cat2("", bleedner.text.quoted(s, true)))
+}
+
+fn field(mut b: std.bytes.Bytes, key: str, s: str) {
+    b.push_str(",\"")
+    b.push_str(key)
+    b.push_str("\":")
+    text(mut b, s)
+}
+
+fn amount(mut b: std.bytes.Bytes, key: str, x: f64, unit: u64) {
+    b.push_str(",\"")
+    b.push_str(key)
+    b.push_str("\":")
+    number(mut b, x, unit)
+}
+
+struct Shape {
+    lo: bleedner.math.V3,
+    hi: bleedner.math.V3,
+    count: u64,
+    key: (u64, u64),
+    text: std.bytes.Bytes,
+}
+
+fn Shape.of(p: bleedner.roblox.Piece) -> Shape {
+    let (lo, hi) = p.box
+    let mid = lo.lerp(hi, 0.5)
+    let key = bleedner.roblox.mesh_key(p.v, lo, [0u64; 10])
+    let b = std.bytes.Bytes.with_capacity(p.v.pos.len() * 48 + p.v.idx.len() * 6 + 64)
+    b.push_str(",\"vertices\":[")
+    for i in 0..p.v.pos.len() {
+        if i > 0 { b.push_byte(44u8) }
+        three(mut b, p.v.pos[i].sub(mid), FINE)
+    }
+    b.push_str("],\"normals\":[")
+    for i in 0..p.v.nrm.len() {
+        if i > 0 { b.push_byte(44u8) }
+        three(mut b, p.v.nrm[i], PLAIN)
+    }
+    if !p.v.uv.is_empty() {
+        b.push_str("],\"uvs\":[")
+        for i in 0..p.v.uv.len() {
+            if i > 0 { b.push_byte(44u8) }
+            number(mut b, p.v.uv[i].x, FINE)
+            b.push_byte(44u8)
+            number(mut b, 1.0 - p.v.uv[i].y, FINE)
+        }
+    }
+    b.push_str("],\"indices\":[")
+    for i in 0..p.v.idx.len() {
+        if i > 0 { b.push_byte(44u8) }
+        b.push_u64(p.v.idx[i].to_u64())
+    }
+    b.push_str("]}")
+    Shape { lo, hi, count: p.count, key, text: b }
+}
+
+/// The most pixels a side of a picture that goes to Studio: it is there to look at, and the export has all of them.
+priv const SIDE: u64 = 512
+
+/// The parts as they wear their baked patterns, the sheet of each, and the sheets as JSON.
+struct Dressed {
+    worn: Vec<bleedner.bake.Worn>,
+    known: Vec<[u64; 4]>,
+    /// The picture of each part, counted from 0, or NONE.
+    on: Vec<u64>,
+    text: std.bytes.Bytes,
+}
+
+/// The colours of `im` in few enough pixels, as one picture of the JSON.
+fn picture(im: bleedner.mesh.Img, mut b: std.bytes.Bytes) {
+    let k = 1u64
+    while std.num.max(im.w, im.h) > SIDE * k {
+        k *= 2
+    }
+    let (w, h) = (std.num.max(im.w / k, 1), std.num.max(im.h / k, 1))
+    // Of a large one four pixels speak for each block.
+    let (step, n) = if k == 1 { (1u64, 1u64) } else { (k / 2, 2u64) }
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let sum = bleedner.math.V3.zero()
+            for j in 0..n {
+                for i in 0..n {
+                    let (a, c) = (std.num.min(x * k + i * step, im.w - 1), std.num.min(y * k + j * step, im.h - 1))
+                    sum = sum.add(im.at_in(c * im.w + a))
+                }
+            }
+            let c = sum.mul(1.0 / (n * n).to_f64())
+            px.push(bleedner.export.level(c.x, true))
+            px.push(bleedner.export.level(c.y, true))
+            px.push(bleedner.export.level(c.z, true))
+            px.push(255u8)
+        }
+    }
+    let digest = std.crypto.sha256(px)
+    b.push_str("{\"key\":\"")
+    for i in 0..16 {
+        b.push_hex(digest[i].to_u64(), 2, .Lower)
+    }
+    b.push_str("\",\"width\":")
+    b.push_u64(w)
+    b.push_str(",\"height\":")
+    b.push_u64(h)
+    b.push_str(",\"rgba\":\"")
+    b.push_str(std.enc.base64_str(px, .Standard))
+    b.push_str("\"}")
+}
+
+/// Bakes the patterns as the export does, with the pictures it has kept, and takes along photos that lie on UVs.
+fn dressed(sc: bleedner.lang.Scene, chosen: Vec<u64>, want: bleedner.roblox.Want, kept: bleedner.keep.Place) -> Dressed needs { std.tasks.Tasks, std.sys.Fs } {
+    let d = Dressed { worn: Vec.new(), known: Vec.new(), on: bleedner.math.filled(chosen.len(), bleedner.bake.NONE), text: std.bytes.Bytes.new() }
+    let plain = true
+    for i in chosen {
+        plain = plain && !bleedner.bake.patterned(sc, sc.parts[i].1.mat.view())
+    }
+    let count = 0u64
+    if !plain {
+        let none: Vec<Vec<bleedner.rig.Share>> = Vec.new()
+        let (made, _, _) = bleedner.roblox.prepared(sc, chosen, want, false, mut none)
+        let (worn, sheets) = bleedner.bake.bake_all(sc, made, false, kept)
+        let at: Vec<u64> = Vec.new()
+        for s in sheets {
+            let im = bleedner.mesh.Img.default()
+            let has = !s.color.is_empty() && bleedner.uv.decode_png(s.color, true, mut im)
+            at.push(if has { count } else { bleedner.bake.NONE })
+            d.known.push([if has { count } else { bleedner.bake.NONE }, bleedner.bake.NONE, bleedner.bake.NONE, bleedner.bake.NONE])
+            if has {
+                if count > 0 { d.text.push_byte(44u8) }
+                picture(im, mut d.text)
+                count += 1
+            }
+        }
+        for j in 0..chosen.len() {
+            if worn[j].sheet != bleedner.bake.NONE {
+                d.on[j] = at[worn[j].sheet]
+            }
+        }
+        d.worn = worn
+    }
+    let photos: Map<u64, u64> = Map.new()
+    for j in 0..chosen.len() {
+        let mt = sc.parts[chosen[j]].1.mat.view()
+        let ti = mt.ti[0].to_u64()
+        if d.on[j] != bleedner.bake.NONE || ti == 0 || ti > sc.images.len() || !mt.own_sheet() {
+            continue
+        }
+        let im: view bleedner.mesh.Img = sc.images[ti - 1]
+        if im.w == 0 || im.h == 0 {
+            continue
+        }
+        d.on[j] = if photos.lookup(ti) is .Some(n) { n } else {
+            if count > 0 { d.text.push_byte(44u8) }
+            picture(im, mut d.text)
+            photos.insert(ti, count)
+            count += 1
+            count - 1
+        }
+    }
+    d
+}
+
+fn shapes(sc: bleedner.lang.Scene, chosen: Vec<u64>, groups: Map<str, str>, want: bleedner.roblox.Want, k: f64, look: Dressed) -> Vec<Vec<Shape>> needs { std.tasks.Tasks } {
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let ready = std.tasks.run_workers(std.num.max(1, std.num.min(std.tasks.Tasks.width(), chosen.len()))) { r: u64 =>
+        let some: Vec<(u64, Vec<Shape>)> = Vec.new()
+        let origins: Map<str, bleedner.math.V3> = Map.new()
+        loop {
+            let j = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if j >= chosen.len() {
+                break
+            }
+            let i = chosen[j]
+            if sc.parts[i].1.faces.is_empty() {
+                continue
+            }
+            let (_, pivot) = bleedner.roblox.pivots(sc, i, groups.lookup(sc.parts[i].0) ?? "", mut origins)
+            let sheets = bleedner.roblox.Sheets.none()
+            sheets.made[0] = 0
+            let cut = if !look.worn.is_empty() && look.worn[j].sheet != bleedner.bake.NONE && look.on[j] != bleedner.bake.NONE {
+                bleedner.roblox.cut_one(bleedner.roblox.Sheets.none(), pivot, look.worn[j].mesh, look.worn, look.known, j, k, false, [])
+            } else if want.simple && sc.parts[i].1.tri_mesh().1.len() > bleedner.roblox.MOST {
+                let m = sc.parts[i].1.clone()
+                let from: Vec<u32> = Vec.new()
+                let _ = bleedner.decimate.decimate(mut m, std.f64.NAN, bleedner.roblox.MOST.to_f64(), mut from)
+                bleedner.roblox.cut_one(sheets, pivot, m, [], [], j, k, true, [])
+            } else {
+                bleedner.roblox.cut_one(sheets, pivot, sc.parts[i].1, [], [], j, k, true, [])
+            }
+            let out: Vec<Shape> = Vec.new()
+            for p in cut.ps {
+                out.push(Shape.of(p))
+            }
+            some.push((j, out))
+        }
+        some
+    }
+    let out: Vec<Vec<Shape>> = Vec.new()
+    while out.len() < chosen.len() {
+        out.push(Vec.new())
+    }
+    for part in move ready {
+        for item in move part {
+            let (j, s) = item
+            out[j] = s
+        }
+    }
+    out
+}
+
+fn put_box(mut b: std.bytes.Bytes, block: bleedner.collide.Block, k: f64) {
+    let ax = [bleedner.export.yup(block.axes[0]), bleedner.export.yup(block.axes[1]), bleedner.export.yup(block.axes[2])]
+    let size = bleedner.math.V3.zero()
+    let level = true
+    for i in 0..3 {
+        let v = bleedner.math.v3(ax[i].x.abs(), ax[i].y.abs(), ax[i].z.abs())
+        level = level && v.max_comp() > 0.9999999
+        size = size.add(v.mul(block.half.axis(i) * 2.0 * k))
+    }
+    b.push_str("{\"at\":[")
+    three(mut b, bleedner.export.yup(block.center.mul(k)), PLAIN)
+    b.push_byte(93u8)
+    spot(mut b, "size", if level { size } else { block.half.mul(2.0 * k) })
+    if !level {
+        b.push_str(",\"right\":[")
+        three(mut b, ax[0], FINE)
+        b.push_str("],\"up\":[")
+        three(mut b, ax[1], FINE)
+        b.push_byte(93u8)
+    }
+    b.push_byte(125u8)
+}
+
+fn plain(note: str) -> str {
+    if note.starts_with("roblox: ") { note[8..note.len()].clone() } else { note.clone() }
+}
+
+struct Made {
+    bytes: std.bytes.Bytes,
+    line: str,
+    notes: Vec<str>,
+}
+
+fn make(name: str, o: bleedner.cli.Opts, mut m: bleedner.view.Model) -> Result<Made, str> needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs } {
+    let want = o.roblox
+    let k = 1.0 / bleedner.view.stud(m.it.scene, o)
+    let seen = bleedner.roblox.shown(m.it.scene, o.scene)
+    let chosen = bleedner.cli.coats(mut m.it.scene, seen, std.perf.now_ns(), mut bleedner.lang.Held.new(), mut m.it.assets)?
+    let sc: view bleedner.lang.Scene = m.it.scene
+    let notes: Vec<str> = Vec.new()
+    let taken: Set<str> = Set.new()
+    let names: Vec<str> = Vec.new()
+    for i in chosen {
+        let n = bleedner.roblox.free(bleedner.roblox.clean(sc.parts[i].0), taken)
+        let _ = taken.insert(bleedner.text.lower(n))
+        names.push(n)
+    }
+    let groups = bleedner.roblox.groups_of(sc)
+    let wear = dressed(sc, chosen, want, o.kept)
+    let all = shapes(sc, chosen, groups, want, k, wear)
+    let boxed = bleedner.roblox.boxes(sc, chosen, want, k)
+    let meshes = std.bytes.Bytes.new()
+    let parts = std.bytes.Bytes.new()
+    let grouped = std.bytes.Bytes.new()
+    let lit = std.bytes.Bytes.new()
+    let kinds: Map<(u64, u64), u64> = Map.new()
+    let named: Set<str> = Set.new()
+    let first_of: Vec<(str, bool)> = Vec.new()
+    let origins: Map<str, bleedner.math.V3> = Map.new()
+    let lo = bleedner.math.V3.splat(1e300)
+    let hi = bleedner.math.V3.splat(-1e300)
+    let count = 0u64
+    let triangles = 0u64
+    let patterned = false
+    let bent = false
+    for j in 0..chosen.len() {
+        let i = chosen[j]
+        let ps: view Vec<Shape> = all[j]
+        first_of.push(("", ps.len() == 1))
+        let mesh: view bleedner.mesh.Mesh = sc.parts[i].1
+        if ps.is_empty() {
+            notes.push(bleedner.text.cat2(names[j].clone(), " is empty and left out"))
+            continue
+        }
+        let mt = mesh.mat.view()
+        patterned = patterned || mt.sk > 0 || mt.ti != [0u8; 6]
+        bent = bent || mt.bound()
+        let g = groups.lookup(sc.parts[i].0) ?? ""
+        let (_, pivot) = bleedner.roblox.pivots(sc, i, g, mut origins)
+        let pv = bleedner.export.yup(pivot.mul(k))
+        let (a, z) = mesh.bbox()
+        let wrong: Vec<str> = Vec.new()
+        bleedner.roblox.check(names[j], mesh, z.sub(a).mul(k), mut wrong)
+        for w in wrong {
+            notes.push(plain(w))
+        }
+        let path = if g.is_empty() { "" } else { bleedner.roblox.clean_path(g) }
+        let raw = g.clone()
+        while !raw.is_empty() {
+            let p = bleedner.roblox.clean_path(raw)
+            if named.insert(bleedner.text.st(p)) {
+                if grouped.len() > 0 { grouped.push_byte(44u8) }
+                grouped.push_str("{\"path\":")
+                text(mut grouped, p)
+                spot(mut grouped, "pivot", bleedner.export.yup(bleedner.roblox.origin_in(sc, raw, mut origins).mul(k)))
+                grouped.push_byte(125u8)
+            }
+            raw = bleedner.roblox.above(raw)
+        }
+        let look = bleedner.roblox.Look.of(mt)
+        let total = 0u64
+        for q in 0..ps.len() {
+            let s: view Shape = ps[q]
+            total += s.count
+            let pn = names[j].clone()
+            if ps.len() > 1 {
+                pn = bleedner.roblox.free(bleedner.text.cat3(pn, "_", q + 1), taken)
+                let _ = taken.insert(bleedner.text.lower(pn))
+            }
+            if q == 0 {
+                first_of[j].0 = pn.clone()
+            }
+            if s.count > bleedner.roblox.MOST {
+                notes.push(bleedner.text.cat4(pn.clone(), " still has ", s.count, " triangles, over Roblox's 20000, and is not shown: add --roblox-decimate or build it with fewer segments"))
+                continue
+            }
+            let at = if kinds.lookup(s.key) is .Some(n) { n } else {
+                let n = kinds.len()
+                kinds.insert(s.key, n)
+                if n > 0 { meshes.push_byte(44u8) }
+                meshes.push_str("{\"key\":\"")
+                meshes.push_hex(s.key.0, 16, .Lower)
+                meshes.push_hex(s.key.1, 16, .Lower)
+                meshes.push_str("\",\"triangles\":")
+                meshes.push_u64(s.count)
+                meshes.push_bytes(s.text)
+                n
+            }
+            let from = pv.add(s.lo)
+            let to = pv.add(s.hi)
+            lo = lo.min(from)
+            hi = hi.max(to)
+            if count > 0 { parts.push_byte(44u8) }
+            count += 1
+            parts.push_str("{\"name\":")
+            text(mut parts, pn)
+            field(mut parts, "group", path)
+            parts.push_str(",\"mesh\":")
+            parts.push_u64(at)
+            spot(mut parts, "position", from.lerp(to, 0.5))
+            spot(mut parts, "size", s.hi.sub(s.lo))
+            spot(mut parts, "pivot", pv)
+            field(mut parts, "color", bleedner.roblox.hex(look.color))
+            field(mut parts, "material", look.material)
+            amount(mut parts, "transparency", look.clear, 1000)
+            amount(mut parts, "reflectance", look.shine, 1000)
+            if wear.on[j] != bleedner.bake.NONE {
+                parts.push_str(",\"picture\":")
+                parts.push_u64(wear.on[j])
+            }
+            parts.push_str(if mt.thin && bleedner.mesh.is_open(mesh) { ",\"double\":true" } else { ",\"double\":false" })
+            parts.push_str(",\"boxes\":[")
+            if q == 0 && want.most > 0 {
+                let (n, by) = boxed.kind[j]
+                for e in 0..boxed.all[n].0.len() {
+                    if e > 0 { parts.push_byte(44u8) }
+                    put_box(mut parts, boxed.all[n].0[e].moved(by), k)
+                }
+            }
+            parts.push_str("]}")
+        }
+        triangles += total
+        if ps.len() > 1 {
+            notes.push(bleedner.text.cat6(names[j].clone(), " has ", total, " triangles, over Roblox's 20000, and is shown as ", ps.len(), " parts"))
+        }
+    }
+    if want.lights {
+        let (some, _, away) = bleedner.roblox.lamps(sc, chosen, k)
+        for l in some {
+            let (part, only) = first_of[l.part]
+            if part.is_empty() {
+                continue
+            }
+            if lit.len() > 0 { lit.push_byte(44u8) }
+            lit.push_str("{\"part\":")
+            text(mut lit, part)
+            field(mut lit, "kind", if l.kind == 0 { "PointLight" } else if l.kind == 1 || !only { "SpotLight" } else { "SurfaceLight" })
+            spot(mut lit, "position", bleedner.export.yup(l.at.mul(k)))
+            spot(mut lit, "direction", bleedner.export.yup(l.dir))
+            field(mut lit, "color", bleedner.roblox.hex(l.color))
+            amount(mut lit, "brightness", l.bright, 100)
+            amount(mut lit, "range", l.range(), 10)
+            amount(mut lit, "angle", l.angle, 10)
+            lit.push_byte(125u8)
+        }
+        if away > 0 {
+            notes.push(bleedner.text.cat2(away, " light()s are at no lamp and stay out: put a part that glows there, or light the place in Studio"))
+        }
+    }
+    if patterned {
+        notes.push("Patterns and pictures show their colours here, a little coarser. Relief, shine and glow in places come with bleedner eval --roblox")
+    }
+    if bent || !sc.clips.is_empty() {
+        notes.push("Skeletons and motion stay out: the parts stand as in the first frame")
+    }
+    let base = bleedner.math.V3.zero()
+    let pad = hi.sub(lo).max_comp() * 0.05
+    if lo.max_comp() > pad || hi.neg().max_comp() > pad {
+        base = lo.lerp(hi, 0.5)
+        base = bleedner.math.v3(base.x, lo.y, base.z)
+    }
+    if count == 0 {
+        return .Err("nothing to show: the script makes no part, or only empty ones (names that start with _ are not parts)")
+    }
+    let b = std.bytes.Bytes.with_capacity(meshes.len() + parts.len() + wear.text.len() + 1024)
+    b.push_str("\"name\":")
+    text(mut b, name)
+    spot(mut b, "pivot", base)
+    b.push_str(",\"notes\":[")
+    for n in 0..notes.len() {
+        if n > 0 { b.push_byte(44u8) }
+        text(mut b, notes[n])
+    }
+    b.push_str("],\"groups\":[")
+    b.push_bytes(grouped)
+    b.push_str("],\"lights\":[")
+    b.push_bytes(lit)
+    b.push_str("],\"parts\":[")
+    b.push_bytes(parts)
+    b.push_str("],\"meshes\":[")
+    b.push_bytes(meshes)
+    b.push_str("],\"pictures\":[")
+    b.push_bytes(wear.text)
+    b.push_str("]}")
+    for w in sc.warn {
+        notes.push(bleedner.text.cat2("warning: ", w.clone()))
+    }
+    .Ok(Made { bytes: b, line: "$count parts, $triangles triangles", notes })
+}
+
+fn work(path: str, name: str, o: bleedner.cli.Opts, orders: std.sync.Channel<Order>, done: std.sync.Channel<Done>) needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let assets: Vec<bleedner.read.Loaded> = Vec.new()
+    loop {
+        let got: Option<Order> = try { .Some(orders.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+        let .Some(q) = got else { return }
+        let t = bleedner.view.ms()
+        if q.fresh {
+            assets.clear()
+        }
+        let src = ""
+        let d = Done { made: .None, line: "", notes: Vec.new(), wrong: "", files: Vec.new(), when: Vec.new(), kits: Vec.new() }
+        match bleedner.view.load(path, o, mut assets, mut d.kits, mut src) {
+            .Ok(m) => {
+                let m = move m
+                d.files = bleedner.view.files_of(path, m)
+                d.when = bleedner.view.stamps(d.files)
+                match make(name, o, mut m) {
+                    .Ok(x) => {
+                        let x = move x
+                        d.line = "${x.line}, ${(bleedner.view.ms() - t).to_u64()} ms"
+                        d.notes = std.mem.take(mut x.notes)
+                        d.made = .Some(std.mem.take(mut x.bytes))
+                    },
+                    .Err(e) => { d.wrong = e.clone() },
+                }
+                std.mem.swap(mut assets, mut m.it.assets)
+            },
+            .Err(e) => { d.wrong = e.clone() },
+        }
+        if done.send(move d).is_err() {
+            return
+        }
+    }
+}
+
+fn no(code: u64, why: str) -> Ask { .No { code, why: why.clone() } }
+
+fn end_of_head(b: [u8]) -> Option<u64> {
+    let i = 0u64
+    while i + 4 <= b.len() {
+        if b[i] == 13u8 && b[i + 1] == 10u8 && b[i + 2] == 13u8 && b[i + 3] == 10u8 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn understood(head: [u8], port: u64) -> Ask {
+    for i in 0..head.len() {
+        let c = head[i]
+        let ends = c == 13u8 && i + 1 < head.len() && head[i + 1] == 10u8 || c == 10u8 && i > 0 && head[i - 1] == 13u8
+        if !ends && c != 9u8 && (c < 32u8 || c > 126u8) {
+            return no(400, "only plain text belongs in a request")
+        }
+    }
+    let lines = std.text.from_utf8_lossy(head).split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[0].is_empty() || !first[1].starts_with("/") || first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0" {
+        return no(400, "this is no HTTP/1.1 request")
+    }
+    let hosts = 0u64
+    let host = ""
+    for line in lines[1..lines.len()] {
+        let .Some(at) = bleedner.text.find(line, ":", 0) else { return no(400, "a header without a colon") }
+        let name = bleedner.text.lower(line[0..at].clone())
+        if name.is_empty() || name.contains(" ") || name.contains("\t") {
+            return no(400, "a header with a name that is none")
+        }
+        let value = bleedner.text.lower(line[at + 1..line.len()].trim())
+        if name == "host" {
+            hosts += 1
+            host = value
+        } else if name == "transfer-encoding" || name == "content-length" && value != "0" {
+            return no(400, "a request here has no body")
+        } else if name == "origin" || name == "sec-fetch-site" && value != "none" {
+            // Only browsers say these, for a page. It could not read the answer, but it has no business here at all.
+            return no(403, "this is not for web pages")
+        }
+    }
+    if hosts != 1 {
+        return no(400, "a request needs one Host")
+    }
+    if host != "127.0.0.1:$port" && host != "localhost:$port" {
+        return no(403, "this is only for programs on this machine, by the address 127.0.0.1:$port")
+    }
+    if first[0] != "GET" {
+        return no(405, "only GET")
+    }
+    if first[1] == "/v1/state" {
+        return .State
+    }
+    if first[1] == "/v1/model" {
+        return .Model { rev: .None }
+    }
+    let ask = "/v1/model?rev="
+    if first[1].starts_with(ask) {
+        let n = first[1][ask.len()..first[1].len()].clone()
+        let fine = !n.is_empty() && n.len() <= 15
+        for i in 0..n.len() {
+            fine = fine && n.byte(i) >= 48u8 && n.byte(i) <= 57u8
+        }
+        if !fine {
+            return no(400, "rev= takes a whole number")
+        }
+        return .Model { rev: .Some(std.num.parse_u64(n) ?? 0) }
+    }
+    no(404, "there is /v1/state and /v1/model?rev=N")
+}
+
+fn said(code: u64) -> str {
+    match code {
+        200 => "200 OK",
+        400 => "400 Bad Request",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed",
+        408 => "408 Request Timeout",
+        409 => "409 Conflict",
+        431 => "431 Request Header Fields Too Large",
+        _ => "503 Service Unavailable",
+    }
+}
+
+fn head_of(code: u64, length: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 ")
+    b.push_str(said(code))
+    b.push_str("\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ")
+    b.push_u64(length)
+    b.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n")
+    if code == 405 {
+        b.push_str("Allow: GET\r\n")
+    }
+    b.push_str("Connection: close\r\n\r\n")
+    b
+}
+
+fn short_answer(code: u64, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let b = head_of(code, body.len())
+    b.push_bytes(body)
+    b
+}
+
+fn refusal(code: u64, why: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    text(mut b, why)
+    b.push_byte(125u8)
+    short_answer(code, b)
+}
+
+fn Served.state(s: Served) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"program\":\"bleedner\",\"version\":1")
+    field(mut b, "session", s.session)
+    field(mut b, "name", s.name)
+    b.push_str(",\"rev\":")
+    b.push_u64(s.rev)
+    b.push_str(if s.busy { ",\"busy\":true" } else { ",\"busy\":false" })
+    field(mut b, "error", s.wrong)
+    b.push_byte(125u8)
+    b
+}
+
+fn Served.answer(s: Served, ask: Ask) -> (std.bytes.Bytes, u64) {
+    match ask {
+        .State => (short_answer(200, s.state()), 0),
+        .No { code, why } => (refusal(code, why), 0),
+        .Model { rev } => {
+            if s.rev == 0 {
+                (refusal(404, "there is no model yet"), 0)
+            } else if (rev ?? s.rev) != s.rev {
+                (refusal(409, "the model is at rev ${s.rev} now"), 0)
+            } else {
+                (head_of(200, s.bodies[s.bodies.len() - 1].bytes.len()), s.made)
+            }
+        },
+    }
+}
+
+fn Guest.begin(mut g: Guest, answer: (std.bytes.Bytes, u64)) {
+    g.head = answer.0.clone()
+    g.body = answer.1
+    g.at = 0
+    g.phase = .Takes
+    g.until = bleedner.view.ms() + TO_TAKE
+}
+
+fn Guest.write(mut g: Guest, bodies: Vec<Body>) -> bool needs { bleedner.gpu.C, std.sys.Net, bleedner.far.Far } {
+    let turns = 0u64
+    while turns < 16 {
+        turns += 1
+        let first = g.at < g.head.len()
+        let step: bleedner.far.Step = .Over
+        if first {
+            step = bleedner.far.write_some(g.raw, g.head, g.at)
+        } else {
+            for b in bodies {
+                if b.id == g.body && g.at - g.head.len() < b.bytes.len() {
+                    step = bleedner.far.write_some(g.raw, b.bytes, g.at - g.head.len())
+                }
+            }
+        }
+        match step {
+            .Moved { n } => {
+                g.at += n
+                g.until = bleedner.view.ms() + TO_TAKE
+            },
+            .Blocked => return true,
+            .Over => return false,
+        }
+    }
+    true
+}
+
+fn Guest.all_sent(g: Guest, bodies: Vec<Body>) -> bool {
+    let whole = g.head.len()
+    for b in bodies {
+        if b.id == g.body {
+            whole += b.bytes.len()
+        }
+    }
+    g.at == whole
+}
+
+fn watch(mut poll: std.sys.Poller, raw: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.modify(mut poll, raw, std.sys.Token { raw: raw.to_u64() }, interest)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn Served.accept(mut s: Served, mut poll: std.sys.Poller, door: std.os.Fd) needs { bleedner.gpu.C, std.sys.Net, std.sys.Poll, bleedner.far.Far } {
+    loop {
+        let next: Option<std.os.Fd> = bleedner.far.next_at(door)
+        match next {
+            .None => return,
+            .Some(f) => {
+                let raw = std.os.into_raw(move f)
+                let fine = try {
+                    std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: raw.to_u64() }, std.sys.Interest.of(.Readable))?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                if s.guests.len() >= GUESTS {
+                    let _ = bleedner.far.write_some(raw, refusal(503, "at most $GUESTS requests at a time"), 0)
+                    close_raw(raw)
+                } else if fine {
+                    s.guests.push(Guest { raw, phase: .Asks, asked: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), body: 0, at: 0, until: bleedner.view.ms() + TO_ASK })
+                } else {
+                    close_raw(raw)
+                }
+            },
+        }
+    }
+}
+
+fn Served.leave(mut s: Served, mut poll: std.sys.Poller, i: u64) needs { bleedner.gpu.C, std.sys.Net, std.sys.Poll, bleedner.far.Far } {
+    let raw = s.guests[i].raw
+    let _ = try { std.sys.Poll.deregister(mut poll, raw)? } catch { std.sys.IoError { .. } => () }
+    close_raw(raw)
+    let _ = try { s.guests.remove(i)?; () } catch { std.NotFound { .. } => () }
+}
+
+fn Served.hear(mut s: Served, mut poll: std.sys.Poller, i: u64) -> bool needs { bleedner.gpu.C, std.sys.Net, std.sys.Poll, bleedner.far.Far } {
+    match s.guests[i].phase {
+        .Takes => (),
+        .Leaves => {
+            s.guests[i].asked.clear()
+            return !(bleedner.far.read_some(s.guests[i].raw, mut s.guests[i].asked) is .Over)
+        },
+        .Asks => {
+            if bleedner.far.read_some(s.guests[i].raw, mut s.guests[i].asked) is .Over {
+                return false
+            }
+            let end = end_of_head(s.guests[i].asked)
+            let answer: Option<(std.bytes.Bytes, u64)> = .None
+            if (end ?? s.guests[i].asked.len()) > LONGEST {
+                answer = .Some((refusal(431, "a request has at most $LONGEST bytes"), 0))
+            } else if end is .Some(n) {
+                answer = .Some(s.answer(understood(s.guests[i].asked.view_range(0, n), s.port)))
+            } else if bleedner.view.ms() > s.guests[i].until {
+                answer = .Some((refusal(408, "the request took too long"), 0))
+            }
+            let .Some(a) = answer else { return true }
+            s.guests[i].begin(a)
+            if !watch(mut poll, s.guests[i].raw, std.sys.Interest.of(.Writable)) {
+                return false
+            }
+        },
+    }
+    if !s.guests[i].write(s.bodies) && !s.guests[i].all_sent(s.bodies) {
+        return false
+    }
+    if s.guests[i].all_sent(s.bodies) {
+        let ended = bleedner.far.end_writing(s.guests[i].raw)
+        s.guests[i].phase = .Leaves
+        s.guests[i].until = bleedner.view.ms() + TO_LEAVE
+        return ended && watch(mut poll, s.guests[i].raw, std.sys.Interest.of(.Readable))
+    }
+    true
+}
+
+fn Served.hurry(mut s: Served, mut poll: std.sys.Poller) needs { bleedner.gpu.C, std.sys.Net, std.sys.Poll, bleedner.far.Far } {
+    let now = bleedner.view.ms()
+    let i = s.guests.len()
+    while i > 0 {
+        i -= 1
+        if now <= s.guests[i].until {
+            continue
+        }
+        let asks = s.guests[i].phase is .Asks
+        if !asks || !s.hear(mut poll, i) {
+            s.leave(mut poll, i)
+        }
+    }
+    let now_id = s.made
+    let used: Vec<u64> = Vec.new()
+    for g in s.guests {
+        used.push(g.body)
+    }
+    let k = s.bodies.len()
+    while k > 0 {
+        k -= 1
+        if s.bodies[k].id != now_id && !used.contains(s.bodies[k].id) {
+            let _ = try { s.bodies.remove(k)?; () } catch { std.NotFound { .. } => () }
+        }
+    }
+}
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("sync: $s") }
+
+fn Served.took(mut s: Served, move d: Done) needs { std.sys.Fs, std.sys.Stdio } {
+    let d = move d
+    s.busy = false
+    if d.files.is_empty() {
+        let (files, when) = bleedner.view.with_kits(s.files, s.when, d.kits)
+        s.files = files
+        s.when = when
+    } else {
+        if d.files == s.files {
+            for i in 1..d.when.len() {
+                s.when[i] = d.when[i]
+            }
+        } else {
+            let first = s.when[0]
+            s.files = d.files.clone()
+            s.when = d.when.clone()
+            s.when[0] = first
+        }
+    }
+    if std.mem.replace(mut d.made, .None) is .Some(rest) {
+        let rest = move rest
+        let same = false
+        if s.rev > 0 {
+            let old: view Body = s.bodies[s.bodies.len() - 1]
+            same = old.bytes.view_range(old.from, old.bytes.len()) == rest.view_of()
+        }
+        if !same {
+            s.rev += 1
+            s.made += 1
+            let b = std.bytes.Bytes.with_capacity(rest.len() + 80)
+            b.push_str("{\"session\":")
+            text(mut b, s.session)
+            field(mut b, "id", s.id)
+            b.push_str(",\"rev\":")
+            b.push_u64(s.rev)
+            b.push_byte(44u8)
+            let from = b.len()
+            b.push_bytes(rest)
+            s.bodies.push(Body { id: s.made, from, bytes: move b })
+        }
+        say(if same && s.wrong.is_empty() { "${s.path}: saved, and the model is the same" } else { "${s.path}: ${d.line}, rev ${s.rev}" })
+        if !same || !s.wrong.is_empty() {
+            for n in d.notes {
+                say(n)
+            }
+        }
+        s.wrong = ""
+    } else {
+        if d.wrong != s.wrong {
+            std.sys.Stdio.eprintln("error: ${s.path}: ${d.wrong}")
+        }
+        s.wrong = d.wrong.clone()
+    }
+}
+
+fn Served.look(mut s: Served) needs { std.sys.Fs } {
+    let t = bleedner.view.ms()
+    if t < s.next || s.busy {
+        return
+    }
+    let now = bleedner.view.stamps(s.files)
+    s.next = bleedner.view.ms() + bleedner.math.fmax(bleedner.view.LOOK, (bleedner.view.ms() - t) * 20.0)
+    if now == s.when {
+        s.fresh.clear()
+    } else if now == s.fresh {
+        s.fresh.clear()
+        s.want = true
+    } else {
+        s.next = bleedner.view.ms() + if bleedner.view.in_between(now, s.when) { GONE } else { bleedner.view.SETTLED }
+        s.fresh = move now
+    }
+}
+
+fn Served.order(mut s: Served, orders: std.sync.Channel<Order>) needs { std.sys.Fs } {
+    if !s.want || s.busy {
+        return
+    }
+    let now = bleedner.view.stamps(s.files)
+    let fresh = now[1..now.len()] != s.when[1..s.when.len()]
+    s.when = now
+    s.want = false
+    s.busy = true
+    let _ = orders.send(Order { fresh })
+}
+
+fn Served.turns(mut s: Served, mut poll: std.sys.Poller, door: std.os.Fd, ends: std.sys.SignalWatcher, orders: std.sync.Channel<Order>, done: std.sync.Channel<Done>) -> Result<(), str> needs { bleedner.gpu.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, bleedner.far.Far } {
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    loop {
+        if (try { std.sys.Signals.try_recv(ends)? } catch { std.sys.IoError { .. } => .None }).is_some() {
+            return .Ok(())
+        }
+        if (try { std.sys.Poll.wait(mut poll, mut ready, .Some(TURN))?; false } catch { std.sys.IoError { .. } => true }) {
+            return .Err("waiting for requests failed")
+        }
+        let knocked = false
+        for i in 0..ready.len() {
+            let e = ready[i]
+            if e.token.raw == DOOR {
+                knocked = true
+                continue
+            }
+            let at = s.guests.len()
+            for g in 0..s.guests.len() {
+                if s.guests[g].raw.to_u64() == e.token.raw {
+                    at = g
+                }
+            }
+            if at < s.guests.len() && !s.hear(mut poll, at) {
+                s.leave(mut poll, at)
+            }
+        }
+        s.hurry(mut poll)
+        if knocked {
+            s.accept(mut poll, door)
+        }
+        match done.try_recv() {
+            .Ok(d) => s.took(move d),
+            .Err(_) => (),
+        }
+        s.look()
+        s.order(orders)
+    }
+}
+
+fn identity(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let real = try { std.sys.Fs.resolve(path)? } catch { e => { return .Err(bleedner.cli.io_text(e)) } }
+    let digest = std.crypto.sha256(std.bytes.of_str(bleedner.text.cat2("bleedner sync ", real)).view_of())
+    let b = std.bytes.Bytes.new()
+    for i in 0..8 {
+        b.push_hex(digest[i].to_u64(), 2, .Lower)
+    }
+    .Ok(std.text.from_utf8_lossy(b.view_of()))
+}
+
+fn open(port: u64) -> Result<std.os.Fd, str> needs { bleedner.gpu.C, std.sys.Net, bleedner.far.Far } {
+    match bleedner.far.listen(port.to_u16()) {
+        .Ok(f) => .Ok(f),
+        .Err(e) => .Err(if e.kind is .Other { code } && code == std.os.EADDRINUSE { "port $port is taken, perhaps by another bleedner sync: end that one, or give this one another with --port ${if port < 65535 { port + 1 } else { PORT }} and write the same number in the plugin" } else { "no server on port $port: ${bleedner.cli.io_text(e)}" }),
+    }
+}
+pub fn run(args: Vec<str>) -> u8 needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, bleedner.far.Far } {
+    match serve(args) {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: $e")
+            1
+        },
+    }
+}
+
+fn serve(args: Vec<str>) -> Result<(), str> needs { bleedner.gpu.C, bleedner.gpu.Card, bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, bleedner.far.Far } {
+    let some: Vec<str> = ["bleedner", "sync"]
+    let port = PORT
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--port" {
+            i += 1
+            let n: Option<u64> = if i < args.len() { bleedner.text.parse_usize(args[i]) } else { .None }
+            let .Some(p) = n else { return .Err("--port needs a number from 1024 to 65535") }
+            if p < 1024 || p > 65535 {
+                return .Err("--port needs a number from 1024 to 65535")
+            }
+            port = p
+        } else {
+            if args[i].starts_with("-") && bleedner.text.which(args[i], "--studs --roblox --roblox-decimate --collide --collide-ramps --no-lights --scene --set") > 7 {
+                return .Err("bleedner sync takes --port N, --studs, --collide N, --collide-ramps, --no-lights, --roblox-decimate, --scene and --set NAME=VALUE, not ${args[i]}")
+            }
+            some.push(args[i].clone())
+            if (args[i] == "--set" || args[i] == "--collide") && i + 1 < args.len() {
+                i += 1
+                some.push(args[i].clone())
+            }
+        }
+        i += 1
+    }
+    let o = bleedner.cli.parse_opts(some, 2)?
+    if o.scripts.len() != 1 || o.script == "-" {
+        return .Err(USE)
+    }
+    o.kept = bleedner.keep.place()
+    let path = o.script.clone()
+    let there = try { std.sys.Fs.stat(path)?.len > 0 } catch { std.sys.IoError { .. } => false }
+    if !there {
+        return .Err("no file $path, or an empty one")
+    }
+    let leaf = bleedner.text.leaf(path)
+    let luau = bleedner.roblox.beside(leaf)
+    let name = bleedner.roblox.clean(luau[0..luau.len() - 5])
+    let id = identity(path)?
+    let poll = try { std.sys.Poll.open()? } catch { e => { return .Err(bleedner.cli.io_text(e)) } }
+    let ends = try { std.sys.Signals.open([.Int, .Term])? } catch { e => { return .Err("Ctrl+C cannot be watched here: ${bleedner.cli.io_text(e)}") } }
+    let door = match open(port) {
+        .Ok(f) => f,
+        .Err(e) => {
+            let _ = try { std.sys.Signals.close(move ends)? } catch { std.sys.IoError { .. } => () }
+            return .Err(e)
+        },
+    }
+    let ok = try {
+        std.sys.Net.set_nonblocking(door, true)?
+        std.sys.Poll.register(mut poll, door.borrow().raw_fd(), std.sys.Token { raw: DOOR }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let r: Result<(), str> = .Err("no server on port $port")
+    if ok {
+        say("$path is at http://127.0.0.1:$port. In Roblox Studio open the plugin Bleedner and press Connect. Ctrl+C ends this")
+        let s = Served { path: path.clone(), name: name.clone(), port, session: "${std.perf.now_ns()}", id: id.clone(), rev: 0, wrong: "", busy: false, bodies: Vec.new(), made: 0, guests: Vec.new(), files: [path.clone()], when: [0i64], fresh: Vec.new(), next: 0.0, want: true }
+        let orders: std.sync.Channel<Order> = std.sync.Channel.new(2)
+        let done: std.sync.Channel<Done> = std.sync.Channel.new(2)
+        r = scope {
+            let loader = fork { work(path, name, o, orders, done) }
+            let r = s.turns(mut poll, door, ends, orders, done)
+            orders.close()
+            if r.is_ok() {
+                say("ended")
+            }
+            if s.busy {
+                bleedner.gpu.end(if r.is_ok() { 0u8 } else { 1u8 })
+            }
+            std.tasks.Task.join_ok(move loader)
+            r
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move done)
+        for g in s.guests {
+            close_raw(g.raw)
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut poll)? } catch { std.sys.IoError { .. } => () }
+    std.sys.Net.close_quiet(move door)
+    let _ = try { std.sys.Signals.close(move ends)? } catch { std.sys.IoError { .. } => () }
+    r
+}

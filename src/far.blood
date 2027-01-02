@@ -1,0 +1,141 @@
+// Functions of the system that only `bleedner sync` needs: sockets. On a Mac they are looked up by name when they are called, like those of a driver in gpu.blood: a Mac looks up
+// all that a program is linked with at every start, 0.05 million instructions for each, and an export would pay for a server that it
+// does not have. Elsewhere it is the standard library.
+
+namespace bleedner.far
+
+/// The system's functions, by their addresses.
+pub shareable extern service Far {
+    @indirect
+    fn socket(fp: u64, family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno }
+    @indirect
+    fn option(fp: u64, fd: i32, level: i32, name: i32, @ptr on: [i32], bytes: u32) -> i32 fails { std.os.Errno }
+    @indirect
+    fn bind(fp: u64, fd: i32, @ptr to: [u8], bytes: u32) -> i32 fails { std.os.Errno }
+    @indirect
+    fn listen(fp: u64, fd: i32, waiting: i32) -> i32 fails { std.os.Errno }
+    @indirect
+    fn accept(fp: u64, fd: i32, who: u64, bytes: u64) -> i32 fails { std.os.Errno }
+    @indirect
+    fn keep(fp: u64, fd: i32, what: u64) -> i32 fails { std.os.Errno }
+    @indirect
+    fn recv(fp: u64, fd: i32, @ptr mut to: [u8], bytes: std.ffi.CSize, flags: i32) -> i64 fails { std.os.Errno }
+    @indirect
+    fn send(fp: u64, fd: i32, @ptr from: [u8], bytes: std.ffi.CSize, flags: i32) -> i64 fails { std.os.Errno }
+    @indirect
+    fn shutdown(fp: u64, fd: i32, how: i32) -> i32 fails { std.os.Errno }
+}
+
+const MAC: bool = std.os.target() is .MacOs
+
+/// Of <sys/socket.h> and <sys/filio.h> on a Mac: SOL_SOCKET, SO_REUSEADDR, SO_NOSIGPIPE and FIOCLEX.
+const SOCKET: i32 = 0xffff
+const AGAIN: i32 = 4
+const NO_SIGNAL: i32 = 0x1022
+const NOT_INHERITED: u64 = 0x20006601
+
+fn at(name: str) -> u64 needs { bleedner.gpu.C } fails { std.os.Errno } {
+    let f = bleedner.gpu.find(bleedner.gpu.OWN, name)
+    if f == 0 {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    f
+}
+
+/// What happened to a read or a write.
+pub enum Step { Moved { n: u64 }, Blocked, Over }
+
+fn step_of(e: std.sys.IoError) -> Step {
+    match e.kind {
+        .WouldBlock => .Blocked,
+        .Other { code } => if code == std.os.EINTR { .Blocked } else { .Over },
+        _ => .Over,
+    }
+}
+
+fn step_for(code: i32) -> Step { if code == std.os.EAGAIN || code == std.os.EINTR { .Blocked } else { .Over } }
+
+pub fn read_some(raw: i32, mut into: std.bytes.Bytes) -> Step needs { bleedner.gpu.C, Far, std.sys.Net } {
+    if MAC {
+        let b: [u8; 4096] = [0u8; 4096]
+        let n = try { Far.recv(at("recv")?, raw, mut b[0..4096], std.ffi.CSize.from_u64(4096), 0)?.to_u64() } catch { e => { return step_for(e.code) } }
+        into.push_bytes(b[0..std.num.min(n, 4096)])
+        return if n == 0 { .Over } else { .Moved(n) }
+    }
+    let f = std.os.from_raw(raw)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 4096)?
+        if n == 0 { .Over } else { .Moved(n) }
+    } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+pub fn write_some(raw: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { bleedner.gpu.C, Far, std.sys.Net } {
+    if MAC {
+        if from >= tx.len() {
+            return .Moved(0)
+        }
+        let n = std.num.min(tx.len() - from, 1u64 << 20)
+        return try { .Moved(Far.send(at("send")?, raw, tx.view_range(from, from + n), std.ffi.CSize.from_u64(n), 0)?.to_u64()) } catch { e => step_for(e.code) }
+    }
+    let f = std.os.from_raw(raw)
+    let put: Step = try { .Moved(std.sys.Net.send_from(f, tx, from)?) } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+/// Tells the other side that nothing more comes.
+pub fn end_writing(raw: i32) -> bool needs { bleedner.gpu.C, Far, std.sys.Net } {
+    if MAC {
+        return try { let _ = Far.shutdown(at("shutdown")?, raw, 1)?; true } catch { std.os.Errno { .. } => false }
+    }
+    let f = std.os.from_raw(raw)
+    let ended = try { std.sys.Net.shutdown_write(f)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f)
+    ended
+}
+
+/// The next that knocks, if any, set so that nothing waits for it.
+pub fn next_at(door: std.os.Fd) -> Option<std.os.Fd> needs { bleedner.gpu.C, Far, std.sys.Net } {
+    if MAC {
+        let raw = try { Far.accept(at("accept")?, door.borrow().raw_fd(), 0, 0)? } catch { std.os.Errno { .. } => { return .None } }
+        let f = std.os.from_raw(raw)
+        let fine = try { ready(raw)?; true } catch { std.os.Errno { .. } => false } && try { std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
+        if fine {
+            return .Some(f)
+        }
+        std.sys.Net.close_quiet(move f)
+        return .None
+    }
+    try { .Some(std.sys.Net.accept_nonblocking(door)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// No other program gets it, and who leaves while it is written to does not end this one.
+fn ready(raw: i32) needs { bleedner.gpu.C, Far } fails { std.os.Errno } {
+    let _ = Far.keep(at("ioctl")?, raw, NOT_INHERITED)?
+    let _ = Far.option(at("setsockopt")?, raw, SOCKET, NO_SIGNAL, [1i32], 4)?
+}
+
+/// Listens at a port of 127.0.0.1, or says why not.
+pub fn listen(port: u16) -> Result<std.os.Fd, std.sys.IoError> needs { bleedner.gpu.C, Far, std.sys.Net } {
+    if MAC {
+        let raw = try { Far.socket(at("socket")?, 2, 1, 0)? } catch { e => { return .Err(std.sys.io_of(e.code, "")) } }
+        // sockaddr_in: its length, AF_INET, the port and the address, the largest byte first.
+        let to: [u8; 16] = [16, 2, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+        let why = try {
+            ready(raw)?
+            let _ = Far.option(at("setsockopt")?, raw, SOCKET, AGAIN, [1i32], 4)?
+            let _ = Far.bind(at("bind")?, raw, to[0..16], 16)?
+            let _ = Far.listen(at("listen")?, raw, 128)?
+            0
+        } catch { e => e.code }
+        let f = std.os.from_raw(raw)
+        if why == 0 {
+            return .Ok(f)
+        }
+        std.sys.Net.close_quiet(move f)
+        return .Err(std.sys.io_of(why, ""))
+    }
+    try { .Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?) } catch { e => .Err(e) }
+}

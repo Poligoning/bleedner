@@ -642,6 +642,12 @@ const SOLID: u8 = 1
 const CLEAR: u8 = 2
 const GLOWS: u8 = 4
 
+/// n, or if it leans far from `from`, a way between the two.
+fn leaning(n: bleedner.math.V3, from: bleedner.math.V3) -> bleedner.math.V3 {
+    let c = n.dot(from)
+    if c > 0.94 { n } else { from.add(n.mul(0.4 * bleedner.math.fmax(c, 0.0))).norm_in() }
+}
+
 /// All that lights a point.
 pub struct Stage {
     c: view Ctx,
@@ -1725,7 +1731,9 @@ pub enum Job {
             o = o.on(d, -t)
             let (m, n) = st.stuff(surf, d, t)
             let a = [0.0f32; 64]
-            st.near(x, y, surf, n, d, t, mut a, m.rough < 0.6 || m.clearcoat + m.transmission > 0.0)
+            // The light all round is told between places that face about the same way: a deep relief would have it worked out anew at each.
+            let way = if surf.on.0 < STRAND && c.mats[surf.mat].is_deep() { leaning(n, surf.n) } else { n }
+            st.near(x, y, surf, way, d, t, mut a, m.rough < 0.6 || m.clearcoat + m.transmission > 0.0)
             if !probe.is_empty() {
                 m.clearcoat = 0.0
                 m.f0 = 0.0
@@ -1761,7 +1769,7 @@ pub enum Job {
         // A level or a steep way off takes in more of it.
         let wide = t * c.pix / bleedner.math.fmax(surf.ng.by(d).abs(), 0.1)
         // The grooves of brushed metal fade by themselves before they are too fine.
-        let (m, n0) = c.material(surf.mat, surf.p, surf.n, surf.on, d, wide * if c.mats[surf.mat].aniso > 0.0 { 1.2 } else { 2.5 }, t * c.pix)
+        let (m, n0) = c.material(surf.mat, surf.p, surf.n, surf.on, d, wide * if c.mats[surf.mat].sk >= bleedner.mesh.SH_FLOORTILES { 1.0 } else if c.mats[surf.mat].aniso > 0.0 { 1.2 } else { 2.5 }, t * c.pix)
         let n = if c.air.wet > 0.0 { wet(c.air, mut m, surf.p, n0) } else { n0 }
         // Bumps finer than a pixel would only be noise.
         let raw = c.mats[surf.mat]

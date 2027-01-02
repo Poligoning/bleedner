@@ -319,7 +319,7 @@ fn Loaded.rays_ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> ne
     }
     let start = std.perf.now_ns()
     let d = g.card.driver
-    let (code, _) = code_of(kernel_path(e)?, SETS[set], "optix")?
+    let (code, _) = code_of(kernel_path(e)?, SETS[set], "optix", g.have)?
     let k = Desk.new()?
     if g.rays.optix.context == 0 {
         match Optix.open(mut k, d, g.card.id, if e.library.is_some() { d.lib } else { 0u64 }) {
@@ -342,7 +342,7 @@ fn Loaded.rays_ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> ne
     if set == SPLIT || set == AROUND {
         g.ready(SPLIT, e)?
     } else if g.rays.last.each[FINISH] == 0 {
-        g.rays.last = d.load(g.card.id, LAST, e)?
+        g.rays.last = d.load(g.card.id, LAST, e, g.have)?
     }
     if e.told {
         tell("programs ${SETS[set]} for OptiX ready", start)
@@ -394,7 +394,7 @@ fn rays_for(mut s: State, set: u64) -> bool needs { C, Card, std.sys.Fs, std.sys
 /// keeping their lanes together: see docs/GPU.md. So do scenes with fur or weather of any size, with their queues.
 const GROWN_FROM: u64 = 400000
 /// The same where the path tracer goes in pieces, as it does in large pictures.
-const SPLIT_FROM: u64 = 200000
+const SPLIT_FROM: u64 = 120000
 
 /// Whether there is frosted glass. The kernels that know it are for CUDA alone, in one piece or with strands: nobody has timed more of them.
 fn frosted(p: bleedner.render.Packed) -> bool { p.blobs[0][30] & 2 != 0 }

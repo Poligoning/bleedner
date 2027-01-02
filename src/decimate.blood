@@ -64,7 +64,18 @@ struct Work {
     lim: f64,
     keep: bool,
     far: bool,
+    most: Vec<f64>,
+    spans: Vec<(bleedner.math.V3, bleedner.math.V3)>,
+    held: Vec<bool>,
+    worn: Vec<[bleedner.math.V3; 3]>,
+    steps: Vec<(f64, u64)>,
+    /// With `most` the edges that were merged, with the keys of their costs, and `PASS` where the triangles were listed anew.
+    done: Vec<(u64, u64)>,
+    /// Whether that is done again: then nothing crosses, as it did not before, and no cells are needed.
+    again: bool,
 }
+
+const PASS: u64 = std.u64.MAX
 
 /// Lists that are used over and over: what `near` gave last (the ring in no order), and the
 /// triangles that could cross.
@@ -220,9 +231,14 @@ fn Work.best(work: Work, u: u32, v: u32) -> (f64, bleedner.math.V3) {
     let d = yz.mul(g.x).add(z.cross(x).mul(g.y)).add(x.cross(y).mul(g.z)).mul(1.0 / x.dot(yz))
     if !(d.len2() <= len2) { d = bleedner.math.V3.zero() }
     let out: (f64, bleedner.math.V3) = (1e300, a)
-    work.offer(q, a, mut out)
-    work.offer(q, b, mut out)
-    work.offer(q, half.sub(d), mut out)
+    if work.held.is_empty() {
+        work.offer(q, a, mut out)
+        work.offer(q, b, mut out)
+        work.offer(q, half.sub(d), mut out)
+    } else {
+        if !work.held[v.to_u64()] { work.offer(q, a, mut out) }
+        if !work.held[u.to_u64()] { work.offer(q, b, mut out) }
+    }
     // Where every choice is free, short edges go first.
     (out.0 + len2 * q[10] * 1e-8, out.1)
 }
@@ -280,6 +296,60 @@ fn Work.count(work: Work, u: u32, v: u32, mut s: Lists) -> (u64, u64) {
     (s.fan.len(), s.ring.len())
 }
 
+fn ends_hold(a: f64, b: f64, p: f64, lo: f64, hi: f64, slack: f64) -> bool {
+    p >= lo - slack && p <= hi + slack
+        && (p <= lo + slack || bleedner.math.fmin(a, b) > lo + slack)
+        && (p >= hi - slack || bleedner.math.fmax(a, b) < hi - slack)
+}
+
+@inline
+fn Work.spans_hold(work: Work, u: u32, v: u32, p: bleedner.math.V3) -> bool {
+    let (lo, hi) = work.spans[u.to_u64()]
+    let slack = hi.sub(lo).max_comp() * OF_LONG
+    let (a, b) = (work.p(u), work.p(v))
+    ends_hold(a.x, b.x, p.x, lo.x, hi.x, slack) && ends_hold(a.y, b.y, p.y, lo.y, hi.y, slack) && ends_hold(a.z, b.z, p.z, lo.z, hi.z, slack)
+}
+
+fn flat(p: [bleedner.math.V3; 3]) -> f64 {
+    (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x)
+}
+
+@inline
+fn at_corner(t: [u32; 3], v: u32) -> u64 {
+    if t[0] == v { 0 } else if t[1] == v { 1 } else { 2 }
+}
+
+@inline(never)
+fn Work.wear(mut work: Work, gone: u32, kept: u32, s: Lists) -> bool {
+    let to: Option<bleedner.math.V3> = .None
+    for i in s.fan {
+        let t = work.tri(i)
+        if has(t, gone) && has(t, kept) {
+            let q = work.worn[i.to_u64()][at_corner(t, kept)]
+            if to is .Some(o) && o != q { return false }
+            to = .Some(q)
+        }
+    }
+    let .Some(q) = to else { return false }
+    let turn = 0u64
+    while turn < 2 {
+        for i in s.fan {
+            let t = work.tri(i)
+            if !has(t, gone) || has(t, kept) { continue }
+            let w = work.worn[i.to_u64()]
+            let old = flat(w)
+            w[at_corner(t, gone)] = q
+            if turn == 1 {
+                work.worn[i.to_u64()] = w
+            } else if old * flat(w) < 0.0 || (old != 0.0 && flat(w) == 0.0) {
+                return false
+            }
+        }
+        turn += 1
+    }
+    true
+}
+
 /// Merges v into u if the edge between them still has cost c, and gives the number of
 /// triangles lost: none, with nothing changed, if that would change the topology, turn a
 /// face over or, with `keep`, move the shape too far.
@@ -287,7 +357,9 @@ fn Work.count(work: Work, u: u32, v: u32, mut s: Lists) -> (u64, u64) {
 fn Work.collapse(mut work: Work, u: u32, v: u32, c: u64, mut s: Lists) -> u64 {
     let (cost, p) = work.best(u, v)
     // The cost is the squared distance to the planes there times their weights.
-    let far = cost > work.lim * (work.qs[u.to_u64()][10] + work.qs[v.to_u64()][10])
+    if !work.spans.is_empty() && !work.spans_hold(u, v, p) { return 0 }
+    let weight = work.qs[u.to_u64()][10] + work.qs[v.to_u64()][10]
+    let far = cost > (if work.most.is_empty() { work.lim } else { bleedner.math.fmin(work.most[u.to_u64()], work.most[v.to_u64()]) }) * weight
     if bleedner.math.fkey(cost) != c || (far && work.keep) { return 0 }
     // Link condition: the only corners next to both ends are the far corners of the one
     // or two triangles on the edge, and more than a flat pair of triangles is left.
@@ -297,7 +369,12 @@ fn Work.collapse(mut work: Work, u: u32, v: u32, c: u64, mut s: Lists) -> u64 {
     let (f, l) = work.count(u, v, mut s)
     let n = fu + fv - f
     if n == 0 || n > 2 || (n == 2 && lu != fu + 1 && lv != fv + 1)
-        || f < n * 3 - 1 || lu + lv != l + n + 2 || !work.fits(u, v, p, mut s) { return 0 }
+        || f < n * 3 - 1 || lu + lv != l + n + 2 || !work.again && !work.fits(u, v, p, mut s) { return 0 }
+    if !work.worn.is_empty() {
+        let (gone, kept) = if p == work.p(u) { (v, u) } else { (u, v) }
+        if !work.wear(gone, kept, s) { return 0 }
+    }
+    if !work.most.is_empty() { work.steps.push(((cost / weight).sqrt(), n)) }
     work.far = work.far || far
     if p.sub(work.p(v)).len2() < p.sub(work.p(u)).len2() { work.from[u.to_u64()] = work.from[v.to_u64()] }
     work.ps[u.to_u64()] = p
@@ -311,6 +388,7 @@ fn Work.collapse(mut work: Work, u: u32, v: u32, c: u64, mut s: Lists) -> u64 {
         }
         work.ts[i.to_u64()] = w
         work.fans[u.to_u64()].push(i)
+        if work.again { continue }
         let b = work.span(i)
         let o = work.boxes[i.to_u64()]
         work.boxes[i.to_u64()] = b
@@ -393,7 +471,7 @@ fn Work.index(mut work: Work) {
     let n1 = work.n.to_f64()
     work.per = bleedner.math.v3(n1 / work.ext.x, n1 / work.ext.y, n1 / work.ext.z)
     work.last = n1 - 1.0
-    let _ = std.mem.replace(mut work.cells, bleedner.math.lists(work.n * work.n * work.n))
+    let _ = std.mem.replace(mut work.cells, bleedner.math.lists(if work.again { 0 } else { work.n * work.n * work.n }))
     let none: Vec<u32> = Vec.new()
     let _ = std.mem.replace(mut work.fans, bleedner.math.lists(work.ps.len()))
     let i = 0u64
@@ -401,22 +479,31 @@ fn Work.index(mut work: Work) {
         let t = work.ts[i]
         if t[0] != t[1] && t[1] != t[2] && t[2] != t[0] {
             work.ts[n.to_u64()] = t
+            if !work.worn.is_empty() {
+                let w = work.worn[i]
+                work.worn[n.to_u64()] = w
+            }
             for v in t { work.fans[v.to_u64()].push(n) }
-            let b = work.span(n)
-            work.boxes.push(b)
-            work.cells(b, n, mut none)
+            if !work.again {
+                let b = work.span(n)
+                work.boxes.push(b)
+                work.cells(b, n, mut none)
+            }
             n += 1
         }
         i += 1
     }
     work.ts.truncate(n.to_u64())
+    if !work.worn.is_empty() { work.worn.truncate(n.to_u64()) }
 }
 
 /// Goes over the edges from the cheapest until at most `goal` triangles are left. After
 /// the first part of them it sorts them again, as long as that helps. True if it is stuck.
+/// `known` is what an earlier run over the same mesh has merged, or nothing: with it that is done again, and nothing is looked for.
 @inline(never)
-fn Work.run(mut work: Work, goal: u64) -> bool {
+fn Work.run(mut work: Work, goal: u64, known: Vec<(u64, u64)>) -> bool {
     let s = Lists { fan: Vec.new(), ring: Vec.new(), near: Vec.new(), seen: bleedner.math.filled32(work.ps.len(), 0u32), turn: 0u32, to: Vec.new(), ns: Vec.new(), es: Vec.new(), ks: Vec.new() }
+    work.again = !known.is_empty()
     work.index()
     let i = 0u64
     while i < work.ts.len() {
@@ -434,6 +521,14 @@ fn Work.run(mut work: Work, goal: u64) -> bool {
     }
     let start = 0u64
     let left = work.ts.len()
+    if !known.is_empty() {
+        for (e, c) in known {
+            if left <= goal { break }
+            if e == PASS { work.index() } else { left -= work.collapse((e >> 32).to_u32(), (e & 0xffff_ffff).to_u32(), c, mut s) }
+        }
+        work.index()
+        return left > goal
+    }
     while left > goal && left != start {
         start = left
         s.es.clear()
@@ -456,10 +551,13 @@ fn Work.run(mut work: Work, goal: u64) -> bool {
             if left <= goal || (left < start && n > s.es.len() / 4) { break }
             let e = s.es[i]
             let c = s.ks[i]
-            left = left - work.collapse((e >> 32).to_u32(), (e & 0xffff_ffff).to_u32(), c, mut s)
+            let gone = work.collapse((e >> 32).to_u32(), (e & 0xffff_ffff).to_u32(), c, mut s)
+            if gone > 0 && !work.most.is_empty() { work.done.push((e, c)) }
+            left -= gone
             n += 1
         }
         work.index()
+        if !work.most.is_empty() { work.done.push((PASS, 0)) }
     }
     left > goal
 }
@@ -482,9 +580,9 @@ pub fn decimate(mut m: bleedner.mesh.Mesh, ratio: f64, faces: f64, mut from: Vec
     let goal = if faces.is_nan() { (bleedner.math.fmax(ratio, 0.05) * ts.len().to_f64()).round() } else { faces }
     let goal = bleedner.math.fmax(goal, 4.0).to_u64()
     let qs = blank(ps.len())
-    let g = Work { from: bleedner.math.iota32(ps.len().to_u32()), ps, qs, fans: Vec.new(), seen: bleedner.math.filled32(ts.len(), 0u32), ts, boxes: Vec.new(), turn: 0u32, cells: Vec.new(), n: 1, lo, ext: hi.sub(lo).max(bleedner.math.V3.splat(1e-9)), per: lo, last: size, size, lim: size * size * if keep { 1e-5 } else { 1e-4 }, keep, far: false }
+    let g = Work { from: bleedner.math.iota32(ps.len().to_u32()), ps, qs, fans: Vec.new(), seen: bleedner.math.filled32(ts.len(), 0u32), ts, boxes: Vec.new(), turn: 0u32, cells: Vec.new(), n: 1, lo, ext: hi.sub(lo).max(bleedner.math.V3.splat(1e-9)), per: lo, last: size, size, lim: size * size * if keep { 1e-5 } else { 1e-4 }, keep, far: false, most: Vec.new(), spans: Vec.new(), held: Vec.new(), worn: Vec.new(), steps: Vec.new(), done: Vec.new(), again: false }
     let n = g.ts.len()
-    let stuck = n > goal && g.run(goal)
+    let stuck = n > goal && g.run(goal, Vec.new())
     let lost = false
     if g.ts.len() < n {
         let old = m.clone()
@@ -509,4 +607,156 @@ pub fn decimate(mut m: bleedner.mesh.Mesh, ratio: f64, faces: f64, mut from: Vec
         std.mem.swap(mut from, mut g.from)
     }
     .Ok((stuck, lost))
+}
+
+const OF_THICK: f64 = 0.2
+const OF_LONG: f64 = 0.01
+const OF_MODEL: f64 = 0.001
+const PLAIN: u64 = 12
+
+@inline(never)
+fn careful(m: bleedner.mesh.Mesh, model: f64) -> Work {
+    let (ps, ts) = m.tri_mesh()
+    let (lo, hi) = m.bbox()
+    let size = hi.sub(lo).len()
+    let flat_list: Vec<u32> = bleedner.math.room(ts.len() * 3)
+    for t in ts {
+        for v in t { flat_list.push(v) }
+    }
+    let owner = bleedner.mesh.shells_of(flat_list, ps.len())
+    let n = ps.len()
+    let count: Vec<u64> = bleedner.math.filled(n, 0u64)
+    let area: Vec<f64> = bleedner.math.filled(n, 0.0)
+    let volume: Vec<f64> = bleedner.math.filled(n, 0.0)
+    let low: Vec<bleedner.math.V3> = bleedner.math.filled(n, bleedner.math.V3.splat(1e300))
+    let high: Vec<bleedner.math.V3> = bleedner.math.filled(n, bleedner.math.V3.splat(-1e300))
+    for t in ts {
+        let k = bleedner.mesh.find(mut owner, t[0].to_u64())
+        let (a, b, c) = (ps[t[0].to_u64()], ps[t[1].to_u64()], ps[t[2].to_u64()])
+        let o = ps[k]
+        let cross = b.sub(a).cross(c.sub(a))
+        count[k] += 1
+        area[k] += cross.len() * 0.5
+        volume[k] += a.sub(o).dot(cross) / 6.0
+        low[k] = low[k].min(a).min(b).min(c)
+        high[k] = high[k].max(a).max(b).max(c)
+    }
+    let closed = bleedner.mesh.is_watertight(m)
+    let most: Vec<f64> = bleedner.math.room(n)
+    let spans: Vec<(bleedner.math.V3, bleedner.math.V3)> = bleedner.math.room(n)
+    let i = 0u64
+    while i < n {
+        let k = bleedner.mesh.find(mut owner, i)
+        let d = if count[k] <= PLAIN { 0.0 } else {
+            let long = high[k].sub(low[k]).len() * OF_LONG
+            long = bleedner.math.fmin(long, bleedner.math.fmax(long * 0.5, model * OF_MODEL))
+            if closed { bleedner.math.fmin(long, 2.0 * volume[k].abs() / area[k] * OF_THICK) } else { long }
+        }
+        spans.push((low[k], high[k]))
+        most.push(if d > 0.0 { d * d } else { 0.0 })
+        i += 1
+    }
+    let held: Vec<bool> = Vec.new()
+    let worn: Vec<[bleedner.math.V3; 3]> = Vec.new()
+    let uv = m.uvs()
+    if uv.len() == ts.len() * 3 {
+        held = bleedner.math.filled(n, false)
+        let first: Vec<Option<bleedner.math.V3>> = bleedner.math.filled(n, .None)
+        let j = 0u64
+        while j < ts.len() {
+            worn.push([uv[j * 3], uv[j * 3 + 1], uv[j * 3 + 2]])
+            let c = 0u64
+            while c < 3 {
+                let v = ts[j][c].to_u64()
+                if first[v] is .Some(q) {
+                    held[v] = held[v] || q != uv[j * 3 + c]
+                } else {
+                    first[v] = .Some(uv[j * 3 + c])
+                }
+                c += 1
+            }
+            j += 1
+        }
+    }
+    let qs = blank(n)
+    Work { from: bleedner.math.iota32(n.to_u32()), ps, qs, fans: Vec.new(), seen: bleedner.math.filled32(ts.len(), 0u32), ts, boxes: Vec.new(), turn: 0u32, cells: Vec.new(), n: 1, lo, ext: hi.sub(lo).max(bleedner.math.V3.splat(1e-9)), per: lo, last: size, size, lim: 0.0, keep: true, far: false, most, spans, held, worn, steps: Vec.new(), done: Vec.new(), again: false }
+}
+
+/// How far each step of simplifying `m` moves its shape and the triangles that are left then, and what `follow` needs to go the same way.
+@inline(never)
+pub fn course(m: bleedner.mesh.Mesh, model: f64) -> (Vec<(f64, u64)>, Vec<(u64, u64)>) {
+    let g = careful(m, model)
+    let left = g.ts.len()
+    if left <= PLAIN || !(g.size > 0.0 && g.size.is_finite()) { return (Vec.new(), Vec.new()) }
+    let _ = g.run(0, Vec.new())
+    let out: Vec<(f64, u64)> = bleedner.math.room(g.steps.len())
+    let far = 0.0
+    for s in g.steps {
+        far = bleedner.math.fmax(far, s.0)
+        left -= s.1
+        out.push((far, left))
+    }
+    (out, std.mem.take(mut g.done))
+}
+
+@inline(never)
+pub fn follow(mut m: bleedner.mesh.Mesh, model: f64, faces: u64, known: Vec<(u64, u64)>, mut from: Vec<u32>) {
+    let smooth = softest(m)
+    let g = careful(m, model)
+    let _ = g.run(faces, known)
+    let i = 0u64
+    while i < g.from.len() {
+        if !g.fans[i].is_empty() { from.push(g.from[i]) }
+        i += 1
+    }
+    let uv: Vec<bleedner.math.V3> = bleedner.math.room(g.worn.len() * 6)
+    let i = 0u64
+    while i < g.worn.len() {
+        for v in g.ts[i] { uv.push(g.p(v)) }
+        for q in g.worn[i] { uv.push(q) }
+        i += 1
+    }
+    let _ = std.mem.take(mut m.faces)
+    for t in g.ts { m.tri(t[0], t[1], t[2]) }
+    std.mem.swap(mut m.verts, mut g.ps)
+    bleedner.csg.drop_unused(mut m)
+    m.smooth = smooth
+    if !uv.is_empty() {
+        let mb = m.mat.view_of_mut()
+        mb[0].take_uv(.None, move uv)
+    }
+}
+
+@inline(never)
+fn softest(m: bleedner.mesh.Mesh) -> f64 {
+    let crease = m.crease()
+    if crease <= 0.0 { return m.smooth }
+    let s = bleedner.export.shade(m)
+    let keys: Vec<u64> = bleedner.math.room(s.idx.len())
+    let c = 0u64
+    while c < s.idx.len() {
+        let (a, b) = (s.idx[c], s.idx[if c % 3 == 2 { c - 2 } else { c + 1 }])
+        keys.push(if a < b { bleedner.math.pkey(a, b) } else { bleedner.math.pkey(b, a) })
+        c += 1
+    }
+    let order = bleedner.math.sort_order(keys)
+    let sharp = 180.0
+    let i = 1u64
+    while i < order.len() {
+        let (c, d) = (order[i - 1], order[i])
+        i += 1
+        if keys[c] != keys[d] { continue }
+        let same_way = s.idx[c] == s.idx[d]
+        let d2 = if d % 3 == 2 { d - 2 } else { d + 1 }
+        if s.nrm[c].dot(s.nrm[if same_way { d } else { d2 }]) > 0.99999 { continue }
+        let (x, y) = (side(s, c / 3), side(s, d / 3))
+        if x.len2() > 0.0 && y.len2() > 0.0 {
+            sharp = bleedner.math.fmin(sharp, bleedner.elementary.atan2(x.cross(y).len(), x.dot(y)) * 180.0 / std.f64.PI)
+        }
+    }
+    if sharp == 180.0 { 180.0 } else if sharp * 0.9 > crease { sharp * 0.9 } else { m.smooth }
+}
+
+fn side(s: bleedner.export.Shaded, t: u64) -> bleedner.math.V3 {
+    bleedner.math.tri_normal(s.at(t * 3), s.at(t * 3 + 1), s.at(t * 3 + 2)).norm()
 }

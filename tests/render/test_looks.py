@@ -83,6 +83,25 @@ class Looks(unittest.TestCase):
                     seen[k] = p
         self.assertEqual(len({tuple(p) for p in seen.values()}), len(KINDS))
 
+    def test_on_what_has_no_flat_sides(self):
+        for k in KINDS:
+            w, p = picture(f'a = icosphere(0.5,3,at=(0,0,0.5)) | deform("noise", amount=0.15, scale=2) | mat("x", shader="{k}")' + END)
+            mid = [p[y * w + x] for y in range(38, 58) for x in range(38, 58)]
+            self.assertGreater(max(mid) - min(mid), 3, k)
+
+    def test_the_same_all_round(self):
+        # Turned by a third the rows of a column still close: no gap or seam where they begin.
+        for k in ("cobbles", "bark", "cracks"):
+            light = [sum(picture(f'a = cyl(0.4,1,segs=96,at=(0,0,0.5)) | mat("x", shader="{k}")\nworld(color=(1,1,1), strength=1)\ncamera(({x},{y},0.5), (0,0,0.5), fov=14)\nrender(size=(64,64), spp=8, ground=false, studio=false)\n')[1]) / 4096
+                     for x, y in ((0, -4), (-4, 0.01), (0, 4), (4, 0))]
+            self.assertLess(max(light) - min(light), 0.25 * max(light), k)
+
+    def test_dark_marble(self):
+        end = '\nworld(color=(1,1,1), strength=1)\ncamera((0,-4,0.5), (0,0,0.5), fov=12)\nrender(size=(64,64), spp=16, ground=false)\n'
+        for a, b in (("#f0efe9", "#303640"), ("#101214", "#e0dccf")):
+            p = sorted(picture(f'a = box(1,1,1,at=(0,0,0.5)) | mat("x", shader="veins", color="{a}", color2="{b}")' + end)[1])
+            self.assertGreater(abs(p[-20] - p[20]), 25)  # both ground and veins are there
+
     def test_any_number_of_threads(self):
         s = "".join(f'a{i} = box(0.3,0.3,0.3,at=({i}*0.35-1.4,0,0.5)) | mat("x", shader="{k}") | over("moss", color="#506030", where="{w}")\n'
                     for i, (k, w) in enumerate(zip(KINDS, "patches edges gaps up top bottom patches edges gaps".split()))) + END

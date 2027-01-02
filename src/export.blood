@@ -1047,7 +1047,7 @@ pub fn zip(files: [u8], small: bool) -> Vec<u8> needs { std.tasks.Tasks } {
 /// The colour of a material where Bleedner's procedural shaders are unknown: the pattern's mean.
 @inline(never)
 pub fn mean_color(mt: bleedner.mesh.Material) -> bleedner.math.V3 {
-    if mt.shader.is_empty() { mt.color } else { mt.color.add(mt.color2).mul(0.5) }
+    if mt.shader.is_empty() || mt.sk >= bleedner.mesh.SH_FLOORTILES && mt.sk != bleedner.mesh.SH_AWNING { mt.color } else { mt.color.add(mt.color2).mul(0.5) }
 }
 
 /// A number for JSON: a non-finite one is written as 0.
@@ -2515,6 +2515,22 @@ priv fn table(mut views: str, mut accessors: str, k: u64, at: u64, len: u64, cou
     bleedner.text.put9(mut accessors, bleedner.text.sep(), "{\"bufferView\":", k, ",\"componentType\":", kind.clone(), ",\"count\":", count, last.clone(), "}")
 }
 
+priv fn jointed(takes: Vec<Take>, t: u64, n: u64) -> u64 {
+    if takes[t].pose(0) is .Some(r) && r.own.is_empty() {
+        return n * 2
+    }
+    for o in takes {
+        if o.key == takes[t].key && bleedner.mesh.Material.bind(o.rest.mat.view()) is .Some(b) {
+            for v in b.rest {
+                for k in 0..4 {
+                    if v.s.w[k] > 0.0 && v.s.b[k].to_u64() >= n { return n * 2 }
+                }
+            }
+        }
+    }
+    n
+}
+
 /// The nodes, skins and animation of skeletons, whose nodes start at number `node`: each skeleton is
 /// a node `skeleton` over its bones, then their half bones `NAME_half`. All rest with the axes of the
 /// world, so an inverse bind matrix only moves the joint to the origin.
@@ -2530,13 +2546,14 @@ priv fn skeletons(skins: Vec<u64>, movers: Vec<Mover>, swells: Vec<(u64, u64)>, 
         let take_i = skins[ki]
         let rig = rest(takes[take_i], named)
         let n = rig.bones.len()
+        let all = jointed(takes, take_i, n)
         bleedner.text.put2(mut node_ids, bleedner.text.sep(), top)
         let kids: str = ""
         let joints: str = ""
         let bones: str = ""
         let at = bin.len()
         let i: u64 = 0
-        while i < n * 2 {
+        while i < all {
             let half = i >= n
             let b = rig.get(i % n)
             let me = top + 1 + i
@@ -2550,7 +2567,7 @@ priv fn skeletons(skins: Vec<u64>, movers: Vec<Mover>, swells: Vec<(u64, u64)>, 
             }
             let under: str = ""
             let k: u64 = 0
-            while k < n * 2 {
+            while k < all {
                 if !half && rig.get(k % n).up == i {
                     bleedner.text.put2(mut under, bleedner.text.sep(), top + 1 + k)
                 }
@@ -2572,10 +2589,10 @@ priv fn skeletons(skins: Vec<u64>, movers: Vec<Mover>, swells: Vec<(u64, u64)>, 
             i += 1
         }
         bleedner.text.put4(mut nodes, ",{\"name\":\"skeleton\",\"children\":[", kids, "]}", bones)
-        table(mut views, mut accessors, n_acc, at, bin.len() - at, n * 2, "5126,\"type\":\"MAT4\"", "", "")
+        table(mut views, mut accessors, n_acc, at, bin.len() - at, all, "5126,\"type\":\"MAT4\"", "", "")
         bleedner.text.put8(mut out, bleedner.text.sep(), "{\"skeleton\":", top, ",\"inverseBindMatrices\":", n_acc, ",\"joints\":[", joints, "]}")
         n_acc = n_acc + 1
-        top = top + 1 + n * 2
+        top = top + 1 + all
         ki += 1
     }
     if !out.is_empty() {
@@ -2590,9 +2607,10 @@ priv fn skeletons(skins: Vec<u64>, movers: Vec<Mover>, swells: Vec<(u64, u64)>, 
             let take_i = skins[ki2]
             let rig = rest(takes[take_i], named)
             let n = rig.bones.len()
+            let all = jointed(takes, take_i, n)
             // Only what moves is in the animation: turns, and shifts of joints.
             let i: u64 = 0
-            while i < n * 4 {
+            while i < all * 2 {
                 let k = i / 2
                 let path = i % 2
                 let home = track(rig, k, path)
@@ -2612,7 +2630,7 @@ priv fn skeletons(skins: Vec<u64>, movers: Vec<Mover>, swells: Vec<(u64, u64)>, 
                 curve(mut clip, mut spans, si, k % n == rig.base(), top + 1 + k, path, home, mut q, mut n_acc, mut bin, mut views, mut accessors)
                 i += 1
             }
-            top = top + 1 + n * 2
+            top = top + 1 + all
             ki2 += 1
         }
         let mi: u64 = 0
@@ -2811,7 +2829,7 @@ priv fn rest(t: Take, named: bool) -> bleedner.rig.Rig {
         .Some(r) => r,
         .None => {
             assert false
-            bleedner.rig.Rig { names: "", who: bleedner.people.NOBODY, like: 0, bones: Vec.new() }
+            bleedner.rig.Rig.bare()
         }
     }
     if named {

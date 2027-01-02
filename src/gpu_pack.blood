@@ -181,7 +181,7 @@ fn looks_in(mats: Vec<bleedner.mesh.Material>) -> bool {
 fn pack_lay(l: bleedner.mesh.Lay, kind: f64, much: f64, size: f64, mut to: Vec<u32>) {
     push_4(mut to, l.kind.to_f64(), l.axis.to_f64(), l.a, l.b)
     push_4(mut to, l.low, kind, much, size)
-    push_v(mut to, l.mid, 0u32)
+    push_v(mut to, l.mid, word(if l.free { 1.0 } else { 0.0 }))
 }
 
 

@@ -41,6 +41,15 @@ pub shareable service Gpu {
     fn asked() -> bool
     /// Whether the card builds its own trees for this scene: then it needs none of ours.
     fn grows(p: bleedner.render.Packed) -> bool
+    /// What this picture needs of the file of kernels and none before it did, to be `unpacked`. `grown` as `grows` has it. It knows which card it will
+    /// be before that is started, and does not wait for the picture of another thread.
+    fn lacks(p: bleedner.render.Packed, grown: bool) -> Option<Want>
+    /// The same for a drawing.
+    fn lacks_pens(looks: bool) -> Option<Want>
+    /// Takes what was unpacked.
+    fn hand(move have: Vec<Raw>)
+    /// Whether the card's ray hardware walks trees of ours, with four children a node, as far as `lacks` has seen.
+    fn fours() -> bool
     /// Does without OptiX from now on, as a picture failed with it. False if the card does not answer: then there is no use in another try.
     fn ungrown(why: str) -> bool
     /// One line per card, then why a maker has none.
@@ -426,144 +435,16 @@ priv const CODE_MOST: u64 = 0x200_0000
 
 priv fn le(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
 
-/// The code that differs from `near` by these runs, each of which has a number of new bytes, then where in `near` to
-/// go on and for how many bytes, then the new bytes. None if they lead out of either.
-fn differing(runs: [u8], near: [u8], most: u64) -> Option<Vec<u8>> {
-    let code: Vec<u8> = Vec.with_capacity<u8>(most)
-    let at = 0u64
-    while at + 12 <= runs.len() {
-        let new = le(runs, at)
-        let from = le(runs, at + 4)
-        let n = le(runs, at + 8)
-        at += 12
-        if at + new > runs.len() || from + n > near.len() || code.len() + new + n > most {
-            return .None
-        }
-        code.push_bytes(runs[at..at + new])
-        code.push_bytes(near[from..from + n])
-        at += new
-    }
-    .Some(code)
-}
-
-/// `n` bytes of a file from `from` on; fewer if it ends before.
-priv fn piece(fd: std.os.Fd, from: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let b = std.bytes.Bytes.new()
-    while b.len() < n && std.sys.Fs.read_at(fd, from + b.len(), n - b.len(), mut b)? > 0 {}
-    std.bytes.Bytes.into_vec(move b)
-}
-
-/// The inflated data of entry `at`: `file` is the head of the file with its entries, `long` its whole length. Only this data is read,
-/// as all kinds of cards together are over 20 MB.
-priv fn part(fd: std.os.Fd, file: [u8], long: u64, at: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let from = le(file, at + 20)
-    let n = le(file, at + 24)
-    let raw = le(file, at + 44)
-    if from + n > long || n < 8 || raw > CODE_MOST {
-        return .None
-    }
-    let packed = piece(fd, from, n)?
-    if packed.len() != n || std.hash.crc32(packed).to_u64() != le(file, at + 32) {
-        return .None
-    }
-    let d = bleedner.uv.inflate(packed[0..n], raw)
-    if d.len() == raw { .Some(d) } else { .None }
-}
-
 /// Which kernels belong to this program: the same number as `ABI` in gpu/build.py. It goes up whenever what the host hands over
 /// changes, and also whenever the kernels' pictures do, so that card and CPU never differ without a message because of an old file.
 /// 2: lists of rounded edges, and the tables of `--better`. 3: light through clear glass. 4: a shadow by one walk, and a denoiser
 /// that keeps textures. 7: the lists of triangles and things of `--fast`. 8: two passes, the second where the noise is. 9: light through
 /// frosted glass, and what scatters under a surface, and a denoiser that leaves no patches on walls. 10: programs for OptiX, and the
 /// path tracer in pieces for scenes without strands. 11: patterns with a relief of their own, layers over a material, and metal brushed round. 12: the grooves of brushed metal. 13: light under a surface goes on through parts that touch.
-priv const ABI: u64 = 13
-
-/// The code of a set for one kind of card, as gfx1036 or gfx90a:sramecc+:xnack-, or ptx: see gpu/build.py for the file.
-/// With it, whether it walks trees with four children a node.
-fn code_of(path: str, set: str, kind: str) -> Result<(Vec<u8>, bool), str> needs { std.sys.Fs } {
-    try { found_in(path, set, kind)? } catch { std.sys.IoError { .. } => .Err("cannot read the kernels for the card, $FILE") }
-}
-
-priv fn found_in(path: str, set: str, kind: str) -> Result<(Vec<u8>, bool), str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let size = std.sys.Fs.size(fd)?
-    // The head and the most entries that there may be.
-    let top = piece(fd, 0, std.num.min(size, 32 + LIST_MOST * 52))?
-    let file = top[0..top.len()]
-    let broken = "bleedner-gpu.kernels is broken or of another version of Bleedner: copy it again beside the program"
-    if file.len() < 32 || size > FILE_MOST || !file.starts_with(b"BLEEDNR\x00") || le(file, 8) < 1 || le(file, 8) > 2 || le(file, 12) != ABI || le(file, 20) != size || le(file, 28) != 0 {
-        return .Err(broken)
-    }
-    let n = le(file, 16)
-    // Since format 2 an entry ends with the kind of tree. Before it all had the plain one.
-    let long = if le(file, 8) == 2 { 52u64 } else { 48u64 }
-    if n > LIST_MOST || 32 + n * long > file.len() {
-        return .Err(broken)
-    }
-    let head: Vec<u8> = Vec.new()
-    head.push_bytes(file[0..24])
-    head.push_bytes(file[32..32 + n * long])
-    if std.hash.crc32(head).to_u64() != le(file, 24) {
-        return .Err(broken)
-    }
-    let name = kind[0..bleedner.text.find(kind, ":", 0) ?? kind.len()]
-    for i in 0..n {
-        let at = 32 + i * long
-        if text(file[at..at + 8]) != set || text(file[at + 8..at + 16]) != name {
-            continue
-        }
-        let full = le(file, at + 28)
-        let near = le(file, at + 40)
-        let tree = if long == 52 { le(file, at + 48) } else { 2u64 }
-        if tree != 2 && tree != 4 {
-            return .Err(broken)
-        }
-        let .Some(d) = part(fd, file, size, at)? else { return .Err(broken) }
-        let code = move d
-        if near != 0xffff_ffff {
-            if near >= n || le(file, 32 + near * long + 40) != 0xffff_ffff || full > CODE_MOST {
-                return .Err(broken)
-            }
-            let .Some(other) = part(fd, file, size, 32 + near * long)? else { return .Err(broken) }
-            let .Some(whole) = differing(code, other, full) else { return .Err(broken) }
-            code = move whole
-        }
-        if code.len() != full || full < 64 {
-            return .Err(broken)
-        }
-        let text_only = name == "ptx" || name == "optix" || name == "apple"
-        if !text_only {
-            // In the head of the code, and in its note about the target.
-            code[48] = (le(file, at + 16) & 255).to_u8()
-            let key = b"amdgcn-amd-amdhsa--"
-            let k = 0u64
-            while k + key.len() + name.len() < code.len() {
-                if code[k] == 97u8 && code[k..k + key.len()].starts_with(key) {
-                    for j in 0..name.len() {
-                        code[k + key.len() + j] = name.byte(j)
-                    }
-                    break
-                }
-                k += 1
-            }
-        }
-        if std.hash.crc32(code).to_u64() != le(file, at + 36) {
-            return .Err(broken)
-        }
-        // Neither driver is told how long the code is.
-        let whole = if text_only {
-            code[full - 1] == 0u8
-        } else {
-            code[0..4].starts_with(b"\x7fELF") && std.bytes.load_u64_le(code, 40) <= full && std.bytes.load_u64_le(code, 40) + std.bytes.load_u16_le(code, 58).to_u64() * std.bytes.load_u16_le(code, 60).to_u64() <= full
-        }
-        return if whole { .Ok((code, tree == 4)) } else { .Err(broken) }
-    }
-    if name.is_empty() {
-        return .Err("the driver does not say what kind of card it is")
-    }
-    .Err(if name == "optix" { "bleedner-gpu.kernels has no programs for OptiX" } else if name == "ptx" { "bleedner-gpu.kernels has no kernels for NVIDIA cards" } else if name == "apple" { "bleedner-gpu.kernels has no kernels for Macs" } else { "this kind of AMD card ($name) has no kernels in bleedner-gpu.kernels" })
-}
+/// 14: cells that lie on the surface, and the looks of 1.3.
+/// 15: triangles as AMD's ray hardware takes them, and no more than two in a leaf.
+/// 16: materials for built places.
+priv const ABI: u64 = 17
 
 priv fn length_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
@@ -869,8 +750,8 @@ priv const NONE: Kernels = Kernels { each: [0u64; 16], wide: false, stopped: 0, 
 const QUEUES: [str; 4] = ["bleedner_stream_start", "bleedner_stream_near", "bleedner_stream_shade", "bleedner_stream_dark"]
 
 /// Has the card take a set of kernels: its module, and whether they walk trees with four children a node.
-fn Driver.module(d: Driver, id: i32, set: str, e: Settings) -> Result<(u64, bool), str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
-    let (code, wide) = code_of(kernel_path(e)?, set, if d.cuda { "ptx" } else { d.kind(id) })?
+fn Driver.module(d: Driver, id: i32, set: str, e: Settings, have: Vec<Raw>) -> Result<(u64, bool), str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    let (code, wide) = code_of(kernel_path(e)?, set, if d.cuda { "ptx" } else { d.kind(id) }, have)?
     if d.apple() {
         return .Ok((d.metal.library(code, e.patience * COMPILE)?, wide))
     }
@@ -905,8 +786,8 @@ fn Driver.module(d: Driver, id: i32, set: str, e: Settings) -> Result<(u64, bool
 }
 
 /// The same, and finds each of them.
-fn Driver.load(d: Driver, id: i32, set: u64, e: Settings) -> Result<Kernels, str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
-    let (module, wide) = d.module(id, SETS[set], e)?
+fn Driver.load(d: Driver, id: i32, set: u64, e: Settings, have: Vec<Raw>) -> Result<Kernels, str> needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+    let (module, wide) = d.module(id, SETS[set], e, have)?
     let set = kin(set)
     let found: [u64; 16] = [0u64; 16]
     for i in 0u64..16 {
@@ -1073,6 +954,8 @@ struct State {
     /// The same for `--adaptive`.
     even: bool,
     gpu: Option<Loaded>,
+    /// What was unpacked for the next picture.
+    have: Vec<Raw>,
     /// Whether another thread starts the card, and what `Early` has is still to be taken over.
     due: bool,
     /// The card that could not be used then, or did not take the kernels of the drawing, and why.
@@ -1080,6 +963,69 @@ struct State {
     /// Intel's denoiser.
     cleaner: bleedner.oidn.Cleaner,
 }
+
+/// What is known of the card that will be used. It has a lock of its own, so that nobody waits for a picture to hear it.
+struct Known {
+    settings: Option<Settings>,
+    number: Option<u64>,
+    card: Option<Found>,
+    /// The sets whose codes `lacks` has given.
+    given: Vec<(str, str)>,
+    four: bool,
+}
+
+fn Known.new() -> std.sync.Mutex<Known> { std.sync.Mutex.new(Known { settings: .None, number: .None, card: .None, given: Vec.new(), four: false }) }
+
+fn nothing_yet() -> std.sync.Mutex<Vec<Raw>> { std.sync.Mutex.new(Vec.new<Raw>()) }
+
+/// The card, looked for when it is first asked for: by the thread that starts it, or by who needs to know it before.
+fn Known.found(mut k: Known) -> Option<Found> needs { C, Card } {
+    if k.card.is_none() {
+        let e = k.settings.clone() ?? settings()
+        if pick(k.number, e) is .Ok(f) { k.card = .Some(f[0].clone()) }
+        k.settings = .Some(e)
+    }
+    k.card.clone()
+}
+
+/// The codes of these sets for it, but for those that were given before.
+fn Known.codes(mut k: Known, sets: Vec<(str, str)>) -> Option<Want> needs { C, Card, std.sys.Fs } {
+    let .Some(e) = k.settings.clone() else { return .None }
+    let .Ok(path) = kernel_path(e) else { return .None }
+    let w = Want.none()
+    for s in sets {
+        if !k.given.contains(s) {
+            k.given.push(s.clone())
+            if entry_of(path, s.0, s.1, w.have) is .Ok(x) {
+                if s.0 != "draw" && s.0 != "drawlook" { k.four = x.wide }
+                w.codes.push(move x)
+            }
+        }
+    }
+    if w.codes.is_empty() { .None } else { .Some(move w) }
+}
+
+/// Those that a picture needs.
+fn Known.needs_for(mut k: Known, p: bleedner.render.Packed, grown: bool, queues: Option<bool>) -> Option<Want> needs { C, Card, std.sys.Fs } {
+    let .Some(c) = k.found() else { return .None }
+    if grown {
+        let set = rays_set(p, queues)
+        // And what CUDA does beside them.
+        return k.codes([(SETS[if set == SPLIT || set == AROUND { SPLIT } else { LAST }].clone(), "ptx"), (SETS[set].clone(), "optix")])
+    }
+    let set = set_for(c, !p.blobs[10].is_empty(), !p.blobs[9].is_empty(), p.better, p.looks, p.blobs[0][30] & 2 != 0, clear_in(p), p.blobs[0][27].to_u64())
+    k.codes([(SETS[set].clone(), c.code_kind())])
+}
+
+/// Those that a drawing needs.
+fn Known.pens_for(mut k: Known, looks: bool) -> Option<Want> needs { C, Card, std.sys.Fs } {
+    let .Some(c) = k.found() else { return .None }
+    let kind = c.code_kind()
+    k.codes(if looks { [("draw", kind.clone()), ("drawlook", kind)] } else { [("draw", kind)] })
+}
+
+/// The name of this kind of card in the file of kernels.
+fn Found.code_kind(c: Found) -> str needs { C, Card } { if c.driver.cuda { "ptx" } else { c.driver.kind(c.id) } }
 
 /// What a thread has got ready while the script ran.
 struct Early {
@@ -1092,33 +1038,30 @@ struct Early {
 fn Early.new() -> std.sync.Mutex<Early> { std.sync.Mutex.new(Early { over: false, gpu: .None, refused: .None }) }
 
 /// Starts the card. The first call that needs its queue makes it, which takes longer than all else but the library itself.
-fn Early.start(mut q: Early, e: Settings, drawn: bool) needs { C, Card, std.sys.Fs, std.sys.Stdio } {
+fn Early.start(mut q: Early, e: Settings, drawn: bool, known: view std.sync.Mutex<Known>) needs { C, Card, std.sys.Fs, std.sys.Stdio } {
     if std.mem.replace(mut q.over, true) {
         return
     }
-    let .Ok(found) = pick(.None, e) else { return }
-    let g = Loaded.new(found[0], e)
+    let .Some(card) = known.with { mut k => k.found() } else { return }
+    let g = Loaded.new(card, e)
     if MAC {
         // Here the CPU draws.
-        if !drawn && found[0].score >= 1.0 {
+        if !drawn && card.score >= 1.0 {
             match g.ready(PLAIN, e) {
                 .Ok(_) => { q.gpu = .Some(move g) },
-                .Err(w) => { q.refused = .Some((0u64, without(w, "${found[0].name}: "))) },
+                .Err(w) => { q.refused = .Some((0u64, without(w, "${card.name}: "))) },
             }
         }
         return
     }
     let d = g.card.driver
-    let r = if drawn { g.set_up(e) } else { d.select(g.card.id) }
-    if r is .Err(w) {
+    // Its kernels are unpacked meanwhile, by the picture that needs them.
+    if d.select(g.card.id) is .Err(w) {
         q.refused = .Some((g.card.number, w.clone()))
         return
     }
     if d.query != 0 {
         let _ = Card.one(d.query, 0)
-    }
-    if drawn {
-        q.gpu = .Some(move g)
     }
 }
 
@@ -1137,8 +1080,15 @@ fn State.settle(mut s: State, early: view std.sync.Mutex<Early>) {
     }
 }
 
+/// Takes what was unpacked to where it is looked for.
+fn State.take(mut s: State, ahead: view std.sync.Mutex<Vec<Raw>>) {
+    for r in move (ahead.with { mut a => std.mem.take(mut a) }) {
+        s.have.push(move r)
+    }
+}
+
 fn State.new() -> std.sync.Mutex<State> {
-    std.sync.Mutex.new(State { settings: .None, asked: false, number: .None, never: false, said: false, plain: false, even: false, gpu: .None, due: false, refused: .None, cleaner: bleedner.oidn.Cleaner.new() })
+    std.sync.Mutex.new(State { settings: .None, asked: false, number: .None, never: false, said: false, plain: false, even: false, gpu: .None, have: Vec.new(), due: false, refused: .None, cleaner: bleedner.oidn.Cleaner.new() })
 }
 
 fn State.known(mut s: State) -> Settings needs { C, Card } {
@@ -1165,6 +1115,8 @@ struct Loaded {
     /// NVIDIA's ray hardware: see gpu_optix.blood.
     rays: Rays,
     lanes: Vec<Lane>,
+    /// Codes that were unpacked ahead: see gpu_codes.blood.
+    have: Vec<Raw>,
     /// Whether the tree of the triangles there has four children a node.
     wide: bool,
     /// Whether that tree is one that the card has built, by OptiX.
@@ -1174,7 +1126,7 @@ struct Loaded {
 }
 
 fn Loaded.new(card: Found, e: Settings) -> Loaded {
-    let g = Loaded { card: card.clone(), patience: e.patience, wide: false, grown: false, rays: Rays.new(), kernels: [NONE; 12], job: 0, host: .None, slots: Vec.new(), lanes: Vec.new(), dead: false, easel: Easel.new() }
+    let g = Loaded { card: card.clone(), have: Vec.new(), patience: e.patience, wide: false, grown: false, rays: Rays.new(), kernels: [NONE; 12], job: 0, host: .None, slots: Vec.new(), lanes: Vec.new(), dead: false, easel: Easel.new() }
         for _ in 0..SLOTS {
             g.slots.push(Slot { p: 0, bytes: 0, words: Vec.new(), used: false })
         }
@@ -1318,7 +1270,7 @@ fn Loaded.ready(mut g: Loaded, set: u64, e: Settings) -> Result<(), str> needs {
     g.begin()?
     let d = g.card.driver
     if g.kernels[set].each[FINISH] == 0 {
-        match d.load(g.card.id, set, e) {
+        match d.load(g.card.id, set, e, g.have) {
             .Ok(k) => { g.kernels[set] = k },
             .Err(e) => return .Err("${g.card.name}: $e"),
         }
@@ -1486,11 +1438,11 @@ priv fn Loaded.grow(mut g: Loaded, triangles: u64, what: str) -> Result<(), str>
 }
 
 /// Uploads the nodes of a tree, as the kernels in use want them.
-priv fn Loaded.put_tree(mut g: Loaded, i: u64, nodes: [u32], wide: bool, what: str) -> Result<u64, str> needs { C, Card } {
+priv fn Loaded.put_tree(mut g: Loaded, i: u64, nodes: [u32], long: f32, wide: bool, what: str) -> Result<u64, str> needs { C, Card } {
     if !wide {
         return g.put(i, nodes, what)
     }
-    let four = bleedner.gpu_tree.widen(nodes)
+    let four = bleedner.gpu_tree.widen(nodes, long)
     if four.is_empty() != nodes.is_empty() || four.len() % 32 != 0 {
         return .Err("the scene has more triangles or strands than fit in a tree for this card")
     }
@@ -1940,7 +1892,7 @@ fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.T
     }
     // The trees are built elsewhere: each has to be that of these lists.
     let bare = extra.grown && (extra.hair.nodes.len() != pieces * 6 || s.gpu.is_none())
-    let odd = !MAC && !extra.grown && (triangles > 0 && tree.nodes.is_empty() || tree.nodes.len() % 16 != 0 || tree.order.len() != triangles * 12 || pieces > 0 && extra.hair.nodes.is_empty() || extra.hair.nodes.len() % 16 != 0)
+    let odd = !MAC && !extra.grown && (triangles > 0 && tree.nodes.is_empty() || tree.nodes.len() % 16 != 0 || tree.order.len() != triangles * (if tree.four.is_empty() { 12 } else { 16 }) || tree.four.len() % 32 != 0 || pieces > 0 && extra.hair.nodes.is_empty() || extra.hair.nodes.len() % 16 != 0)
     if bare || odd || !MAC && (extra.hair.pieces.len() != pieces * 8 || extra.hair.looks.len() != pieces * 4) {
         return .Err("a tree that is not that of the scene")
     }
@@ -1953,22 +1905,14 @@ fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.T
     if lane >= LANES || moment > 65535 {
         return .Err("too many pictures at once")
     }
-    // RawMat: its fourth vector has the metal and the glass.
-    let clear = false
-    let m = 0u64
-    let each = if p.looks { 68u64 } else { 56u64 }
-    while m + each <= p.blobs[4].len() {
-        if std.f32.from_bits(p.blobs[4][m + 14]) > 0.0f32 && std.f32.from_bits(p.blobs[4][m + 12]) < 1.0f32 {
-            clear = true
-        }
-        m += each
-    }
+    let clear = clear_in(p)
     if s.gpu.is_none() {
         // The best card that takes the kernels.
         let why: Vec<str> = Vec.new()
         for card in pick(s.number, e)? {
             let set = set_for(card, air > 0, !p.blobs[9].is_empty(), p.better, p.looks, p.blobs[0][30] & 2 != 0, clear, triangles)
             let g = Loaded.new(card, e)
+            g.have = s.have.clone()
             if MAC && card.score < 1.0 && !s.asked {
                 return .Err("${card.name}: it has no hardware for rays, so the CPU may be as fast. --gpu uses it all the same.")
             }
@@ -1990,6 +1934,7 @@ fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.T
     }
     let .Some(g) = std.mem.replace(mut s.gpu, .None) else { return .Err("no usable GPU") }
     let gpu = move g
+    gpu.have = std.mem.take(mut s.have)
     let set = set_for(gpu.card, air > 0, !p.blobs[9].is_empty(), p.better, p.looks, p.blobs[0][30] & 2 != 0, clear, triangles)
     while gpu.lanes.len() <= lane {
         gpu.lanes.push(Lane { sums: [0u64, 0u64], count: 0, elapsed: (0.0, 0.0) })
@@ -2006,8 +1951,23 @@ fn frame(mut s: State, move p: bleedner.render.Packed, tree: bleedner.gpu_tree.T
     if last || r.is_err() {
         gpu.forget(lane)
     }
+    // The driver has its own by now.
+    gpu.have.clear()
     s.gpu = .Some(move gpu)
     r
+}
+
+/// Whether any material lets light through. RawMat: its fourth vector has the metal and the glass.
+priv fn clear_in(p: bleedner.render.Packed) -> bool {
+    let m = 0u64
+    let each = if p.looks { 68u64 } else { 56u64 }
+    while m + each <= p.blobs[4].len() {
+        if std.f32.from_bits(p.blobs[4][m + 14]) > 0.0f32 && std.f32.from_bits(p.blobs[4][m + 12]) < 1.0f32 {
+            return true
+        }
+        m += each
+    }
+    false
 }
 
 priv fn set_for(card: Found, air: bool, fur: bool, better: bool, looks: bool, frost: bool, clear: bool, triangles: u64) -> u64 {
@@ -2083,8 +2043,18 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
         } else if i == 0 && (fresh || other || g.grown != extra.grown || g.wide != wide || g.slots[S_NODES].p == 0 || g.slots[S_CORNERS].p == 0) {
             // Should one of these fail, `frame` frees the corners too.
             if !extra.grown {
-                let _ = g.put_tree(S_NODES, tree.nodes, wide, "the tree")?
-                let _ = g.put(S_CORNERS, tree.order, "the triangles of the tree")?
+                if tree.four.is_empty() || !wide {
+                    let _ = g.put_tree(S_NODES, tree.nodes, tree.long, wide, "the tree")?
+                    if !tree.four.is_empty() {
+                        // It is not the card that the tree was made for.
+                        let _ = g.put(S_CORNERS, bleedner.gpu_tree.plain_triangles(tree.order), "the triangles of the tree")?
+                    } else {
+                        let _ = (if wide { g.put(S_CORNERS, bleedner.gpu_tree.wide_triangles(tree.order), "the triangles of the tree") } else { g.put(S_CORNERS, tree.order, "the triangles of the tree") })?
+                    }
+                } else {
+                    let _ = g.put(S_NODES, tree.four, "the tree")?
+                    let _ = g.put(S_CORNERS, tree.order, "the triangles of the tree")?
+                }
             } else if j[27] > 0 {
                 g.grow_triangles(j[27].to_u64())?
             } else {
@@ -2103,7 +2073,7 @@ fn Loaded.trace(mut g: Loaded, move p: bleedner.render.Packed, tree: bleedner.gp
             g.grow_strands(p.blobs[9].len() / 12, extra.hair.nodes)?
             put64(mut j, HAIR, g.rays.trees[1])
         } else {
-            put64(mut j, HAIR, g.put_tree(S_HAIR, extra.hair.nodes, wide, "the tree of the fur")?)
+            put64(mut j, HAIR, g.put_tree(S_HAIR, extra.hair.nodes, std.f32.INFINITY, wide, "the tree of the fur")?)
         }
         put64(mut j, HAIR + 2, g.put(S_HAIR + 1, extra.hair.pieces, "the fur")?)
         put64(mut j, HAIR + 4, g.put(S_HAIR + 2, extra.hair.looks, "the colours of the fur")?)
@@ -2614,6 +2584,9 @@ fn cleaned(mut k: bleedner.oidn.Cleaner, mut rows: Vec<Vec<f32>>, w: u64, clear:
 pub layer Gpu.Live: Gpu needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sys.Stdio } {
     let state: std.sync.Mutex<State> = State.new()
     let early: std.sync.Mutex<Early> = Early.new()
+    let known: std.sync.Mutex<Known> = Known.new()
+    // What was unpacked and no picture has taken yet.
+    let ahead: std.sync.Mutex<Vec<Raw>> = nothing_yet()
     // What `grows` has said of each set, so that nobody waits for the picture of another thread to hear it again.
     let grown: std.sync.Mutex<[Option<bool>; 10]> = std.sync.Mutex.new([.None, .None, .None, .None, .None, .None, .None, .None, .None, .None])
     // And what BLEEDNER_GPU_RAYS and BLEEDNER_GPU_QUEUES have it that every scene is for.
@@ -2649,6 +2622,34 @@ pub layer Gpu.Live: Gpu needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sy
         b
     }
 
+    fn lacks(p: bleedner.render.Packed, grown: bool) -> Option<Want> {
+        if MAC || p.blobs.len() != 12 || p.blobs[0].len() != 68 {
+            return .None
+        }
+        let queues: Option<bool> = match (wished.with { mut a => a }) {
+            .Some(w) => w.1,
+            .None => .None,
+        }
+        known.with { mut k => k.needs_for(p, grown, queues) }
+    }
+
+    fn lacks_pens(looks: bool) -> Option<Want> {
+        if MAC {
+            return .None
+        }
+        known.with { mut k => k.pens_for(looks) }
+    }
+
+    fn hand(move have: Vec<Raw>) {
+        ahead.with { mut a =>
+            for r in move have {
+                a.push(move r)
+            }
+        }
+    }
+
+    fn fours() -> bool { known.with { mut k => k.four } }
+
     fn ungrown(why: str) -> bool {
         let again = state.with { mut s =>
             let .Some(g) = std.mem.replace(mut s.gpu, .None) else { return false }
@@ -2678,7 +2679,7 @@ pub layer Gpu.Live: Gpu needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sy
 
     fn start(drawn: bool) {
         let e = state.with { mut s => s.known() }
-        early.with { mut q => q.start(e, drawn) }
+        early.with { mut q => q.start(e, drawn, known) }
     }
 
     fn sure() -> Result<(), str> {
@@ -2723,6 +2724,10 @@ pub layer Gpu.Live: Gpu needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sy
             s.number = number
             (s.due, s.known())
         }
+        known.with { mut k =>
+            k.number = number
+            k.card = .None
+        }
         if due { .Ok(()) } else { there(number, e) }
     }
 
@@ -2742,6 +2747,7 @@ pub layer Gpu.Live: Gpu needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sy
     fn picture(move p: bleedner.render.Packed, tree: bleedner.gpu_tree.Tree, extra: bleedner.gpu_film.Extra, lane: u64, moment: u64, last: bool) -> Result<Picture, str> {
         state.with { mut s =>
             s.settle(early)
+            s.take(ahead)
             frame(mut s, move p, tree, extra, lane, moment, last)
         }
     }
@@ -2771,6 +2777,7 @@ pub layer Gpu.Live: Gpu needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sy
     fn draw(move p: Plan, lane: u64) -> Result<Drawn, str> {
         state.with { mut s =>
             s.settle(early)
+            s.take(ahead)
             plan(mut s, move p, lane)
         }
     }
@@ -2821,7 +2828,7 @@ pub layer Gpu.Live: Gpu needs { C, Card, bleedner.oidn.Intel, std.sys.Fs, std.sy
     fn ready() -> Result<(), str> {
         let (number, e) = state.with { mut s => (s.number, s.known()) }
         let c = pick(number, e)?[0].clone()
-        let _ = code_of(kernel_path(e)?, SETS[PLAIN], if c.driver.cuda { "ptx" } else { c.driver.kind(c.id) })?
+        let _ = code_of(kernel_path(e)?, SETS[PLAIN], if c.driver.cuda { "ptx" } else { c.driver.kind(c.id) }, [])?
         .Ok(())
     }
 

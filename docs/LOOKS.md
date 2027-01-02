@@ -99,6 +99,28 @@ On glass the file says for each pixel how clear it is: a GLB in a picture of its
 A picture with holes that is on the part already loses them in a file when you paint over it.
 A graphics card does not know paint: such a scene is rendered on the CPU, with a note if you asked for the card. Files without pictures (STL, OBJ) have none of it.
 
+## Your own textures
+
+```
+wood = picture(4, 2, color="#8f5c33", tile=true)
+ | paint(color="#54301a", alpha=0.8, where=smoothstep(0.4, 0.75, fbm(x*0.7, y*12)))
+ | paint(color="#3a1f0e", at=[(rand(i)*4-2, rand(i,1)*2-1) for i in range(6)], size=(0.2,0.09), soft=0.8)
+ | paint(color="#1d0f06", where=abs(y%0.5-0.25) > 0.235)
+label = picture(1.6, 0.8) | paint(color="#f2e9d2", text="A-07", size=0.5)
+door = box(3, 0.3, 5) | mat("wood", texture=wood, roughness=0.8) | paint(label, at=(0,-0.15,1), side=front)
+```
+
+`picture(w, h)` is a flat picture in the units of the script, with (0,0) in its middle, x to the right and y up. Each `paint()` is a layer, the last on top. Without `color=` it is clear, for
+labels and faces. `tile=true` makes it repeat without seams, its shapes and its noise too. On a part one unit of the picture is one unit of the part, or `tscale=` says how wide it is.
+
+A layer is a shape (`at=` with `size=`, `line=`, `shape=`, `text=`), another picture, or a formula. `where=` takes the formula and works it out for every pixel: 0 is nothing and 1 is all of the
+colour. In it `x`, `y` and `r` are the place of the pixel, and `noise()`, `fbm()`, `cells()` and `smoothstep()` give grain, patches, cobbles and soft edges. Your own functions work there too.
+
+Such pictures go wherever a file goes: `texture=`, `rough_tex=`, `bump_tex=`, `normal_tex=` and `paint()`. They are in renders, GLB files and Roblox exports, but on a part without UVs a plain GLB has
+a flat colour in their place. All words: `bleedner spec picture`.
+
+On round parts, such as a bowl, a can or a ring, `uv=true` puts the picture round the part: its width is the girth, and it goes up by the height. `paint()` right on a part takes the same words as on a picture, with points `(x,y,z)` in place of `(x,y)`.
+
 ## Pictures on round things
 
 ```

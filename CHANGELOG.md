@@ -1,5 +1,48 @@
 # Changelog
 
+## Unreleased
+
+Made for AI agents building things for Roblox, and for models that looked plain next to those from Blender.
+
+### New
+
+- **Paint your own textures in the script.** `picture(4, 2, color="#8f5c33", tile=true)` is a picture, and `paint()` puts layers on it: shapes, lines, text, and formulas for grain, rust
+  or moss, as in `where=fbm(x*0.7, y*12) > 0.5`. Put it on with `mat("wood", texture=wood)` or as a label with `paint(label, at=...)`. 1024 x 1024 pixels with six layers take about 20 ms.
+  More in [docs/LOOKS.md](docs/LOOKS.md#your-own-textures).
+- **Soft shadow in creases.** `part | shade(0.5)` darkens corners and the places where parts meet. It is in pictures, GLB files and Roblox exports.
+- **Fine detail on a simple part.** `detail(_fine, look=true)` also brings over the colours, patterns, paint and glow of the fine part, not only its bumps.
+- **Cut UVs where you say.** `unwrap(seams=edges(...))`.
+- **Hair, leaves and trees.** `strands(head)` covers a part with locks, leaves, scales or feathers, `strand([...])` makes one, and `branches(10)` grows a tree, an antler or a coral as
+  one closed mesh.
+- **Smooth joins with few triangles.** `body | blend(arm, r=0.1)` rebuilds only the seam.
+- **Shapes.** `symmetrize(x)` makes both halves the same, `hull()` makes stones and gems, `shrinkwrap(body)` lays a plate or a strap on a body, and `loopcut(z, n=8)` adds rings.
+- **Weights by hand.** `part | bind(p) | weight("hand_l", at=(x,y,z), r=0.12)` gives a place of the skin to one bone, for a jaw or a stiff hand.
+- **Faces that talk in Roblox.** A `person()` or a head with a few `morph()` shapes becomes a dynamic head: it talks, blinks and shows feelings. This hasn't been tried in Studio yet.
+  More in [docs/ROBLOX.md](docs/ROBLOX.md#faces), with [guide.pipe](examples/roblox/guide.pipe) to start from.
+- **Collision for each part.** `leaves | collide("none")` and `trunk | collide(8)`, for Roblox.
+- **It says what is lost.** `load()` names what it leaves out of a file: shape keys, empties, a second UV set and more. An export as `.glb` or another format names the parts whose
+  pattern it can't hold.
+- **AI agents hear it in the first answer.** `edit` and `check` take a `budget` and say how far over it a model is and what to cut, and they give the warnings that only came with the
+  export. What was said before is not said again at length.
+- **`paint()` on a part takes the same words** as on a picture: lists of places and lines, `rot=`, `size=(w,h)`, `text=` and up to 4096 points.
+- **Pictures on round parts** go round by the girth and up by the height with `uv=true`, so a pattern on a bowl or a can is where you put it.
+- **Dots work too:** `box(1,1,1).move(0,0,2).mat("wood")` is the same as with `|`.
+- **Faces on top of each other inside one part** get a warning with `--check` and from the agent server. `join()` of two boxes can leave them: they flicker in Roblox and come black in
+  Blender.
+- **A better and shorter guide for AI agents.** It has recipes for painted wood, iron, worn paint, scales and a tree, and an export says which large parts are still one flat colour. The
+  list of parts says which ones aren't shown, because a later part is made from them.
+
+### Mended
+
+- `--fast` shows pictures on parts without UVs as finely as they are, no longer in 31 x 31 blocks. With `--gpu` it still shows the blocks.
+- A part 0.05 studs thick is no longer told to be 0.05 or more.
+
+### Good to know
+
+- Automatic weights are better on thin arms and on clothes joined with the body, so a character that lost a hand or had stiff knees moves differently now. Others stay the same.
+- Stiff parts of a rigged character, like horns or shoes, have fewer points in Roblox exports. They look the same.
+- A Roblox export of a `person()` or another face with shapes now has the talking head in it, also from an old script, and takes a few seconds longer.
+
 ## 1.4.1 (2 January 2027)
 
 A small one: scripts work more often on the first try, for AI agents and for you.

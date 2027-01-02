@@ -1,0 +1,40 @@
+# A small guide for Roblox who talks, blinks and shows feelings: each shape of the face has the name of one of Roblox's poses.
+# bleedner eval --roblox --out guide.glb guide.pipe      (then docs/ROBLOX.md, "Faces")
+# bleedner eval --frames 1 --render guide.png guide.pipe
+units("stud")
+clips("idle", "walk", "wave")
+render(size=(480,560), spp=64)
+rig = skeleton("biped", 4.6, hips=(0,0,1.3), spine=(0,0,1.55), chest=(0,0,1.85), neck=(0,0,2.3), head=(0,0,2.45),
+  shoulder_l=(0.15,0,2.2), arm_l=(0.42,0,2.15), forearm_l=(0.8,0.03,1.75), hand_l=(1.1,-0.05,1.35), fingers_l=(1.2,-0.1,1.15),
+  thigh_l=(0.25,0,1.25), shin_l=(0.28,-0.05,0.75), foot_l=(0.29,0.04,0.22), toes_l=(0.3,-0.25,0.08))
+p = cycle(rig, clip)
+def ball(x,y,z,a,b,c) = sphere(1, segs=40, rings=28) | scale(a,b,c) | move(x,y,z)
+def both(m) = m | mirror(x)
+
+coat = join(tube([(0,0,1.15),(0,0,1.6),(0,0,2.25), (0,0,2.5)], [0.56,0.45,0.27,0.22], segs=28), both(tube([(0.25,0,2.12),(0.5,0,2.08),(0.8,0.03,1.75),(1.04,-0.03,1.43)], [0.2,0.19,0.18,0.22], segs=18))) | remesh(0.05) | bind(p) | smooth(70) | mat("fabric", color=(0.16,0.30,0.62))
+hands = both(ball(1.13,-0.07,1.28,0.17,0.17,0.19)) | bind(p, ["hand_l","hand_r"]) | mat("skin", color=(0.96,0.74,0.60))
+legs = both(tube([(0.25,0,1.25),(0.28,-0.05,0.75),(0.29,0.04,0.2)], [0.23,0.19,0.18], segs=18)) | bind(p) | mat("fabric", color=(0.12,0.13,0.2))
+boots = both(ball(0.3,-0.1,0.17,0.23,0.34,0.17)) | bind(p, ["foot_l","foot_r"]) | mat("leather", color=(0.32,0.16,0.08))
+
+# ---- the face: brows, lids, eyes and mouth lie on a ball and slide over it
+def on(x, z, out=0) = (x, 0-0.9*sqrt(max(1-x*x/0.884-(z-3.3)*(z-3.3)/0.846,0.01))-out, z)
+def patch(cx, cz, w, h, up=0, out=0.012) = loft([[on(cx+w*k*cos(a*pi/12), cz+h*k*sin(a*pi/12)+up*(cos(a*pi/12)*k)*(cos(a*pi/12)*k), d) for a in range(24)] for k,d in ((1,-0.03),(1,out),(0.66,out+0.004),(0.33,out+0.006),(0.03,out+0.007))])
+head = ball(0,0,3.3,0.94,0.9,0.92) | bind(p, "head") | mat("skin", color=(0.96,0.74,0.60))
+mouth = patch(0,2.93,0.15,0.016,0.02)
+  | morph("JawDrop", patch(0,2.87,0.15,0.13,0.01), 0) | morph("Pucker", patch(0,2.92,0.06,0.05), 0) | morph("LipStretcher", patch(0,2.93,0.24,0.018,0.02), 0)
+  | morph("LipCornerPuller", patch(0,2.9,0.2,0.024,0.085), 0) | morph("LipCornerDown", patch(0,2.97,0.15,0.018,-0.07), 0) | bind(p, "head") | mat("mouth", color=(0.42,0.10,0.12))
+def ink(x=0, z=0) = join([patch(s*0.33+x,3.26+z,0.09,0.145,0,0.024) for s in (-1,1)])
+def lids_at(h) = join([patch(s*0.33,3.27+0.2*(1-h)+0.02,0.155,0.215*h+0.012,0,0.040) for s in (-1,1)])
+def lashes_at(z, sag) = join([tube([on(s*0.33+0.15*k/3, z-sag*(1-k*k/9), 0.055) for k in range(-3,4)], [0.006,0.014,0.018,0.02,0.018,0.014,0.006], segs=10) for s in (-1,1)])
+def brows_at(inner=0, outer=0) = join([tube([on(s*(0.2+0.065*i), 3.56+0.03*sin(i*pi/4)+inner*(1-i/4)+outer*i/4, 0.03) for i in range(5)], [0.018,0.03,0.032,0.027,0.012], segs=12) for s in (-1,1)])
+eyes = join([patch(s*0.33,3.27,0.135,0.2) for s in (-1,1)]) | bind(p, "head") | mat("white", color=(0.97,0.97,0.95), roughness=0.3)
+pupils = ink() | morph("EyesLookLeft", ink(0.045), 0) | morph("EyesLookRight", ink(-0.045), 0) | morph("EyesLookUp", ink(0,0.045), 0) | morph("EyesLookDown", ink(0,-0.045), 0) | bind(p, "head") | mat("ink", color=(0.10,0.16,0.30), roughness=0.2)
+lids = lids_at(0.06) | morph("EyeClosed", lids_at(1), 0) | bind(p, "head") | mat("skin", color=(0.90,0.64,0.51))
+lashes = lashes_at(3.44,-0.045) | morph("EyeClosed", lashes_at(3.12,0.045), 0) | bind(p, "head") | mat("hair", color=(0.14,0.07,0.05))
+brows = brows_at() | morph("InnerBrowRaiser", brows_at(0.1), 0) | morph("OuterBrowRaiser", brows_at(0,0.09), 0) | morph("BrowLowerer", brows_at(-0.1,0.02), 0) | bind(p, "head") | mat("hair", color=(0.28,0.12,0.06))
+hair = join(ball(0,0.12,3.5,1.0,0.93,0.86) | cut(box(3,2,2,at=(0,-1.32,2.9))), both(ball(0.62,-0.35,3.88,0.42,0.42,0.3)), ball(0.1,-0.5,4.0,0.5,0.4,0.28)) | remesh(0.06) | bind(p, "head") | smooth(60) | mat("hair", color=(0.34,0.15,0.07))
+
+ground(color=(0.55,0.60,0.62))
+world(top=(0.5,0.6,0.8), horizon=(0.95,0.92,0.88), strength=0.9)
+sun(dir=(0.5,0.9,-1), strength=3)
+camera((1.8,-8.6,3.4), (0,0,2.25), fov=34)

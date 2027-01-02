@@ -112,6 +112,7 @@ Studio's default collision for meshes is, in Roblox's words, not highly accurate
 - Gaps under 0.9 studs, as between pickets, may be filled when that saves many boxes.
 - Round shapes are approximate: a pole or barrel loses a little at its edge.
 - Parts under half a stud in every direction get none.
+- A part can say it itself: `leaves | collide("none")` lets players walk through, `sign | collide("box")` gets one box, `trunk | collide(8)` up to 8. That goes before `--collide`.
 
 To see the boxes, add `check = collision(NAME, 16)` to a copy of the script and render it. A wall with a row of windows needs three boxes more than it has windows, and several walls in one part add up: past 16, make it two parts or raise `--collide`. Bleedner warns when boxes run out.
 
@@ -171,8 +172,65 @@ Running the `.luau` again keeps those numbers. It replaces all else that it made
 - **At the end:** a clip that ends in another pose than it began with, such as `die`, stays there until the next.
 - **To hold things:** end a hand with a bone of its own, `add=[("grip",head,tail,"hand_r","socket")]`. It comes as a Bone by that name, and a Bone is an Attachment.
 - **More than 20,000 triangles** are split between triangles, so that the seam bends without a gap. Fewer is better for a character: a lower `remesh()`, or `decimate()` before `bind()`.
-- **Not written:** collision boxes, lights, parts that are not bound, a second skeleton, scaled bones, and parts whose shape changes, such as faces that talk.
+- **Not written:** collision boxes, lights, parts that are not bound, a second skeleton, scaled bones, and parts whose shape changes, but for [faces](#faces).
 - A part with the name of a bone gets `_part` after it.
+
+## Faces
+
+A character or a head whose shapes have the names of Roblox's face poses is written with a *dynamic head*: one mesh `Head_Geo` with bones of its own, and the poses from which Studio makes a `FaceControls`. It then talks, blinks and shows feelings. [guide.pipe](../examples/roblox/guide.pipe) is one.
+
+> Not tried in Studio. The file follows Roblox's documentation and has the same structure as Roblox's own example head, and its numbers and the script were checked without Studio (`tests/roblox/test_facs.py`). See [what is not known](#what-is-not-known).
+
+**People** have it by themselves: a `person()` with `clips()` gets 35 poses, all 17 that the Marketplace asks for among them.
+
+**A head of your own** needs shapes. Write them before `bind()`, with 0 at the end so that the face rests:
+
+```
+lids = lids_at(0) | morph("EyeClosed", lids_at(1), 0) | bind(p, "head")
+mouth = m | morph("JawDrop", [((0,-0.5,3), (0,0,-0.1), 0.2)], 0) | bind(p, "head")
+```
+
+- **Names:** those of [Roblox's list](https://create.roblox.com/docs/avatar/dynamic-heads/facs-poses-reference), such as `JawDrop`, `Pucker`, `LeftEyeClosed`. Without `Left` or `Right`, as `EyeClosed` or `LipCornerPuller`, a shape becomes both, cut at the bone that the face hangs on, or for a head alone in the middle of its widest part with a shape. `blink happy sad angry aa ou oh ee` and `lookup lookdown lookleft lookright` are known too.
+- **The least:** `JawDrop` to talk and `EyeClosed` to blink. Bleedner says if one is missing.
+- **Bones** named `jaw`, `lid_l`, `lid_r`, `eye_l` and `eye_r` give `JawDrop`, `EyeClosed` and `EyesLook...`, if the skeleton is a person, has a lid that moves something, or the script has one of the shapes above. A shape of that name goes first.
+- **A head alone** needs no skeleton and no clips. All parts of the script then become one character.
+- **Parts:** all that the face moves become `Head_Geo`, in one picture with a field for each part. What is clear or glows comes solid there. The rest, such as hair, stays as it is.
+- **Most:** 20,000 triangles for `Head_Geo`, else the face stays still and Bleedner says so. Use `detail=1` or a coarser `remesh()`. With `--budget` or `--roblox-decimate` its parts are simplified until they fit, also where the budget is larger; `--tally` does not know of that.
+- **Parts called `Face`, `FaceMover`, `Clips`, `Animations`, `Animate`, `PlayOnce` or `AnimSaves`** get `_part` after it, as the scripts have these names.
+
+Import it as any [character](#characters). The `.luau` adds a module `Face` and a script `FaceMover`:
+
+```lua
+model:SetAttribute("Talk", "Hello there")  -- from a server script; the mouth follows the letters
+model:SetAttribute("Look", "happy")        -- neutral happy sad angry surprised scared sleepy wink
+```
+
+In a script on the player's machine, `require(model.Face)` has `talk(text)`, `look(name, seconds)`, `blink()` and `set("JawDrop", 0.5)`. It blinks by itself, and waits for a head that is streamed in later. Where a clip of the script moves the shapes or the face bones, the face moves along when that clip plays. The mouth goes by the letters of the text, not by sound.
+
+If Studio makes no `FaceControls`, `Face` moves the bones of the head instead, and Output says so. All of the above works the same, but the Animation Editor then has no sliders for the face.
+
+### What Roblox asks for
+
+Read in January 2027:
+
+| Question | Answer | From |
+|---|---|---|
+| Does the importer take face poses from a GLB? | Yes, since 2023: "Dynamic heads in glTF work identically with their FBX counterparts", with the custom properties in the file | [Roblox staff](https://devforum.roblox.com/t/3d-import-recap-aug-oct-2023-avatar-workflow-improvements-and-more/2701407), [dynamic heads](https://create.roblox.com/docs/avatar/dynamic-heads) |
+| What maps frames to poses? | Custom properties of `Head_Geo`: `RootFaceJoint` with the name of the bone over all face bones, `Frame0` = `Neutral`, and `Frame1`, `Frame2` ... each with a pose. Each pose once, none empty. In a GLB these are the `extras` of the node | [tutorial](https://create.roblox.com/docs/art/characters/facial-animation/create-basic-heads), [errors](https://create.roblox.com/docs/avatar/dynamic-heads/test) |
+| Which bones? | Any names and order, all under the root face joint, which is under the head; fewer than 50; each name once | the tutorial |
+| Weights | At most 4 bones a vertex, none for the root | [bodies](https://create.roblox.com/docs/avatar/character-bodies/specifications#skinning) |
+| Which poses must be there? | For your own game only `Neutral`. For the Marketplace 17, and a cage, which Bleedner does not write | [specifications](https://create.roblox.com/docs/avatar/dynamic-heads/specifications) |
+| What does FaceControls offer? | A property from 0 to 1 for each of 50 poses, for scripts and the Animation Editor. The bones are hidden then | [FaceControls](https://create.roblox.com/docs/reference/engine/classes/FaceControls) |
+
+### What is not known
+
+The docs do not answer these. After the first import, look at them in this order:
+
+1. **Is there a `FaceControls` in `Head_Geo`?** All heads in Roblox's docs are on R15 bodies. Ours are imported as Custom.
+2. **Does `JawDrop` = 1 open the mouth, and `LeftEyeClosed` = 1 shut the left eye?** A GLB has seconds and no frame rate. Bleedner writes 24 frames a second, as Roblox's example head has and Blender does. If each control shows the pose of another, this is why.
+3. **Does Output name an error about the head?** Tell its text to whoever made the file.
+
+Not written: a cage, poses for two controls at once (correctives), and the tongue. So it is for your own games, not for sale on the Marketplace.
 
 ## Animations for players
 
@@ -275,6 +333,7 @@ Copies cost some 15 characters each in `prop.luau`: a shape with its collision b
 | FILE is in studs and the script in m | `units("stud")` at the top |
 | has more than one material | make a part for each material |
 | has UVs outside 0 to 1 | `\| unwrap()` after the cuts and bevels, or put the repeats in the picture |
+| faces of one part on top of each other (with `--check`) | `add()` in place of `join()`, or move one piece a little further out |
 | has a photo without UVs | `\| unwrap()` after the cuts and bevels |
 | still has N triangles | an error as well: `--roblox-decimate`, or lower `segs=` and bevel `segs=` |
 | N triangles are left, over --budget | build the part that it names simpler, leave parts out, or raise `--budget` |

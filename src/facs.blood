@@ -1,0 +1,1352 @@
+namespace bleedner.facs
+
+pub const NAMES: str = "ChinRaiser ChinRaiserUpperLip Corrugator EyesLookDown EyesLookLeft EyesLookRight EyesLookUp FlatPucker Funneler JawDrop JawLeft JawRight LeftBrowLowerer LeftCheekPuff LeftCheekRaiser LeftDimpler LeftEyeClosed LeftEyeUpperLidRaiser LeftInnerBrowRaiser LeftLipCornerDown LeftLipCornerPuller LeftLipStretcher LeftLowerLipDepressor LeftNoseWrinkler LeftOuterBrowRaiser LeftUpperLipRaiser LipPresser LipsTogether LowerLipSuck MouthLeft MouthRight Pucker RightBrowLowerer RightCheekPuff RightCheekRaiser RightDimpler RightEyeClosed RightEyeUpperLidRaiser RightInnerBrowRaiser RightLipCornerDown RightLipCornerPuller RightLipStretcher RightLowerLipDepressor RightNoseWrinkler RightOuterBrowRaiser RightUpperLipRaiser TongueDown TongueOut TongueUp UpperLipSuck"
+const REQUIRED: str = "LeftEyeClosed RightEyeClosed EyesLookDown JawDrop Pucker LeftLipCornerPuller RightLipCornerPuller ChinRaiser ChinRaiserUpperLip LeftCheekRaiser RightCheekRaiser LeftInnerBrowRaiser RightInnerBrowRaiser LeftLipCornerDown RightLipCornerDown LeftLowerLipDepressor RightLowerLipDepressor"
+const USUAL: [(str, str); 16] = [
+    ("blink", "EyeClosed"), ("blinkleft", "LeftEyeClosed"), ("blinkright", "RightEyeClosed"), ("happy", "LipCornerPuller"), ("smile", "LipCornerPuller"),
+    ("sad", "LipCornerDown"), ("frown", "LipCornerDown"), ("angry", "BrowLowerer"), ("aa", "JawDrop"), ("ou", "Pucker"), ("oh", "Funneler"), ("ee", "LipStretcher"),
+    ("lookup", "EyesLookUp"), ("lookdown", "EyesLookDown"), ("lookleft", "EyesLookLeft"), ("lookright", "EyesLookRight"),
+]
+const PERSON: str = "ChinRaiser ChinRaiserUpperLip EyesLookDown EyesLookLeft EyesLookRight EyesLookUp Funneler JawDrop JawLeft JawRight BrowLowerer CheekRaiser EyeClosed EyeUpperLidRaiser InnerBrowRaiser LipCornerDown LipCornerPuller LipStretcher LowerLipDepressor OuterBrowRaiser UpperLipRaiser MouthLeft MouthRight Pucker"
+const COUNT: u64 = 50
+const MOST_JOINTS: u64 = 44
+const SAMPLES: u64 = 3000
+const MANY_POINTS: u64 = 80000
+const NEAR: f64 = 0.004
+const FAR: f64 = 100.0
+const OPEN: f64 = 17.0
+const SHUT: f64 = 32.0
+const ASIDE: f64 = 22.0
+const ABOVE: f64 = 15.0
+const RAISED: f64 = 9.0
+
+pub const RATE: f64 = 24.0
+pub const ROOT: str = "DynamicHead"
+pub const MESH: str = "Head_Geo"
+pub const SCRIPTS: str = "Face FaceMover"
+
+@derive(Copy)
+pub struct Turn {
+    pub q: bleedner.rig.Quat,
+    pub v: bleedner.math.V3,
+}
+
+pub struct Pose {
+    pub name: str,
+    pub turns: Vec<Turn>,
+}
+
+pub struct Face {
+    pub up: u64,
+    pub bones: u64,
+    pub joints: Vec<bleedner.math.V3>,
+    pub poses: Vec<Pose>,
+    pub parts: Vec<bool>,
+    pub gone: Vec<u64>,
+    pub curves: str,
+    pub off: f64,
+    pub log: Vec<str>,
+    pub warn: Vec<str>,
+}
+
+fn plain(s: str) -> str {
+    bleedner.text.lower(s).replace("_", "").replace("-", "").replace(" ", "")
+}
+
+fn place(name: str) -> u64 {
+    let i = 0u64
+    let w = plain(name)
+    while i < COUNT {
+        if plain(bleedner.text.nth(NAMES, i)) == w {
+            return i
+        }
+        i += 1
+    }
+    bleedner.bake.NONE
+}
+
+pub fn known(name: str) -> Vec<(u64, f64)> {
+    let w = plain(name)
+    for (from, to) in USUAL {
+        if w == from {
+            w = plain(to)
+        }
+    }
+    let one = place(w)
+    if one != bleedner.bake.NONE {
+        return [(one, 0.0)]
+    }
+    let (l, r) = (place(bleedner.text.cat2("left", w.clone())), place(bleedner.text.cat2("right", w)))
+    if l != bleedner.bake.NONE && r != bleedner.bake.NONE { [(l, 1.0), (r, -1.0)] } else { Vec.new() }
+}
+
+pub fn shaped(f: bleedner.mesh.Form) -> bool {
+    for s in f.shapes {
+        if !known(s.name).is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+fn half_of(x: f64, side: f64, wide: f64) -> f64 {
+    if side == 0.0 {
+        return 1.0
+    }
+    let k = bleedner.math.clamp(0.5 + x * side / (2.0 * wide), 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+fn soft(q: bleedner.math.V3, x: f64, z: f64, r: f64) -> f64 {
+    let d = ((q.x - x) * (q.x - x) + (q.z - z) * (q.z - z)) / (r * r)
+    if d < 1.0 { (1.0 - d) * (1.0 - d) } else { 0.0 }
+}
+
+fn drawn(p: bleedner.people.Plan, what: str, v: bleedner.math.V3, jaw: f64) -> bleedner.math.V3 {
+    let q = bleedner.math.v3(v.x.abs(), v.y - p.chin.y, v.z - p.chin.z).mul(1.0 / p.hh)
+    let none = bleedner.math.V3.zero()
+    if q.y > -0.15 || q.z < -0.05 || q.z > 0.9 {
+        return none
+    }
+    let out = if v.x < 0.0 { -1.0 } else { 1.0 }
+    let corner = soft(q, 0.118, 0.186, 0.085)
+    let mouth = soft(q, 0.0, 0.184, 0.190)
+    let cheek = soft(q, 0.185, 0.345, 0.110)
+    let inner = soft(q, 0.060, 0.575, 0.090)
+    let low = jaw
+    let high = 1.0 - jaw
+    let d = match bleedner.text.which(what, PERSON) {
+        0 => bleedner.math.v3(0.0, -0.008, 0.020).mul(soft(q, 0.0, 0.110, 0.130)),
+        1 => bleedner.math.v3(0.0, -0.006, 0.014).mul(soft(q, 0.0, 0.205, 0.090) * high),
+        6 => bleedner.math.v3(-0.34 * q.x * out, -0.022, 0.016 * (high - low)).mul(mouth),
+        8 => bleedner.math.v3(0.030, 0.0, 0.0).mul(low),
+        9 => bleedner.math.v3(-0.030, 0.0, 0.0).mul(low),
+        10 => bleedner.math.v3(-0.012 * out, 0.0, -0.030).mul(inner).add(bleedner.math.v3(0.0, 0.0, -0.012).mul(soft(q, 0.150, 0.590, 0.110))),
+        11 => bleedner.math.v3(0.0, -0.010, 0.018).mul(cheek).add(bleedner.math.v3(0.0, 0.0, 0.024).mul(soft(q, 0.140, 0.405, 0.075))),
+        14 => bleedner.math.v3(0.0, 0.0, 0.036).mul(inner),
+        15 => bleedner.math.v3(-0.008 * out, 0.0, -0.036).mul(corner),
+        16 => bleedner.math.v3(0.020 * out, 0.014, 0.034).mul(corner).add(bleedner.math.v3(0.0, -0.014, 0.014).mul(cheek)),
+        17 => bleedner.math.v3(0.034 * out, 0.012, -0.004).mul(corner),
+        18 => bleedner.math.v3(0.0, -0.004, -0.024).mul(soft(q, 0.040, 0.160, 0.085) * low),
+        19 => bleedner.math.v3(0.0, 0.0, 0.032).mul(soft(q, 0.190, 0.590, 0.110)),
+        20 => bleedner.math.v3(0.0, -0.004, 0.022).mul(soft(q, 0.045, 0.210, 0.075) * high),
+        21 => bleedner.math.v3(0.032, 0.0, 0.0).mul(mouth),
+        22 => bleedner.math.v3(-0.032, 0.0, 0.0).mul(mouth),
+        23 => bleedner.math.v3(-0.50 * q.x * out, -0.030, 0.0).mul(mouth),
+        _ => none,
+    }
+    let to = v.add(d.mul(p.hh))
+    let ball = bleedner.math.v3(p.eye.x * out, p.eye.y, p.eye.z)
+    let was = v.sub(ball).len()
+    let far = to.sub(ball)
+    if was >= p.er && was < p.er * 1.6 && far.len() < bleedner.math.fmin(was, p.er * 1.06) {
+        return far.norm().mul(bleedner.math.fmin(was, p.er * 1.06)).add(ball).sub(v)
+    }
+    d.mul(p.hh)
+}
+
+struct Gear {
+    jaw: u64,
+    lid: [u64; 2],
+    eye: [u64; 2],
+}
+
+fn Gear.of(r: bleedner.rig.Rig) -> Gear {
+    Gear { jaw: bone_of(r, "jaw"), lid: [bone_of(r, "lid_l"), bone_of(r, "lid_r")], eye: [bone_of(r, "eye_l"), bone_of(r, "eye_r")] }
+}
+
+fn bone_of(r: bleedner.rig.Rig, w: str) -> u64 {
+    r.find(w, false) ?? bleedner.bake.NONE
+}
+
+fn hinged(r: bleedner.rig.Rig, b: u64, a: f64) -> bleedner.rig.Quat {
+    bleedner.rig.Quat.about(r.get(b).hinge(), a)
+}
+
+fn Gear.has(g: Gear, b: u64) -> bool {
+    b != bleedner.bake.NONE && (b == g.jaw || b == g.lid[0] || b == g.lid[1] || b == g.eye[0] || b == g.eye[1])
+}
+
+fn Gear.all(g: Gear) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for b in [g.jaw, g.lid[0], g.lid[1], g.eye[0], g.eye[1]] {
+        if b != bleedner.bake.NONE {
+            out.push(b)
+        }
+    }
+    out
+}
+
+fn Gear.turned(g: Gear, r: bleedner.rig.Rig, c: u64) -> Vec<(u64, bleedner.rig.Quat)> {
+    let out: Vec<(u64, bleedner.rig.Quat)> = Vec.new()
+    let name = bleedner.text.nth(NAMES, c)
+    if name == "JawDrop" && g.jaw != bleedner.bake.NONE {
+        out.push((g.jaw, hinged(r, g.jaw, -OPEN)))
+    }
+    for s in 0..2u64 {
+        let side = if s == 0 { "Left" } else { "Right" }
+        let (lid, eye) = (g.lid[s], g.eye[s])
+        if lid != bleedner.bake.NONE {
+            let a = if name == bleedner.text.cat2(side.clone(), "EyeClosed") { -SHUT } else if name == bleedner.text.cat2(side, "EyeUpperLidRaiser") { RAISED } else if name == "EyesLookDown" { -9.0 } else if name == "EyesLookUp" { 5.0 } else { 0.0 }
+            if a != 0.0 {
+                out.push((lid, hinged(r, lid, a)))
+            }
+        }
+        if eye != bleedner.bake.NONE {
+            if name == "EyesLookUp" || name == "EyesLookDown" {
+                out.push((eye, hinged(r, eye, if name == "EyesLookUp" { ABOVE } else { -ABOVE })))
+            } else if name == "EyesLookLeft" || name == "EyesLookRight" {
+                out.push((eye, bleedner.rig.Quat.about(bleedner.math.vf(0.0, 0.0, 1.0), if name == "EyesLookLeft" { ASIDE } else { -ASIDE })))
+            }
+        }
+    }
+    out
+}
+
+fn swung(r: bleedner.rig.Rig, s: bleedner.rig.Share, p: bleedner.math.V3, turns: Vec<(u64, bleedner.rig.Quat)>) -> bleedner.math.V3 {
+    let n = r.bones.len()
+    let d = bleedner.math.V3.zero()
+    for e in 0..4u64 {
+        if s.w[e] > 0.0 {
+            let b = s.b[e].to_u64()
+            for (on, q) in turns {
+                if on == b || on + n == b {
+                    let h = r.bones[on].head
+                    d = d.add((if b >= n { q.half() } else { q }).turn(p.sub(h)).add(h).sub(p).mul(s.w[e]))
+                }
+            }
+        }
+    }
+    d
+}
+
+fn weight_of(s: bleedner.rig.Share, b: u64, n: u64) -> f64 {
+    let sum = 0.0
+    for e in 0..4u64 {
+        if b != bleedner.bake.NONE && (s.b[e].to_u64() == b || s.b[e].to_u64() == b + n) {
+            sum += s.w[e] * if s.b[e].to_u64() == b { 1.0 } else { 0.5 }
+        }
+    }
+    sum
+}
+
+pub fn found(takes: Vec<bleedner.export.Take>, spans: Vec<bleedner.lang.Clip>, fps: f64, title: str, mut shares: Vec<Vec<bleedner.rig.Share>>, k: f64, most: u64) -> Option<Face> {
+    if takes.is_empty() || takes[0].poses.is_empty() {
+        return .None
+    }
+    let bleedner.lang.Value.Rig(boxed) = takes[0].poses[0] else { return .None }
+    let rig = boxed.view()
+    let n = rig.bones.len()
+    let gear = Gear.of(rig)
+    let person = rig.who.height > 0.0
+    let wanted: Vec<bool> = bleedner.math.filled(COUNT, false)
+    let strange = ""
+    let any = person
+    for t in takes {
+        if t.morph is .Some(m) {
+            for name in m.names {
+                let to = known(name)
+                for (c, _) in to {
+                    wanted[c] = true
+                    any = true
+                }
+                if to.is_empty() && !bleedner.text.among(name, strange) && !bleedner.text.starts(name, "frame_") {
+                    bleedner.text.put2(mut strange, if strange.is_empty() { "" } else { " " }, name.clone())
+                }
+            }
+        }
+    }
+    for some in shares {
+        for s in some {
+            any = any || weight_of(s, gear.lid[0], n) + weight_of(s, gear.lid[1], n) > 0.0
+        }
+    }
+    if !any {
+        return .None
+    }
+    let up = if gear.jaw != bleedner.bake.NONE { rig.bones[gear.jaw].up } else { rig.find("head", false) ?? 0 }
+    if up >= n {
+        return .None
+    }
+    let mid = rig.bones[up].head.x
+    let plan = bleedner.people.plan(rig.who)
+    let own = wanted.clone()
+    let moves: Vec<Vec<Vec<bleedner.math.V3>>> = Vec.new()
+    let on: Vec<bool> = Vec.new()
+    let points = 0u64
+    let wild = ""
+    for j in 0..takes.len() {
+        let t: view bleedner.export.Take = takes[j]
+        let vs: view Vec<bleedner.math.V3> = t.rest.verts
+        let some: Vec<Vec<bleedner.math.V3>> = Vec.new()
+        let count = std.num.min(vs.len(), shares[j].len())
+        let (jaws, lids): (f64, f64) = (0.0, 0.0)
+        for s in shares[j] {
+            jaws = bleedner.math.fmax(jaws, weight_of(s, gear.jaw, n))
+            lids = bleedner.math.fmax(lids, weight_of(s, gear.lid[0], n) + weight_of(s, gear.lid[1], n))
+        }
+        let drawn_on = person && jaws + lids > 0.0 && !bleedner.text.starts(t.name, "teeth")
+        let moving = false
+        for c in 0..COUNT {
+            let d: Vec<bleedner.math.V3> = Vec.new()
+            if t.morph is .Some(m) {
+                for i in 0..m.names.len() {
+                    for (to, side) in known(m.names[i]) {
+                        if to == c {
+                            let wide = 1e-9
+                            for (v, _) in m.moves[i] {
+                                wide = bleedner.math.fmax(wide, (vs[v.to_u64()].x - mid).abs() * 0.25)
+                            }
+                            for (v, by) in m.moves[i] {
+                                if d.is_empty() {
+                                    d = bleedner.math.filled(vs.len(), bleedner.math.V3.zero())
+                                }
+                                d[v.to_u64()] = d[v.to_u64()].add(by.mul(half_of(vs[v.to_u64()].x - mid, side, wide)))
+                            }
+                        }
+                    }
+                }
+            }
+            if !own[c] {
+                let turns = gear.turned(rig, c)
+                let name = bleedner.text.nth(NAMES, c)
+                let side: f64 = if bleedner.text.starts(name, "Left") { 1.0 } else if bleedner.text.starts(name, "Right") { -1.0 } else { 0.0 }
+                let what = if side == 0.0 { name.clone() } else { name[if side > 0.0 { 4u64 } else { 5u64 }..name.len()].clone() }
+                let draws = drawn_on && bleedner.text.among(what, PERSON)
+                if !turns.is_empty() || draws {
+                    d = bleedner.math.filled(vs.len(), bleedner.math.V3.zero())
+                    for i in 0..count {
+                        let p = vs[i]
+                        d[i] = swung(rig, shares[j][i], p, turns)
+                        if person && what == "EyeClosed" {
+                            d[i] = d[i].add(bleedner.math.v3(0.0, 0.07 * plan.er, 0.0).mul(weight_of(shares[j][i], gear.eye[if side > 0.0 { 0u64 } else { 1u64 }], n)))
+                        }
+                        if draws {
+                            d[i] = d[i].add(drawn(plan, what, p, weight_of(shares[j][i], gear.jaw, n)).mul(half_of(p.x - mid, side, 0.030 * plan.hh)))
+                        }
+                    }
+                }
+            }
+            let far = 0.0
+            for x in d {
+                far = bleedner.math.fmax(far, x.len2())
+            }
+            if !(far * k * k < FAR * FAR) {
+                wild = bleedner.text.nth(NAMES, c)
+                d = Vec.new()
+            } else if far * k * k > 1e-8 {
+                moving = true
+                wanted[c] = true
+            } else {
+                d = Vec.new()
+            }
+            some.push(d)
+        }
+        on.push(moving)
+        if moving {
+            points += vs.len()
+        }
+        moves.push(some)
+    }
+    let chosen: Vec<u64> = Vec.new()
+    for c in 0..COUNT {
+        let seen = false
+        for some in moves {
+            seen = seen || !some[c].is_empty()
+        }
+        if seen {
+            chosen.push(c)
+        }
+    }
+    if chosen.is_empty() && wild.is_empty() {
+        return .None
+    }
+    let face = Face { up, bones: n, joints: Vec.new(), poses: Vec.new(), parts: on.clone(), gone: gear.all(), curves: "", off: 0.0, log: Vec.new(), warn: Vec.new() }
+    if !wild.is_empty() {
+        face.warn.push(bleedner.text.cat3("roblox: the shape ", wild, " moves points over 100 studs, so the face goes without it: check its pulls, [(at, way, radius), ...]"))
+    }
+    if chosen.is_empty() {
+        face.parts = bleedner.math.filled(takes.len(), false)
+        return .Some(face)
+    }
+    if points > MANY_POINTS || n * 2 + MOST_JOINTS > 255 {
+        face.parts = bleedner.math.filled(takes.len(), false)
+        face.warn.push(if points > MANY_POINTS { bleedner.text.cat3("roblox: the face has ", points, " points, too many for one that moves in Roblox, so it stays still: detail=1, or a coarser remesh()") } else { bleedner.text.cat3("roblox: a skeleton of ", n, " bones leaves no room for those of a face, which stays still") })
+        return .Some(face)
+    }
+    let kept: Vec<Vec<bleedner.rig.Share>> = shares.clone()
+    let rest: Vec<bleedner.math.V3> = Vec.new()
+    let ways: Vec<Vec<bleedner.math.V3>> = Vec.new()
+    for _ in chosen {
+        ways.push(Vec.new())
+    }
+    let whose: Vec<(u64, u64)> = Vec.new()
+    let room: Vec<u64> = Vec.new()
+    let stirred: Vec<Vec<bool>> = Vec.new()
+    for j in 0..takes.len() {
+        stirred.push(bleedner.math.filled(takes[j].rest.verts.len(), false))
+        for i in 0..shares[j].len() {
+            shares[j][i] = settled(shares[j][i], gear, rig)
+        }
+        if !on[j] {
+            continue
+        }
+        for i in 0..shares[j].len() {
+            let far = 0.0
+            for c in chosen {
+                if !moves[j][c].is_empty() {
+                    far = bleedner.math.fmax(far, moves[j][c][i].len2())
+                }
+            }
+            if far * k * k <= 1e-8 {
+                continue
+            }
+            rest.push(bleedner.export.yup(takes[j].rest.verts[i].mul(k)))
+            for q in 0..chosen.len() {
+                ways[q].push(if moves[j][chosen[q]].is_empty() { bleedner.math.V3.zero() } else { bleedner.export.yup(moves[j][chosen[q]][i].mul(k)) })
+            }
+            whose.push((j, i))
+            stirred[j][i] = true
+            shares[j][i] = narrowed(shares[j][i])
+            room.push(if held(shares[j][i]) == 1 { 4 } else { 2 })
+        }
+    }
+    let heads = 0u64
+    for j in 0..takes.len() {
+        if on[j] {
+            for t in takes[j].rest.tri_mesh().1 {
+                let (any, all) = (false, true)
+                for v in t {
+                    any = any || stirred[j][v.to_u64()]
+                    all = all && weight_of(shares[j][v.to_u64()], up, n) >= 0.5
+                }
+                if any || all {
+                    heads += 1
+                }
+            }
+        }
+    }
+    if heads > most {
+        shares = kept
+        face.parts = bleedner.math.filled(takes.len(), false)
+        face.warn.push(bleedner.text.cat5("roblox: the face has ", heads, " triangles in one mesh, over Roblox's ", most, ", so it stays still: --budget 20000, detail=1, or a coarser remesh()"))
+        return .Some(face)
+    }
+    let fit = Fit.of(rest, ways, room)
+    for at in 0..whose.len() {
+        let (j, i) = whose[at]
+        let s = shares[j][i]
+        let sum = 0.0
+        for (_, w) in fit.all[at] {
+            sum += w
+        }
+        for e in 0..4u64 {
+            s.w[e] = s.w[e] * bleedner.math.fmax(1.0 - sum, 0.0)
+        }
+        let e = if fit.all[at].len() == 4 { 0u64 } else { held(shares[j][i]) }
+        for (b, w) in fit.all[at] {
+            s.b[e] = (n * 2 + b).to_u8()
+            s.w[e] = w
+            e += 1
+        }
+        shares[j][i] = s
+    }
+    face.joints = fit.at
+    face.off = fit.off
+    let names = ""
+    for q in 0..chosen.len() {
+        let name = bleedner.text.nth(NAMES, chosen[q])
+        bleedner.text.put2(mut names, if q == 0 { "" } else { " " }, name.clone())
+        face.poses.push(Pose { name, turns: fit.turns[q].clone() })
+    }
+    told(mut face, names, strange)
+    face.curves = curves(takes, spans, fps, title, gear, names)
+    .Some(face)
+}
+
+fn told(mut face: Face, names: str, strange: str) {
+    face.log.push(bleedner.text.cat7("roblox: ", MESH.clone(), ", a face with ", face.joints.len(), " bones and ", face.poses.len(), bleedner.text.cat3(" poses for FaceControls, each within ", bleedner.roblox.short(face.off, 3), " studs of its shape")))
+    let missing = ""
+    for i in 0..17u64 {
+        let w = bleedner.text.nth(REQUIRED, i)
+        if !bleedner.text.among(w, names) {
+            bleedner.text.put2(mut missing, if missing.is_empty() { "" } else { ", " }, w)
+        }
+    }
+    if !bleedner.text.among("JawDrop", names) {
+        face.warn.push("roblox: the face cannot talk, for no shape opens its mouth: part | morph(\"JawDrop\", [(at, way, radius), ...], 0) before bind()")
+    }
+    if !bleedner.text.among("LeftEyeClosed", names) || !bleedner.text.among("RightEyeClosed", names) {
+        face.warn.push("roblox: the face cannot blink, for no shape shuts both eyes: part | morph(\"EyeClosed\", [(at, way, radius), ...], 0) before bind()")
+    }
+    if !missing.is_empty() {
+        face.log.push(bleedner.text.cat3("roblox: poses that only the Marketplace asks for and the face lacks: ", missing, ". Each is a morph() by that name; your own game works without"))
+    }
+    if !strange.is_empty() {
+        face.log.push(bleedner.text.cat3("roblox: shapes left out, for FaceControls has none by these names: ", strange.replace(" ", ", "), ". bleedner spec roblox lists some"))
+    }
+}
+
+fn settled(s: bleedner.rig.Share, g: Gear, r: bleedner.rig.Rig) -> bleedner.rig.Share {
+    let n = r.bones.len()
+    let out = bleedner.rig.Share { b: [0u8; 4], w: [0.0; 4] }
+    let m = 0u64
+    for e in 0..4u64 {
+        if s.w[e] <= 0.0 {
+            continue
+        }
+        let b = s.b[e].to_u64()
+        let bare = if b >= n { b - n } else { b }
+        if g.has(bare) {
+            b = r.bones[bare].up
+        }
+        let at = 0u64
+        while at < m && out.b[at].to_u64() != b {
+            at += 1
+        }
+        out.b[at] = b.to_u8()
+        out.w[at] = out.w[at] + s.w[e]
+        m = std.num.max(m, at + 1)
+    }
+    out
+}
+
+fn held(s: bleedner.rig.Share) -> u64 {
+    let m = 0u64
+    while m < 4 && s.w[m] > 0.0 {
+        m += 1
+    }
+    m
+}
+
+fn narrowed(s: bleedner.rig.Share) -> bleedner.rig.Share {
+    if held(s) <= 1 {
+        return s
+    }
+    let (a, b) = (0u64, bleedner.bake.NONE)
+    for e in 1..4u64 {
+        if s.w[e] > s.w[a] {
+            b = a
+            a = e
+        } else if s.w[e] > 0.0 && (b == bleedner.bake.NONE || s.w[e] > s.w[b]) {
+            b = e
+        }
+    }
+    let sum = s.w[a] + s.w[b]
+    bleedner.rig.Share { b: [s.b[a], s.b[b], 0u8, 0u8], w: [s.w[a] / sum, s.w[b] / sum, 0.0, 0.0] }
+}
+
+fn moved(s: bleedner.rig.Share, n: u64) -> bool {
+    for e in 0..4u64 {
+        if s.w[e] > 0.0 && s.b[e].to_u64() >= n * 2 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn inside(a: bleedner.rig.Share, b: bleedner.rig.Share, c: bleedner.rig.Share, up: u64, n: u64) -> bool {
+    if moved(a, n) || moved(b, n) || moved(c, n) {
+        return true
+    }
+    weight_of(a, up, n) >= 0.5 && weight_of(b, up, n) >= 0.5 && weight_of(c, up, n) >= 0.5
+}
+
+fn degrees(q: bleedner.rig.Quat, axis: bleedner.math.V3) -> f64 {
+    let s = if q.w < 0.0 { -1.0 } else { 1.0 }
+    2.0 * bleedner.elementary.atan2(q.v.dot(axis) * s, q.w * s) * 180.0 / bleedner.math.PI
+}
+
+fn curves(takes: Vec<bleedner.export.Take>, spans: Vec<bleedner.lang.Clip>, fps: f64, title: str, g: Gear, names: str) -> str {
+    let out = ""
+    for c in spans {
+        let clip = bleedner.rbxrig.word(if c.name.is_empty() { title.clone() } else { c.name.clone() })
+        let all: Vec<Vec<f64>> = bleedner.math.room(COUNT)
+        for _ in 0..COUNT {
+            all.push(bleedner.math.filled(c.n, 0.0))
+        }
+        for t in takes {
+            if t.morph is .Some(m) {
+                for i in 0..m.names.len() {
+                    for (to, _) in known(m.names[i]) {
+                        for f in 0..c.n {
+                            if c.at + f < m.at.len() {
+                                all[to][f] = bleedner.math.fmax(all[to][f], m.at[c.at + f][i])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for f in 0..c.n {
+            let bleedner.lang.Value.Rig(boxed) = takes[0].poses[c.at + f] else { continue }
+            let r = boxed.view()
+            if g.jaw != bleedner.bake.NONE {
+                risen(mut all, f, "JawDrop", degrees(r.bones[g.jaw].q, r.bones[g.jaw].hinge()) / -OPEN)
+            }
+            for s in 0..2u64 {
+                if g.lid[s] != bleedner.bake.NONE {
+                    let a = degrees(r.bones[g.lid[s]].q, r.bones[g.lid[s]].hinge())
+                    risen(mut all, f, if s == 0 { "LeftEyeClosed" } else { "RightEyeClosed" }, a / -SHUT)
+                    risen(mut all, f, if s == 0 { "LeftEyeUpperLidRaiser" } else { "RightEyeUpperLidRaiser" }, a / RAISED)
+                }
+                if g.eye[s] != bleedner.bake.NONE {
+                    let b = r.bones[g.eye[s]]
+                    let (aside, above) = (degrees(b.q, bleedner.math.vf(0.0, 0.0, 1.0)), degrees(b.q, b.hinge()))
+                    risen(mut all, f, "EyesLookLeft", aside / ASIDE)
+                    risen(mut all, f, "EyesLookRight", aside / -ASIDE)
+                    risen(mut all, f, "EyesLookUp", above / ABOVE)
+                    risen(mut all, f, "EyesLookDown", above / -ABOVE)
+                }
+            }
+        }
+        for i in 0..COUNT {
+            let name = bleedner.text.nth(NAMES, i)
+            let most = 0.0
+            for x in all[i] {
+                most = bleedner.math.fmax(most, x)
+            }
+            if most < 0.02 || !bleedner.text.among(name, names) {
+                continue
+            }
+            bleedner.text.put3(mut out, clip.clone(), " ", name)
+            let from = 0u64
+            let f = 0u64
+            while f < c.n {
+                let keep = f == 0 || f + 1 == c.n || c.name.is_empty() && f + 2 == c.n
+                let m = from + 1
+                while !keep && m <= f {
+                    let x = all[i][from] + (all[i][f + 1] - all[i][from]) * (m - from).to_f64() / (f + 1 - from).to_f64()
+                    keep = (x - all[i][m]).abs() > 0.015
+                    m += 1
+                }
+                if keep {
+                    bleedner.text.put4(mut out, " ", bleedner.roblox.short(f.to_f64() / fps, 3), " ", bleedner.roblox.short(bleedner.math.clamp(all[i][f], 0.0, 1.0), 2))
+                    from = f
+                }
+                f += 1
+            }
+            out.push(";\n")
+        }
+    }
+    out
+}
+
+fn risen(mut all: Vec<Vec<f64>>, f: u64, name: str, x: f64) {
+    let to = place(name)
+    all[to][f] = bleedner.math.fmax(all[to][f], x)
+}
+
+struct Fit {
+    at: Vec<bleedner.math.V3>,
+    turns: Vec<Vec<Turn>>,
+    all: Vec<Vec<(u64, f64)>>,
+    off: f64,
+}
+
+const STILL: Turn = Turn { q: bleedner.rig.Quat { w: 1.0, v: bleedner.math.V3 { x: 0.0, y: 0.0, z: 0.0 } }, v: bleedner.math.V3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+fn Turn.way(t: Turn, at: bleedner.math.V3, p: bleedner.math.V3) -> bleedner.math.V3 {
+    let d = p.sub(at)
+    t.q.turn(d).sub(d).add(t.v)
+}
+
+fn Fit.of(rest: Vec<bleedner.math.V3>, ways: Vec<Vec<bleedner.math.V3>>, room: Vec<u64>) -> Fit {
+    let f = Fit { at: Vec.new(), turns: Vec.new(), all: Vec.new(), off: 0.0 }
+    for _ in ways {
+        f.turns.push(Vec.new())
+    }
+    let some: Vec<u64> = Vec.new()
+    let step = (rest.len() + SAMPLES - 1) / SAMPLES
+    let chosen: Vec<bool> = bleedner.math.filled(rest.len(), false)
+    let rounds = 0u64
+    let i = 0u64
+    while i < rest.len() {
+        some.push(i)
+        chosen[i] = true
+        i += step
+    }
+    let (lo, hi) = bleedner.mesh.extent(rest)
+    let size = hi.sub(lo).len()
+    let shares: Vec<Vec<(u64, f64)>> = Vec.new()
+    for _ in some {
+        shares.push(Vec.new())
+    }
+    loop {
+        let errors: Vec<f64> = bleedner.math.room(some.len())
+        let worst = 0.0
+        for s in 0..some.len() {
+            let e = f.far(shares[s], rest, ways, some[s])
+            errors.push(e)
+            worst = bleedner.math.fmax(worst, e)
+        }
+        if worst.sqrt() < size * NEAR || f.at.len() >= MOST_JOINTS {
+            let missed: Vec<(u64, f64)> = Vec.new()
+            for i in 0..rest.len() {
+                let e = f.far(f.shared(rest, ways, i, room[i]), rest, ways, i)
+                if e.sqrt() > size * NEAR && !chosen[i] {
+                    ranked(mut missed, i, 0.0 - e, 240)
+                }
+            }
+            if missed.is_empty() || rounds == 4 {
+                break
+            }
+            rounds += 1
+            for (i, _) in missed {
+                chosen[i] = true
+                some.push(i)
+                shares.push(Vec.new())
+            }
+            f.spare(shares)
+            f.polish(rest, ways, some, mut shares, room, 4)
+            continue
+        }
+        let fresh: Vec<bleedner.math.V3> = Vec.new()
+        while fresh.len() < 4 && f.at.len() < MOST_JOINTS {
+            let top: (u64, f64) = (0, 0.0)
+            for s in 0..some.len() {
+                let apart = true
+                for p in fresh {
+                    apart = apart && rest[some[s]].sub(p).len() > size * 0.15
+                }
+                if apart && errors[s] > top.1 {
+                    top = (s, errors[s])
+                }
+            }
+            if top.1.sqrt() < size * NEAR {
+                break
+            }
+            fresh.push(rest[some[top.0]])
+            f.sprout(rest, ways, some, some[top.0], size)
+        }
+        f.polish(rest, ways, some, mut shares, room, 3)
+    }
+    let used: Vec<bool> = bleedner.math.filled(f.at.len(), false)
+    for i in 0..rest.len() {
+        let s = f.shared(rest, ways, i, room[i])
+        for (b, _) in s {
+            used[b] = true
+        }
+        f.off = bleedner.math.fmax(f.off, f.far(s, rest, ways, i))
+        f.all.push(s)
+    }
+    f.off = f.off.sqrt()
+    let to: Vec<u64> = Vec.new()
+    let at: Vec<bleedner.math.V3> = Vec.new()
+    for b in 0..used.len() {
+        to.push(at.len())
+        if used[b] {
+            at.push(f.at[b])
+        }
+    }
+    for list in mut f.turns {
+        let kept: Vec<Turn> = Vec.new()
+        for b in 0..used.len() {
+            if used[b] {
+                kept.push(list[b])
+            }
+        }
+        list = kept
+    }
+    f.at = at
+    for list in mut f.all {
+        for x in mut list {
+            x.0 = to[x.0]
+        }
+    }
+    f
+}
+
+fn Fit.far(f: Fit, s: Vec<(u64, f64)>, rest: Vec<bleedner.math.V3>, ways: Vec<Vec<bleedner.math.V3>>, i: u64) -> f64 {
+    let worst = 0.0
+    for q in 0..ways.len() {
+        let d = ways[q][i]
+        for (b, w) in s {
+            d = d.sub(f.turns[q][b].way(f.at[b], rest[i]).mul(w))
+        }
+        worst = bleedner.math.fmax(worst, d.len2())
+    }
+    worst
+}
+
+fn Fit.polish(mut f: Fit, rest: Vec<bleedner.math.V3>, ways: Vec<Vec<bleedner.math.V3>>, some: Vec<u64>, mut shares: Vec<Vec<(u64, f64)>>, room: Vec<u64>, times: u64) {
+    for _ in 0..times {
+        for s in 0..some.len() {
+            shares[s] = f.shared(rest, ways, some[s], room[some[s]])
+        }
+        f.turn_all(rest, ways, some, shares)
+    }
+}
+
+fn Fit.spare(mut f: Fit, shares: Vec<Vec<(u64, f64)>>) {
+    let use_of: Vec<f64> = bleedner.math.filled(f.at.len(), 0.0)
+    for list in shares {
+        for (b, w) in list {
+            use_of[b] = use_of[b] + w * w
+        }
+    }
+    for _ in 0..4u64 {
+        let least = 0u64
+        for b in 1..use_of.len() {
+            if use_of[b] < use_of[least] {
+                least = b
+            }
+        }
+        if use_of.len() < 2 {
+            return
+        }
+        let _ = bleedner.math.cut_out(mut use_of, least)
+        let _ = bleedner.math.cut_out(mut f.at, least)
+        for list in mut f.turns {
+            let _ = bleedner.math.cut_out(mut list, least)
+        }
+    }
+}
+
+fn Fit.sprout(mut f: Fit, rest: Vec<bleedner.math.V3>, ways: Vec<Vec<bleedner.math.V3>>, some: Vec<u64>, seed: u64, size: f64) {
+    let near: Vec<(u64, f64)> = Vec.new()
+    for i in some {
+        let d = rest[i].sub(rest[seed]).len2()
+        for q in 0..ways.len() {
+            d += ways[q][i].sub(ways[q][seed]).len2() * 4.0
+        }
+        ranked(mut near, i, d, 16)
+    }
+    let ones: Vec<(u64, f64)> = Vec.new()
+    for (i, _) in near {
+        ones.push((i, 1.0))
+    }
+    let b = f.at.len()
+    f.at.push(middle(rest, ones))
+    for q in 0..ways.len() {
+        f.turns[q].push(STILL)
+        let goals: Vec<bleedner.math.V3> = Vec.new()
+        for (i, _) in ones {
+            goals.push(ways[q][i])
+        }
+        f.turns[q][b] = turned(rest, f.at[b], ones, goals, size)
+    }
+}
+
+fn middle(rest: Vec<bleedner.math.V3>, mine: Vec<(u64, f64)>) -> bleedner.math.V3 {
+    let (sum, all): (bleedner.math.V3, f64) = (bleedner.math.V3.zero(), 0.0)
+    for (i, w) in mine {
+        sum = sum.add(rest[i].mul(w * w))
+        all += w * w
+    }
+    sum.mul(1.0 / all)
+}
+
+fn turned(rest: Vec<bleedner.math.V3>, at: bleedner.math.V3, mine: Vec<(u64, f64)>, goals: Vec<bleedner.math.V3>, size: f64) -> Turn {
+    let (by, all): (bleedner.math.V3, f64) = (bleedner.math.V3.zero(), 0.0)
+    for j in 0..mine.len() {
+        let w = mine[j].1
+        by = by.add(goals[j].mul(w))
+        all += w * w
+    }
+    by = by.mul(1.0 / all)
+    let s: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    let spread = 0.0
+    for j in 0..mine.len() {
+        let (i, w) = mine[j]
+        let a = rest[i].sub(at).mul(w)
+        let b = goals[j].sub(by.mul(w)).add(a)
+        spread += a.len2()
+        for x in 0..3u64 {
+            for y in 0..3u64 {
+                s[x][y] = s[x][y] + a.axis(x) * b.axis(y)
+            }
+        }
+    }
+    let m: [[f64; 4]; 4] = [
+        [s[0][0] + s[1][1] + s[2][2] + spread * 0.002 + 1e-12, s[1][2] - s[2][1], s[2][0] - s[0][2], s[0][1] - s[1][0]],
+        [s[1][2] - s[2][1], s[0][0] - s[1][1] - s[2][2], s[0][1] + s[1][0], s[2][0] + s[0][2]],
+        [s[2][0] - s[0][2], s[0][1] + s[1][0], s[1][1] - s[0][0] - s[2][2], s[1][2] + s[2][1]],
+        [s[0][1] - s[1][0], s[2][0] + s[0][2], s[1][2] + s[2][1], s[2][2] - s[0][0] - s[1][1]],
+    ]
+    let q = largest(mut m)
+    if by.len() < size * 1e-4 && q.v.len() < 1e-3 { STILL } else { Turn { q, v: by } }
+}
+
+fn largest(mut m: [[f64; 4]; 4]) -> bleedner.rig.Quat {
+    let v: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    for _ in 0..12u64 {
+        for p in 0..3u64 {
+            for q in p + 1..4u64 {
+                if m[p][q].abs() < 1e-300 {
+                    continue
+                }
+                let a = (m[q][q] - m[p][p]) / (2.0 * m[p][q])
+                let t = (if a < 0.0 { -1.0 } else { 1.0 }) / (a.abs() + (a * a + 1.0).sqrt())
+                let c = 1.0 / (t * t + 1.0).sqrt()
+                let s = t * c
+                for r in 0..4u64 {
+                    let (x, y) = (m[r][p], m[r][q])
+                    m[r][p] = c * x - s * y
+                    m[r][q] = s * x + c * y
+                }
+                for r in 0..4u64 {
+                    let (x, y) = (m[p][r], m[q][r])
+                    m[p][r] = c * x - s * y
+                    m[q][r] = s * x + c * y
+                }
+                for r in 0..4u64 {
+                    let (x, y) = (v[r][p], v[r][q])
+                    v[r][p] = c * x - s * y
+                    v[r][q] = s * x + c * y
+                }
+            }
+        }
+    }
+    let b = 0u64
+    for i in 1..4u64 {
+        if m[i][i] > m[b][b] {
+            b = i
+        }
+    }
+    let s = if v[0][b] < 0.0 { -1.0 } else { 1.0 }
+    bleedner.rig.Quat { w: v[0][b] * s, v: bleedner.math.v3(v[1][b] * s, v[2][b] * s, v[3][b] * s) }.unit()
+}
+
+fn Fit.turn_all(mut f: Fit, rest: Vec<bleedner.math.V3>, ways: Vec<Vec<bleedner.math.V3>>, some: Vec<u64>, shares: Vec<Vec<(u64, f64)>>) {
+    let (lo, hi) = bleedner.mesh.extent(rest)
+    let size = hi.sub(lo).len()
+    for b in 0..f.at.len() {
+        let mine: Vec<(u64, f64)> = Vec.new()
+        let from: Vec<u64> = Vec.new()
+        let sum = 0.0
+        for s in 0..some.len() {
+            for (on, w) in shares[s] {
+                if on == b {
+                    mine.push((some[s], w))
+                    from.push(s)
+                    sum += w * w
+                }
+            }
+        }
+        if sum < 1e-6 {
+            continue
+        }
+        let at = middle(rest, mine)
+        let fresh: Vec<Turn> = Vec.new()
+        for q in 0..ways.len() {
+            let goals: Vec<bleedner.math.V3> = bleedner.math.room(mine.len())
+            for j in 0..mine.len() {
+                let i = mine[j].0
+                let d = ways[q][i]
+                for (on, w) in shares[from[j]] {
+                    if on != b {
+                        d = d.sub(f.turns[q][on].way(f.at[on], rest[i]).mul(w))
+                    }
+                }
+                goals.push(d)
+            }
+            fresh.push(turned(rest, at, mine, goals, size))
+        }
+        f.at[b] = at
+        for q in 0..ways.len() {
+            f.turns[q][b] = fresh[q]
+        }
+    }
+}
+
+const TRIED: u64 = 8
+
+fn Fit.shared(f: Fit, rest: Vec<bleedner.math.V3>, ways: Vec<Vec<bleedner.math.V3>>, i: u64, room: u64) -> Vec<(u64, f64)> {
+    let p = rest[i]
+    let goal = 0.0
+    for w in ways {
+        goal += w[i].len2()
+    }
+    let like: Vec<(u64, f64)> = Vec.new()
+    let near: Vec<(u64, f64)> = Vec.new()
+    for b in 0..f.at.len() {
+        let e = 0.0
+        for q in 0..ways.len() {
+            e += f.turns[q][b].way(f.at[b], p).sub(ways[q][i]).len2()
+        }
+        ranked(mut like, b, e, TRIED / 2)
+        ranked(mut near, b, f.at[b].sub(p).len2(), TRIED)
+    }
+    let tried: Vec<u64> = Vec.new()
+    for (b, _) in like {
+        tried.push(b)
+    }
+    for (b, _) in near {
+        if tried.len() < TRIED && !tried.contains(b) {
+            tried.push(b)
+        }
+    }
+    let m: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    let r: [f64; 8] = [0.0; 8]
+    for q in 0..ways.len() {
+        let c: [bleedner.math.V3; 8] = [bleedner.math.V3.zero(); 8]
+        for a in 0..tried.len() {
+            c[a] = f.turns[q][tried[a]].way(f.at[tried[a]], p)
+            r[a] = r[a] + c[a].dot(ways[q][i])
+            for b in 0..a + 1 {
+                m[a][b] = m[a][b] + c[a].dot(c[b])
+            }
+        }
+    }
+    for a in 0..8u64 {
+        for b in a + 1..8u64 {
+            m[a][b] = m[b][a]
+        }
+    }
+    let best: Vec<(u64, f64)> = Vec.new()
+    let least = goal
+    while best.len() < room {
+        let found: Vec<(u64, f64)> = Vec.new()
+        let low = least * 0.999 - 1e-16
+        for a in 0..tried.len() {
+            if best.any(|x| x.0 == a) {
+                continue
+            }
+            let set: Vec<u64> = Vec.new()
+            for (b, _) in best {
+                set.push(b)
+            }
+            set.push(a)
+            let (w, e) = solved(m, r, goal, set, best.len() == 3)
+            if e < low {
+                low = e
+                found = w
+            }
+        }
+        if found.is_empty() {
+            break
+        }
+        best = found
+        least = low
+    }
+    let out: Vec<(u64, f64)> = Vec.new()
+    for (a, w) in best {
+        if w > 0.002 {
+            out.push((tried[a], w))
+        }
+    }
+    if best.len() == 4 && out.len() < 4 {
+        let sum = 0.0
+        for (_, w) in out {
+            sum += w
+        }
+        for x in mut out {
+            x.1 = x.1 / sum
+        }
+    }
+    out
+}
+
+fn ranked(mut list: Vec<(u64, f64)>, b: u64, e: f64, most: u64) {
+    list.push((b, e))
+    let at = list.len() - 1
+    while at > 0 && list[at - 1].1 > e {
+        list[at] = list[at - 1]
+        at -= 1
+    }
+    list[at] = (b, e)
+    list.truncate(most)
+}
+
+fn solved(m: [[f64; 8]; 8], r: [f64; 8], goal: f64, set: Vec<u64>, whole: bool) -> (Vec<(u64, f64)>, f64) {
+    let n = set.len()
+    let w = linear(m, r, set, whole)
+    let sum = 0.0
+    for x in w {
+        sum += x
+    }
+    if sum > 1.0 && !whole {
+        w = linear(m, r, set, true)
+    }
+    let e = goal
+    let out: Vec<(u64, f64)> = Vec.new()
+    for a in 0..n {
+        if !(w[a] > 0.0) {
+            return (Vec.new(), 1e300)
+        }
+        e -= 2.0 * w[a] * r[set[a]]
+        for b in 0..n {
+            e += w[a] * w[b] * m[set[a]][set[b]]
+        }
+        out.push((set[a], w[a]))
+    }
+    (out, e)
+}
+
+fn linear(m: [[f64; 8]; 8], r: [f64; 8], set: Vec<u64>, whole: bool) -> Vec<f64> {
+    let k = set.len()
+    let n = if whole { k + 1 } else { k }
+    let a: [[f64; 6]; 6] = [[0.0; 6]; 6]
+    let size = 1e-30
+    for i in 0..k {
+        size = bleedner.math.fmax(size, m[set[i]][set[i]])
+    }
+    for i in 0..k {
+        for j in 0..k {
+            a[i][j] = m[set[i]][set[j]] / size
+        }
+        a[i][i] = a[i][i] + 1e-7
+        a[i][n] = r[set[i]] / size
+        if whole {
+            a[i][k] = 1.0
+            a[k][i] = 1.0
+        }
+    }
+    if whole {
+        a[k][n] = 1.0
+    }
+    for c in 0..n {
+        let top = c
+        for i in c + 1..n {
+            if a[i][c].abs() > a[top][c].abs() {
+                top = i
+            }
+        }
+        if a[top][c].abs() < 1e-14 {
+            return bleedner.math.filled(k, -1.0)
+        }
+        let row = a[top]
+        a[top] = a[c]
+        a[c] = row
+        for i in 0..n {
+            if i != c {
+                let by = a[i][c] / a[c][c]
+                for j in c..n + 1 {
+                    a[i][j] = a[i][j] - by * a[c][j]
+                }
+            }
+        }
+    }
+    let out: Vec<f64> = Vec.new()
+    for i in 0..k {
+        out.push(a[i][n] / a[i][i])
+    }
+    out
+}
+
+const LINES: str = r#"elseif f[1] == "D" then
+		table.insert(featured, Vector3.new(tonumber(f[3]), tonumber(f[4]), tonumber(f[5])))
+		facing[norm(f[2])] = #featured
+	elseif f[1] == "E" then
+		table.insert(expressions, { name = f[2], reach = tonumber(f[3]), turns = numbers(f[4]), shifts = numbers(f[5]), text = f[6] or "" })
+	elseif f[1] == "F" then"#
+
+const INSTALL: str = r#"local visage = found[byName[norm("@HEAD@")]]
+	local controls = visage and visage:FindFirstChildWhichIsA("FaceControls")
+	if visage and not controls then
+		local count = 0
+		for _, bone in ipairs(model:GetDescendants()) do
+			if bone:IsA("Bone") and facing[norm(bone.Name)] then
+				count = count + 1
+				local own, index = bone.WorldCFrame:Inverse() * file, facing[norm(bone.Name)]
+				for _, e in ipairs(expressions) do
+					local turns, shifts = read(e, e)
+					local q, v = turns[index], shifts[index]
+					if q or v then
+						q, v = q or { 0, 0, 0, 1 }, featured[index] + (v or Vector3.new(0, 0, 0))
+						bone:SetAttribute(e.name, own * CFrame.new(v.X, v.Y, v.Z, q[1], q[2], q[3], q[4]) * CFrame.new(-featured[index]) * own:Inverse())
+					end
+				end
+			end
+		end
+		if count == 0 then
+			table.insert(notes, "the face came with neither FaceControls nor bones of its own, so it stays still. See whether the Importer says anything about the head")
+		else
+			table.insert(notes, "Studio made no FaceControls for the face, so its " .. count .. " bones are moved by the script Face instead")
+		end
+	end
+	if visage then
+		local talk = make("ModuleScript", "Face")
+		talk.Source = [==[
+@FACE@]==]
+		local which = make("ObjectValue", "Head")
+		which.Value = visage
+		which.Parent = talk
+		talk.Parent = model
+		local mover = make("Script", "FaceMover")
+		mover.Source = [==[
+@MOVER@]==]
+		mover.RunContext = Enum.RunContext.Client
+		mover.Parent = model
+		model:SetAttribute("Look", "")
+		model:SetAttribute("Talk", "")
+	end
+
+	local folder = make("Folder", "Clips")"#
+
+const FACE: str = r#"--[[ local Face = require(model.Face)
+Face.talk("Hello there") moves the mouth for a text, and gives how many seconds it takes
+Face.look("happy") puts on a look until the next one, Face.look("happy", 3) for 3 seconds: neutral happy sad angry surprised scared sleepy wink
+Face.blink() blinks once. It does so by itself every few seconds
+Face.set("JawDrop", 0.5) holds one of the poses, Face.set("JawDrop") lets go of it
+On the server talk() and look() tell the players' machines, which move the face, by the attributes Talk and Look of the model. ]]
+local model = script.Parent
+local RunService = game:GetService("RunService")
+local link = script:WaitForChild("Head")
+local names, have, curves = {}, {}, {}
+for name in string.gmatch("@POSES@", "%S+") do
+	table.insert(names, name)
+	have[name] = true
+end
+for line in string.gmatch([[@CURVES@]], "[^;]+") do
+	local clip, name, rest = string.match(line, "(%S+) (%S+) (.+)")
+	if clip then
+		local keys = {}
+		for at, value in string.gmatch(rest, "(%S+) (%S+)") do table.insert(keys, { tonumber(at), tonumber(value) }) end
+		curves[clip] = curves[clip] or {}
+		curves[clip][name] = keys
+	end
+end
+local function both(name, value, more)
+	more = more or {}
+	more["Left" .. name], more["Right" .. name] = value, value
+	return more
+end
+local LOOKS = {
+	neutral = {},
+	happy = both("LipCornerPuller", 1, both("CheekRaiser", 0.35)),
+	sad = both("LipCornerDown", 0.9, both("InnerBrowRaiser", 1, { EyesLookDown = 0.3 })),
+	angry = both("BrowLowerer", 1, both("LipCornerDown", 0.5)),
+	surprised = both("InnerBrowRaiser", 1, both("OuterBrowRaiser", 1, both("EyeUpperLidRaiser", 1, { JawDrop = 0.5 }))),
+	scared = both("InnerBrowRaiser", 1, both("EyeUpperLidRaiser", 0.8, both("LipStretcher", 0.7, { JawDrop = 0.15 }))),
+	sleepy = both("EyeClosed", 0.6, { EyesLookDown = 0.4 }),
+	wink = both("LipCornerPuller", 0.8, { LeftEyeClosed = 1 }),
+}
+local SOUNDS = {
+	a = { JawDrop = 0.75 }, e = both("LipStretcher", 0.5, { JawDrop = 0.35 }), i = both("LipStretcher", 0.7, { JawDrop = 0.2 }), y = both("LipStretcher", 0.5, { JawDrop = 0.2 }),
+	o = { JawDrop = 0.5, Funneler = 0.8 }, u = { JawDrop = 0.2, Pucker = 0.8 }, w = { JawDrop = 0.1, Pucker = 0.8 }, m = {}, b = {}, p = {},
+}
+local OTHER = { JawDrop = 0.2 }
+local looked, spoken, held, want, mouth = {}, {}, {}, LOOKS.neutral, {}
+local clock, back, blinked, again = 0, nil, nil, 2
+local head, controls, bones, sought = nil, nil, {}, 0
+local function meet()
+	head, bones = link.Value, {}
+	controls = head and head:FindFirstChildWhichIsA("FaceControls")
+	sought = clock + 1
+	if not head or controls then return end
+	for _, bone in ipairs(model:GetDescendants()) do
+		if bone:IsA("Bone") then
+			local some = {}
+			for _, name in ipairs(names) do
+				local at = bone:GetAttribute(name)
+				if at then table.insert(some, { name, at }) end
+			end
+			if #some > 0 then table.insert(bones, { bone, some }) end
+		end
+	end
+end
+local Face = {}
+function Face.look(name, seconds)
+	local look = LOOKS[string.lower(name)] or error("Face has no look " .. name .. ": neutral happy sad angry surprised scared sleepy wink", 2)
+	if RunService:IsServer() then
+		model:SetAttribute("Look", name)
+		return
+	end
+	want = look
+	back = seconds and clock + seconds
+end
+function Face.talk(text)
+	if RunService:IsServer() then
+		model:SetAttribute("Talk", model:GetAttribute("Talk") == text and text .. " " or text)
+	end
+	mouth = {}
+	local at = clock
+	for letter in string.gmatch(string.lower(text), "[%z\1-\127\194-\244][\128-\191]*") do
+		local pause = string.find(letter, "^[%.,!%?:\n]")
+		local sound = SOUNDS[letter] or OTHER
+		if pause or string.find(letter, "^%s") then sound = SOUNDS.m end
+		at = at + (pause and 0.25 or 0.07)
+		table.insert(mouth, { at, sound })
+	end
+	return at - clock
+end
+function Face.blink() blinked = clock end
+function Face.set(name, value)
+	if not have[name] then error("the face has no pose " .. name, 2) end
+	held[name] = value
+end
+local function toward(now, goal, rate, dt)
+	local k = 1 - math.exp(-rate * dt)
+	for _, name in ipairs(names) do now[name] = (now[name] or 0) + ((goal[name] or 0) - (now[name] or 0)) * k end
+end
+local function along(keys, t)
+	local a, b = keys[1], keys[#keys]
+	for _, key in ipairs(keys) do
+		if key[1] <= t then a = key elseif key[1] < b[1] then b = key end
+	end
+	if b[1] <= a[1] then return a[2] end
+	return a[2] + (b[2] - a[2]) * math.clamp((t - a[1]) / (b[1] - a[1]), 0, 1)
+end
+function Face.step(dt)
+	clock = clock + dt
+	if link.Value ~= head or not controls and clock >= sought then meet() end
+	if back and clock >= back then want, back = LOOKS.neutral, nil end
+	while mouth[1] and mouth[1][1] <= clock do table.remove(mouth, 1) end
+	toward(looked, want, 8, dt)
+	toward(spoken, mouth[1] and mouth[1][2] or LOOKS.neutral, 22, dt)
+	if clock >= again then
+		blinked = clock
+		again = clock + 2 + math.random() * 4
+	end
+	local lid = blinked and math.clamp(math.min((clock - blinked) / 0.06, (0.2 - clock + blinked) / 0.1), 0, 1) or 0
+	local played = {}
+	local body = model:FindFirstChildWhichIsA("Humanoid") or model:FindFirstChildWhichIsA("AnimationController")
+	local animator = body and body:FindFirstChildWhichIsA("Animator")
+	for _, track in ipairs(animator and animator:GetPlayingAnimationTracks() or {}) do
+		for name, keys in pairs(curves[track.Animation and track.Animation.Name or ""] or {}) do
+			played[name] = math.max(played[name] or 0, along(keys, track.TimePosition) * track.WeightCurrent)
+		end
+	end
+	local values = {}
+	for _, name in ipairs(names) do
+		local value = looked[name] + spoken[name] + (played[name] or 0)
+		if name == "LeftEyeClosed" or name == "RightEyeClosed" then value = math.max(value, lid) end
+		values[name] = math.clamp(held[name] or value, 0, 1)
+		if controls then controls[name] = values[name] end
+	end
+	for _, one in ipairs(bones) do
+		local at = CFrame.new(0, 0, 0)
+		for _, pose in ipairs(one[2]) do
+			if values[pose[1]] > 0.001 then at = at * CFrame.new(0, 0, 0):Lerp(pose[2], values[pose[1]]) end
+		end
+		one[1].Transform = at
+	end
+end
+return Face
+"#
+
+const MOVER: str = r#"--[[ Moves the face on each player's machine. From a server script: model:SetAttribute("Talk", "Hello there"), model:SetAttribute("Look", "happy") ]]
+local model = script.Parent
+local Face = require(model:WaitForChild("Face"))
+local function hear(name, act)
+	local function now()
+		local value = model:GetAttribute(name)
+		if value and value ~= "" then
+			local ok, message = pcall(act, value)
+			if not ok then warn(model.Name .. ": " .. message) end
+		end
+	end
+	model:GetAttributeChangedSignal(name):Connect(now)
+	return now
+end
+hear("Look", Face.look)()
+hear("Talk", Face.talk)
+game:GetService("RunService").PreSimulation:Connect(Face.step)
+"#
+
+pub fn script(body: str, face: Face, head: str) -> str {
+    let names = ""
+    for p in face.poses {
+        bleedner.text.put2(mut names, if names.is_empty() { "" } else { " " }, p.name.clone())
+    }
+    let install = INSTALL.replace("@HEAD@", head).replace("@FACE@", FACE.replace("@POSES@", names).replace("@CURVES@", face.curves)).replace("@MOVER@", MOVER)
+    body.replace("local joints, clips, value = {}, {}, {}", "local joints, clips, value, facing, featured, expressions = {}, {}, {}, {}, {}, {}")
+        .replace("elseif f[1] == \"F\" then", LINES)
+        .replace("local folder = make(\"Folder\", \"Clips\")", install)
+        .replace("if #holders == 0 then", "if #holders == 0 and not (found[byName[norm(\"@HEAD@\")]] and found[byName[norm(\"@HEAD@\")]]:FindFirstChildWhichIsA(\"FaceControls\")) then".replace("@HEAD@", head))
+        .replace("if j.kind == \"s\" and not there[i] then", "if j.kind == \"s\" and not there[i] and holders[1] then")
+        .replace("if bone:IsA(\"Bone\") then\n\t\t\t\t\t\tlocal b, at", "if bone:IsA(\"Bone\") and not facing[norm(bone.Name)] then\n\t\t\t\t\t\tlocal b, at")
+        .replace("animation.AnimationId = id\n", "animation.AnimationId = id\n\tanimation.Name = clip.Name\n")
+}

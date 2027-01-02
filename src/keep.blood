@@ -457,7 +457,7 @@ fn Ink.whole(mut k: Ink, ti: [u8; 6]) -> bleedner.mesh.Mesh {
         clearcoat: x[7], sheen: x[8], shader_scale: x[9], bump: x[10], snow: x[11], lit: x[12], aniso: x[13], rough_var: x[14],
         fin_k: x[15], vary: x[16], tscale: x[17], cut: x[18], sss: x[19], grooves: x[20],
         sk: w[0].to_u8(), fin: w[1].to_u8(), brush: w[2].to_u8(), rest: w[3].to_u32(), gl: w[4].to_u32(), thin: w[5] == 1, rich: w[6].to_u8(),
-        ti: has, shader, more,
+        ti: has, shader, boxes: 0, more,
     }
     bleedner.mesh.Mesh { verts, faces, mat: Box.new(mat), smooth, pivot: .None }
 }

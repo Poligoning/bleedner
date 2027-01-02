@@ -30,6 +30,12 @@ class AllErrors(unittest.TestCase):
         # But what is wrong beside it is told, and a name that is set anew is good again.
         s.assertEqual(lines('a = bx(1)\nb = a | bevel(al, 0.1)\nc = a | movee(1)\na = box(1,1,1)\nd = a | spin(3)\n')[0], [1, 2, 3, 5])
 
+    def test_what_a_failed_line_had_taken(s):
+        head = 'def g(p) = p | mat("gold")\n_b = box(1)\nb = box(2)\n'
+        for line, other in (("b = g(b) | bevl(3)", 0), ("b = b | move(1,0,0) | bevl(3)", 0), ("b = g(_b) | cut(b) | bevl(3)", 0), ("b = join([g(b) for i in range(1)]) | bevl(3)", 0), ('b = g(b) | mat("gold", colr=3) | bevl(3)', 1)):
+            code, out, err = run(head + line + "\n"); s.assertEqual(err.count("error:"), 1 + other, (line, err)); s.assertIn("'bevel'", err); s.assertNotIn("must be a mesh", err)
+        s.assertEqual(lines(head + 'c = 3\nd = g(c)\ne = b | bevl(3)\n')[0], [1, 6])
+
     def test_lines_that_cannot_be_read(s):
         n, e = lines('a = box(1,1\nb = bx(1,1,1)\nfor i in range(3):\n  c = box(i,1,1)\nd = c | move(1,0,0)\ne = nix(2)\n')
         s.assertEqual(n[1:], [2, 3, 6], e); s.assertIn("missing ')'", e.splitlines()[0])

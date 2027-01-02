@@ -657,6 +657,7 @@ fn Parser.expr(mut parser: Parser) -> Expr  {
             parser.call_args(mut args, mut kwargs);
         }
         lhs = Expr.Call(name, args, kwargs, at);
+        while parser.dotted(lhs) { lhs = parser.dot(lhs); }
     }
     if parser.is_id("if") {
         parser.step();
@@ -791,7 +792,12 @@ fn Parser.end(mut parser: Parser, c: u8, d: f64) -> Expr  {
 @inline(never)
 fn Parser.postfix(mut parser: Parser) -> Expr  {
     let a = parser.atom();
-    while parser.skip(91u8) {
+    loop {
+        if parser.dotted(a) {
+            a = parser.dot(a);
+            continue;
+        }
+        if !parser.skip(91u8) { return a; }
         let from_end = parser.is_sym(58u8);
         let i = parser.end(58u8, (0.0));
         if parser.skip(58u8) {
@@ -809,7 +815,22 @@ fn Parser.postfix(mut parser: Parser) -> Expr  {
         parser.expect(93u8);
         a = Expr.Index(bx(a), bx(i));
     }
-    a
+}
+
+fn Parser.dotted(parser: Parser, a: Expr) -> bool {
+    parser.is_sym(46u8) && sym_is(parser.peek_at(2), 40u8) && !bleedner.text.among(parser.word_at(parser.pos + 1), "  append extend insert format ")
+        && !(a is Expr.Name(w) && bleedner.text.among(w, " math np numpy random ")) && !(a is Expr.Num(_))
+}
+
+@cold
+fn Parser.dot(mut parser: Parser, move a: Expr) -> Expr {
+    parser.step();
+    let at = parser.at();
+    let name = parser.name(0, ": expected an operation after '.', found ");
+    let args: Vec<Expr> = [a].to_vec();
+    let kwargs = Vec.new();
+    parser.call_args(mut args, mut kwargs);
+    Expr.Call(name, args, kwargs, at)
 }
 
 @inline(never)
@@ -1113,6 +1134,8 @@ pub enum Value {
     Rig(Box<bleedner.rig.Rig>),
     Rule(Box<bleedner.inset.Rule>),
     Look(Box<Look>),
+    Pic(Box<bleedner.picture.Picture>),
+    Field(u32),
     None,
 }
 
@@ -1154,6 +1177,8 @@ fn Value.kind(v: Value) -> str  {
         Value.Rig(_) => "skeleton",
         Value.Rule(r) => if r.view().edges { "choice of edges" } else { "choice of faces" },
         Value.Look(_) => "look",
+        Value.Pic(_) => "picture",
+        Value.Field(_) => "formula of x and y",
         Value.None => "none",
     }
 }
@@ -1836,6 +1861,8 @@ pub struct Interp {
     /// For `bleedner motion`: 1 if bind(), body() and person() only note the pose they get in `felt`, 2 if they also do their work.
     pub feeling: u64,
     pub felt: Felt,
+    tape: bleedner.picture.Tape,
+    drawing: bool,
 }
 
 /// The poses that a run gave to bind(), body() and person(): each once, and for each call the statement it is in, the
@@ -2699,7 +2726,7 @@ fn later_paint(v: Value, mut n: u64) -> bool {
         Value.Mesh(m, _) => {
             if m.view().verts.is_empty() { return false; }
             n += 1;
-            n > 1 && m.view().mat.view().has_paint()
+            n > 1 && bleedner.render.marked(m.view().mat.view())
         }
         Value.List(xs) => {
             for x in xs {
@@ -2937,6 +2964,9 @@ fn colour(v: Value) -> Option<bleedner.math.V3> {
 /// The linear colour of "#rrggbb".
 @inline(never)
 pub fn hex(s: str) -> Option<bleedner.math.V3> {
+    if s.len() == 4 && s.starts_with("#") {
+        return hex(bleedner.text.cat7("#", s[1..2].clone(), s[1..2].clone(), s[2..3].clone(), s[2..3].clone(), s[3..4].clone(), s[3..4].clone()));
+    }
     let b = bytes(s);
     if b.len() != 7 || b[0] != 35u8 {
         return .None;
@@ -3314,6 +3344,7 @@ fn truthy(v: Value) -> bool {
         Value.List(l) => !l.is_empty(),
         Value.Mesh(_, _) | Value.Rig(_) | Value.Rule(_) | Value.Look(_) => true,
         Value.Sym(s) => !is_false(s),
+        Value.Pic(_) | Value.Field(_) => true,
         Value.None => false,
     }
 }
@@ -3472,7 +3503,7 @@ pub fn once(mut warn: Vec<str>, w: str) {
 }
 @inline(never)
 pub fn Interp.new() -> Interp  {
-    Interp { scene: Scene.new(), vars: Vec.new(), funcs: Vec.new(), depth: 0, eval_depth: 0, line: 0, loose: .None, err_at: .None, strict: true, assets: Vec.new(), missing_assets: Vec.new(), kits: Vec.new(), home: "", file: 0, hosts: Vec.new(), ties: Vec.new(), owners: Map.new(), units_of: Vec.new(), time: [(0.0), (1.0), (30.0)], binds: Vec.new(), mold: bleedner.people.Mold.new(), people: Vec.new(), held: Held.new(), moves: Vec.new(), moves_prog: Vec.new(), defs: [1, 1], bones: Vec.new(), texts: Vec.new(), moving: false, done: Vec.new(), give: "", swings: Vec.new(), drops: Vec.new(), fell: Vec.new(), person: 0, ways: Vec.new(), world: .None, marks: Map.new(), tops: Map.new(), scan: false, mark: 0, pick: 0, posing: false, watch: false, pose: Value.None, steady: Vec.new(), still: false, quiet: Vec.new(), rested: false, clip: 0, again: 0, asked: .None, push: bleedner.math.V3.zero(), inst: false, keep: false, set: 0, kept: Vec.new(), kept_at: Vec.new(), owed: Vec.new(), named: "", more: false, timed: false, moved: Set.new(), read: "", uses: Map.new(), stmt: 0, all: false, shifts: false, frame: (std.u64.MAX, 0), inner: false, every: false, errors: Vec.new(), sought: Vec.new(), brought: (0, Vec.new()), looks: false, brought_still: Vec.new(), brought_marks: Vec.new(), for_bind: false, torn: Vec.new(), feeling: 0, felt: Felt { rigs: Vec.new(), calls: Vec.new(), short: Vec.new() } }
+    Interp { scene: Scene.new(), vars: Vec.new(), funcs: Vec.new(), depth: 0, eval_depth: 0, line: 0, loose: .None, err_at: .None, strict: true, assets: Vec.new(), missing_assets: Vec.new(), kits: Vec.new(), home: "", file: 0, hosts: Vec.new(), ties: Vec.new(), owners: Map.new(), units_of: Vec.new(), time: [(0.0), (1.0), (30.0)], binds: Vec.new(), mold: bleedner.people.Mold.new(), people: Vec.new(), held: Held.new(), moves: Vec.new(), moves_prog: Vec.new(), defs: [1, 1], bones: Vec.new(), texts: Vec.new(), moving: false, done: Vec.new(), give: "", swings: Vec.new(), drops: Vec.new(), fell: Vec.new(), person: 0, ways: Vec.new(), world: .None, marks: Map.new(), tops: Map.new(), scan: false, mark: 0, pick: 0, posing: false, watch: false, pose: Value.None, steady: Vec.new(), still: false, quiet: Vec.new(), rested: false, clip: 0, again: 0, asked: .None, push: bleedner.math.V3.zero(), inst: false, keep: false, set: 0, kept: Vec.new(), kept_at: Vec.new(), owed: Vec.new(), named: "", more: false, timed: false, moved: Set.new(), read: "", uses: Map.new(), stmt: 0, all: false, shifts: false, frame: (std.u64.MAX, 0), inner: false, every: false, errors: Vec.new(), sought: Vec.new(), brought: (0, Vec.new()), looks: false, brought_still: Vec.new(), brought_marks: Vec.new(), for_bind: false, torn: Vec.new(), feeling: 0, felt: Felt { rigs: Vec.new(), calls: Vec.new(), short: Vec.new() }, tape: bleedner.picture.Tape.new(), drawing: false }
 }
 
 /// Reset per-frame evaluation state while retaining loaded mesh assets.
@@ -3878,6 +3909,7 @@ fn Interp.read_at(mut interp: Interp, i: u64, name: str) -> Value  {
         Value.V2(x, y) => return Value.V2(x, y),
         Value.V3(x, y, z) => return Value.V3(x, y, z),
         Value.Look(x) => return Value.Look(x.clone()),
+        Value.Field(x) => return Value.Field(x),
         _ => {}
     }
     if interp.last_read(i, name) { std.mem.replace(mut interp.vars[i].1, Value.None) } else { interp.vars[i].1.clone() }
@@ -4040,7 +4072,7 @@ fn Interp.eval_kept(mut interp: Interp, prog: Vec<Stmt>, e: Expr, at: Pos) -> Re
     std.mem.swap(mut warn, mut interp.scene.warn);
     warn.reverse();
     while (warn.try_pop()) is .Some(w) {
-        once(mut interp.scene.warn, w);
+        once_a_file(mut interp.scene.warn, w);
     }
     bleedner.text.put1(mut read, (interp.read).clone());
     let _ = std.mem.replace(mut interp.read, read);
@@ -4371,15 +4403,35 @@ fn Interp.judge(mut interp: Interp, prog: Vec<Stmt>, e: Expr, line: u64, mut s: 
                     continue;
                 }
                 match interp.judge(prog, args[i], line, mut s, deep + 1) {
-                    .Some(v) => pos.push(v),
+                    .Some(v) => {
+                        let v = v;
+                        if i > 0 && args[i] is Expr.Name(w) && interp.func(name) == std.u64.MAX { as_word(name, "", w, mut v); }
+                        pos.push(v);
+                    }
                     .None if i == 0 => { first = false; pos.push(Value.None); }
                     .None => { good = false; }
                 }
             }
             let kw: Vec<(str, str, Value)> = Vec.new();
+            let paints = bleedner.text.is(name, "paint") && interp.func(name) == std.u64.MAX && args.len() > 0;
+            let painted = paints && interp.on_canvas(args[0], s.bad);
+            if painted && !first { pos[0] = Value.Pic(Box.new(bleedner.picture.Picture.blank())); }
             for x in kwargs {
+                if paints && bleedner.text.is(x.0, "where") {
+                    if !painted && !first || interp.spoilt(prog, x.2, s.bad, 9) { good = false; continue; }
+                    let r = interp.where_of(prog, pos[0], x.2);
+                    match interp.verdict(r, line, mut s) {
+                        .Some(v) => kw.push((x.0.clone(), x.1.clone(), v)),
+                        .None => { good = false; }
+                    }
+                    continue;
+                }
                 match interp.judge(prog, x.2, line, mut s, deep + 1) {
-                    .Some(v) => kw.push((x.0.clone(), x.1.clone(), v)),
+                    .Some(v) => {
+                        let v = v;
+                        if x.2 is Expr.Name(w) && interp.func(name) == std.u64.MAX { as_word(name, x.0, w, mut v); }
+                        kw.push((x.0.clone(), x.1.clone(), v));
+                    }
                     .None => { good = false; }
                 }
             }
@@ -4398,8 +4450,8 @@ fn Interp.judge(mut interp: Interp, prog: Vec<Stmt>, e: Expr, line: u64, mut s: 
                 interp.calm();
                 return .None;
             }
-            if !good || !first && (k == std.u64.MAX || pos.len() > 1 && pos[1] is Value.Rule(_)) { return .None; }
-            if !first {
+            if !good || !first && !painted && (k == std.u64.MAX || pos.len() > 1 && pos[1] is Value.Rule(_)) { return .None; }
+            if !first && !painted {
                 pos[0] = mesh_val(bleedner.mesh.make_box(1.0, 1.0, 1.0));
             }
             if bleedner.text.among(name, "inst instance") && args.len() > 0 && args[0] is Expr.Name(n) {
@@ -4412,6 +4464,17 @@ fn Interp.judge(mut interp: Interp, prog: Vec<Stmt>, e: Expr, line: u64, mut s: 
     }
     if !good { return .None; }
     interp.verdict(interp.eval(prog, e), line, mut s)
+}
+
+fn Interp.on_canvas(interp: Interp, e: Expr, bad: Set<str>) -> bool {
+    match e {
+        Expr.Call(f, args, _, _) => bleedner.text.is(f, "picture") || bleedner.text.is(f, "paint") && args.len() > 0 && interp.on_canvas(args[0], bad),
+        Expr.Name(n) => {
+            let i = interp.var_at(n);
+            i != std.u64.MAX && interp.vars[i].1 is Value.Pic(_) || bad.contains_str(bleedner.text.cat2("picture ", n.clone()))
+        }
+        _ => false,
+    }
 }
 
 /// The value in `r`, or the error, which goes into `s`.
@@ -4448,6 +4511,12 @@ fn Interp.calm(mut interp: Interp) {
     interp.vars.truncate(interp.tops.len());
 }
 
+fn Interp.spent(interp: Interp, mut s: Slips) {
+    for x in interp.vars {
+        if x.1 is Value.None { s.bad.insert(x.0.clone()); }
+    }
+}
+
 /// What the failed statement `e`, which was to set `name`, leaves undone: what that is called.
 fn undone(e: Expr, name: str, mut bad: Set<str>) {
     if !name.is_empty() { bad.insert(name.clone()); }
@@ -4477,6 +4546,7 @@ fn Interp.go_on(mut interp: Interp, prog: Vec<Stmt>, from: u64, mut s: Slips) ne
     interp.all = true;
     interp.shifts = true;
     interp.posing = false;
+    interp.spent(mut s);
     let i = from;
     while i < prog.len() && !interp.scan {
         interp.calm();
@@ -4518,6 +4588,7 @@ fn Interp.go_on(mut interp: Interp, prog: Vec<Stmt>, from: u64, mut s: Slips) ne
                 .Err(m) => {
                     s.add(m);
                     interp.calm();
+                    interp.spent(mut s);
                     // A name that means nothing is no value for those after it.
                     if !(e is Expr.Name(_)) && interp.feeling == 0 { v = interp.judge(prog, e, line, mut s, 0); }
                 }
@@ -4527,6 +4598,7 @@ fn Interp.go_on(mut interp: Interp, prog: Vec<Stmt>, from: u64, mut s: Slips) ne
         }
         let .Some(v) = v else {
             interp.time = time;
+            if interp.on_canvas(e, s.bad) { s.bad.insert(bleedner.text.cat2("picture ", name.clone())); }
             undone(e, name, mut s.bad);
             continue;
         };
@@ -5365,14 +5437,19 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
             }
             // dir=-x: a way, not a number.
             Value.Sym(w) if bleedner.text.among(w, " x y z ") => .Ok(sym_val(bleedner.text.cat2("-", w))),
+            Value.Field(i) => interp.fielded(OP_SUB, Value.Num(0.0), Value.Field(i)),
             v => .Err(interp.no_minus(v)),
         },
         Expr.Not(a) => {
-            let h = interp.holds(prog, a.view())?;
+            let v = interp.eval(prog, a.view())?;
+            if v is Value.Field(_) { return interp.fielded(OP_SUB, Value.Num(1.0), interp.as_truth(v)); }
+            let h = if v is Value.Num(x) { x != 0.0 } else { interp.sure(v)? };
             .Ok(Value.Num(if h { (0.0) } else { (1.0) }))
         }
         Expr.Cond(c, a, b) => {
-            if interp.holds(prog, c.view())? {
+            let v = interp.eval(prog, c.view())?;
+            if v is Value.Field(_) { return interp.either(prog, v, a.view(), b.view()); }
+            if if v is Value.Num(x) { x != 0.0 } else { interp.sure(v)? } {
                 interp.eval(prog, a.view())
             } else {
                 interp.eval(prog, b.view())
@@ -5387,6 +5464,10 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
             if op == OP_IN { return interp.is_in(prog, a.view(), b.view()); }
             let av = match a.view() { Expr.Num(x) => Value.Num(x), _ => interp.eval(prog, a.view())? };
             if op == OP_AND || op == OP_OR {
+                if av is Value.Field(_) {
+                    let bv = interp.eval(prog, b.view())?;
+                    return interp.fielded(op, av, bv);
+                }
                 let t = interp.sure(av)?;
                 if t == (op == OP_OR) {
                     return .Ok(av);
@@ -5513,6 +5594,7 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
                 return .Ok(v3val(p));
             }
             let mark = interp.scene.used.len();
+            let first = mark;
             let more = std.mem.replace(mut interp.more, false);
             interp.more = !interp.keep && args.len() > 1 && args[0] is Expr.Call(_, _, _, _) && is_step(interp, e) && is_step(interp, args[0]);
             let pos = bleedner.math.room(args.len());
@@ -5534,10 +5616,12 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
                     let ev: Result<Value, str> = match args[ai] { Expr.Num(x) => .Ok(Value.Num(x)), _ => interp.eval(prog, args[ai]) };
                     if ai == 0 && bind_head { interp.for_bind = prev_fb; }
                     pos.push(ev?);
+                    if ai > 0 && args[ai] is Expr.Name(w) && fidx == std.u64.MAX && w.len() < 11 { as_word(name, "", w, mut pos[pos.len() - 1]); }
                 }
                 // What the first one leaves to do waits for the others.
                 if ai == 0 {
                     std.mem.swap(mut interp.owed, mut owed);
+                    first = interp.scene.used.len();
                 }
                 ai += 1;
             }
@@ -5548,13 +5632,24 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
             let kw = bleedner.math.room(kwargs.len());
             let ki: u64 = 0;
             while ki < kwargs.len() {
-                let v = match kwargs[ki].2 { Expr.Num(x) => Value.Num(x), _ => interp.eval(prog, kwargs[ki].2)? };
+                let v = match kwargs[ki].2 {
+                    Expr.Num(x) => Value.Num(x),
+                    _ if kwargs[ki].0.len() == 5 && fidx == std.u64.MAX && pos.len() > 0 && bleedner.text.is(name, "paint") && bleedner.text.is(kwargs[ki].0, "where") => match interp.where_of(prog, pos[0], kwargs[ki].2) {
+                        .Ok(v) => v,
+                        .Err(m) => return interp.call_err(args, at, m),
+                    },
+                    _ => interp.eval(prog, kwargs[ki].2)?,
+                };
+                if kwargs[ki].2 is Expr.Name(w) && fidx == std.u64.MAX && w.len() < 7 { as_word(name, kwargs[ki].0, w, mut v); }
                 kw.push((kwargs[ki].0.clone(), kwargs[ki].1.clone(), v));
                 ki += 1;
             }
             // A part that is only measured is still shown and written.
-            if interp.scene.used.len() > mark && (pick(name, "volume bbox section clearance print drop") != std.u64.MAX || pick(name, CHECKS) != std.u64.MAX) {
+            if interp.scene.used.len() > mark && (fidx == std.u64.MAX && pick(name, "strands tips") != std.u64.MAX || pick(name, "volume bbox section clearance print drop") != std.u64.MAX || pick(name, CHECKS) != std.u64.MAX) {
                 interp.unuse(mark);
+            }
+            if interp.scene.used.len() > first && fidx == std.u64.MAX && bleedner.text.is(name, "shrinkwrap") {
+                interp.unuse(first);
             }
             if (bleedner.text.is(name, "inst") || bleedner.text.is(name, "instance")) && args.len() > 0 {
                 if args[0] is Expr.Name(n) {
@@ -5567,6 +5662,25 @@ fn Interp.eval_inner(mut interp: Interp, prog: Vec<Stmt>, e: Expr) -> Result<Val
     }
 }
 
+@inline(never)
+fn as_word(name: str, key: str, w: str, mut v: Value) {
+    let number = match v {
+        Value.Num(x) => !(x == 0.0 || x == 1.0) || !bleedner.text.among(key, "tile mirror"),
+        Value.Mesh(_, _) | Value.Pic(_) | Value.Rig(_) | Value.Look(_) => false,
+        _ => return,
+    };
+    let fits = if key.is_empty() {
+        bleedner.text.among(w, "x y z") && bleedner.text.among(name, "mirror align symmetrize loopcut")
+            || !number && (bleedner.text.among(name, "bevel chamfer fillet") && bleedner.text.among(w, bleedner.ops.EDGES) || bleedner.text.among(name, "inset extrude") && bleedner.text.among(w, bleedner.inset.FACES))
+    } else {
+        bleedner.text.is(key, "side") && bleedner.text.among(name, "paint") && bleedner.text.among(w, "front back left right top bottom")
+            || bleedner.text.among(key, "mirror tile axis dir") && bleedner.text.among(w, "x y z") && !(bleedner.text.is(key, "tile") && w == "z")
+            || bleedner.text.is(key, "facing") && bleedner.text.is("faces", name) && bleedner.text.among(w, "up down left right front back")
+            || bleedner.text.is(key, "along") && bleedner.text.is("edges", name) && bleedner.text.among(w, "x y z")
+    };
+    if fits { v = Value.Sym(w.clone()); }
+}
+
 fn nameless(v: Value) -> str {
     match v {
         Value.Sym(w) if !bleedner.text.among(w, WORDS) => w.clone(),
@@ -5574,14 +5688,21 @@ fn nameless(v: Value) -> str {
     }
 }
 
+fn no_place(w: str) -> str {
+    bleedner.text.cat3("unknown name '", w.clone(), "': in where= x, y and r are the place on the picture")
+}
+
 fn Interp.sure(interp: Interp, v: Value) -> Result<bool, str> {
     if v is Value.Sym(_) && !nameless(v).is_empty() { return .Err(interp.unknown_name(nameless(v))); }
+    if v is Value.Field(_) { return .Err("a loop or a function cannot wait for x and y, which differ in each pixel: write a if x > 0 else b, or multiply by the condition"); }
     .Ok(truthy(v))
 }
 
 @inline(never)
 fn Interp.worked(mut interp: Interp, op: u8, move a: Value, move b: Value) -> Result<Value, str> {
+    if a is Value.Field(_) || b is Value.Field(_) { return interp.fielded(op, a, b); }
     let odd = if a is Value.Sym(_) && !nameless(a).is_empty() { nameless(a) } else { nameless(b) };
+    let word = match (interp.drawing, a, b) { (true, Value.Sym(w), _) | (true, _, Value.Sym(w)) => w.clone(), _ => "" };
     if (op == OP_ADD || op == OP_MEET || value_is_list(a) != value_is_list(b)) && is_meshes(a) && is_meshes(b) && (op == OP_MEET || value_is_mesh(a) || value_is_mesh(b)) {
         let x = into_mesh(a).unwrap_or(bleedner.mesh.Mesh.new());
         let y = into_mesh(b).unwrap_or(bleedner.mesh.Mesh.new());
@@ -5607,6 +5728,7 @@ fn Interp.worked(mut interp: Interp, op: u8, move a: Value, move b: Value) -> Re
         let e = interp.unknown_name(odd);
         return .Err(if op == OP_FLOOR_DIV { bleedner.text.cat2(e, "; notes start with #, not //") } else { e });
     }
+    if r is .Err(_) && !word.is_empty() { return .Err(no_place(word)); }
     r
 }
 
@@ -5642,7 +5764,7 @@ fn equal(a: Value, b: Value) -> bool {
 @inline(never)
 fn Interp.has_in(interp: Interp, a: Value, b: Value) -> Result<Value, str> {
     let found = match b {
-        Value.Num(_) | Value.None | Value.Rig(_) | Value.Rule(_) | Value.Look(_) => return .Err(bleedner.text.cat2("in needs a list, a tuple or a string after it, got a ", b.kind())),
+        Value.Num(_) | Value.None | Value.Rig(_) | Value.Rule(_) | Value.Look(_) | Value.Pic(_) | Value.Field(_) => return .Err(bleedner.text.cat2("in needs a list, a tuple or a string after it, got a ", b.kind())),
         Value.Mesh(_, _) => return .Err(bleedner.text.cat2("in needs a list, a tuple or a string after it, got a mesh", A_LIST_OF_PARTS.clone())),
         Value.Sym(_) => return .Err(if nameless(b).is_empty() { "in needs a list, a tuple or a string after it, got a name" } else { interp.unknown_name(nameless(b)) }),
         Value.Str(t) => match a {
@@ -5723,7 +5845,7 @@ fn Interp.is_look(interp: Interp, name: str) -> bool {
     interp.looks && interp.var_at(name) != std.u64.MAX
 }
 
-const LOOKERS: str = "mat material color shader over";
+const LOOKERS: str = "mat material color shader over shade";
 
 @inline(never)
 fn Interp.dressed(mut interp: Interp, name: str, mut pos: Vec<Value>, mut kw: Vec<(str, str, Value)>) -> Option<str> {
@@ -5769,6 +5891,324 @@ fn Interp.look_of(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -
     .Ok(Value.Look(Box.new(Look { name: name.clone(), pos, kw })))
 }
 
+@inline(never)
+fn Interp.where_of(mut interp: Interp, prog: Vec<Stmt>, on: Value, e: Expr) -> Result<Value, str> needs { std.tasks.Tasks } {
+    if !(on is Value.Pic(_)) { return .Err(if value_is_mesh(on) { "paint: where= is for pictures: p = picture(1) | paint(color=, where=...), then part | paint(p, at=) or mat(texture=p)" } else { "paint: goes on a part or a picture()" }); }
+    if interp.drawing { return .Err("paint: where= cannot paint another picture"); }
+    interp.tape = bleedner.picture.Tape.new();
+    let mark = interp.vars.len();
+    for (n, op) in [("x", bleedner.picture.X), ("y", bleedner.picture.Y), ("r", bleedner.picture.R)] {
+        interp.vars.push((bleedner.text.st(n), Value.Field(interp.tape.place(op))));
+    }
+    let (keep, inner) = (std.mem.replace(mut interp.keep, false), std.mem.replace(mut interp.inner, true));
+    interp.drawing = true;
+    let r = interp.eval(prog, e);
+    interp.drawing = false;
+    interp.keep = keep;
+    interp.inner = inner;
+    interp.vars.truncate(mark);
+    let v = r?;
+    if interp.tape.full() { return .Err("paint: where= is too long a formula: fewer items in its lists"); }
+    let odd = nameless(v);
+    if !odd.is_empty() { return .Err(interp.unknown_name(odd)); }
+    match interp.node(v) {
+        .Some(i) => .Ok(Value.Field(i)),
+        .None => .Err(bleedner.text.cat2("paint: where= is a condition or a formula of x and y that gives 0 to 1, as in where=y > 0.2; got a ", v.kind())),
+    }
+}
+
+fn Interp.node(mut interp: Interp, v: Value) -> Option<u32> {
+    match v {
+        Value.Num(x) => .Some(interp.tape.num(x)),
+        Value.Field(i) => .Some(i),
+        _ => .None,
+    }
+}
+
+fn Interp.as_truth(mut interp: Interp, v: Value) -> Value {
+    match interp.node(v) { .Some(i) => Value.Field(interp.tape.one(bleedner.picture.TRUTH, i)), .None => Value.None }
+}
+
+@inline(never)
+fn Interp.either(mut interp: Interp, prog: Vec<Stmt>, c: Value, a: Expr, b: Expr) -> Result<Value, str> needs { std.tasks.Tasks } {
+    let (x, y) = (interp.eval(prog, a)?, interp.eval(prog, b)?);
+    for v in [x.clone(), y.clone()] {
+        if !nameless(v).is_empty() { return .Err(interp.unknown_name(nameless(v))); }
+    }
+    let t = interp.as_truth(c);
+    let (.Some(i), .Some(j), .Some(k)) = (interp.node(x), interp.node(y), interp.node(t)) else { return .Err("in where= both sides of if and else are numbers or formulas of x and y"); };
+    .Ok(Value.Field(interp.tape.pick(j, i, k)))
+}
+
+@inline(never)
+fn Interp.fielded(mut interp: Interp, op: u8, a: Value, b: Value) -> Result<Value, str> {
+    for v in [a.clone(), b.clone()] {
+        if !nameless(v).is_empty() { return .Err(interp.unknown_name(nameless(v))); }
+        if v is Value.Sym(w) { return .Err(no_place(w)); }
+    }
+    let (.Some(i), .Some(j)) = (interp.node(a), interp.node(b)) else { return .Err(bleedner.text.cat6("cannot apply '", op_name(op), "' to a ", a.kind(), " and a ", b.kind())); };
+    if b is Value.Num(y) && y == 0.0 {
+        if op == OP_DIV || op == OP_FLOOR_DIV { return .Err("division by zero"); }
+        if op == OP_MOD { return .Err("modulo by zero"); }
+    }
+    .Ok(Value.Field(match op {
+        OP_ADD => interp.tape.two(bleedner.picture.ADD, i, j),
+        OP_SUB => interp.tape.two(bleedner.picture.SUB, i, j),
+        OP_MUL => interp.tape.two(bleedner.picture.MUL, i, j),
+        OP_DIV => interp.tape.two(bleedner.picture.DIV, i, j),
+        OP_FLOOR_DIV => interp.tape.two(bleedner.picture.FLOOR_DIV, i, j),
+        OP_MOD => interp.tape.two(bleedner.picture.MOD, i, j),
+        OP_POW => interp.tape.two(bleedner.picture.POW, i, j),
+        OP_LT => interp.tape.two(bleedner.picture.LESS, i, j),
+        OP_GT => interp.tape.two(bleedner.picture.LESS, j, i),
+        OP_LE => interp.tape.two(bleedner.picture.LESS_EQ, i, j),
+        OP_GE => interp.tape.two(bleedner.picture.LESS_EQ, j, i),
+        OP_EQ => interp.tape.two(bleedner.picture.EQUAL, i, j),
+        OP_NE => {
+            let (one, same) = (interp.tape.num(1.0), interp.tape.two(bleedner.picture.EQUAL, i, j));
+            interp.tape.two(bleedner.picture.SUB, one, same)
+        }
+        OP_AND | OP_OR => {
+            let (p, q) = (interp.tape.one(bleedner.picture.TRUTH, i), interp.tape.one(bleedner.picture.TRUTH, j));
+            interp.tape.two(if op == OP_AND { bleedner.picture.MIN } else { bleedner.picture.MAX }, p, q)
+        }
+        _ => return .Err(bleedner.text.cat3("where= takes no '", op_name(op), "' with x and y")),
+    }))
+}
+
+const FIELDS: str = "sqrt sin cos tan asin acos atan abs floor ceil round int exp log float radians rad degrees deg ease atan2 pow rand hypot min max sum any all lerp clamp smoothstep noise fbm cells";
+
+@inline(never)
+fn Interp.field_of(mut interp: Interp, name: str, mut a: Args) -> Result<Option<Value>, str> {
+    let some = false;
+    for v in a.pos {
+        some = some || v is Value.Field(_) || v is Value.List(xs) && xs.any({ x => x is Value.Field(_) });
+    }
+    for v in a.kw { some = some || v.2 is Value.Field(_); }
+    let k = pick(name, FIELDS);
+    if !some || k == std.u64.MAX { return .Ok(.None); }
+    if k >= 24 && k <= 28 {
+        let xs: Vec<Value> = std.mem.take(mut a.pos);
+        a.npos = xs.len();
+        if xs.len() == 1 && value_is_list(xs[0]) { xs = into_items(std.mem.replace(mut xs[0], Value.None)); }
+        let sum: Option<Value> = .None;
+        for x in xs {
+            if interp.node(x).is_none() { return .Err(bleedner.text.cat2(name.clone(), " needs numbers")); }
+            let y = if k > 26 { interp.as_truth(x) } else { x.clone() };
+            sum = match sum {
+                .None => .Some(y),
+                .Some(s) => {
+                    let (.Some(i), .Some(j)) = (interp.node(s), interp.node(y)) else { return .Ok(.None) };
+                    .Some(Value.Field(interp.tape.two(if k == 24 || k == 28 { bleedner.picture.MIN } else if k == 26 { bleedner.picture.ADD } else { bleedner.picture.MAX }, i, j)))
+                }
+            };
+        }
+        return .Ok(sum);
+    }
+    if k < 19 {
+        let i = interp.arg_node(mut a, 0, "x", .None)?;
+        let by = if k == 15 || k == 16 { bleedner.math.PI / 180.0 } else if k == 17 || k == 18 { 180.0 / bleedner.math.PI } else { 1.0 };
+        if k == 14 { return .Ok(.Some(Value.Field(i))); }
+        if k > 14 {
+            let n = interp.tape.num(by);
+            return .Ok(.Some(Value.Field(interp.tape.two(bleedner.picture.MUL, i, n))));
+        }
+        let ops = [bleedner.picture.SQRT, bleedner.picture.SIN, bleedner.picture.COS, bleedner.picture.TAN, bleedner.picture.ASIN, bleedner.picture.ACOS, bleedner.picture.ATAN, bleedner.picture.ABS, bleedner.picture.FLOOR, bleedner.picture.CEIL, bleedner.picture.ROUND, bleedner.picture.TRUNC, bleedner.picture.EXP, bleedner.picture.LOG];
+        return .Ok(.Some(Value.Field(interp.tape.one(ops[k], i))));
+    }
+    let out = match k - 19 {
+        0 => {
+            if !bleedner.text.is("smooth", a.word(1, "how", "smooth")) { return .Err("ease: in where= only smooth"); }
+            let i = interp.arg_node(mut a, 0, "x", .None)?;
+            interp.tape.one(bleedner.picture.EASE, i)
+        }
+        1 | 2 | 4 => {
+            let (i, j) = (interp.arg_node(mut a, 0, if k == 20 { "y" } else { "x" }, .None)?, interp.arg_node(mut a, 1, if k == 20 { "x" } else { "y" }, .None)?);
+            interp.tape.two(if k == 20 { bleedner.picture.ATAN2 } else if k == 21 { bleedner.picture.POW } else { bleedner.picture.HYPOT }, i, j)
+        }
+        3 => {
+            let (i, j) = (interp.arg_node(mut a, 0, "i", .None)?, interp.arg_node(mut a, 1, "seed", .Some(0.0))?);
+            interp.tape.two(bleedner.picture.RAND, i, j)
+        }
+        10 => {
+            let (i, j, t) = (interp.arg_node(mut a, 0, "a", .None)?, interp.arg_node(mut a, 1, "b", .None)?, interp.arg_node(mut a, 2, "x", .None)?);
+            let more = interp.tape.two(bleedner.picture.SUB, j, i);
+            let part = interp.tape.two(bleedner.picture.MUL, more, t);
+            interp.tape.two(bleedner.picture.ADD, i, part)
+        }
+        11 => {
+            let (i, lo, hi) = (interp.arg_node(mut a, 0, "x", .None)?, interp.arg_node(mut a, 1, "lo", .None)?, interp.arg_node(mut a, 2, "hi", .None)?);
+            let least = interp.tape.two(bleedner.picture.MAX, i, lo);
+            interp.tape.two(bleedner.picture.MIN, least, hi)
+        }
+        12 => {
+            let (lo, hi, v) = (interp.arg_node(mut a, 0, "lo", .None)?, interp.arg_node(mut a, 1, "hi", .None)?, interp.arg_node(mut a, 2, "v", .None)?);
+            interp.tape.ramp(lo, hi, v)
+        }
+        _ => {
+            let (i, j) = (interp.arg_node(mut a, 0, "x", .None)?, interp.arg_node(mut a, 1, "y", .Some(0.0))?);
+            let (octaves, seed) = octaves_of(name, mut a)?;
+            interp.tape.noise(if k == 34 { bleedner.picture.CELLS } else { bleedner.picture.NOISE }, i, j, octaves, seed)
+        }
+    };
+    .Ok(.Some(Value.Field(out)))
+}
+
+fn octaves_of(name: str, mut a: Args) -> Result<(u64, f64), str> {
+    let many = bleedner.text.is("fbm", name);
+    let octaves = if many { a.num(2, "octaves", 4.0) } else { 1.0 };
+    if !(octaves >= 1.0 && octaves <= 8.0) || octaves != octaves.floor() { return .Err(bleedner.text.cat2(name.clone(), ": octaves= is 1 to 8, how many finer layers it adds up")); }
+    .Ok((octaves.to_u64(), a.num(if many { 3 } else { 2 }, "seed", 0.0)))
+}
+
+fn Interp.arg_node(mut interp: Interp, mut a: Args, i: u64, name: str, dflt: Option<f64>) -> Result<u32, str> {
+    match a.get(i, name) {
+        .Some(v) => match interp.node(v) { .Some(n) => .Ok(n), .None => .Err(not_number(a.fname, name, v)) },
+        .None => match dflt { .Some(x) => .Ok(interp.tape.num(x)), .None => .Err(missing(a.fname, name)) },
+    }
+}
+
+@inline(never)
+fn made_of_numbers(name: str, mut a: Args, mut notes: Vec<str>) -> Result<Option<Value>, str> {
+    let k = pick(name, "hypot smoothstep fbm cells picture");
+    let t = bleedner.picture.Tape.new();
+    let v = match k {
+        0 => {
+            let (x, y) = (a.req(0, "x"), a.req(1, "y"));
+            (x * x + y * y).sqrt()
+        }
+        1 => {
+            let (lo, hi, v) = (a.req(0, "lo"), a.req(1, "hi"), a.req(2, "v"));
+            let s = bleedner.math.clamp((v - lo) / (hi - lo), 0.0, 1.0);
+            s * s * (3.0 - s * 2.0)
+        }
+        2 | 3 => {
+            let (x, y) = (t.num(a.req(0, "x")), t.num(a.num(1, "y", 0.0)));
+            let (octaves, seed) = octaves_of(name, mut a)?;
+            let n = t.noise(if k == 3 { bleedner.picture.CELLS } else { bleedner.picture.NOISE }, x, y, octaves, seed);
+            bleedner.picture.number(t, n)
+        }
+        4 => return .Ok(.Some(Value.Pic(Box.new(bleedner.picture.Picture.new(mut a, mut notes)?)))),
+        _ => return .Ok(.None),
+    };
+    .Ok(.Some(Value.Num(v)))
+}
+
+@inline(never)
+fn Interp.on_picture(mut interp: Interp, name: str, mut a: Args) -> Result<Value, str> {
+    let v = std.mem.replace(mut a.pos[0], Value.None);
+    a.npos = std.num.max(a.npos, 1);
+    let Value.Pic(b) = move v else { return .Err("") };
+    if !bleedner.text.is(name, "paint") { return .Err(bleedner.text.cat2(name.clone(), ": takes a part, not a picture: a picture goes into part | mat(texture=p) or part | paint(p, at=), and takes paint() itself")); }
+    let p = b.take();
+    let j = a.kw_at("where");
+    let level = if j < a.kw.len() { interp.node(a.kw[j].2) } else { Option.None<u32> };
+    let formula = if level is .Some(i) { interp.tape.only(i) } else { Vec.new() };
+    let (ready, letters) = interp.letters(mut a)?;
+    if !ready { return .Ok(Value.Pic(Box.new(p))); }
+    let notes: Vec<str> = Vec.new();
+    p.paint(mut a, formula, letters, mut notes)?;
+    for w in notes { interp.note(w); }
+    .Ok(Value.Pic(Box.new(p)))
+}
+
+fn Interp.letters(mut interp: Interp, mut a: Args) -> Result<(bool, Option<Vec<Vec<(f64, f64)>>>), str> {
+    if !a.has("text") || !a.has("font") { return .Ok((true, .None)); }
+    let t = a.word(99, "text", "");
+    let line = interp.line;
+    let at = match loaded("text3d", mut a, interp.assets, mut interp.missing_assets, line) { .Ok(x) => x, .Err(e) => return .Err(as_paint(e)) };
+    let .Some(i) = at else { return .Ok((false, .None)) };
+    let f: view Option<bleedner.font.Font> = interp.assets[i].font;
+    match f {
+        .Some(x) => match x.write(t, 1.0, 6.0) { .Ok(l) => .Ok((true, .Some(l))), .Err(e) => .Err(as_paint(e)) },
+        .None => .Ok((true, .None)),
+    }
+}
+
+fn as_paint(e: str) -> str {
+    if e.starts_with("text3d") { bleedner.text.cat2("paint", e[6..e.len()].clone()) } else { e.clone() }
+}
+
+@inline(never)
+fn Interp.hung(mut interp: Interp, p: bleedner.picture.Picture) -> str {
+    let name = p.name();
+    if !interp.assets.any(|f| f.how == 0 && f.path == name) {
+        let old = std.mem.take(mut interp.assets);
+        let many = 0u64;
+        for f in old { if f.recipe.is_some() { many += 1; } }
+        for f in move old {
+            if many < 64 || f.recipe.is_none() || interp.scene.tex.any({ x => x.starts_with(f.path) }) { interp.assets.push(f); }
+        }
+        let f = bleedner.read.Loaded.new(name);
+        f.recipe = .Some(p.clone());
+        interp.assets.push(f);
+    }
+    name
+}
+
+@inline(never)
+fn Interp.hung_all(mut interp: Interp, mut a: Args) -> (u64, (f64, f64), f64, bool) {
+    let size = (0.0f64, 0.0f64);
+    let rows = 1024.0f64;
+    let round = false;
+    let n = interp.scene.tex.len();
+    for k in 0..a.kw.len() {
+        if !bleedner.text.among(a.kw[k].0, " texture rough_tex bump_tex clearcoat_tex normal_tex ") { continue; }
+        if a.kw[k].2 is Value.Pic(p) {
+            if size.0 == 0.0 || bleedner.text.is(a.kw[k].0, "texture") {
+                size = (p.view().w, p.view().h);
+                round = p.view().round_x && !p.view().round_y;
+            }
+            rows = bleedner.math.fmin(rows, bleedner.math.fmax(p.view().px.to_f64() * bleedner.math.fmin(p.view().h / p.view().w, 1.0), 2.0).floor());
+            let s = interp.hung(p.view());
+            a.kw[k].2 = Value.Str(s);
+        }
+    }
+    (n, size, rows, round)
+}
+
+@inline(never)
+fn facing_front(from: Vec<bleedner.math.V3>, high: f64) -> Vec<bleedner.math.V3> {
+    let uv = from.clone();
+    let (lo, hi) = (1e300f64, -1e300f64);
+    for i in 0..uv.len() {
+        if i % 6 > 2 {
+            lo = bleedner.math.fmin(lo, uv[i].x);
+            hi = bleedner.math.fmax(hi, uv[i].x);
+        }
+    }
+    let many = bleedner.math.fmax((hi - lo).round(), 1.0);
+    for i in 0..uv.len() {
+        if i % 6 > 2 { uv[i] = bleedner.math.v3(uv[i].x + 0.5 - many * 0.25, uv[i].y * high + 0.5, uv[i].z); }
+    }
+    uv
+}
+
+@inline(never)
+fn Interp.lay_out(mut interp: Interp, mut m: bleedner.mesh.Material, sized: bool, first: u64, size: (f64, f64)) {
+    if size.0 == 0.0 { return; }
+    if !sized { m.tscale = size.0; }
+    if !m.uv().is_empty() { return; }
+    let names: Vec<str> = Vec.new();
+    for i in m.ti { names.push(if i == 0u8 { "" } else { interp.scene.tex[i.to_u64() - 1].clone() }); }
+    interp.scene.tex.truncate(first);
+    for k in 0..6 {
+        if names[k].is_empty() { continue; }
+        let mid = bleedner.text.starts(names[k], bleedner.picture.NAMED) && !bleedner.text.ends(names[k], bleedner.picture.MIDDLE);
+        m.ti[k] = picture(if mid { bleedner.text.cat2(names[k].clone(), bleedner.picture.MIDDLE.clone()) } else { names[k].clone() }, mut interp.scene.tex);
+    }
+}
+
+@inline(never)
+fn Interp.lay_flat(mut interp: Interp, mut m: bleedner.mesh.Material) {
+    for k in 0..6 {
+        if m.ti[k] == 0u8 { continue; }
+        let name = interp.scene.tex[m.ti[k].to_u64() - 1].clone();
+        if !bleedner.text.starts(name, bleedner.picture.NAMED) || !bleedner.text.ends(name, bleedner.picture.MIDDLE) { continue; }
+        m.ti[k] = picture(name[0..name.len() - bleedner.picture.MIDDLE.len()].clone(), mut interp.scene.tex);
+    }
+}
+
 /// Completes a call after arguments are evaluated.
 fn Interp.finish_call(mut interp: Interp, prog: Vec<Stmt>, name: str, args: Vec<Expr>, at: Pos, move pos: Vec<Value>, move kw: Vec<(str, str, Value)>, move owed: Vec<(bleedner.csg.Op, Vec<bleedner.mesh.Mesh>, u64)>) -> Result<Value, str> needs { std.tasks.Tasks } {
     if interp.looks && interp.dressed(name, mut pos, mut kw) is .Some(op) {
@@ -5783,7 +6223,7 @@ fn Interp.finish_call(mut interp: Interp, prog: Vec<Stmt>, name: str, args: Vec<
         }
         return r;
     }
-    let piped = pos.len() > 0 && value_is_mesh(pos[0]);
+    let piped = pos.len() > 0 && (value_is_mesh(pos[0]) || pos[0] is Value.Pic(_));
     let kw_all = if kw.is_empty() { 0u64 } else if kw.len() >= 64 { std.u64.MAX } else { (1u64 << kw.len().to_u32()) - 1 };
     let a = Args { pos, kw, fname: bleedner.text.st(name), asked: "", used: 0, kw_all, npos: 0, piped, twice: "", bad: "" };
     interp.owed = owed;
@@ -6550,11 +6990,13 @@ fn Interp.call_in(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -
     // What parts are mostly put together with is in none of the lists that follow, nor in that of math_fn.
     let on_part = a.pos.len() > 0 && value_is_mesh(a.pos[0]);
     if !(on_part && pick(name, BUILDERS) != std.u64.MAX) {
+        if interp.drawing && interp.field_of(name, mut a)? is .Some(v) { return .Ok(v); }
         // Math.
         if (math_fn(name, mut a)?) is .Some(v) {
             return .Ok(v);
         }
     }
+    if a.pos.len() > 0 && a.pos[0] is Value.Pic(_) && !bleedner.text.is(name, "print") { return interp.on_picture(name, mut a); }
     a.diameters();
     if pick(name, BUILDERS) != std.u64.MAX {
         return interp.op(prog, name, mut a);
@@ -7637,7 +8079,7 @@ fn Interp.eval_text(mut interp: Interp, prog: Vec<Stmt>, s: str, k: u64) -> Resu
 /// Gives `m` a normal map with the shape of `high`, which is kept among the files that were read.
 @inline(never)
 @overflow(wrap)
-fn Interp.detail(mut interp: Interp, mut m: bleedner.mesh.Mesh, high: bleedner.mesh.Mesh, size: f64, reach: f64) -> Result<(), str> needs { std.tasks.Tasks } {
+fn Interp.detail(mut interp: Interp, mut m: bleedner.mesh.Mesh, high: bleedner.mesh.Mesh, size: f64, reach: f64, look: bool) -> Result<(), str> needs { std.tasks.Tasks } {
     if m.faces.is_empty() || high.faces.is_empty() {
         // Parts of a file come with the next run.
         return if interp.missing_assets.is_empty() { .Err(bleedner.text.st("detail: needs a part and a finer one of the same form and place")) } else { .Ok(()) };
@@ -7656,6 +8098,7 @@ fn Interp.detail(mut interp: Interp, mut m: bleedner.mesh.Mesh, high: bleedner.m
     for v in high.verts { h = bleedner.rig.mix(h, v); }
     for v in m.verts { h = bleedner.rig.mix(h, v); }
     for v in m.uvs() { h = bleedner.rig.mix(h, v); }
+    if look { return interp.detail_look(mut m, high, size.to_u64(), reach, h); }
     let name = bleedner.text.cat2("detail:", h);
     let there = false;
     let mine = 0u64;
@@ -7687,6 +8130,70 @@ fn Interp.detail(mut interp: Interp, mut m: bleedner.mesh.Mesh, high: bleedner.m
     let mat = m.mat.view_of_mut();
     mat[0].ti[4] = ti;
     mat[0].bump = 1.0;
+    .Ok(())
+}
+
+@inline(never)
+@overflow(wrap)
+fn Interp.detail_look(mut interp: Interp, mut m: bleedner.mesh.Mesh, high: bleedner.mesh.Mesh, size: u64, reach: f64, shape: u64) -> Result<(), str> needs { std.tasks.Tasks } {
+    let t = high.mat.view();
+    let h = bleedner.rig.mix(shape, bleedner.math.v3(high.smooth, m.smooth, high.faces.len().to_f64()));
+    for v in t.view_look() { h = bleedner.rig.mix(h, v); }
+    for f in high.faces {
+        for i in f { h = bleedner.rig.mix(h, bleedner.math.V3.splat(i.to_f64())); }
+    }
+    for x in t.ti {
+        h = bleedner.rig.mix(h, bleedner.math.v3(x.to_f64(), t.tscale, t.gl.to_f64()));
+        if x > 0u8 { for c in std.bytes.of_str(interp.scene.tex[x.to_u64() - 1]) { h = bleedner.rig.mix(h, bleedner.math.V3.splat(c.to_f64())); } }
+    }
+    if t.more is .Some(x) {
+        for v in x.uv { h = bleedner.rig.mix(h, v); }
+        for o in x.over {
+            h = bleedner.rig.mix(h, bleedner.math.v3(o.kind.to_f64(), o.much, o.size));
+            for v in o.mat.view_look() { h = bleedner.rig.mix(h, v); }
+            if o.mat.ti[0] > 0u8 { for c in std.bytes.of_str(interp.scene.tex[o.mat.ti[0].to_u64() - 1]) { h = bleedner.rig.mix(h, bleedner.math.V3.splat(c.to_f64())); } }
+            for k in o.marks {
+                h = bleedner.rig.mix(h, bleedner.math.V3.splat(o.mat.ti[0].to_f64()));
+                for v in k.told() { h = bleedner.rig.mix(h, v); }
+            }
+        }
+    }
+    for x in std.bytes.of_str(t.shader) { h = bleedner.rig.mix(h, bleedner.math.V3.splat(x.to_f64())); }
+    let base = bleedner.text.cat2("detail:", h);
+    if !interp.assets.any(|f| f.how == 0 && f.path == base) {
+        if bleedner.render.crowded(m, size.to_f64()) {
+            return .Err(bleedner.text.st("detail: too many faces of the part have the same place in the picture: give it UVs of its own with unwrap() before"));
+        }
+        if !bleedner.render.touches(m, high, reach) {
+            return .Err(bleedner.text.st("detail: within reach= of the part there is nothing of the finer one that faces the same way, so it has no look to take. Both have to be in one place; flip() turns a surface over"));
+        }
+        if t.name == bleedner.mesh.Material.default_mat().name && !t.is_rich() && t.ti == [0u8; 6] {
+            interp.note(bleedner.text.st("detail: look=true takes the look of the finer part, and that has none: give it mat() first"));
+        }
+        let old = std.mem.take(mut interp.assets);
+        for f in move old {
+            if f.shades.len() != 2 || !bleedner.text.starts(f.path, "detail:") || interp.scene.tex.contains(f.path) { interp.assets.push(f); }
+        }
+        let f = bleedner.read.Loaded.new(base);
+        f.shades = [(size, m.clone()), (reach.to_bits(), high.clone())];
+        interp.assets.push(f);
+    }
+    let glows = t.emissive.max_comp() * t.emission_strength > 0.0 || t.more is .Some(x) && x.over.any(|o| o.mat.emissive.max_comp() > 0.0);
+    let mat = m.mat.view_of_mut();
+    mat[0].bare();
+    mat[0].shader = "";
+    mat[0].sk = 0;
+    let shade = bleedner.render.shade_of(mat[0]);
+    mat[0].drop_over();
+    if shade is .Some(much) { bleedner.render.put_shade(mut mat[0], much, picture(bleedner.render.SHADES, mut interp.scene.tex), 0); }
+    mat[0].gl = 1;
+    mat[0].color = bleedner.math.V3.splat(1.0);
+    mat[0].bump = 1.0;
+    mat[0].ti = [0u8; 6];
+    for j in 0..(if glows { 4u64 } else { 3u64 }) {
+        mat[0].ti[[0u64, 1, 4, 5][j]] = picture(bleedner.render.look_name(base, j), mut interp.scene.tex);
+    }
+    interp.timed = true;
     .Ok(())
 }
 
@@ -8120,7 +8627,7 @@ fn Interp.op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Res
     if interp.inst && a.pos.len() > 0 && value_is_num(a.pos[0]) {
         return .Err(bleedner.text.cat6((name).clone(), ": inst() makes the parts and gives their count; apply ", (name).clone(), " to the part inside: inst(part | ", (name).clone(), "(...), at=...)"));
     }
-    if (a.pos.is_empty() || value_is_str(a.pos[0])) && pick(name, LOOKERS) != std.u64.MAX && !a.has("part") {
+    if (a.pos.is_empty() || value_is_str(a.pos[0]) || value_is_num(a.pos[0]) && bleedner.text.is("shade", name)) && pick(name, LOOKERS) != std.u64.MAX && !a.has("part") {
         return interp.look_of(prog, name, mut a);
     }
     if (interp.part_op(name, mut a)?) is .Some(m) {
@@ -8139,6 +8646,12 @@ fn Interp.op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Res
                 if x is Value.Sym(w) && !bleedner.text.among(w, WORDS) { return .Err(interp.unknown_name(w)); }
             }
             return .Ok(value);
+        }
+        if pick(name, bleedner.strands.OPS) != std.u64.MAX {
+            return match bleedner.strands.make(name, mut a)? {
+                Value.Mesh(m, _) if !bleedner.text.is("blend", name) => .Ok(mesh_val(place(m.take(), mut a)?)),
+                v => .Ok(v),
+            };
         }
         if pick(name, bleedner.pieces.OPS) != std.u64.MAX {
             let (notes, did): (Vec<str>, Vec<str>) = (Vec.new(), Vec.new());
@@ -8339,7 +8852,7 @@ fn Interp.op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Res
                                 let mk = bleedner.rig.mark(m.verts, m.faces.len());
                                 interp.brought_marks.push((idx, pkey, kb, mk));
                             }
-                            dress(mut m, f, mut interp.scene.tex, line, mut interp.scene.warn);
+                            dress(mut m, f, mut interp.scene.tex, line, mut interp.scene.warn, f.told(true, "", interp.assets));
                             brought.push(name.clone());
                             stills.push(false);
                             interp.unmark(name);
@@ -8739,7 +9252,9 @@ fn Interp.op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Res
          30 | 31 => {
             let gm0 = interp.scene.render.ground_mat.clone();
             let gm = gm0;
+            let (names, size, _, _) = interp.hung_all(mut a);
             apply_material(mut gm, mut a, 0, mut interp.scene.tex)?;
+            interp.lay_out(mut gm, a.has("tscale"), names, size);
             interp.scene.render.ground = true;
             interp.scene.render.ground_mat = gm;
             .Ok(Value.None)
@@ -8749,6 +9264,11 @@ fn Interp.op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Res
             if i != std.u64.MAX && interp.vars[i].1 is Value.Sym(w) && !bleedner.text.same(w, name) {
                 a.fname = w.clone();
                 return interp.call(prog, a.fname.clone(), mut a);
+            }
+            let notes: Vec<str> = Vec.new();
+            if made_of_numbers(name, mut a, mut notes)? is .Some(v) {
+                for w in notes { interp.note(w); }
+                return .Ok(v);
             }
             let extra_hint = bleedner.stumble.unknown_fn_hint(name);
             .Err(bleedner.text.cat4("unknown function '", (name).clone(), "'", match closest(name, spec_names(), "; did you mean '", "'?") {
@@ -8769,16 +9289,28 @@ fn Interp.op(mut interp: Interp, prog: Vec<Stmt>, name: str, mut a: Args) -> Res
 /// An operation on the mesh in the first argument; None if `name` is not one.
 @inline(never)
 fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<bleedner.mesh.Mesh>, str> needs { std.tasks.Tasks } {
-    let k = pick(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair unwrap smooth_add smooth_cut smooth_intersect sadd scut sintersect repair vcolor tangents decal_anchor intent flip detail drape over extrude paint");
+    let k = pick(name, "move translate rot rotate scale mirror remesh array radial bevel chamfer fillet shell solidify hollow inset offset subsurf subdivide align align_z0 on mat material color shader deform bisect decimate lod fur hair unwrap smooth_add smooth_cut smooth_intersect sadd scut sintersect repair vcolor tangents decal_anchor intent flip detail drape over extrude paint collide shade");
     if k == u64.MAX {
         if pick(name, bleedner.sculpt.OPS) != u64.MAX {
             let m = a.base("part")?;
             return .Ok(.Some(bleedner.sculpt.apply(name, m, mut a)?));
         }
+        if pick(name, bleedner.forms.OPS) != u64.MAX {
+            let notes: Vec<str> = Vec.new();
+            let m = bleedner.forms.made(name, mut a, mut notes)?;
+            for w in notes {
+                interp.note(w);
+            }
+            return .Ok(.Some(m));
+        }
+        if pick(name, bleedner.weights.OPS) != u64.MAX {
+            let m = a.base("part")?;
+            return .Ok(.Some(bleedner.weights.apply(name, m, mut a)?));
+        }
         return .Ok(.None);
     }
     let m = a.base("part")?;
-    if (k == 5 || k == 7 || k == 8) && m.mat.view().has_paint() {
+    if (k == 5 || k == 7 || k == 8) && bleedner.render.marked(m.mat.view()) {
         interp.note(bleedner.text.cat2((name).clone(), ": paint() before it stays where it was, on the first copy: put it after, or say mirror=x in it"));
     }
     .Ok(.Some(match k {
@@ -8961,13 +9493,23 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
         }
         22 | 23 => {
             let mat = m.mat.view_of_mut();
+            let boxes = mat[0].boxes;
+            let (names, size, rows, round) = interp.hung_all(mut a);
             let okm = apply_material(mut mat[0], mut a, 1, mut interp.scene.tex)?;
+            if size.0 > 0.0 && !a.has("tscale") { mat[0].tscale = size.0; }
+            mat[0].boxes = boxes;
             let nm = mat[0].name.clone();
             // Without UVs of its own a round part gets the picture laid round it, where that is new: boxed is as it was.
             let asked = a.boolean(99, "uv", false);
-            if (mat[0].ti[4] > 0 && a.boolean(99, "uv", true) || asked) && mat[0].uv().is_empty() {
+            let needed = mat[0].ti[4] > 0 && a.boolean(99, "uv", true) || asked;
+            if (needed || round && a.boolean(99, "uv", true)) && mat[0].uv().is_empty() {
                 let tile = mat[0].tscale;
-                if bleedner.wrap.round(m, tile) is .Some(uv) {
+                let uv = if size.0 > 0.0 { bleedner.wrap.belt(m, tile, size.1 * tile / size.0, 0.5 / rows) } else { Option.None<Vec<bleedner.math.V3>> };
+                if uv.is_none() && needed {
+                    uv = bleedner.wrap.round(m, tile);
+                    if size.0 > 0.0 && uv is .Some(x) { uv = .Some(facing_front(x, size.0 / size.1)); }
+                }
+                if uv is .Some(uv) {
                     let mat = m.mat.view_of_mut();
                     mat[0].wrap_uv(uv, tile);
                 } else if asked {
@@ -8975,6 +9517,7 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
                 }
             }
             let mat = m.mat.view_of_mut();
+            if size.0 > 0.0 { interp.lay_out(mut mat[0], true, names, size); }
             let has_sh = a.has("shader");
             if !okm {
                 let shw = bleedner.stumble.shader_name_warn(mat[0], nm.clone(), has_sh);
@@ -9038,12 +9581,25 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
             let few = a.boolean(99, "few", false);
             let (angle, margin) = (a.num(1, "angle", if few { 75.0 } else { 45.0 }), a.num(2, "margin", (0.01)));
             if angle >= (0.0) && angle <= (180.0) && margin >= (0.0) && !m.faces.is_empty() {
-                let uv = if few { bleedner.unwrap.few(m, angle, margin) } else { bleedner.unwrap.unwrap(m, angle, margin) };
+                let cuts: Set<u64> = Set.new();
+                if a.get(99, "seams") is .Some(v) {
+                    let notes: Vec<str> = Vec.new();
+                    for x in (if v is Value.List(_) { items(v) } else { [v.clone()].to_vec() }) {
+                        match x {
+                            Value.Rule(r) if r.view().edges => bleedner.unwrap.seams_by(m, r.view(), mut cuts, mut notes)?,
+                            Value.Str(w) | Value.Sym(w) if bleedner.text.among(w, bleedner.ops.EDGES) => bleedner.unwrap.seams_named(m, w, mut cuts)?,
+                            _ => return .Err(bleedner.text.cat3("unwrap: seams= takes the edges to cut along, as bevel() does: edges(along=z, near=(0, 1, 0)), rim, vertical ..., or a list of those; got ", show(x), "")),
+                        }
+                    }
+                    for w in notes { interp.note(w); }
+                }
+                let uv = if cuts.is_empty() { if few { bleedner.unwrap.few(m, angle, margin) } else { bleedner.unwrap.unwrap(m, angle, margin) } } else { bleedner.unwrap.sewn(m, angle, margin, few, cuts)? };
                 if uv.is_empty() {
                     let _ = a.fail("unwrap: the margin leaves the pieces no room", false);
                 } else {
                     let mat = m.mat.view_of_mut();
                     mat[0].set(.None, uv);
+                    interp.lay_flat(mut mat[0]);
                 }
             } else {
                 let _ = a.fail("unwrap: needs a part, an angle from 0 to 180 and a margin from 0 on", false);
@@ -9056,9 +9612,10 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
             }
             let size = a.num(2, "size", (1024.0));
             let reach = a.num(3, "reach", (0.0));
+            let look = a.boolean(99, "look", false);
             a.pos.truncate(2);
             let tool = interp.tool(mut a)?;
-            interp.detail(mut m, tool, size, reach)?;
+            interp.detail(mut m, tool, size, reach, look)?;
             m
         }
         46 => {
@@ -9081,6 +9638,30 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
                 return .Err(bleedner.text.st("drape: needs a part to fall on, sizes above 0, res= from 16 to 256 and stiff= from 0 to 1"));
             }
             bleedner.mesh.woven(bleedner.render.drape(m, sx, sy, at, res.to_u64(), stiff, pins), t)
+        }
+        50 => {
+            let most = match a.get(1, "boxes") {
+                .Some(Value.Str(w)) | .Some(Value.Sym(w)) => if bleedner.text.is("box", w) { 1.0 } else if bleedner.text.is("none", w) { 0.0 } else { -1.0 },
+                .Some(Value.Num(n)) => n,
+                _ => -1.0,
+            };
+            if !(most >= 0.0 && most <= 256.0) || most != most.to_u64().to_f64() {
+                return .Err(bleedner.text.st("collide: say how many collision boxes the part may have in Roblox, 0 to 256: trunk | collide(8); collide(\"box\") is one box, collide(\"none\") lets players through"));
+            };
+            let mat = m.mat.view_of_mut();
+            mat[0].boxes = (most + 1.0).to_u16();
+            m
+        }
+        51 => {
+            let much = a.num(1, "much", 0.5);
+            if !(much >= 0.0 && much <= 1.0) {
+                return .Err(bleedner.text.st("shade: how dark creases and the places where parts meet get, 0 to 1: part | shade(0.5)"));
+            }
+            let ti = picture(bleedner.render.SHADES, mut interp.scene.tex);
+            let mat = m.mat.view_of_mut();
+            bleedner.render.put_shade(mut mat[0], much, ti, 0);
+            interp.timed = true;
+            m
         }
         47 => {
             let o = over(mut a, mut interp.scene)?;
@@ -9105,7 +9686,19 @@ fn Interp.part_op(mut interp: Interp, name: str, mut a: Args) -> Result<Option<b
                 return .Err(bleedner.text.st("paint: the part has no faces"));
             }
             let notes: Vec<str> = Vec.new();
-            bleedner.paint.put(mut m, mut a, mut interp.scene.tex, mut notes)?;
+            let wide = (0.0f64, 0.0f64);
+            for k in 0..a.pos.len() + a.kw.len() {
+                let n = a.pos.len();
+                let v: view Value = if k < n { a.pos[k] } else { a.kw[k - n].2 };
+                if v is Value.Pic(p) {
+                    wide = (p.view().w, p.view().h);
+                    let s = interp.hung(p.view());
+                    if k < n { a.pos[k] = Value.Str(s); } else { a.kw[k - n].2 = Value.Str(s); }
+                }
+            }
+            let (ready, letters) = interp.letters(mut a)?;
+            if !ready { return .Ok(.Some(m)); }
+            bleedner.paint.put(mut m, mut a, mut interp.scene.tex, mut notes, wide, letters)?;
             interp.timed = interp.timed || m.mat.view().uses_pictures();
             for w in notes {
                 interp.note(w);
@@ -9438,7 +10031,8 @@ pub fn show(v: Value) -> str {
         Value.Str(s) => bleedner.text.st(s),
         Value.Sym(s) => bleedner.text.st(s),
         Value.None => "none",
-        Value.Rule(_) | Value.Look(_) => bleedner.text.st(v.kind()),
+        Value.Rule(_) | Value.Look(_) | Value.Field(_) => bleedner.text.st(v.kind()),
+        Value.Pic(p) => bleedner.text.cat5("<picture ", fmt_num(p.view().w), " x ", fmt_num(p.view().h), ">"),
         Value.Rig(r) => {
             let rig = r.view();
             let s = "";
@@ -9698,9 +10292,20 @@ pub fn picture(f: str, mut tex: Vec<str>) -> u8 {
     std.num.min(i + 1, 255).to_u8()
 }
 
+fn once_a_file(mut warn: Vec<str>, w: str) {
+    if bleedner.text.find(w, ": load: ", 0) is .Some(i) {
+        let told = w[i..w.len()].clone();
+        if !told.starts_with(": load: the ") && !told.starts_with(": load: some ") && warn.any({ x => bleedner.text.ends(x, told) }) { return; }
+    }
+    once(mut warn, w);
+}
+
 /// Says in `warn` which pictures of `f` are not on `m`, the mesh of the call at `line`, and puts the others on it.
 @inline(never)
-fn dress(mut m: bleedner.mesh.Mesh, f: bleedner.read.Loaded, mut tex: Vec<str>, line: u64, mut warn: Vec<str>) {
+fn dress(mut m: bleedner.mesh.Mesh, f: bleedner.read.Loaded, mut tex: Vec<str>, line: u64, mut warn: Vec<str>, move told: str) {
+    if !told.is_empty() {
+        once_a_file(mut warn, bleedner.text.cat3(Line { n: line }, ": load: ", move told));
+    }
     if f.lost {
         once(mut warn, bleedner.text.cat3(Line { n: line }, ": load: ", "some pictures of the file are left out: Bleedner takes JPEG and PNG of 8 or 16 bits, all of a material by one set of UVs"));
     }
@@ -11946,6 +12551,10 @@ fn primitive(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut miss
                         }
                         return .Err(e);
                     }
+                    let mixed = if part.is_empty() { assets[idx].mixed() } else { "" };
+                    if !mixed.is_empty() {
+                        once_a_file(mut warn, bleedner.text.cat3(Line { n: line }, ": load: ", mixed));
+                    }
                     if up {
                         m.hold();
                         let vi: u64 = 0;
@@ -11956,7 +12565,7 @@ fn primitive(name: str, mut a: Args, assets: Vec<bleedner.read.Loaded>, mut miss
                         }
                         m.drape(.None);
                     }
-                    dress(mut m, assets[idx], mut tex, line, mut warn);
+                    dress(mut m, assets[idx], mut tex, line, mut warn, assets[idx].told(false, part, assets));
                     m
                 }
                 .None => bleedner.mesh.Mesh.new()

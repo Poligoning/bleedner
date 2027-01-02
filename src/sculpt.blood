@@ -60,7 +60,7 @@ pub fn apply(name: str, m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args) -> Res
     if m.form().is_some() {
         return .Err(bleedner.text.cat4(name.clone(), ": the part has shapes of morph() already, which are for its points as they were; write part | ", name.clone(), "(...) | morph(...)"))
     }
-    if m.mat.view().has_paint() {
+    if bleedner.render.marked(m.mat.view()) {
         return .Err(bleedner.text.cat4(name.clone(), ": paint() stays where it was put and would not follow; write part | ", name.clone(), "(...) | paint(...)"))
     }
     let bind = m.mat.view().bind()

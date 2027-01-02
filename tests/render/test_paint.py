@@ -136,6 +136,8 @@ def near(a, b, by=40): return all(abs(x - y) <= by for x, y in zip(a, b))
 
 
 PLACES = [(a / 20 + 0.013, b / 20 + 0.011) for a in range(1, 19) for b in range(1, 19)]
+W, R = (255, 255, 255), (255, 0, 0)
+WALL = 'a = box(1,0.1,1,at=(0,0,0.5)) | mat(color="#ffffff", roughness=0.9)'
 SPOT = ' | paint(color="#ff0000", at=(0.25,-0.43,0.5), size=0.2)'
 EYE = ' | paint("eye.png", at=(0.2,0,0.5), size=0.24, side=front)'
 
@@ -326,6 +328,57 @@ class Paint(unittest.TestCase):
         dot = ' | paint(color="#ff0000", at=(%s,-0.5,0), size=0.4)'
         for s, warns in ((f"join({one}, {two}{dot % 1})", True), (f"join([{one}, {two}{dot % 1}])", True), (f"join({one}{dot % -1}, {two})", False), (f"join({one}, {two}){dot % 1}", False)):
             self.assertEqual("paint() after join()" in File(f"a = {s}\n").said, warns, s)
+
+    def raw(self, script):
+        run(script + "\n", "eval", "--out", "a.glb")
+        return (DIR / "a.glb").read_bytes()
+
+    def sees(self, marks, places, wall=WALL, *more):
+        f = File(wall + marks + "\n", *more)
+        for (x, z), c in places.items():
+            self.assertTrue(near(f.at(x, z), c), (marks, x, z, f.at(x, z), c))
+
+    def test_a_list_of_lines(self):
+        for side in ("", ", side=front"):
+            three = ' | paint(color="#ff0000", line=[[(x,-0.05,0.2),(x,-0.05,0.8)] for x in (-0.3,0,0.3)], size=%s' + side + ")"
+            self.sees(three % "0.1", {(0.2, 0.5): R, (0.5, 0.5): R, (0.8, 0.5): R, (0.35, 0.5): W, (0.5, 0.9): W})
+            self.sees(three % "[0.02,0.1,0.2]", {(0.16, 0.5): W, (0.46, 0.5): R, (0.42, 0.5): W, (0.72, 0.5): R})
+        self.sees(' | paint(color="#ff0000", line=[[(-0.4,-0.05,z),(-0.1,-0.05,z)] for z in (0.3,0.7)], size=0.1, mirror=x, alpha=[1,0])', {(0.25, 0.3): R, (0.75, 0.3): R, (0.5, 0.3): W, (0.25, 0.7): W})
+        one = ' | paint(color="#ff0000", line=[(-0.3,-0.05,0.5),(0.3,-0.05,0.5)], size=0.1)'
+        self.assertEqual(*(self.raw(WALL + s) for s in (one, one.replace("line=[", "line=[[").replace("], size", "]], size"))))
+        self.sees(' | paint(color="#ff0000", line=[(0.4*cos(i/100),-0.05,0.5+0.4*sin(i/100)) for i in range(629)], size=0.06)', {(0.5, 0.9): R, (0.1, 0.5): R, (0.5, 0.5): W, (0.785, 0.785): R})
+        for bad in ("[[(0,0,0)],[(0,0,1),(1,0,1)]]", "[[],[]]", "3", "[[1,2],[(0,0,0),(0,0,1)]]"):
+            self.assertIn("line= is a list of 2 points", run(f'{WALL} | paint(color="#f00", line={bad}, size=0.1)', "eval", ok=False).stderr, bad)
+        self.assertIn("2 numbers for 3 places", run(WALL + three % "[1,2]", "eval", ok=False).stderr)
+
+    def test_turned_wide_and_square_marks(self):
+        at = ' | paint(color="#ff0000", at=(0,-0.05,0.5), '
+        for more in ([], ["--roblox"]):
+            self.sees(at + "size=(0.8,0.2))", {(0.85, 0.5): R, (0.5, 0.57): R, (0.8, 0.57): W, (0.5, 0.65): W}, WALL, *more)
+            self.sees(at + "size=(0.8,0.2), form=box)", {(0.85, 0.5): R, (0.85, 0.57): R, (0.5, 0.65): W}, WALL, *more)
+            self.sees(at + "size=(0.8,0.2), form=box, rot=45, side=front)", {(0.75, 0.75): R, (0.25, 0.25): R, (0.25, 0.75): W, (0.85, 0.5): W}, WALL, *more)
+            self.sees(at + "shape=[(-0.1,-0.1),(0.1,-0.1),(0,0.1)], size=3, rot=180, side=front)", {(0.3, 0.75): R, (0.3, 0.25): W, (0.5, 0.3): R}, WALL, *more)
+        self.sees(' | paint(color="#ff0000", at=[(-0.3,-0.05,0.5),(0.3,-0.05,0.5)], size=[0.1,(0.1,0.6)], rot=[0,90], alpha=[1,1], form=box)', {(0.2, 0.5): R, (0.2, 0.6): W, (0.95, 0.5): R, (0.8, 0.6): W})
+        self.sees(at + "size=0.4, rot=30)", {(0.5, 0.65): R, (0.5, 0.75): W})
+        soft = File(WALL + at + "size=(0.8,0.79), soft=1)")
+        self.assertTrue(near(soft.at(0.5, 0.5), R) and 60 < soft.at(0.7, 0.5)[1] < 245)
+        eye = ' | paint("eye.png", at=(0,-0.05,0.5), size=%s, side=front%s)'
+        self.sees(eye % ("(0.8,0.2)", ""), {(0.15, 0.5): R, (0.85, 0.5): (0, 0, 255), (0.15, 0.65): W})
+        self.sees(eye % ("0.8", ", rot=90"), {(0.5, 0.15): R, (0.5, 0.85): (0, 0, 255)})
+        self.assertEqual(*(self.raw(WALL + eye % ("0.4", s)) for s in ("", ", rot=0")))
+
+    def test_letters_on_a_part(self):
+        for side in ("", ", side=front"):
+            self.sees(f' | paint(color="#ff0000", text="L", at=(0,-0.05,0.5), size=0.7{side})', {(0.3, 0.5): R, (0.7, 0.2): R, (0.22, 0.8): W, (0.3, 0.9): W, (0.6, 0.5): W, (0.5, 0.8): W})
+        self.sees(' | paint(color="#ff0000", text="I", at=[(-0.3,-0.05,0.5),(0.2,-0.05,0.5)], size=[0.4,0.6], rot=[0,90])', {(0.2, 0.5): R, (0.8, 0.5): R, (0.7, 0.7): W})
+        self.assertIn("one thing at a time", run(WALL + ' | paint(color="#f00", text="A", at=(0,0,0), size=1, shape=[(0,0),(1,0),(0,1)])', "eval", ok=False).stderr)
+        self.assertIn("how high its capitals", run(WALL + ' | paint(color="#f00", text="A", at=(0,0,0))', "eval", ok=False).stderr)
+
+    def test_a_mark_whose_middle_lies_beside_the_part(self):
+        ring = "a = (cyl(0.5,0.1) | cut(cyl(0.2,1)) | rot(90,0,0) | move(0,0,0.5) | mat(color=\"#ffffff\"))"
+        mark = ' | paint(color="#ff0000", at=(0,0,0.5), size=(0.7,0.7001), form=box, side=front)'
+        self.sees(mark, {(0.5, 0.8): R, (0.2, 0.5): R, (0.5, 0.95): W}, ring)
+        self.assertIn("has nothing at", run(ring + mark.replace("0.7", "0.2"), "eval", ok=False).stderr)
 
     def test_any_number_of_threads(self):
         s = WHITE + SPOT + EYE + FRONT

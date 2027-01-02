@@ -61,8 +61,9 @@ or a traced picture may take that long.
 { "file": "crate.pipe", "edits": [{ "old": "box(4,4,4)", "new": "box(4,4,5)" }], "focus": ["lid"] }
 ```
 
-4. `render` from several sides and up close, and with `collision` for what players walk on or through.
-5. `export` with `roblox`, `budget` and `views`.
+4. A pass for the surface: gradients, painted marks and wear on every large part. The guide shows how under Finish.
+5. `render` from several sides and up close, and with `collision` for what players walk on or through.
+6. `export` with `roblox`, `budget` and `views`.
 
 Each `old` has to be in the file exactly once. If one does not fit, none of the edits is made, and the answer shows the lines that come close. A script with errors is saved all the same, so that the next edit can mend it.
 
@@ -85,8 +86,22 @@ The answer has the drawing, the model and both laid over each other: red is wher
 narrow and by how much, and the main colours of the drawing. `crop` takes one figure of a sheet, here the left half. Numbers need a plain or clear background; with another one you get the pictures side by side. The outline
 says nothing of depth, so look from the other sides too.
 
+`export` says which large parts are still one flat colour, and if nobody has looked at the model from two or more sides since the last change. Both are fine if you meant it.
+
 Answers are short. After the first time, `edit` and `render` tell only of parts that changed; `check` always tells of all. Warnings that may be meant, such as a part in separate pieces, are
-one line for all parts. A budget that was given once for a script is measured against from then on, but parts are only simplified if `export` itself gets a `budget`.
+one line for all parts. A warning that you had before and that still holds is only counted ("2 warnings as before").
+
+Give `budget` with the first `edit`. Each answer then says how many triangles the file would have against it, and when it is over, what to cut:
+
+```
+OK, 16 parts, 18940 triangles, 3940 OVER the budget of 15000
+to fit, about: body 4400 to 2900, head 2600 to 1700, club 2460 to 1600, mane 2184 to 1400. Left to the export these lose most: eyes 616 to 210, claws 748 to 276, fangs 334 to 162
+```
+
+It holds for the script from then on, but parts are only simplified if `export` itself gets a `budget`, and small ones with much detail lose the most by that.
+
+For a script with `units("stud")`, with a budget, or that was exported with `roblox` before, `edit` and `check` also give what the export would warn of: parts that are too thin or too large, gaps in the collision boxes that a player
+gets through, lights at no lamp, parts that come off in a clip. Only what the pictures show when they are made, and faces with expressions, come with the export alone.
 
 You can change a script by hand between two edits. The next answer says which lines are different, and a whole new text is not written over lines that the AI program has not seen.
 

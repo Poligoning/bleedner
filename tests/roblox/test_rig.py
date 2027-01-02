@@ -280,6 +280,12 @@ class Rig(unittest.TestCase):
         still = BIPED.split('\n', 1)[1].replace('cycle(rig, clip) if clip!="lie_down" else pose(rig, hips=(90*ease(t),0,30*ease(t)), move=(0,0.1*t,-0.5*ease(t)), thigh_l=40*t, arm_r=(0,70*t,20*t))', 'pose(rig, arm_l=20)').replace('p = jiggle', 'q = jiggle')
         g = Glb(s.run_(still, 'guy.glb', '--roblox')); s.assertNotIn('skins', g.j); s.assertTrue(any('no clips' in w for w in s.warn), s.warn)
 
+    def test_a_stiff_part_has_no_point_twice(s):
+        g = Glb(s.run_('units("stud")\nclips(nod=1)\nrig = skeleton([("low",(0,0,0),(0,0,2),0),("top",(0,0,2),(0,0,4),"low")])\np = pose(rig, top=(40*t,0,0))\n'
+                       'horn = cyl(0.5, 1, 48) | smooth(40) | move(0,0,3) | bind(p, "top") | mat("clay", color=(0.5,0.3,0.2))\n', 'o.glb', '--roblox'))
+        points = [(*at, *(round(x, 4) for x in n)) for m in g.j['meshes'] for q in m['primitives'] for at, n in zip(*(g.acc(q['attributes'][k]) for k in ('POSITION', 'NORMAL')))]
+        s.assertGreater(len(points), 90); s.assertEqual(len(points), len(set(points)))
+
     def test_two_files_are_the_same(s):
         s.run_(BIPED, 'a.glb', '--roblox', '--out', 'b.glb'); read = lambda n: open(s.d + '/' + n, 'rb').read()
         s.assertEqual(read('a.glb'), read('b.glb'))

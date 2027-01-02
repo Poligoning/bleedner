@@ -4,10 +4,13 @@ pub const SPOT: u8 = 0
 pub const FADE: u8 = 1
 pub const SHAPE: u8 = 2
 pub const PICTURE: u8 = 3
+pub const OVAL: u8 = 5
+pub const BOX: u8 = 6
+pub const STROKES: u8 = 7
 
-const MOST_MARKS: u64 = 512
+const MOST_PLACES: u64 = 4096
 const MOST_POINTS: u64 = 4096
-const MOST_LINE: u64 = 256
+const MOST_IN_ALL: u64 = 2097152
 const GROUP: u64 = 16
 const SHARP: f64 = 0.35
 const SIDES: str = "front back left right top bottom"
@@ -20,6 +23,7 @@ pub struct Mark {
     groups: Vec<(bleedner.math.V3, bleedner.math.V3)>,
     loops: Vec<Vec<(f64, f64)>>,
     wide: f64,
+    high: f64,
     soft: f64,
     alpha: f64,
     lo: bleedner.math.V3,
@@ -29,7 +33,7 @@ pub struct Mark {
 
 fn Mark.new(kind: u8, wide: f64, soft: f64, alpha: f64) -> Mark {
     let zero = bleedner.math.V3.zero()
-    Mark { kind, frame: bleedner.math.Mat.ident(), line: Vec.new(), facing: Vec.new(), groups: Vec.new(), loops: Vec.new(), wide, soft, alpha, lo: zero, hi: zero, fine: 1.0 }
+    Mark { kind, frame: bleedner.math.Mat.ident(), line: Vec.new(), facing: Vec.new(), groups: Vec.new(), loops: Vec.new(), wide, high: 0.0, soft, alpha, lo: zero, hi: zero, fine: 1.0 }
 }
 
 pub fn Mark.carry(mut k: Mark, by: bleedner.math.Mat) {
@@ -60,7 +64,57 @@ pub fn Mark.told(k: Mark) -> Vec<bleedner.math.V3> {
             out.push(bleedner.math.v3(x, y, l.len().to_f64()))
         }
     }
+    if k.high > 0.0 {
+        out.push(bleedner.math.v3(k.high, 1.0, 7.0))
+    }
     out
+}
+
+fn Mark.tall(k: Mark, im: bleedner.mesh.Img) -> f64 {
+    if k.high > 0.0 { k.high } else { k.wide * im.h.to_f64() / im.w.to_f64() }
+}
+
+fn Mark.cover(k: Mark, x: f64, y: f64, aa: f64) -> f64 {
+    if k.kind == STROKES {
+        let d = apart(k.loops, x, y)
+        return if k.soft > 0.0 {
+            1.0 - bleedner.mesh.smooth_step(k.high * (1.0 - k.soft) - aa * 0.5, k.high + aa * 0.5, d)
+        } else {
+            bleedner.math.clamp(0.5 + (k.high - d) / aa, 0.0, 1.0)
+        }
+    }
+    let (a, b) = (k.wide * 0.5, k.high * 0.5)
+    if k.kind == OVAL {
+        let (p, q) = (x / a, y / b)
+        let way = (p * p + q * q).sqrt()
+        let (gp, gq) = (p / a, q / b)
+        let g = (gp * gp + gq * gq).sqrt() / bleedner.math.fmax(way, 1e-9) * aa
+        return if k.soft > 0.0 {
+            1.0 - bleedner.mesh.smooth_step(1.0 - k.soft - g * 0.5, 1.0 + g * 0.5, way)
+        } else if way < 1e-6 {
+            1.0
+        } else {
+            bleedner.math.clamp(0.5 + (1.0 - way) / bleedner.math.fmax(g, 1e-300), 0.0, 1.0)
+        }
+    }
+    let (d, least) = if k.kind == BOX { (bleedner.math.fmin(a - x.abs(), b - y.abs()), bleedner.math.fmin(a, b)) } else { (inside(k.loops, x, y), k.high) }
+    let hard = bleedner.math.clamp(0.5 + d / aa, 0.0, 1.0)
+    if k.soft > 0.0 { hard * bleedner.mesh.smooth_step(0.0, k.soft * least, d) } else { hard }
+}
+
+fn apart(lines: Vec<Vec<(f64, f64)>>, x: f64, y: f64) -> f64 {
+    let best = 1e300
+    for l in lines {
+        for i in 0..l.len() {
+            let (a, b) = (l[if i > 0 { i - 1 } else { 0 }], l[i])
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+            let (px, py) = (x - a.0, y - a.1)
+            let t = bleedner.math.clamp((px * dx + py * dy) / bleedner.math.fmax(dx * dx + dy * dy, 1e-300), 0.0, 1.0)
+            let (ex, ey) = (px - dx * t, py - dy * t)
+            best = bleedner.math.fmin(best, ex * ex + ey * ey)
+        }
+    }
+    best.sqrt()
 }
 
 fn Mark.normal(k: Mark, n: bleedner.math.V3) -> bleedner.math.V3 {
@@ -108,14 +162,14 @@ pub fn Mark.look(k: Mark, color: bleedner.math.V3, ti: u64, imgs: Vec<bleedner.m
     if seen <= 0.0 {
         return (0.0, color)
     }
-    if k.kind == SHAPE {
-        return (seen * bleedner.math.clamp(0.5 + inside(k.loops, q.x, q.y) / soft, 0.0, 1.0), color)
+    if k.kind != PICTURE {
+        return (seen * k.cover(q.x, q.y, soft), color)
     }
     if ti == 0 || ti > imgs.len() {
         return (0.0, color)
     }
     let im: view bleedner.mesh.Img = imgs[ti - 1]
-    let high = k.wide * im.h.to_f64() / im.w.to_f64()
+    let high = k.tall(im)
     let edge = bleedner.math.fmin(k.wide * 0.5 - q.x.abs(), high * 0.5 - q.y.abs())
     let there = seen * bleedner.math.clamp(0.5 + edge / soft, 0.0, 1.0)
     if there <= 0.0 {
@@ -263,6 +317,55 @@ fn Skin.at(s: Skin, p: bleedner.math.V3, side: Option<bleedner.math.V3>, outer: 
     found
 }
 
+fn Skin.level(s: Skin, q: bleedner.math.V3, way: bleedner.math.V3) -> bleedner.math.V3 {
+    let best = 1e300
+    let on = 0u64
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        if q.sub(t[0]).dot(t[3]).abs() > best {
+            continue
+        }
+        let far = bleedner.lang.point_tri_near(q, t[0], t[1], t[2]).sub(q).len() - t[3].dot(way) * s.size() * 1e-9
+        if far < best {
+            best = far
+            on = i
+        }
+    }
+    let t = s.tris[on]
+    let sums = [bleedner.math.V3.zero(); 3]
+    for o in s.tris {
+        if o[3].dot(t[3]) < 0.7 {
+            continue
+        }
+        for i in 0..3 {
+            for j in 0..3 {
+                if o[j] == t[i] {
+                    let (e, f) = (o[(j + 1) % 3].sub(o[j]), o[(j + 2) % 3].sub(o[j]))
+                    sums[i] = sums[i].add(o[3].mul(bleedner.elementary.atan2(e.cross(f).len(), e.dot(f))))
+                }
+            }
+        }
+    }
+    even([t[0], t[1], t[2], t[3], sums[0].norm(), sums[1].norm(), sums[2].norm()], q)
+}
+
+fn Skin.beside(s: Skin, p: bleedner.math.V3, d: bleedner.math.V3, reach: f64) -> Option<(bleedner.math.V3, bleedner.math.V3)> {
+    let flat = p.sub(d.mul(p.dot(d)))
+    let best = reach
+    let found: Option<(bleedner.math.V3, bleedner.math.V3)> = .None
+    for t in s.tris {
+        if t[3].dot(d) < 1e-6 {
+            continue
+        }
+        let far = bleedner.lang.point_tri_near(flat, t[0].sub(d.mul(t[0].dot(d))), t[1].sub(d.mul(t[1].dot(d))), t[2].sub(d.mul(t[2].dot(d)))).sub(flat).len()
+        if far < best {
+            best = far
+            found = .Some((flat.add(d.mul(bleedner.math.fmax(bleedner.math.fmax(t[0].dot(d), t[1].dot(d)), t[2].dot(d)))), d))
+        }
+    }
+    found
+}
+
 fn Skin.follow(s: Skin, a: (bleedner.math.V3, bleedner.math.V3), b: (bleedner.math.V3, bleedner.math.V3), side: Option<bleedner.math.V3>, wide: f64, depth: u64, mut k: Mark) {
     let mid = a.0.add(b.0).mul(0.5)
     if depth < 4 && a.0.to(b.0) > wide * 0.25 {
@@ -319,23 +422,57 @@ fn ends(mut a: bleedner.lang.Args, name: str) -> Result<bleedner.math.V3, str> {
     .Err("paint: a gradient needs from= and to=, two heights or two points: paint(color=\"#ff66aa\", from=1.2, to=0.8) has none of the colour at 1.2 and all of it from 0.8 on")
 }
 
-fn places(mut a: bleedner.lang.Args, name: str) -> Result<Vec<bleedner.math.V3>, str> {
-    let ps = bleedner.lang.opt_placements(a.get(99, name)) ?? Vec.new()
-    let ok = !ps.is_empty()
-    for p in ps {
-        ok = ok && p.len2().is_finite()
+fn places(mut a: bleedner.lang.Args) -> Result<Vec<bleedner.math.V3>, str> {
+    let ps = bleedner.lang.opt_placements(a.get(99, "at")) ?? Vec.new()
+    if ps.is_empty() || ps.any({ p => !p.len2().is_finite() }) {
+        return .Err("paint: at= is the place on the part, (x, y, z), or a list of places")
     }
-    if !ok {
-        return .Err(bleedner.text.cat3("paint: ", name.clone(), if name == "at" { "= is the place on the part, (x, y, z), or a list of places" } else { "= is a list of points on the part, [(x, y, z), ...]" }))
+    if ps.len() > MOST_PLACES {
+        return .Err("paint: 4096 places at most in one paint(); a picture() takes 200000")
     }
     .Ok(ps)
 }
 
-fn sheet_at(at: bleedner.math.V3, way: bleedner.math.V3, axis: Option<u64>) -> bleedner.math.Mat {
+fn strokes_of(mut a: bleedner.lang.Args) -> Result<Vec<Vec<bleedner.math.V3>>, str> {
+    let v = a.give(99, "line") ?? bleedner.lang.Value.None
+    let one = bleedner.lang.placements(v)
+    let out: Vec<Vec<bleedner.math.V3>> = Vec.new()
+    if one is .Some(l) && l.len() > 1 {
+        out.push(l.clone())
+    } else if one.is_none() && bleedner.lang.value_is_list(v) {
+        for i in 0..bleedner.lang.list_len(v) {
+            out.push(bleedner.lang.placements(bleedner.lang.item_of(v, i)) ?? Vec.new())
+        }
+    }
+    let count = 0u64
+    for l in out {
+        count += l.len()
+    }
+    if out.is_empty() || out.any({ l => l.len() < 2 || l.any({ p => !p.len2().is_finite() }) }) {
+        return .Err("paint: line= is a list of 2 points or more on the part, [(x, y, z), ...], or a list of such lines")
+    }
+    if count > MOST_POINTS {
+        return .Err("paint: line= takes 4096 points at most in one paint(); a picture() takes 1000000")
+    }
+    .Ok(out)
+}
+
+fn each(mut a: bleedner.lang.Args, name: str, n: u64, dflt: f64) -> Result<Vec<f64>, str> {
+    match a.give(99, name) {
+        .Some(v) => bleedner.picture.numbers(v, n, name),
+        .None => .Ok(bleedner.math.filled(n, dflt)),
+    }
+}
+
+fn sheet_at(at: bleedner.math.V3, way: bleedner.math.V3, turn: f64, axis: Option<u64>) -> bleedner.math.Mat {
     let d = if axis is .Some(k) { flipped(way, k) } else { way }
     let up = if d.z.abs() > 0.99 { bleedner.math.AXES[1] } else { bleedner.math.AXES[2] }
     let x = up.cross(d).norm()
     let rows = [x, d.cross(x), d]
+    if turn != 0.0 {
+        let (c, s) = (bleedner.elementary.cos(bleedner.math.deg(turn)), bleedner.elementary.sin(bleedner.math.deg(turn)))
+        rows = [rows[0].mul(c).add(rows[1].mul(s)), rows[1].mul(c).sub(rows[0].mul(s)), d]
+    }
     if axis is .Some(k) {
         for r in mut rows {
             r = flipped(r, k)
@@ -345,33 +482,41 @@ fn sheet_at(at: bleedner.math.V3, way: bleedner.math.V3, axis: Option<u64>) -> b
     bleedner.math.Mat { m: [r.x, r.y, r.z, -r.dot(at), y.x, y.y, y.z, -y.dot(at), z.x, z.y, z.z, -z.dot(at)] }
 }
 
-pub fn put(mut m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args, mut tex: Vec<str>, mut notes: Vec<str>) -> Result<(), str> {
+fn Mark.around(mut k: Mark) {
+    let (lo, hi) = bleedner.mesh.extent(k.line)
+    let r = bleedner.math.V3.splat(k.wide * 0.5)
+    k.lo = lo.sub(r)
+    k.hi = hi.add(r)
+    let i = 0u64
+    while i + 1 < k.line.len() {
+        k.groups.push(bleedner.mesh.extent(k.line.view_of()[i..std.num.min(i + GROUP + 1, k.line.len())].to_vec()))
+        i += GROUP
+    }
+}
+
+pub fn put(mut m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args, mut tex: Vec<str>, mut notes: Vec<str>, own: (f64, f64), move letters: Option<Vec<Vec<(f64, f64)>>>) -> Result<(), str> {
     if m.mat.view().bound() {
         return .Err("paint: goes before bind(): part | paint(...) | bind(pose)")
     }
     let file = match a.get(1, "picture") {
         .Some(bleedner.lang.Value.Str(f)) => f.clone(),
-        .Some(_) => return .Err("paint: the picture is the name of a file, \"eye.png\""),
+        .Some(_) => return .Err("paint: the picture is a picture() or the name of a file, \"eye.png\""),
         .None => "",
     }
     if file.starts_with("#") {
         return .Err(bleedner.text.cat3("paint: a colour goes into color=\"", file, "\", with where it is: at=, line= or from= and to="))
     }
-    let (sketch, line) = (a.has("shape"), a.has("line"))
+    let (sketch, line, text) = (a.has("shape"), a.has("line"), a.has("text"))
     let fade = a.has("from") || a.has("to")
-    let kinds = (if file.is_empty() { 0u64 } else { 1u64 }) + (if sketch { 1u64 } else { 0u64 }) + (if line { 1u64 } else { 0u64 }) + if fade { 1u64 } else { 0u64 }
+    let kinds = (if file.is_empty() { 0u64 } else { 1u64 }) + (if sketch { 1u64 } else { 0u64 }) + (if line { 1u64 } else { 0u64 }) + (if text { 1u64 } else { 0u64 }) + if fade { 1u64 } else { 0u64 }
     if kinds > 1 {
-        return .Err("paint: one thing at a time, a picture, shape=, line= or from= and to=: add a paint() for each")
+        return .Err("paint: one thing at a time, a picture, shape=, line=, text= or from= and to=: add a paint() for each")
     }
     if kinds == 0 && !a.has("at") {
         return .Err("paint: says where: at=(x, y, z) with size= for a spot, line=[(x, y, z), ...], from= and to= for a gradient, or \"eye.png\" or shape=[(x, y), ...] with at=")
     }
     if file.is_empty() && !a.has("color") {
         return .Err("paint: needs color=, (r, g, b) or \"#rrggbb\"")
-    }
-    let alpha = a.num(99, "alpha", 1.0)
-    if !(alpha >= 0.0 && alpha <= 1.0) {
-        return .Err("paint: alpha= is from 0 to 1")
     }
     let axis = 3u64
     if a.get(99, "mirror") is .Some(v) {
@@ -380,6 +525,7 @@ pub fn put(mut m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args, mut tex: Vec<st
             return .Err("paint: mirror= is x, y or z: x puts the same on the other side of x = 0")
         }
     }
+    let passes = if axis < 3 { 2u64 } else { 1u64 }
     let mat = bleedner.mesh.Material.default_mat()
     if file.is_empty() {
         mat.color = a.col(99, "color", mat.color)
@@ -390,97 +536,26 @@ pub fn put(mut m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args, mut tex: Vec<st
         if !(from.to(to) > 1e-9) {
             return .Err("paint: from= and to= must differ")
         }
-        for pass in 0..(if axis < 3 { 2u64 } else { 1u64 }) {
+        let alpha = each(mut a, "alpha", 1, 1.0)?[0]
+        for pass in 0..passes {
             let k = Mark.new(FADE, 1.0, 0.0, alpha)
             k.line = if pass == 0 { [from, to].to_vec() } else { [flipped(from, axis), flipped(to, axis)].to_vec() }
             marks.push(move k)
         }
     } else {
         let side = side_of(mut a)?
-        let soft = 0.0
-        let loops: Vec<Vec<(f64, f64)>> = Vec.new()
-        let far = 0.0
-        if sketch {
-            if a.get(99, "shape") is .Some(v) {
-                loops = bleedner.lang.loops_of(v) ?? Vec.new()
-            }
-            let count = 0u64
-            let ok = !loops.is_empty()
-            for l in loops {
-                count += l.len()
-                ok = ok && l.len() > 2
-                for (x, y) in l {
-                    ok = ok && x.is_finite() && y.is_finite()
-                    far = bleedner.math.fmax(far, bleedner.math.fmax(x.abs(), y.abs()))
-                }
-            }
-            if !ok || count > MOST_POINTS || !(far > 0.0) {
-                return .Err("paint: shape= is a loop of 3 points or more, [(x, y), ...], or a list of loops, with 4096 points at most. (0, 0) comes to at=")
-            }
+        let soft = if file.is_empty() { a.num(99, "soft", 0.0) } else { 0.0 }
+        if !(soft >= 0.0 && soft <= 1.0) {
+            return .Err("paint: soft= is from 0, a sharp edge, to 1")
         }
-        let size = if sketch { far * 2.0 } else { a.req(99, "size") }
-        if !(size > 0.0) || !size.is_finite() {
-            return .Err("paint: size= is how wide it is, above 0")
+        if line {
+            marks = along(m, mut a, side, soft, axis, passes)?
+        } else {
+            marks = placed(m, mut a, mut notes, side, soft, axis, passes, !file.is_empty(), own, move letters)?
         }
-        if file.is_empty() && !sketch {
-            soft = a.num(99, "soft", 0.0)
-            if !(soft >= 0.0 && soft <= 1.0) {
-                return .Err("paint: soft= is from 0, a sharp edge, to 1")
-            }
-        }
-        let ps = places(mut a, if line { "line" } else { "at" })?
-        if ps.len() > (if line { MOST_LINE } else { MOST_MARKS / 2 }) || line && ps.len() < 2 {
-            return .Err("paint: line= takes 2 to 256 points, and at= 256 places at most")
-        }
-        let s = Skin.of(m)
-        for pass in 0..(if axis < 3 { 2u64 } else { 1u64 }) {
-            let way: Option<bleedner.math.V3> = if pass == 0 { side } else if side is .Some(d) { .Some(flipped(d, axis)) } else { .None }
-            let on: Vec<(bleedner.math.V3, bleedner.math.V3)> = Vec.new()
-            for p in ps {
-                let q = if pass == 0 { p } else { flipped(p, axis) }
-                let .Some(x) = s.at(q, way, true) else { return .Err(missed(s, q)) }
-                if notes.is_empty() && way.is_none() && x.0.to(q) > bleedner.math.fmax(size * 0.5, s.size() * 0.02) {
-                    notes.push(bleedner.text.cat4("paint: ", shown(q), " is not on the part, so the mark is at the nearest place of it, ", shown(x.0)))
-                }
-                on.push(x)
-            }
-            if line {
-                let k = Mark.new(SPOT, size, soft, alpha)
-                k.line.push(on[0].0)
-                k.facing.push(on[0].1)
-                for i in 1..on.len() {
-                    s.follow(on[i - 1], on[i], way, size, 0, mut k)
-                }
-                marks.push(move k)
-            } else {
-                for x in on {
-                    let k = Mark.new(if sketch { SHAPE } else if file.is_empty() { SPOT } else { PICTURE }, size, soft, alpha)
-                    if k.kind == SPOT {
-                        k.line.push(x.0)
-                        k.facing.push(x.1)
-                    } else {
-                        k.frame = sheet_at(x.0, way ?? x.1, if pass == 1 { Option.Some(axis) } else { Option.None<u64> })
-                        k.loops = loops.clone()
-                        k.hi = bleedner.math.v3(size * 0.5, if sketch { size * 0.5 } else { 1e300 }, size)
-                        k.lo = k.hi.neg()
-                    }
-                    marks.push(move k)
-                }
-            }
-        }
-        for k in mut marks {
-            if k.kind == SPOT {
-                let (lo, hi) = bleedner.mesh.extent(k.line)
-                let r = bleedner.math.V3.splat(size * 0.5)
-                k.lo = lo.sub(r)
-                k.hi = hi.add(r)
-                let i = 0u64
-                while i + 1 < k.line.len() {
-                    k.groups.push(bleedner.mesh.extent(k.line.view_of()[i..std.num.min(i + GROUP + 1, k.line.len())].to_vec()))
-                    i += GROUP
-                }
-            }
-        }
+    }
+    if marks.any({ k => !(k.alpha >= 0.0 && k.alpha <= 1.0) }) {
+        return .Err("paint: alpha= is from 0 to 1")
     }
     if !file.is_empty() {
         mat.ti[0] = bleedner.lang.picture(file, mut tex)
@@ -488,6 +563,147 @@ pub fn put(mut m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args, mut tex: Vec<st
     let mb = m.mat.view_of_mut()
     mb[0].put_over(bleedner.mesh.Over { mat: move mat, kind: bleedner.mesh.OVER_PAINT, much: 1.0, size: 1.0, marks: move marks })
     .Ok(())
+}
+
+fn along(m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args, side: Option<bleedner.math.V3>, soft: f64, axis: u64, passes: u64) -> Result<Vec<Mark>, str> {
+    if a.has("at") {
+        return .Err("paint: line= says where it is, without at=")
+    }
+    let lines = strokes_of(mut a)?
+    let n = lines.len()
+    if !a.has("size") {
+        return .Err("paint: line= needs size=, how wide it is")
+    }
+    let (wide, alpha) = (each(mut a, "size", n, 0.0)?, each(mut a, "alpha", n, 1.0)?)
+    if wide.any({ x => !(x > 0.0) || !x.is_finite() }) {
+        return .Err("paint: size= is how wide it is, above 0")
+    }
+    let s = Skin.of(m)
+    let marks: Vec<Mark> = Vec.new()
+    for pass in 0..passes {
+        let way: Option<bleedner.math.V3> = if pass == 0 { side } else if side is .Some(d) { .Some(flipped(d, axis)) } else { .None }
+        for i in 0..n {
+            let k = Mark.new(SPOT, wide[i], soft, alpha[i])
+            let last: Option<(bleedner.math.V3, bleedner.math.V3)> = .None
+            for p in lines[i] {
+                let q = if pass == 0 { p } else { flipped(p, axis) }
+                let x = s.on(q, way, wide[i] * 0.5)?
+                if last is .Some(l) {
+                    s.follow(l, x, way, wide[i], 0, mut k)
+                } else {
+                    k.line.push(x.0)
+                    k.facing.push(x.1)
+                }
+                last = .Some(x)
+            }
+            k.around()
+            marks.push(move k)
+        }
+    }
+    .Ok(marks)
+}
+
+fn Skin.on(s: Skin, q: bleedner.math.V3, way: Option<bleedner.math.V3>, reach: f64) -> Result<(bleedner.math.V3, bleedner.math.V3), str> {
+    if s.at(q, way, true) is .Some(x) {
+        return .Ok(x)
+    }
+    if way is .Some(d) && s.beside(q, d, reach) is .Some(x) {
+        return .Ok(x)
+    }
+    .Err(missed(s, q))
+}
+
+fn placed(m: bleedner.mesh.Mesh, mut a: bleedner.lang.Args, mut notes: Vec<str>, side: Option<bleedner.math.V3>, soft: f64, axis: u64, passes: u64, sheet: bool, own: (f64, f64), move letters: Option<Vec<Vec<(f64, f64)>>>) -> Result<Vec<Mark>, str> {
+    let (sketch, text) = (a.has("shape"), a.has("text"))
+    let kind = if sheet { PICTURE } else if sketch { SHAPE } else if !text && a.choice(99, "form", 0, "spot box") == 1 { BOX } else { SPOT }
+    let loops: Vec<Vec<(f64, f64)>> = Vec.new()
+    if sketch {
+        loops = match a.give(99, "shape") { .Some(v) => bleedner.lang.loops_of(v) ?? Vec.new(), .None => Vec.new() }
+    } else if text {
+        if letters is .Some(x) {
+            kind = SHAPE
+            loops = x
+        } else {
+            kind = STROKES
+            loops = match bleedner.picture.strokes(a.word(99, "text", "")) {
+                .Some(x) => x,
+                .None => return .Err("paint: text= takes the letters A-Z, digits and the signs of ASCII; for others add font=\"file.ttf\""),
+            }
+        }
+    }
+    let count = 0u64
+    let ok = !loops.is_empty()
+    let (lo, hi) = ((1e300f64, 1e300f64), (-1e300f64, -1e300f64))
+    for l in loops {
+        count += l.len()
+        ok = ok && (l.len() > 2 || kind == STROKES)
+        for (x, y) in l {
+            ok = ok && x.is_finite() && y.is_finite()
+            lo = (bleedner.math.fmin(lo.0, x), bleedner.math.fmin(lo.1, y))
+            hi = (bleedner.math.fmax(hi.0, x), bleedner.math.fmax(hi.1, y))
+        }
+    }
+    let far = bleedner.math.fmax(bleedner.math.fmax(lo.0.abs(), lo.1.abs()), bleedner.math.fmax(hi.0.abs(), hi.1.abs()))
+    if sketch && (!ok || count > MOST_POINTS || !(far > 0.0)) {
+        return .Err("paint: shape= is a loop of 3 points or more, [(x, y), ...], or a list of loops, with 4096 points at most. (0, 0) comes to at=")
+    }
+    let ps = places(mut a)?
+    let n = ps.len()
+    if n * passes * count > MOST_IN_ALL {
+        return .Err("paint: too many points at too many places in one paint(): put them on a picture()")
+    }
+    let sizes: Vec<(f64, f64)> = match a.give(99, "size") {
+        .Some(v) => if sketch || text { bleedner.picture.numbers(v, n, "size")?.map({ x => (x, x) }) } else { bleedner.picture.sizes(v, n, mut notes)? },
+        .None => if sketch { bleedner.math.filled(n, (1.0, 1.0)) } else if own.0 > 0.0 { bleedner.math.filled(n, own) } else { return .Err(if text { "paint: text= needs size=, how high its capitals are" } else { "paint: needs size=, how wide it is, or (width, height)" }) },
+    }
+    if sizes.any({ x => !(x.0 > 0.0) || !x.0.is_finite() }) {
+        return .Err("paint: size= is how wide it is, above 0")
+    }
+    let (turns, alpha) = (each(mut a, "rot", n, 0.0)?, each(mut a, "alpha", n, 1.0)?)
+    if turns.any({ x => !x.is_finite() }) {
+        return .Err("paint: rot= is in degrees")
+    }
+    let asked = a.has("size")
+    let s = Skin.of(m)
+    let marks: Vec<Mark> = bleedner.math.room(n * passes)
+    let quiet = !notes.is_empty()
+    let level = side.is_none() && (kind != SHAPE && kind != PICTURE || text || own.0 > 0.0 || a.has("rot") || soft > 0.0 || sketch && asked)
+    for pass in 0..passes {
+        let way: Option<bleedner.math.V3> = if pass == 0 { side } else if side is .Some(d) { .Some(flipped(d, axis)) } else { .None }
+        for i in 0..n {
+            let (w, h) = sizes[i]
+            let flat = loops.is_empty()
+            let k = Mark.new(if kind == SPOT && w != h { OVAL } else { kind }, if flat { w } else { far * 2.0 * w }, soft, alpha[i])
+            if k.kind == STROKES {
+                k.high = w * 0.5 / 7.0
+                k.wide += k.high * 2.0
+            } else if k.kind == SHAPE && soft > 0.0 {
+                k.high = bleedner.math.fmin(hi.0 - lo.0, hi.1 - lo.1) * 0.5 * w
+            } else if k.kind == BOX || k.kind == OVAL || k.kind == PICTURE && asked && w != h {
+                k.high = h
+            }
+            let size = bleedner.math.fmax(k.wide, if flat { k.high } else { 0.0 })
+            let p = ps[i]
+            let q = if pass == 0 { p } else { flipped(p, axis) }
+            let tall = if k.kind == PICTURE && own.0 > 0.0 && k.high == 0.0 { w * own.1 / own.0 } else { size }
+            let x = s.on(q, way, if k.kind == SPOT { w * 0.5 } else { (w * w + tall * tall).sqrt() * 0.5 })?
+            if !quiet && notes.is_empty() && way.is_none() && x.0.to(q) > bleedner.math.fmax(size * 0.5, s.size() * 0.02) {
+                notes.push(bleedner.text.cat4("paint: ", shown(q), " is not on the part, so the mark is at the nearest place of it, ", shown(x.0)))
+            }
+            if k.kind == SPOT {
+                k.line.push(x.0)
+                k.facing.push(x.1)
+                k.around()
+            } else {
+                k.frame = sheet_at(x.0, if level { s.level(x.0, x.1) } else { way ?? x.1 }, turns[i], if pass == 1 { Option.Some(axis) } else { Option.None<u64> })
+                k.loops = if w == 1.0 { loops.clone() } else { loops.map({ l => l.map({ v => (v.0 * w, v.1 * w) }) }) }
+                k.hi = bleedner.math.v3(k.wide * 0.5, if k.kind == PICTURE { 1e300 } else if flat { k.high * 0.5 } else { k.wide * 0.5 }, size)
+                k.lo = k.hi.neg()
+            }
+            marks.push(move k)
+        }
+    }
+    .Ok(marks)
 }
 
 
@@ -604,7 +820,7 @@ fn build_run(overs: Vec<bleedner.mesh.Over>, from: u64, to: u64, imgs: Vec<bleed
                 let lhi = k.hi.add(bleedner.math.V3.splat(max_soft))
                 if k.kind == PICTURE {
                     if ti > 0 && ti <= imgs.len() && imgs[ti - 1].w > 0 {
-                        let high = k.wide * imgs[ti - 1].h.to_f64() / imgs[ti - 1].w.to_f64()
+                        let high = k.tall(imgs[ti - 1])
                         llo.y = -high * 0.5 - max_soft
                         lhi.y = high * 0.5 + max_soft
                     } else {
@@ -748,14 +964,18 @@ fn build_run(overs: Vec<bleedner.mesh.Over>, from: u64, to: u64, imgs: Vec<bleed
     Run { from, to, lo: glo, hi: ghi, inv, nx, ny, nz, start, items, always }
 }
 
+fn painted(o: bleedner.mesh.Over) -> bool {
+    o.kind == bleedner.mesh.OVER_PAINT && o.marks[0].kind != bleedner.render.SHADE
+}
+
 @inline(never)
 pub fn build_atlas(overs: Vec<bleedner.mesh.Over>, imgs: Vec<bleedner.mesh.Img>) -> Option<Atlas> {
     let runs: Vec<Run> = Vec.new()
     let i = 0u64
     while i < overs.len() {
-        if overs[i].kind == bleedner.mesh.OVER_PAINT {
+        if painted(overs[i]) {
             let from = i
-            while i < overs.len() && overs[i].kind == bleedner.mesh.OVER_PAINT {
+            while i < overs.len() && painted(overs[i]) {
                 i += 1
             }
             runs.push(build_run(overs, from, i, imgs))

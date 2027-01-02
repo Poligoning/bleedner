@@ -119,7 +119,7 @@ class Export(unittest.TestCase):
                 m = re.match(r"roblox: (\S+) .* studs, (\d+) triangles", l)
                 if m: want[m[1]] += int(m[2])
             line = re.search(r"^tris: (\d+) .*$", s.said(src, "--tally"), re.M); name = os.path.basename(f)
-            s.assertEqual(int(line[1]), sum(want.values()), name); s.assertEqual(int(line[1]), sum(len(p["idx"]) // 3 for p in ps.values()), name)
+            s.assertEqual(int(line[1]), sum(want.values()), name); want.update({n: int(k) for l in s.log for n, k in re.findall(r"(\S+) \((\d+) of its triangles\)", l)}); s.assertEqual(int(line[1]), sum(len(p["idx"]) // 3 for p in ps.values()), name)
             got = s.counts(line[0]); s.assertEqual(list(got.values()), sorted(got.values(), reverse=True), name)
             for n, k in got.items():
                 if n in want: s.assertEqual(k, want[n], name)

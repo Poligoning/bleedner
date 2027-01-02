@@ -60,18 +60,20 @@ struct Joint {
 }
 
 const NONE: u64 = std.u64.MAX
+pub const SCRIPTS: str = "Clips Animations Animate PlayOnce AnimSaves"
 
 /// The bones of the file, the root first, and the joint of each bone and half bone of the skeleton.
 pub struct Bones {
     pub joints: Vec<Joint>,
     /// From the bone count up those of half bones. NONE: it moves nothing and is left out.
     pub slot: Vec<u64>,
+    pub face: u64,
     /// Lines for the script: every bone of the skeleton.
     pub lines: str,
 }
 
 /// Those of the skeleton of `t` that move a vertex by `all`, and what they hang on. `k`: studs in a unit.
-pub fn bones(t: bleedner.export.Take, all: Vec<Vec<bleedner.rig.Share>>, k: f64) -> Bones {
+pub fn bones(t: bleedner.export.Take, all: Vec<Vec<bleedner.rig.Share>>, k: f64, face: Option<bleedner.facs.Face>) -> Bones {
     let rig = posed(t, 0)
     let n = rig.bones.len()
     let used: Vec<bool> = bleedner.math.filled(n * 2, false)
@@ -96,6 +98,12 @@ pub fn bones(t: bleedner.export.Take, all: Vec<Vec<bleedner.rig.Share>>, k: f64)
             place[b.up] = false
         }
     }
+    if face is .Some(f) {
+        used[f.up] = true
+        for b in f.gone {
+            place[b] = false
+        }
+    }
     // Parents come first, so from the last on all that hangs on a bone is known.
     let i = n
     while i > 0 {
@@ -108,7 +116,7 @@ pub fn bones(t: bleedner.export.Take, all: Vec<Vec<bleedner.rig.Share>>, k: f64)
             used[b.up] = true
         }
     }
-    let out = Bones { joints: Vec.new(), slot: bleedner.math.filled(n * 2, NONE), lines: "" }
+    let out = Bones { joints: Vec.new(), slot: bleedner.math.filled(n * 2, NONE), face: NONE, lines: "" }
     // Roblox wants a root at the origin that moves no vertex.
     let own = rig.base() == 0 && !bends
     out.joints.push(Joint { name: if own { rig.alias(0) } else { free("root", rig) }, at: bleedner.math.V3.zero(), up: NONE })
@@ -132,7 +140,59 @@ pub fn bones(t: bleedner.export.Take, all: Vec<Vec<bleedner.rig.Share>>, k: f64)
         bleedner.text.put3(mut out.lines, " ", bleedner.roblox.Nums { p: bleedner.export.yup(b.head.mul(k)) }, ";\n")
         i += 1
     }
+    if face is .Some(f) {
+        out.face = out.joints.len()
+        out.joints.push(Joint { name: free(bleedner.facs.ROOT, rig), at: bleedner.export.yup(rig.get(f.up).head.mul(k)), up: out.slot[f.up] })
+        bleedner.text.put5(mut out.lines, "D ", word(out.joints[out.face].name), " ", bleedner.roblox.Nums { p: out.joints[out.face].at }, ";\n")
+        for at in f.joints {
+            let name = free(bleedner.text.cat2("Face_", out.joints.len() - out.face), rig)
+            out.slot.push(out.joints.len())
+            out.joints.push(Joint { name: name.clone(), at, up: out.face })
+            bleedner.text.put5(mut out.lines, "D ", word(name), " ", bleedner.roblox.Nums { p: at }, ";\n")
+        }
+        for p in f.poses {
+            expression(p, mut out.lines)
+        }
+    }
     out
+}
+
+fn expression(p: bleedner.facs.Pose, mut out: str) {
+    let turning: Vec<u64> = Vec.new()
+    let shifting: Vec<u64> = Vec.new()
+    let reach = 0.0
+    for j in 0..p.turns.len() {
+        if p.turns[j].q.v.len() > 0.0003 {
+            turning.push(j + 1)
+        }
+        if p.turns[j].v.len() > 0.0002 {
+            shifting.push(j + 1)
+            reach = bleedner.math.fmax(reach, p.turns[j].v.len())
+        }
+    }
+    let told = bleedner.roblox.short(reach + 0.0001, 4)
+    let wide = std.num.parse_f64(told) ?? (reach + 0.0001)
+    bleedner.text.put9(mut out, "E ", p.name.clone(), " ", told, " ", listed(turning), " ", listed(shifting), " ")
+    for j in turning {
+        seven(p.turns[j - 1].q, mut out)
+    }
+    for j in shifting {
+        let v = p.turns[j - 1].v.mul(1.0 / wide)
+        two(v.x, mut out)
+        two(v.y, mut out)
+        two(v.z, mut out)
+    }
+    out.push(";\n")
+}
+
+pub fn posed_face(b: Bones, f: bleedner.facs.Face, j: u64, pose: u64) -> (bleedner.math.V3, bleedner.rig.Quat) {
+    let joint: view Joint = b.joints[b.face + j]
+    let at = joint.at.sub(b.joints[joint.up].at)
+    if j == 0 || pose == 0 {
+        return (at, bleedner.rig.Quat.one())
+    }
+    let t = f.poses[pose - 1].turns[j - 1]
+    (at.add(t.v), t.q)
 }
 
 /// The names that the bones of `t` have in the file, half bones too.
@@ -164,7 +224,7 @@ fn free(want: str, rig: bleedner.rig.Rig) -> str {
 }
 
 /// `s` as one word of the script's data.
-fn word(s: str) -> str {
+pub fn word(s: str) -> str {
     s.replace(";", "_").replace("]", "_").replace(" ", "_")
 }
 

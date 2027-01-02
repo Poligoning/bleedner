@@ -90,7 +90,7 @@ pub fn gpu_why(sc: bleedner.lang.Scene, parts: Vec<bleedner.mesh.Mesh>) -> Optio
     }
     for m in parts {
         if m.mat.view().has_paint() {
-            return .Some("paint() is drawn on the CPU only")
+            return .Some("paint() and shade() are drawn on the CPU only")
         }
         let (lo, hi) = bleedner.mesh.extent(m.verts)
         if gpu_flat(lo, hi) {

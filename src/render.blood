@@ -631,11 +631,11 @@ fn Ctx.there(c: Ctx, mat: u64, on: (u64, f64, f64)) -> f64 {
 /// bind() bent has it as it was before the bend, so that patterns and pictures stay on it: all
 /// directions turn with the triangle, there and back.
 @inline(never)
-fn Ctx.material(c: Ctx, mat: u64, p: bleedner.math.V3, n: bleedner.math.V3, on: (u64, f64, f64), d: bleedner.math.V3, fp: f64, pix: f64) -> (Mat, bleedner.math.V3) {
+fn Ctx.material(c: Ctx, mat: u64, p: bleedner.math.V3, n: bleedner.math.V3, on: (u64, f64, f64), d: bleedner.math.V3, fp: f64, pix: f64, drawn: bool) -> (Mat, bleedner.math.V3) {
     let m = c.mats[mat]
     let tex = c.tex[mat]
     let uv0 = c.uv(mat, on, pix)
-    if uv0[0].z <= 0.0 && fp > pix * 2.0 {
+    if !drawn && uv0[0].z <= 0.0 && fp > pix * 2.0 {
         uv0[0].z = -1.0
     }
     if m.rich > 0u8 {
@@ -1066,7 +1066,7 @@ fn sample_emitter(c: Ctx, p: bleedner.math.V3, mut rng: bleedner.math.Rng) -> Op
         le0
     } else {
         let on = (k, r1 * (1.0 - r2), r1 * r2)
-        c.material(mi, q, ng, on, wi, 1e3, 0.0).0.emit.mul(if mt.cut > 0.0 { c.there(mi, on) } else { 1.0 })
+        c.material(mi, q, ng, on, wi, 1e3, 0.0, false).0.emit.mul(if mt.cut > 0.0 { c.there(mi, on) } else { 1.0 })
     }
     .Some(LightSample { wi, dist: dist * (1.0 - 1e-5), radiance: le.mul(1.0 / pdf), pdf })
 }
@@ -1481,7 +1481,7 @@ fn trace_by(c: Ctx, o_in: bleedner.math.V3, d_in: bleedner.math.V3, mut rng: ble
                         far = travel
                     }
                     let mm = if s.on.0 < STRAND {
-                        c.material(s.mat, s.p, s.n, s.on, d, travel * c.pix * (1.0 + 300.0 * blur), travel * c.pix)
+                        c.material(s.mat, s.p, s.n, s.on, d, travel * c.pix * (1.0 + 300.0 * blur), travel * c.pix, false)
                     } else {
                         (c.hair(s), s.n)
                     }
@@ -2971,7 +2971,7 @@ fn strands_on(c: Ctx, cam: Cam, much: f64, job: (u64, u64, u64), want: u64, mut 
                     continue
                 }
                 let skin = if f.color.x < 0.0 {
-                    c.material(at.mat.to_u64(), root, nvec, (i, u, v), nvec.neg(), 0.0, 0.0).0.base
+                    c.material(at.mat.to_u64(), root, nvec, (i, u, v), nvec.neg(), 0.0, 0.0, false).0.base
                 } else {
                     f.color
                 }

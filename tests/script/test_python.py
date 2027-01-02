@@ -105,9 +105,15 @@ class Python(unittest.TestCase):
     def test_habits_say_what_to_write(s):
         for t, w in (("f = lambda x: x*2", "def f(x)"), ('print(f"size {3}")', '"size " + x'), ("if 3 > 2:\n    a = 1", "a if c else b"), ("for i in range(3):\n    a = 1", "[f(i) for i in range(n)]"), ("import math\na = 1", "take the line out"), ("a = math.sin(3)", "sin without math."), ("_p = []\n_p.append(3)", "xs + [x]"),
             ("x = 1\nx += 2", "x = x + "), ('d = {"a": 1}', "list of pairs"), ("// note\na = 1", "#"), ("a = 1 // note", "#"), ('print("%d" % 3)', '"size " + x'), ('print("{}".format(3))', '"size " + x'), ("x = [1]\nx[0] = 2", "make a new one"), ("x: float = 3", "x = ..."), ("a = !1", "write not"), ("let a = 1", "write a ="),
-            ("a = box(1,1,1).move(1,0,0)", "a | move"), ("a = box(1,1,1)\nb = a | a", "a + b"), ("a = pipe(0.3, 0.5, 1)", "outer radius first"), ("a = 3 if 1", "a if c else b"), ("a = [i for i in box(1,1,1)]", "_legs")): s.assertIn(w, error(t), t)
+            ("a = box(1,1,1).size", "a | move"), ("a = box(1.5.move(2))", "1.5."), ("_p = [1].extend([2])", "xs + [x]"), ("a = np.sin(3)", "sin without np."), ("a = box(1,1,1)\nb = a | a", "a + b"), ("a = pipe(0.3, 0.5, 1)", "outer radius first"), ("a = 3 if 1", "a if c else b"), ("a = [i for i in box(1,1,1)]", "_legs")): s.assertIn(w, error(t), t)
         s.assertEqual(error("import math\n_p = []\n_p.append(3)\na = join(_p)\nx = 1\nx += 1\nb = bx(1)\n").count("error:"), 4)
         s.assertEqual(good("def f(x): return x*2\ndef g(h, x) = h(x)\na = True and not False\nprint(f(2), g(f, 4), a, None, sorted([3,1,2], reverse=True), [i*x for i, x in enumerate([5,6])], list(reversed([1,2])), any([0,1]), all([0,1]))")["log"], ["4 8 1 none [3, 2, 1] [0, 6] [2, 1] 1 0 "])
+
+    def test_a_dot_and_a_call_is_a_pipe(s):
+        for dots, pipes in (("box(1).move(1,0,0.5).rot(0,0,30)", "box(1) | move(1,0,0.5) | rot(0,0,30)"), ("_l[0].add(_l[1]).add(box(.5), at=(0,0,3))", "_l[0] | add(_l[1]) | add(box(0.5), at=(0,0,3))"), ("box(1) | move(0,0,1).add(_l[1])", "box(1) | move(0,0,1) | add(_l[1])"),
+            ("_l[1].add(_l[0]) if 1 > 2 else box(1).move(1.5,0,0)", "box(1) | move(1.5,0,0)"), ("join([box(1.), _l[1].move(.5,0,2)])", "join([box(1), _l[1] | move(0.5,0,2)])")):
+            one, two = (good("_l = [box(1), cyl(0.3,2)]\na = " + t + "\nprint(bbox(a), volume(a))")["log"] for t in (dots, pipes)); s.assertEqual(one, two, dots)
+        s.assertIn("unknown function 'mov'", error("a = box(1).mov(1,0,0)")); s.assertIn("must be a mesh", error("a = 3\nb = a.move(1,0,0)")); s.assertIn("expected ',' or ')'", error("a = box(1).move(1 2)"))
 
     def test_brackets_in_loops(s):
         for t, want in (("[n+a*b for n, (a, b) in enumerate([(1,2),(3,4)])]", "[2, 13]"), ("[n+a*b for (n, (a, b)) in enumerate([(1,2),(3,4)])]", "[2, 13]"), ("[a+b+c for (a, b), c in [((1,2),3),((4,5),6)]]", "[6, 15]"),

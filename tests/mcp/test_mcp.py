@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """bleedner mcp, the server for AI programs: run with BLEEDNER=binary. Speaks to it as clients of the new and the older revisions do."""
-import base64, json, os, select, struct, subprocess, sys, tempfile, unittest
+import base64, json, os, re, select, struct, subprocess, sys, tempfile, unittest
 BLEEDNER = os.path.realpath(os.environ["BLEEDNER"]) if "BLEEDNER" in os.environ else "bleedner"
 NEW = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
 BOX = 'a = box(2, 3, 4) | mat("plain", color="#c04030")\n'
@@ -117,6 +117,15 @@ class Mcp(unittest.TestCase):
         s.assertIn("guide with topic materials", v.call("check", script='a = box(1,1,1) | mat("bark")')[1]); s.assertIn("bleedner", v.call("guide", topic="cli")[1])
         bad, t, _ = v.call("export", script="a = torus(4, 1, segs=64)\n", out="r.glb", roblox=True, collide=1); s.assertFalse(bad, t); s.assertIn("raise collide", t); s.assertNotIn(" --", t)
         bad, t, _ = v.call("export", script="a = torus(1, 0.2, segs=64)\n", out="r.glb", roblox=True, budget=400); s.assertFalse(bad, t); s.assertIn("simplified from", t); s.assertNotIn(" --", t)
+
+    def test_export_tells_of_bare_surfaces_and_unseen_models(s):
+        v = s.server(); ball = 'units("stud")\nball = sphere(2, z0=0) | mat("skin", color="#8a5cc0")'; bare, unseen = "one flat colour: ball", "nobody has looked"
+        v.call("edit", file="b.pipe", script=ball + "\n"); out = lambda **a: v.call("export", file="b.pipe", out="b.glb", roblox=True, texture=64, **a)[1]
+        t = out(); s.assertIn(bare, t); s.assertIn(unseen, t); s.assertNotIn(bare, v.call("check", file="b.pipe")[1]); s.assertNotIn(unseen, out(views=["front", "back"]))
+        v.call("edit", file="b.pipe", edits=[{"old": "sphere(2,", "new": "sphere(1.9,"}]); v.call("render", file="b.pipe", view="front", width=64, height=64); s.assertIn(unseen, out())
+        v.call("render", file="b.pipe", view="back", width=64, height=64); s.assertNotIn(unseen, out()); v.call("edit", file="b.pipe", edits=[{"old": "sphere(1.9,", "new": "sphere(2,"}]); s.assertIn(unseen, out())
+        v.call("render", file="b.pipe", views=["front", "back"], width=64, height=64); s.assertNotIn(unseen, out())
+        v.call("edit", file="b.pipe", edits=[{"old": '"#8a5cc0")', "new": '"#8a5cc0") | paint(color="#402070", from=3, to=0)'}]); t = out(); s.assertIn(unseen, t); s.assertNotIn(bare, t)
 
     def test_text_round_a_mug(s):
         # As the guide says it: the letters lie on the mug, upright and to be read from the front.
@@ -257,8 +266,9 @@ class Mcp(unittest.TestCase):
         t = v.call("check", script=apart)[1]; s.assertEqual(t.count("warning"), 1); s.assertIn("fine if meant: p0 2 (line 1), p1 2 (line 2), p2 2 (line 3)", t)
         t = v.call("check", script=apart.splitlines()[0])[1]; s.assertIn("does not touch the rest (fine if meant)", t)
         v.call("edit", file="p.pipe", script=apart); t = v.call("edit", file="p.pipe", edits=[{"old": "p0 = box(1", "new": "p0 = box(2"}])[1]; s.assertIn("the same parts as before", t); s.assertIn("p0 2", v.call("check", file="p.pipe")[1])
-        bad, t, _ = v.call("export", script=ring, out="r.glb", roblox=True, collide=1); s.assertFalse(bad, t); line = [l for l in t.splitlines() if "no collision" in l]; s.assertEqual(len(line), 1); s.assertIn("raise collide", line[0])
-        much = [int(x.split("%")[0].split()[-1]) for x in line[0].split(",")[:2]]; s.assertEqual(much, sorted(much, reverse=True)); s.assertNotIn(" --", t)
+        bad, t, _ = v.call("export", script=ring, out="r.glb", roblox=True, collide=1); s.assertFalse(bad, t); line = [l for l in t.splitlines() if "without collision" in l]; s.assertEqual(len(line), 2, t); s.assertRegex(line[0], r"^warning: roblox: r: .*raise collide.* falls through it near \("); s.assertTrue(line[1].startswith("partly without collision: q "), t); s.assertIn("raise collide", line[1]); s.assertNotIn(" --", t)
+        t = v.call("export", script='units("stud")\n' + "".join(f"q{i} = torus(1.2, {w}, segs=64) | move({i * 9},0,1)\n" for i, w in enumerate((0.5, 0.2, 0.35))), out="q.glb", roblox=True, collide=1)[1]; (line,) = [l for l in t.splitlines() if "without collision" in l]; s.assertNotIn("warning", line)
+        much = [int(x.split("%")[0].split()[-1]) for x in line.split(",")[:3]]; s.assertEqual(len(much), 3); s.assertEqual(much, sorted(much, reverse=True)); s.assertGreater(much[0], much[2])
         t = v.call("check", script=apart + 'n = box(1, at=(0,0,9)) | mat("bark")\n')[1]; s.assertIn("guide with topic materials", t); s.assertIn("fine if meant", t)
 
     def test_pictures_of_parts_and_clips(s):
@@ -284,6 +294,25 @@ class Mcp(unittest.TestCase):
         v = s.server(); t = v.call("edit", file="p.pipe", script="".join(f"leaf_{i} = box(1, at=({i * 3},0,0))\n" for i in range(5)))[1]; s.assertIn("- leaf_0..4: F=6 tris=60 in all WT=ok", t)
         s.assertFalse(v.call("render", file="p.pipe", hide=["leaf_2"])[0]); s.assertTrue(v.call("render", file="p.pipe", hide=["branch"])[0])
         bad, t, _ = v.call("render", script='use("p.pipe")\ncamera((9,9,9),(0,0,0))\n'); s.assertTrue(bad); s.assertIn("use() brings names and no parts", t); s.assertFalse(v.call("render", script='use("p.pipe")\na = leaf_0\n')[0])
+
+    def test_says_at_once_how_to_come_down_to_a_budget(s):
+        v = s.server(); ball = lambda n: f'units("stud")\nball = sphere(2, segs={n}) | move(0,0,2)\npea = sphere(0.1, segs=40) | move(0,0,4.05)\nbase = box(4,4,0.5, z0=-0.45)\n'
+        t = v.call("edit", file="b.pipe", script=ball(80), budget=3000)[1]; line = [l for l in t.splitlines() if l.startswith("to fit, about: ")]; s.assertEqual(len(line), 1, t)
+        all = int(re.search(r"(\d+) triangles, (\d+) OVER the budget of 3000", t)[1]); cut = [(int(a), int(b)) for a, b in re.findall(r"\w+ (\d+) to (\d+)", line[0].split(". ")[0])]; s.assertLessEqual(all - sum(a - b for a, b in cut), 3000); s.assertGreater(all - sum(a - b for a, b in cut), 2500)
+        lost = int(re.search(r"Left to the export these lose most: .*pea \d+ to (\d+)", line[0])[1]); w = v.call("export", file="b.pipe", out="b.glb", roblox=True, budget=3000)[1]; s.assertRegex(w, rf"simplified.*pea \d+ to {lost}\b")
+        t = v.call("edit", file="b.pipe", edits=[{"old": "z0=-0.45)", "new": "z0=-0.45) | mat(\"red\", color=\"#a03020\")"}])[1]; s.assertIn("OVER the budget of 3000", t); s.assertNotIn("to fit", t)
+        t = v.call("edit", file="b.pipe", edits=[{"old": "segs=80", "new": "segs=24"}, {"old": "segs=40", "new": "segs=8"}])[1]; s.assertIn("under the budget of 3000", t); s.assertNotIn("to fit", t); s.assertNotIn("most triangles", t)
+        n = re.search(r"(\d+) triangles", t)[1]; t = v.call("export", file="b.pipe", out="b.glb", roblox=True)[1]; s.assertIn(f" {n} triangles", t); s.assertNotIn("most triangles", t)
+
+    def test_says_before_the_export_what_it_will_warn_of(s):
+        v = s.server(); faults = {"thin": "thin = box(1,1,0.02, at=(3,0,0))", "no thickness": "flat = plane(1,1,t=0) | move(6,0,0)", "over Roblox's 2048": "long = box(3000,1,1, at=(0,9,0))", "at no lamp": "light(\"point\", at=(0,0,30), power=50)"}
+        fine = 'units("stud")\na = box(1)\nb = box(1,1,0.05, at=(9,0,0)) | rot(0,0,30) | rot(20,30,0)\n'; t = v.call("edit", file="a.pipe", script=fine)[1]; s.assertNotIn("roblox", t); s.assertNotIn("thick", t)
+        for w, l in faults.items():
+            t = v.call("check", script=fine + l)[1]; s.assertIn(w if w != "thin" else "studs thick", t, l); s.assertNotIn("roblox", v.call("check", script=fine.replace('units("stud")', "") + l)[1], l)
+        t = v.call("edit", file="p.pipe", script=fine + faults["thin"])[1]; s.assertIn("0.020 studs thick", t)
+        t = v.call("edit", file="p.pipe", edits=[{"old": "a = box(1)", "new": "a = box(1)\nc = box(1, at=(0,4,0))"}])[1]; s.assertNotIn("studs thick", t); s.assertIn("1 warning as before", t); s.assertIn("studs thick", v.call("check", file="p.pipe")[1])
+        t = v.call("export", file="p.pipe", out="p.glb", roblox=True)[1]; s.assertNotIn("studs thick", t); s.assertIn("1 warning as before", t)
+        t = v.call("edit", file="p.pipe", edits=[{"old": "box(1,1,0.02", "new": "box(1,1,0.01"}])[1]; s.assertIn("0.010 studs thick", t); s.assertNotIn("as before: check", t)
 
     def test_says_what_to_do_about_a_budget(s):
         v = s.server(); v.call("edit", file="b.pipe", script='units("stud")\nball = sphere(1, segs=60, rings=40)\n', budget=300)
@@ -314,6 +343,14 @@ class Mcp(unittest.TestCase):
         v = s.server(); panes = 'units("stud")\nglass = box(20,0.2,4) | add(box(20,0.2,4), at=(0,12,0))\nfloor = box(20,12,1,z0=-3)\n'
         t = v.call("export", script=panes, out="g.glb", roblox=True, collide=1)[1]; s.assertIn("one collision box fills all of glass,", t)
         t = v.call("export", script=panes, out="g.glb", roblox=True, collide=16)[1]; s.assertNotIn("one collision box fills", t)
+
+    def test_says_which_parts_are_not_shown(s):
+        v = s.server(); t = v.call("check", script="a = box(1)\nb = a | move(3,0,0)\n")[1]; said = [l for l in t.splitlines() if "NOT SHOWN" in l]; s.assertEqual(len(said), 1, t); s.assertTrue(said[0].startswith("- a: "))
+        for x in ("_a = box(1)\na = _a\nb = _a | move(3,0,0)\n", "".join(f"c_{i} = box(1, at=({i * 3},0,0))\n" for i in range(4)), "c_0 = box(1)\nc_1 = cyl(1,1,at=(5,0,0))\n"): s.assertNotIn("NOT SHOWN", v.call("check", script=x)[1])
+
+    def test_export_counts_what_is_in_the_file(s):
+        v = s.server(); t = v.call("export", script='units("stud")\na = icosphere(1,6)\nb = box(1, at=(4,0,0))\n', out="a.glb", roblox=True)[1]; s.assertIn(": 6 parts, ", t); s.assertIn(", 6 collision boxes", t)
+        t = v.call("export", script='units("stud")\nFace = box(1,2,3)\nFace_part = box(0.2, at=(2,0,0))\n', out="b.glb", roblox=True)[1]; s.assertIn(": 2 parts, ", t); s.assertIn("2.6 x 2.0 x 3.0 studs", t)
 
     def test_export_is_whole_or_nothing(s):
         v = s.server(); v.call("edit", file="p.pipe", script="a = torus(1, 0.2, segs=64)\nb = box(1, at=(4,0,0))\n", budget=400); files = lambda: {f: read(s.d + "/" + f) for f in sorted(os.listdir(s.d)) if os.path.isfile(s.d + "/" + f)}

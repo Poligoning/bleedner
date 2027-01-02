@@ -812,7 +812,7 @@ fn eval_at(mut it: bleedner.lang.Interp, src: str, o: Opts, f: f64, n: u64, fps:
             break
         }
     }
-    it.keep = (n > 1 || bleedner.text.has(src, "frames") || bleedner.text.has(src, "clips") || bleedner.text.has(src, "shutter")) && !(o.outs.is_empty() && o.renders.is_empty()) && !any_nl
+    it.keep = (n > 1 || bleedner.text.has(src, "frames") || bleedner.text.has(src, "clips") || bleedner.text.has(src, "shutter")) && !(o.outs.is_empty() && o.renders.is_empty() && !(o.check && o.roblox.on)) && !any_nl
     it.set = if o.sets.is_empty() { 0u64 } else { 1u64 }
     let prog = match move it.parsed(src, std.u64.MAX, o.sets) {
         .Ok(p) => p,
@@ -924,7 +924,7 @@ fn numbered(path: str, k: u64) -> str {
 /// The pictures the scene names, with `Loaded.how` of each: the textures and then the environment, which is the
 /// last of `sc.tex` by then. Only what is `shown` needs smaller copies of them, a model file does not.
 @inline(never)
-fn wanted_of(sc: bleedner.lang.Scene, shown: bool) -> Vec<(str, u64)> {
+fn wanted_of(sc: bleedner.lang.Scene, files: Vec<bleedner.read.Loaded>, shown: bool) -> Vec<(str, u64)> {
     let small: u64 = if shown && sc.uv_maps() { 2 } else { 0 }
     let wanted: Vec<(str, u64)> = Vec.new()
     let i: u64 = 0
@@ -936,6 +936,7 @@ fn wanted_of(sc: bleedner.lang.Scene, shown: bool) -> Vec<(str, u64)> {
                 color = colors(sc.parts[pi].1.mat.view(), i + 1)
                 pi += 1
             }
+            color = color || files.any(|f| f.how == 0 && bleedner.text.starts(f.path, "detail:") && f.shades.any(|m| colors(m.1.mat.view(), i + 1)))
             wanted.push((bleedner.text.st(sc.tex[i]), small + (if color { 5u64 } else { 4u64 })))
         }
         i += 1
@@ -979,10 +980,14 @@ fn load_images(mut sc: bleedner.lang.Scene, mut files: Vec<bleedner.read.Loaded>
     if sc.tex.len() > 255 {
         return .Err(bleedner.text.st("the scene has more than 254 pictures"))
     }
-    let wanted = wanted_of(sc, shown)
+    let wanted = wanted_of(sc, files, shown)
     // What is left makes room.
     keep(mut files, .Some(wanted.clone()), "")
     for w in wanted {
+        if w.0 == bleedner.render.SHADES {
+            bleedner.render.cast_shades(mut sc, mut files, w.1)
+        }
+        bleedner.render.hold_place(mut files, w)
         // One whose picture went to the scene of the run before is made anew: there is no file to read it from.
         let empty = if place_of(files, w) is .Some(at) { files[at].im.is_none() } else { true }
         if bleedner.text.starts(w.0, "detail:") && w.1 != 0 && empty && place_of(files, (bleedner.text.st(w.0), 0)) is .Some(at) {
@@ -1037,6 +1042,7 @@ fn load_images(mut sc: bleedner.lang.Scene, mut files: Vec<bleedner.read.Loaded>
         }
         i += 1
     }
+    bleedner.render.bake_looks(mut sc, mut files)
     .Ok(())
 }
 
@@ -1047,13 +1053,13 @@ fn give_back(mut it: bleedner.lang.Interp) {
         return
     }
     // Those without smaller copies are not there with them.
-    let wanted = wanted_of(it.scene, true)
+    let wanted = wanted_of(it.scene, it.assets, true)
     let small = false
     for w in wanted {
         small = small || place_of(it.assets, w).is_some()
     }
     if !small {
-        wanted = wanted_of(it.scene, false)
+        wanted = wanted_of(it.scene, it.assets, false)
     }
     let images = std.mem.take(mut it.scene.images)
     let i: u64 = 0
@@ -1671,16 +1677,19 @@ fn settled(mut it: bleedner.lang.Interp, o: Opts, n: u64, fps: u64, rigged: bool
     }
     if o.look.collision {
         if rigged {
-            it.scene.warn.push("--collision: a character with bones and clips gets no boxes from --roblox; with --no-rig it stays still and gets them")
-        } else if o.roblox.most == 0 {
+            it.scene.warn.push("--collision: a character with bones and clips, or a head with a face, gets no boxes from --roblox; with --no-rig it stays still and gets them")
+        } else if o.roblox.most == 0 && !it.scene.parts.any(|p| p.1.mat.view().boxes > 1) {
             it.scene.warn.push("--collision: there are no boxes with --collide 0")
         } else {
             let which = drawn(it.scene, out)
             out.look.covers = bleedner.roblox.covers(it.scene, which, o.roblox)
             let some: Vec<(str, u64)> = Vec.new()
             let none: Vec<(str, u64)> = Vec.new()
+            let open: Vec<(str, u64)> = Vec.new()
             for c in out.look.covers {
-                if c.blocks.is_empty() {
+                if c.open {
+                    open.push((c.name.clone(), 0))
+                } else if c.blocks.is_empty() {
                     none.push((c.name.clone(), 0))
                 } else {
                     some.push((c.name.clone(), c.blocks.len()))
@@ -1691,7 +1700,10 @@ fn settled(mut it: bleedner.lang.Interp, o: Opts, n: u64, fps: u64, rigged: bool
             }
             it.scene.log.push(bleedner.text.cat2("collision boxes: ", bleedner.roblox.counts(some)))
             if !none.is_empty() {
-                it.scene.log.push(bleedner.text.cat2("without boxes, as under 0.5 studs: ", bleedner.roblox.names_of(none)))
+                it.scene.log.push(bleedner.text.cat2(if o.roblox.most == 0 { "without boxes, as --collide 0 says: " } else { "without boxes, as under 0.5 studs: " }, bleedner.roblox.names_of(none)))
+            }
+            if !open.is_empty() {
+                it.scene.log.push(bleedner.text.cat2("without boxes, as collide(\"none\") says: ", bleedner.roblox.names_of(open)))
             }
         }
     }
@@ -3105,7 +3117,8 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
     }
     let rigged = bound && !o.roblox.still && (n > 1 || !it.scene.clips.is_empty())
     if o.look.any() {
-        o = settled(mut it, o, n, fps, rigged)?
+        let faced = o.roblox.on && !o.roblox.still && !bound && it.scene.parts.any(|p| if p.1.form() is .Some(f) { bleedner.facs.shaped(f) } else { false })
+        o = settled(mut it, o, n, fps, rigged || faced)?
     }
     if o.outs.is_empty() {
         // Nothing to write.
@@ -3182,11 +3195,7 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
             for x in made.2 {
                 it.scene.warn.push(x.clone())
             }
-            for f in it.assets {
-                if f.unit == "stud" && bleedner.export.unit_mm(it.scene.units) != 280.0 && !o.roblox.studs {
-                    it.scene.warn.push(bleedner.text.cat5("roblox: ", f.path.clone(), " is in studs and the script in ", it.scene.units.clone(), ", so its size comes out wrong: put units(\"stud\") at the top"))
-                }
-            }
+            unstudded(mut it, o)
             let beside = bleedner.roblox.beside(path)
             write_file(beside, [std.bytes.of_str(made.1)])?
             written.push(beside)
@@ -3216,6 +3225,12 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
         }
         write_file(path, data)?
         written.push(bleedner.text.st(path))
+        if !o.roblox.on {
+            let flat = bleedner.export.flattened(it.scene, chosen, bleedner.text.after(name, 46u8))
+            if !flat.is_empty() {
+                it.scene.warn.push(bleedner.text.cat3(bleedner.text.leaf(path), ": ", flat))
+            }
+        }
         oi += 1
     }
     it.scene.parts.truncate(count)
@@ -3223,13 +3238,22 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
         left_out(mut it.scene, chosen)
     }
     if o.tally {
-        tallied(mut it, o, rigged, t0)
+        tallied(mut it, src_text, o, rigged, n, fps, t0)
+    }
+    if o.check && !o.quiet {
+        let plain = bleedner.lint.unpainted(it.scene, chosen)
+        if !plain.is_empty() {
+            it.scene.log.push(plain)
+        }
     }
     // The report is about frame 0, the one that --out writes, so it comes before the renders.
     let spent = since_secs(t0)
     let found: Vec<str> = std.mem.take(mut it.scene.warn)
     let log: Vec<str> = std.mem.take(mut it.scene.log)
     let warns: Vec<str> = if o.quiet { found } else { bleedner.lang.warnings(it.scene, mut found, o.check) }
+    if o.check && !o.quiet {
+        bleedner.lint.placed(mut warns, src_text)
+    }
     let any_glb = false
     let oi = 0u64
     while oi < o.outs.len() {
@@ -3251,14 +3275,8 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
         }
     }
     if !o.outs.is_empty() {
-        let has_fur = false
-        for i in chosen {
-            if it.scene.parts[i].1.mat.view().fur() is .Some(f) {
-                has_fur = has_fur || f.num[7] <= 0.0
-            }
-        }
-        if has_fur {
-            warns.push(bleedner.text.st("fur() shows in renders only: the file has the part without its strands. fur(export=true) puts them in"))
+        if strandless(it.scene, chosen) {
+            warns.push(bleedner.text.st(STRANDLESS))
         }
     }
     if !it.scene.splats.is_empty() && !o.outs.is_empty() {
@@ -3396,7 +3414,21 @@ fn eval_with(mut it: bleedner.lang.Interp, mut chosen: Vec<u64>, mut written: Ve
     }
 }
 
-fn tallied(mut it: bleedner.lang.Interp, o: Opts, rigged: bool, start: u64) needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs } {
+const STRANDLESS: str = "fur() shows in renders only: the file has the part without its strands. fur(export=true) puts them in"
+
+fn strandless(sc: bleedner.lang.Scene, chosen: Vec<u64>) -> bool {
+    chosen.any(|i| if sc.parts[i].1.mat.view().fur() is .Some(f) { f.num[7] <= 0.0 } else { false })
+}
+
+fn unstudded(mut it: bleedner.lang.Interp, o: Opts) {
+    for f in it.assets {
+        if f.unit == "stud" && bleedner.export.unit_mm(it.scene.units) != 280.0 && !o.roblox.studs {
+            it.scene.warn.push(bleedner.text.cat5("roblox: ", f.path.clone(), " is in studs and the script in ", it.scene.units.clone(), ", so its size comes out wrong: put units(\"stud\") at the top"))
+        }
+    }
+}
+
+fn tallied(mut it: bleedner.lang.Interp, src: str, o: Opts, rigged: bool, n: u64, fps: u64, start: u64) needs { bleedner.gpu.Gpu, std.tasks.Tasks, std.sys.Fs } {
     let chosen: Vec<u64> = Vec.new()
     for i in bleedner.roblox.shown(it.scene, o.scene) {
         if !rigged || bleedner.mesh.Material.bound(it.scene.parts[i].1.mat.view()) {
@@ -3407,6 +3439,16 @@ fn tallied(mut it: bleedner.lang.Interp, o: Opts, rigged: bool, start: u64) need
     let all = match coats(mut it.scene, chosen, start, mut bleedner.lang.Held.new(), mut it.assets) {
         .Ok(all) => all,
         .Err(_) => chosen.clone(),
+    }
+    let ahead = o.check && o.roblox.on && o.outs.is_empty()
+    let cast: Option<bleedner.rbxrig.Cast> = .None
+    if ahead && rigged {
+        let clips = it.scene.clips.clone()
+        match character(mut it, mut all, src, o, n, fps) {
+            .Ok(ca) => { cast = ca },
+            .Err(e) => it.scene.warn.push(bleedner.text.cat2("roblox: the export would stop: ", e)),
+        }
+        it.scene.clips = clips
     }
     let posed: Vec<(u64, bleedner.mesh.Mesh)> = Vec.new()
     if rigged {
@@ -3428,17 +3470,36 @@ fn tallied(mut it: bleedner.lang.Interp, o: Opts, rigged: bool, start: u64) need
             }
         }
     }
-    let (some, stuck) = bleedner.roblox.tally(it.scene, all, o.roblox, rigged)
+    let want = o.roblox
+    if ahead {
+        want.budget = 0
+        unstudded(mut it, o)
+        if strandless(it.scene, chosen) {
+            it.scene.warn.push(bleedner.text.st(STRANDLESS))
+        }
+    }
+    let t = bleedner.roblox.tally(it.scene, all, want, rigged)
+    let (warn, notes) = if ahead { bleedner.roblox.foreseen(it.scene, all, want, cast, t) } else { (Vec.new<str>(), Vec.new<str>()) }
+    let fit = if ahead { bleedner.roblox.to_fit(it.scene, all, o.roblox.budget, t.each) } else { "" }
     for p in mut posed {
         std.mem.swap(mut it.scene.parts[p.0].1, mut p.1)
     }
     it.scene.parts.truncate(count)
     it.scene.log.truncate(told)
-    let line = bleedner.text.cat2("tris: ", bleedner.roblox.counts(some))
-    if stuck {
+    let line = bleedner.text.cat2("tris: ", bleedner.roblox.counts(t.each))
+    if t.stuck {
         bleedner.text.put3(mut line, ", over --budget ", o.roblox.budget, ": with fewer, shapes would be lost")
     }
     it.scene.log.push(line)
+    if !fit.is_empty() {
+        it.scene.log.push(fit)
+    }
+    for w in warn {
+        bleedner.lang.once(mut it.scene.warn, w)
+    }
+    for l in notes {
+        it.scene.log.push(l.clone())
+    }
 }
 
 /// The box round what a frame shows.
@@ -4354,6 +4415,10 @@ fn inspect(path: str, json: bool) -> Result<(), str> needs { std.tasks.Tasks, st
     }
     if f.font.is_some() {
         return .Err(bleedner.text.cat2(path.clone(), ": it is a font and has no mesh: text3d(\"TEXT\", font=) writes with it"))
+    }
+    let told = f.told(true, "", Vec.new())
+    if !told.is_empty() {
+        complain_as("warning: ", bleedner.text.cat2("load: ", told))
     }
     let one = f.parts.len() == 1 && kind(path, READS) < 4
     let out = if json { "{\"ok\":true,\"parts\":{" } else { "" }

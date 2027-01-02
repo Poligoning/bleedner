@@ -1608,6 +1608,7 @@ fn Scene.parts(s: Scene, i: u64, at: bleedner.math.Mat, slots: Vec<u32>, mut pai
         }
         k = s.f.nodes[k].end
     }
+    got.gone.sets = std.num.max(got.gone.sets, sets.len())
     let cl = s.f.child(o, "LayerElementColor")
     let dyes: Option<Layer> = if cl == NO { .None } else { .Some(s.layer(cl, "Colors", "ColorIndex", 4, mut got)) }
     let sides = s.sides(o, p, mut got)
@@ -1720,6 +1721,7 @@ fn Scene.parts(s: Scene, i: u64, at: bleedner.math.Mat, slots: Vec<u32>, mut pai
             mb[0].bare()
             got.lost = true
         }
+        if !dye.is_empty() && !light && !dark && m.mat.view().gl > 0 { got.gone.bare.once(name) }
         if !dye.is_empty() && !light && !dark && m.mat.view().gl == 0 {
             let t = bleedner.mesh.Mesh.new()
             for c in corner {
@@ -1734,12 +1736,68 @@ fn Scene.parts(s: Scene, i: u64, at: bleedner.math.Mat, slots: Vec<u32>, mut pai
             mb[0].color = bleedner.math.V3.splat(1.0)
             t.mat = m.mat.clone()
             let before = got.shades.len()
-            let mean = bleedner.read.shading(dye, t, got.parts.len(), mut got.shades)
+            let (mean, many) = bleedner.read.shading(dye, t, got.parts.len(), mut got.shades)
+            got.gone.colours(name, got.shades.len() > before, many)
             let mb = m.mat.view_of_mut()
             mb[0].color = mean
             let _ = got.go(dye.len() * (got.shades.len() - before))
         }
         got.add(name, move m)
+    }
+}
+
+fn Scene.own(s: Scene, i: u64, mut out: bleedner.read.Names) {
+    let f: view File = s.f
+    let all = f.child(s.things[i].node, "Properties70")
+    if all == NO {
+        return
+    }
+    let (k, seen) = (all + 1, 0u64)
+    while k < f.nodes[all].end && seen < SETTINGS {
+        let flags = f.word(k, 3)
+        let name = kept(f.word(k, 0))
+        if std.bytes.find(flags, 0, flags.len(), b"U") < flags.len() && !name.is_empty() && !bleedner.text.among(name, "currentUVSet MaxHandle filmboxTypeID lockInfluenceWeights liw") {
+            out.once(name)
+        }
+        k = f.nodes[k].end
+        seen += 1
+    }
+}
+
+@inline(never)
+fn Scene.survey(s: Scene, mut out: bleedner.read.Gone) {
+    let n = s.things.len()
+    let shape: Vec<u64> = bleedner.math.filled(n, NO)
+    let over: Vec<u64> = bleedner.math.filled(n, NO)
+    let uses: Vec<u64> = bleedner.math.filled(n, 0u64)
+    let holds: Vec<bool> = Vec.new()
+    for i in 0..n {
+        holds.push(false)
+        if s.sort(i, "Deformer", "BlendShapeChannel") { out.keys.once(s.named(i)) }
+    }
+    for i in s.order {
+        shape[i] = s.shape_of(i)
+        let u = s.up[i]
+        if u != NO { over[i] = if shape[u] != NO { u } else { over[u] } }
+        if shape[i] != NO { uses[shape[i]] += 1 }
+        if shape[i] != NO || s.limb(i) {
+            let k = i
+            while k != NO && !holds[k] {
+                holds[k] = true
+                k = s.up[k]
+            }
+        }
+    }
+    for i in s.order {
+        s.own(i, mut out.own)
+        if shape[i] != NO && over[i] != NO { out.under.add("${s.named(i)} on ${s.named(over[i])}") }
+        if !holds[i] && s.sort(i, "Model", "Null") { out.empties.add(s.named(i)) }
+        if s.sort(i, "Model", "Light") { out.lights += 1 }
+        if s.sort(i, "Model", "Camera") { out.cameras += 1 }
+    }
+    for i in 0..n {
+        if uses[i] > 1 { out.copied.add("${s.named(i)} x${uses[i]}") }
+        if uses[i] > 0 && !s.is(i, "Model") || s.is(i, "Material") { s.own(i, mut out.own) }
     }
 }
 
@@ -1772,6 +1830,7 @@ pub fn read(data: [u8], mut all: bleedner.read.Loaded) needs { std.sys.Fs } {
         frames.push(now)
         s.parts(i, top.mul(now.at), slots, mut paints, mut all)
     }
+    s.survey(mut all.gone)
     if all.parts.is_empty() && !all.bad && all.why.is_empty() {
         all.why = ": it has no mesh in it: motion() takes the movement of a file without one"
     }

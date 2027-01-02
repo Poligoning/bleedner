@@ -1,0 +1,7 @@
+# A pattern behind frosted glass: kernels that know weather too, without any.
+floor = box(4,4,0.1,at=(0,0,-0.05)) | mat("floor", shader="tiles")
+pane = box(0.9,0.06,0.9,at=(-0.6,-0.3,0.5)) | mat("glass", roughness=0.35)
+red = sphere(0.3,at=(-0.6,0.5,0.3)) | mat("red_plastic")
+light("area", at=(1,-2.5,2.5), look=(0,0,0.4), size=0.6, power=150)
+camera((0,-3.4,1.5),(0,0,0.45),fov=42)
+render(size=(480,270), spp=64)
